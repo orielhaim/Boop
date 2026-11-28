@@ -66,6 +66,13 @@ impl Operation {
         &self.policy
     }
 
+    pub(crate) fn child(&self) -> Self {
+        Self {
+            policy: self.policy.child_token(),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn new(
         policy: CancellationToken,
         caller: Arc<SocialCancellation>,

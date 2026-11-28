@@ -12,7 +12,7 @@ use crate::host::parse_account;
 use crate::presentation::ReadView;
 use crate::runtime::Operation;
 use crate::storage::{AccountStore, ViewRevision};
-use crate::sync::{HISTORY_STEP, History};
+use crate::sync::{HISTORY_STEP, History, WindowHistoryLane};
 use crate::time;
 use crate::{
     ContentTarget, FeedSource, PostView, SocialCancellation, SocialError, SocialSession,
@@ -164,6 +164,7 @@ struct State {
     plan: Arc<Plan>,
     request: u64,
     history: History,
+    history_lane: WindowHistoryLane,
     history_complete: bool,
     seek_older: bool,
     next_expiration: Option<Timestamp>,
@@ -458,6 +459,14 @@ impl SocialWindow {
                 SocialCancellation::new(),
                 move |session, operation, _| async move {
                     self.check()?;
+                    if matches!(command, Command::Refresh) {
+                        session.ensure_blocks(&operation).await?;
+                        if let WindowSource::Feed(Source::PrivateBookmarks(coordinate)) =
+                            &self.source
+                        {
+                            session.load_private_list(coordinate, &operation).await?;
+                        }
+                    }
                     session
                         .with_store(&operation, |store| {
                             let mut state = self.working_state()?;
@@ -483,12 +492,17 @@ impl SocialWindow {
         command: Option<Command>,
     ) -> Result<(), SocialError> {
         self.check()?;
+        if !store.moderation.ready() {
+            return Err(SocialError::ModerationUnavailable);
+        }
         let (mut layout, mut seek_older, mut history, mut request) =
             (state.layout, state.seek_older, state.history, state.request);
         let mut sync = state.sync;
+        let mut history_lane = state.history_lane;
         let mut history_complete = state.history_complete;
         if matches!(command, Some(Command::Refresh | Command::Latest)) {
             history = latest_history();
+            history_lane = WindowHistoryLane::Latest;
             request += 1;
             history_complete = false;
             sync = WindowSync::Syncing;
@@ -503,16 +517,17 @@ impl SocialWindow {
                 };
                 seek_older = false;
                 history = latest_history();
+                history_lane = WindowHistoryLane::Latest;
                 history_complete = false;
                 request += 1;
                 sync = WindowSync::Syncing;
-            } else if store.cache_epoch != state.cache_epoch {
+            } else if store.cache_epoch() != state.cache_epoch {
                 request += 1;
                 history_complete = false;
                 sync = WindowSync::Syncing;
             }
             let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
-            let graph_revision = (store.cache_epoch, public.graph_revision());
+            let graph_revision = (store.cache_epoch(), public.graph_revision());
             let discover_source = matches!(&self.source, WindowSource::Feed(Source::Discover));
             let read = ReadView::new(
                 &public.db,
@@ -583,6 +598,7 @@ impl SocialWindow {
                             seek_older = false;
                         }
                         Some(Command::Newer) => {
+                            history_lane = WindowHistoryLane::Latest;
                             seek_older = false;
                             if let Some(top) = state.keys.first().copied() {
                                 let newer = page(None, Some(top), state.page + 1, true)?;
@@ -611,6 +627,7 @@ impl SocialWindow {
                                     };
                                 }
                                 request += 1;
+                                history_lane = WindowHistoryLane::Older;
                                 history_complete = false;
                                 sync = WindowSync::Syncing;
                             }
@@ -700,6 +717,10 @@ impl SocialWindow {
                 }
             }
         }?;
+        let expiration = expiration
+            .into_iter()
+            .chain(store.moderation.next_expiration())
+            .min();
         operation.check()?;
         self.check()?;
         if state.plan.filters != plan.filters
@@ -708,6 +729,7 @@ impl SocialWindow {
         {
             request += 1;
             history = latest_history();
+            history_lane = WindowHistoryLane::Latest;
             history_complete = false;
             if plan.network != FeedNetwork::Local {
                 info.sync = WindowSync::Syncing;
@@ -717,10 +739,11 @@ impl SocialWindow {
         state.seek_older = seek_older;
         state.keys = keys;
         state.history = history;
+        state.history_lane = history_lane;
         state.history_complete = history_complete;
         state.next_expiration = expiration;
         state.sync = info.sync;
-        state.cache_epoch = store.cache_epoch;
+        state.cache_epoch = store.cache_epoch();
         state.reset_epoch = store.reset_epoch;
         state.moderation_revision = self.moderation_revision.load(Ordering::Acquire);
         state.request = request;
@@ -815,11 +838,16 @@ impl SocialWindow {
         });
     }
 
-    pub(crate) fn network_plan(&self) -> Option<(u64, History, Plan)> {
+    pub(crate) fn network_plan(&self) -> Option<(u64, History, Plan, WindowHistoryLane)> {
         let state = self.state.lock().unwrap();
-        state
-            .as_ref()
-            .map(|state| (state.request, state.history, (*state.plan).clone()))
+        state.as_ref().map(|state| {
+            (
+                state.request,
+                state.history,
+                (*state.plan).clone(),
+                state.history_lane,
+            )
+        })
     }
 
     pub(crate) async fn network_result(
@@ -834,16 +862,18 @@ impl SocialWindow {
             .session
             .with_store(&operation, |store| {
                 let mut state = self.working_state()?;
-                if state.request == request && *state.plan == *plan {
+                if state.request == request
+                    && *state.plan == *plan
+                    && state.cache_epoch == store.cache_epoch()
+                {
                     state.history_complete = history_complete;
                     state.sync = sync;
-                    if self.project(&mut state, store, &operation, None).is_err() {
-                        let mut info = state.snapshot.info.clone();
-                        info.sync = WindowSync::Partial;
-                        let posts = state.snapshot.posts.clone();
-                        self.publish(&mut state, posts, info);
+                    match self.project(&mut state, store, &operation, None) {
+                        Ok(()) => {
+                            self.install_state(state)?;
+                        }
+                        Err(_) => store.notify_views(),
                     }
-                    self.install_state(state)?;
                 }
                 Ok(())
             })
@@ -899,6 +929,7 @@ impl State {
             page,
             request: 0,
             history: latest_history(),
+            history_lane: WindowHistoryLane::Latest,
             history_complete: false,
             seek_older: false,
             next_expiration: None,
@@ -919,74 +950,88 @@ async fn observe_store(
     let Some(mut revision) = window.upgrade().map(|window| window.changed.subscribe()) else {
         return;
     };
+    let mut retry = false;
     loop {
-        let expires_at = window.upgrade().and_then(|window| window.expires_at());
-        let force = tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            result = revision.changed() => {
-                if result.is_err() { break; }
-                continue;
+        let force = if retry {
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = tokio::time::sleep(Duration::from_secs(2)) => true,
             }
-            result = changes.changed() => {
-                if result.is_err() { break; }
-                tokio::select! {
-                    () = stop.cancelled() => break,
-                    () = tokio::time::sleep(COALESCE) => {},
+        } else {
+            let expires_at = window.upgrade().and_then(|window| window.expires_at());
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                result = revision.changed() => {
+                    if result.is_err() { break; }
+                    continue;
                 }
-                changes.borrow_and_update();
-                false
+                result = changes.changed() => {
+                    if result.is_err() { break; }
+                    tokio::select! {
+                        () = stop.cancelled() => break,
+                        () = tokio::time::sleep(COALESCE) => {},
+                    }
+                    changes.borrow_and_update();
+                    false
+                }
+                () = async {
+                    if let Some(at) = expires_at {
+                        let delay = Duration::try_from(at - time::now()).unwrap_or_default();
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => true
             }
-            () = async {
-                if let Some(at) = expires_at {
-                    let delay = Duration::try_from(at - time::now()).unwrap_or_default();
-                    tokio::time::sleep(delay).await;
-                } else {
-                    std::future::pending().await
-                }
-            } => true
         };
         let Some(window) = window.upgrade() else {
             break;
         };
-        if !force {
-            let result = window
-                .session
-                .with_store(&window.operation(), |store| {
-                    let mut state = window.working_state()?;
-                    let changed = store.view_changed(&mut state.view_revision, |note| {
-                        state.plan.observes(note, window.viewer)
-                    })?;
-                    if !changed {
-                        window.install_state(state)?;
-                    }
-                    Ok(changed)
-                })
-                .await;
-            if matches!(result, Ok(false)) {
-                continue;
-            }
-        }
-        if let WindowSource::Feed(Source::PrivateBookmarks(coordinate)) = &window.source {
-            let _ = window
-                .session
-                .load_private_list(coordinate, &window.operation())
-                .await;
-        }
         let operation = window.operation();
-        let projected = window
-            .session
-            .with_store(&operation, |store| {
-                let mut state = window.working_state()?;
-                if window.project(&mut state, store, &operation, None).is_err() {
-                    state.next_expiration = None;
+        let projected = async {
+            if !force {
+                let relevant = window
+                    .session
+                    .with_store(&operation, |store| {
+                        let mut state = window.working_state()?;
+                        let changed = store.view_changed(&mut state.view_revision, |note| {
+                            state.plan.observes(note, window.viewer)
+                        })?;
+                        if !changed {
+                            window.install_state(state)?;
+                        }
+                        Ok(changed)
+                    })
+                    .await?;
+                if !relevant {
+                    return Ok(());
                 }
-                window.install_state(state)?;
-                Ok(())
-            })
-            .await;
-        if matches!(projected, Err(SocialError::Closed | SocialError::Retired)) {
+            }
+            window.session.ensure_blocks(&operation).await?;
+            if let WindowSource::Feed(Source::PrivateBookmarks(coordinate)) = &window.source {
+                window
+                    .session
+                    .load_private_list(coordinate, &operation)
+                    .await?;
+            }
+            window
+                .session
+                .with_store(&operation, |store| {
+                    let mut state = window.working_state()?;
+                    window.project(&mut state, store, &operation, None)?;
+                    window.install_state(state)?;
+                    Ok(())
+                })
+                .await
+        }
+        .await;
+        if matches!(
+            projected,
+            Err(SocialError::Closed | SocialError::Retired | SocialError::Cancelled)
+        ) {
             break;
         }
+        retry = projected.is_err();
     }
 }

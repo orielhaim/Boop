@@ -2,19 +2,23 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, LazyLock};
+use std::thread;
 use std::time::Duration;
 
 use futures::{StreamExt, stream};
 use nostr::filter::MatchEventOptions;
 use nostr::prelude::{Coordinate, Event, EventId, Filter, Kind, Metadata, Nip19, PublicKey};
+use nostrdb::{Ndb, Transaction};
 use regex::Regex;
+use tokio::sync::{OwnedRwLockReadGuard, mpsc, oneshot};
 
 use crate::content;
 use crate::host::parse_account;
 use crate::presentation::{
-    PostView, ProfileSummary, ReadView, Target, event_from_note, native_filter, post_kind, profile,
-    reference_filters, reply_references, resolution_filters,
+    POST_KINDS, PostView, ProfileSummary, ReadView, Target, event_from_note, native_filter,
+    post_kind, profile, reference_filters, reply_references, resolution_filters,
 };
 use crate::relay::{self, Network, RequestPriority};
 use crate::runtime::Operation;
@@ -28,7 +32,6 @@ const MAX_NATIVE_RESULTS: usize = 128;
 const RECENT_POST_SCAN: usize = 512;
 const RECENT_PROFILE_SCAN: usize = 256;
 const REMOTE_BUDGET: Duration = Duration::from_secs(4);
-const POST_KINDS: &[u16] = &[1, 6, 16, 20, 21, 22, 1068, 1111, 30023, 34235, 34236];
 static WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{L}\p{M}\p{N}_]+").expect("Unicode word pattern"));
 
@@ -122,9 +125,7 @@ impl Query {
                 let original = query_text(&text, 2048)?;
                 if scope != SearchScope::Profiles
                     && let Some(hashtag) = original.strip_prefix('#')
-                    && WORD
-                        .find(hashtag)
-                        .is_some_and(|word| word.as_str() == hashtag)
+                    && content::valid_hashtag(hashtag)
                 {
                     return Self::parse(SearchQuery::Hashtag {
                         hashtag: hashtag.to_owned(),
@@ -164,11 +165,8 @@ impl Query {
                 })
             }
             SearchQuery::Hashtag { hashtag } => {
-                let hashtag = query_text(hashtag.trim_start_matches('#'), 96)?;
-                if WORD
-                    .find(hashtag)
-                    .is_none_or(|word| word.as_str() != hashtag)
-                {
+                let hashtag = query_text(hashtag.trim_start_matches('#'), 128)?;
+                if !content::valid_hashtag(hashtag) {
                     return Err(invalid);
                 }
                 Ok(Self::Hashtag(hashtag.to_lowercase()))
@@ -387,6 +385,9 @@ fn read_view(
     viewer: PublicKey,
     allow_loopback: bool,
 ) -> Result<ReadView<'_>, SocialError> {
+    if !store.moderation.ready() {
+        return Err(SocialError::ModerationUnavailable);
+    }
     Ok(
         ReadView::new(&store.public()?.db, &store.private, viewer, allow_loopback)?
             .with_state(&store.moderation, &store.lists)
@@ -621,7 +622,10 @@ async fn execute(
             })
             .await;
     }
-    let (epoch, mut local) = session
+    let cache_lease = operation
+        .wait(async { Ok(session.cache_readers.clone().read_owned().await) })
+        .await?;
+    let (epoch, mut local, cache_reader) = session
         .with_store(&operation, |store| {
             let configured = routing::relays(&store.private)?;
             if relay_urls.iter().any(|url| {
@@ -633,13 +637,15 @@ async fn execute(
             }
             crate::moderation::refresh_distance(store, viewer, &operation)?;
             let read = read_view(store, viewer, loopback)?;
+            let cache_reader = CacheMembership::start(store.public()?.db.clone(), cache_lease)?;
             Ok((
-                store.cache_epoch,
+                store.cache_epoch(),
                 local_candidates(&read, &query, &operation)?,
+                cache_reader,
             ))
         })
         .await?;
-    let mut cached = local.events.keys().copied().collect();
+    let mut cached: BTreeSet<_> = local.events.keys().copied().collect();
     let remote_deadline = operation
         .reserve(session.options.deadline() / 4)
         .limited_to(REMOTE_BUDGET);
@@ -660,58 +666,67 @@ async fn execute(
     .buffer_unordered(MAX_RELAYS);
     let mut remote = HashMap::<EventId, BTreeSet<String>>::new();
     let mut coverage = Vec::new();
-    while let Some((url, response)) = pending.next().await {
-        operation.check_cancelled()?;
-        let mut report = SearchRelayCoverage {
-            relay_url: url.clone(),
-            state: CoverageState::Unavailable,
-            committed: 0,
-            invalid_or_irrelevant: 0,
-        };
-        if matches!(
-            &response,
-            Err(SocialError::Deadline | SocialError::Cancelled)
-        ) {
-            report.state = CoverageState::Interrupted;
-        }
-        if let Ok(response) = response {
-            report.state = response.state;
-            report.invalid_or_irrelevant = response.invalid;
-            for event in response.events {
-                if query.score(&event).is_none() {
-                    report.invalid_or_irrelevant += 1;
-                    if report.state == CoverageState::Complete {
-                        report.state = CoverageState::Partial;
+    let remote_result = async {
+        while let Some((url, response)) = pending.next().await {
+            operation.check_cancelled()?;
+            let mut report = SearchRelayCoverage {
+                relay_url: url.clone(),
+                state: CoverageState::Unavailable,
+                committed: 0,
+                invalid_or_irrelevant: 0,
+            };
+            if matches!(
+                &response,
+                Err(SocialError::Deadline | SocialError::Cancelled)
+            ) {
+                report.state = CoverageState::Interrupted;
+            }
+            if let Ok(response) = response {
+                report.state = response.state;
+                report.invalid_or_irrelevant = response.invalid;
+                for event in response.events {
+                    if query.score(&event).is_none() {
+                        report.invalid_or_irrelevant += 1;
+                        if report.state == CoverageState::Complete {
+                            report.state = CoverageState::Partial;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                match session
-                    .commit_from(event.clone(), Some(&url), &remote_deadline)
-                    .await
-                {
-                    Ok(_) => {
-                        remote.entry(event.id).or_default().insert(url.clone());
-                        local.events.insert(event.id, event);
-                        report.committed += 1;
+                    if cache_reader.contains(event.id, &operation).await? {
+                        cached.insert(event.id);
                     }
-                    Err(_) => {
-                        operation.check_cancelled()?;
-                        report.state = CoverageState::Uncommitted;
-                        break;
+                    match session
+                        .commit_from(event.clone(), Some(&url), &remote_deadline)
+                        .await
+                    {
+                        Ok(_) => {
+                            remote.entry(event.id).or_default().insert(url.clone());
+                            local.events.insert(event.id, event);
+                            report.committed += 1;
+                        }
+                        Err(_) => {
+                            operation.check_cancelled()?;
+                            report.state = CoverageState::Uncommitted;
+                            break;
+                        }
                     }
                 }
             }
+            coverage.push(report);
         }
-        coverage.push(report);
+        coverage.sort_unstable_by(|a, b| a.relay_url.cmp(&b.relay_url));
+        Ok::<(), SocialError>(())
     }
-    coverage.sort_unstable_by(|a, b| a.relay_url.cmp(&b.relay_url));
+    .await;
+    cache_reader.close(&operation).await?;
+    remote_result?;
+    session.ensure_blocks(&operation).await?;
     session
         .with_store(&operation, |store| {
             crate::moderation::refresh_distance(store, viewer, &operation)?;
             let read = read_view(store, viewer, loopback)?;
-            if store.cache_epoch != epoch {
+            if store.cache_epoch() != epoch {
                 local = local_candidates(&read, &query, &operation)?;
-                cached = BTreeSet::new();
                 for id in remote.keys() {
                     if let Some(event) = read.event(*id)? {
                         local.events.insert(*id, event);
@@ -732,6 +747,88 @@ async fn execute(
             )
         })
         .await
+}
+
+type CacheMembershipRequest = (EventId, oneshot::Sender<Result<bool, SocialError>>);
+
+struct CacheMembership {
+    requests: Option<mpsc::Sender<CacheMembershipRequest>>,
+    done: Option<oneshot::Receiver<()>>,
+}
+
+impl CacheMembership {
+    fn start(db: Ndb, lease: OwnedRwLockReadGuard<()>) -> Result<Self, SocialError> {
+        let (requests, mut receiver) = mpsc::channel::<CacheMembershipRequest>(32);
+        let (ready, initialized) = std_mpsc::sync_channel(0);
+        let (done, worker_done) = oneshot::channel();
+        let _worker = thread::Builder::new()
+            .name("boop-search-cache-snapshot".to_owned())
+            .spawn(move || {
+                let transaction = match Transaction::new(&db).map_err(public_error) {
+                    Ok(transaction) => {
+                        let _ = ready.send(Ok(()));
+                        transaction
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        drop(db);
+                        drop(lease);
+                        let _ = done.send(());
+                        return;
+                    }
+                };
+                while let Some((id, response)) = receiver.blocking_recv() {
+                    let exists = match db.get_note_by_id(&transaction, id.as_bytes()) {
+                        Ok(_) => Ok(true),
+                        Err(nostrdb::Error::NotFound) => Ok(false),
+                        Err(error) => Err(public_error(error)),
+                    };
+                    let _ = response.send(exists);
+                }
+                drop(transaction);
+                drop(db);
+                drop(lease);
+                let _ = done.send(());
+            })
+            .map_err(|_| SocialError::PublicStorage)?;
+        initialized
+            .recv()
+            .map_err(|_| SocialError::PublicStorage)??;
+        Ok(Self {
+            requests: Some(requests),
+            done: Some(worker_done),
+        })
+    }
+
+    async fn close(mut self, operation: &Operation) -> Result<(), SocialError> {
+        self.requests.take();
+        let done = self.done.take().ok_or(SocialError::PublicStorage)?;
+        operation
+            .wait(async move { done.await.map_err(|_| SocialError::PublicStorage) })
+            .await
+    }
+
+    async fn contains(&self, id: EventId, operation: &Operation) -> Result<bool, SocialError> {
+        let (response, result) = oneshot::channel();
+        operation
+            .wait(async {
+                self.requests
+                    .as_ref()
+                    .ok_or(SocialError::PublicStorage)?
+                    .send((id, response))
+                    .await
+                    .map_err(|_| SocialError::PublicStorage)?;
+                result.await.map_err(|_| SocialError::PublicStorage)?
+            })
+            .await
+    }
+}
+
+impl Drop for CacheMembership {
+    fn drop(&mut self) {
+        self.requests.take();
+        self.done.take();
+    }
 }
 
 async fn fetch(
@@ -801,11 +898,12 @@ fn project(
     let current = read.latest_many(&coordinates)?;
     let checked: Vec<_> = candidates.events.values().collect();
     let withdrawn = read.withdrawals(&checked)?;
-    let follows: HashSet<_> = read
-        .latest(&Coordinate::new(Kind::ContactList, viewer))?
-        .filter(|event| !event.is_expired())
-        .map(|event| event.tags.public_keys().collect())
-        .unwrap_or_default();
+    let follows: HashSet<_> = match read.latest(&Coordinate::new(Kind::ContactList, viewer))? {
+        Some(event) if !event.is_expired() && read.withdrawals(&[&event])?.is_empty() => {
+            event.tags.public_keys().collect()
+        }
+        _ => HashSet::new(),
+    };
     let mut sorted: Vec<_> = candidates
         .events
         .into_values()

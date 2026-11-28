@@ -135,25 +135,55 @@ impl WebSocketTransport for CheckedTransport {
                 CancellationToken::new(),
                 Some(Duration::from_secs(5)),
             );
-            let address = endpoint
+            let addresses = endpoint
                 .resolve(self.dns.clone(), &operation)
                 .await
                 .map_err(Error::transport)?;
-            let tcp = TcpStream::connect(address)
-                .await
-                .map_err(Error::transport)?;
-            let config = WebSocketConfig::default()
-                .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
-            let (socket, _) = Box::pin(client_async_tls_with_config(
-                url.as_str(),
-                tcp,
-                Some(config),
-                None,
-            ))
-            .await
-            .map_err(Error::transport)?;
+            let mut socket = None;
+            for address in addresses {
+                let tcp = match operation
+                    .wait(async {
+                        TcpStream::connect(address)
+                            .await
+                            .map_err(|_| SocialError::Relay)
+                    })
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(
+                        error @ (SocialError::Cancelled
+                        | SocialError::Deadline
+                        | SocialError::Retired),
+                    ) => {
+                        return Err(Error::transport(error));
+                    }
+                    Err(_) => continue,
+                };
+                let config = WebSocketConfig::default()
+                    .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                    .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                    .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
+                match operation
+                    .wait(async {
+                        client_async_tls_with_config(url.as_str(), tcp, Some(config), None)
+                            .await
+                            .map_err(|_| SocialError::Relay)
+                    })
+                    .await
+                {
+                    Ok((connected, _)) => {
+                        socket = Some(connected);
+                        break;
+                    }
+                    Err(
+                        error @ (SocialError::Cancelled
+                        | SocialError::Deadline
+                        | SocialError::Retired),
+                    ) => return Err(Error::transport(error)),
+                    Err(_) => continue,
+                }
+            }
+            let socket = socket.ok_or_else(|| Error::transport(SocialError::Relay))?;
             operation.check().map_err(Error::transport)?;
             let (sink, stream) = socket.split();
             let incoming = Incoming(channel.clone(), self.frame_bytes.clone());
@@ -162,6 +192,7 @@ impl WebSocketTransport for CheckedTransport {
                     sink,
                     policy: self.policy.clone(),
                     channel,
+                    pending_event: None,
                 }) as WebSocketSink,
                 Box::pin(
                     stream
@@ -183,6 +214,7 @@ struct CheckedSink {
     sink: SplitSink<TungsteniteStream<MaybeTlsStream<TcpStream>>, NativeMessage>,
     policy: CancellationToken,
     channel: Arc<RelayChannel>,
+    pending_event: Option<(EventId, Operation)>,
 }
 
 impl Sink<Message> for CheckedSink {
@@ -191,6 +223,11 @@ impl Sink<Message> for CheckedSink {
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         if self.policy.is_cancelled() {
             return Poll::Ready(Err(Error::transport(SocialError::Cancelled)));
+        }
+        if let Some((_, operation)) = &self.pending_event
+            && let Err(error) = operation.check()
+        {
+            return Poll::Ready(Err(Error::transport(error)));
         }
         self.sink.poll_ready_unpin(cx).map_err(Error::transport)
     }
@@ -207,18 +244,20 @@ impl Sink<Message> for CheckedSink {
                     {
                         return Err(Error::transport(SocialError::InvalidEvent));
                     }
-                    let channel = self.channel.clone();
-                    let sends = channel.sends.lock().unwrap();
-                    if sends
+                    let operation = self
+                        .channel
+                        .sends
+                        .lock()
+                        .unwrap()
                         .get(&event.id)
-                        .is_none_or(|operation| operation.check().is_err())
-                    {
-                        return Ok(());
-                    }
-                    return self
-                        .sink
+                        .map(|pending| pending.operation.clone())
+                        .ok_or_else(|| Error::transport(SocialError::PublicationConflict))?;
+                    operation.check().map_err(Error::transport)?;
+                    self.sink
                         .start_send_unpin(frame.into())
-                        .map_err(Error::transport);
+                        .map_err(Error::transport)?;
+                    self.pending_event = Some((event.id, operation));
+                    return Ok(());
                 }
                 Ok(ClientMessage::Auth(_)) => return Ok(()),
                 _ if text.len() > MAX_EVENT_BYTES * 2 => {
@@ -236,12 +275,47 @@ impl Sink<Message> for CheckedSink {
         if self.policy.is_cancelled() {
             return Poll::Ready(Err(Error::transport(SocialError::Cancelled)));
         }
-        self.sink.poll_flush_unpin(cx).map_err(Error::transport)
+        if let Some((_, operation)) = &self.pending_event
+            && let Err(error) = operation.check()
+        {
+            return Poll::Ready(Err(Error::transport(error)));
+        }
+        let channel = self.channel.clone();
+        let flushing = self
+            .pending_event
+            .as_ref()
+            .map(|(id, _)| (*id, channel.sends.lock().unwrap()));
+        let flushed = self.sink.poll_flush_unpin(cx);
+        if let Some((id, mut sends)) = flushing
+            && let Some(pending) = sends.get_mut(&id)
+        {
+            pending.dispatched = true;
+        }
+        match flushed {
+            Poll::Ready(Ok(())) => {
+                self.pending_event = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(Error::transport(error))),
+            Poll::Pending => {
+                if let Some((_, operation)) = &self.pending_event
+                    && let Err(error) = operation.check()
+                {
+                    return Poll::Ready(Err(Error::transport(error)));
+                }
+                Poll::Pending
+            }
+        }
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         if self.policy.is_cancelled() {
             return Poll::Ready(Err(Error::transport(SocialError::Cancelled)));
+        }
+        if let Some((_, operation)) = &self.pending_event
+            && let Err(error) = operation.check()
+        {
+            return Poll::Ready(Err(Error::transport(error)));
         }
         self.sink.poll_close_unpin(cx).map_err(Error::transport)
     }
@@ -289,11 +363,14 @@ pub(crate) struct RelayEndpoint(Url);
 
 impl RelayEndpoint {
     pub(crate) fn parse(input: &str, allow_loopback: bool) -> Result<Self, SocialError> {
-        if input.len() > 2048 {
+        if input.len() > crate::storage::MAX_RELAY_PROVENANCE_BYTES {
             return Err(SocialError::UnsafeRelay);
         }
         let url = Url::parse(input).map_err(|_| SocialError::UnsafeRelay)?;
         validate_address(&url, allow_loopback)?;
+        if url.as_str().len() > crate::storage::MAX_RELAY_PROVENANCE_BYTES {
+            return Err(SocialError::UnsafeRelay);
+        }
         Ok(Self(url))
     }
 
@@ -301,7 +378,7 @@ impl RelayEndpoint {
         &self,
         dns: Arc<Semaphore>,
         operation: &Operation,
-    ) -> Result<SocketAddr, SocialError> {
+    ) -> Result<Vec<SocketAddr>, SocialError> {
         let url = &self.0;
         let host = url.host_str().ok_or(SocialError::UnsafeRelay)?;
         let host = host
@@ -314,7 +391,7 @@ impl RelayEndpoint {
         let loopback = is_loopback(url);
         operation.check()?;
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, port));
+            return Ok(vec![SocketAddr::new(ip, port)]);
         }
         operation
             .wait(async {
@@ -322,14 +399,20 @@ impl RelayEndpoint {
                 let permit = dns.acquire_owned().await.map_err(|_| SocialError::Closed)?;
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let mut addresses = (host.as_str(), port)
+                    let addresses = (host.as_str(), port)
                         .to_socket_addrs()
                         .map_err(|_| SocialError::Relay)?;
-                    addresses
-                        .find(|address| {
+                    let addresses = addresses
+                        .filter(|address| {
                             admitted_ip(address.ip()) || (loopback && address.ip().is_loopback())
                         })
-                        .ok_or(SocialError::UnsafeRelay)
+                        .take(MAX_DNS_ADDRESSES)
+                        .collect::<Vec<_>>();
+                    if addresses.is_empty() {
+                        Err(SocialError::UnsafeRelay)
+                    } else {
+                        Ok(addresses)
+                    }
                 })
                 .await
                 .map_err(|_| SocialError::Runtime)?
@@ -353,7 +436,13 @@ pub(crate) struct RelayText {
 #[derive(Debug)]
 struct RelayChannel {
     frames: broadcast::Sender<Frame>,
-    sends: Mutex<BTreeMap<EventId, Operation>>,
+    sends: Mutex<BTreeMap<EventId, PendingSend>>,
+}
+
+#[derive(Debug)]
+struct PendingSend {
+    operation: Operation,
+    dispatched: bool,
 }
 
 struct Incoming(Arc<RelayChannel>, Arc<Semaphore>);
@@ -362,6 +451,15 @@ impl Incoming {
     fn observe(&self, raw: &str) {
         if self.0.frames.receiver_count() == 0 {
             return;
+        }
+        if let Ok(RelayMessage::Ok { event_id, .. }) = RelayMessage::from_json(raw.as_bytes()) {
+            let sends = self.0.sends.lock().unwrap();
+            if !sends
+                .get(&event_id)
+                .is_some_and(|pending| pending.dispatched)
+            {
+                return;
+            }
         }
         let Ok(permit) = self.1.clone().try_acquire_many_owned(raw.len() as u32) else {
             let _ = self.0.frames.send(Frame::Overflow);
@@ -387,6 +485,7 @@ pub(crate) fn canonical_url(input: &str, allow_loopback: bool) -> Result<String,
 
 const MAX_CONNECTIONS: usize = 12;
 const MAX_FRAME_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DNS_ADDRESSES: usize = 16;
 
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum RequestPriority {
@@ -585,17 +684,22 @@ impl Peer {
         let _sending = operation
             .wait(async { Ok(self.sending.lock().await) })
             .await?;
-        let mut incoming = self.frames();
         operation.wait(before_send).await?;
+        // Subscribe only after authorization, then register the pending event before
+        // dispatch. This captures an immediate ACK without accepting an old one.
+        let mut incoming = self.frames();
         let guard = Sending {
             channel: &self.channel,
             event: event.id,
         };
-        self.channel
-            .sends
-            .lock()
-            .unwrap()
-            .insert(event.id, operation.clone());
+        self.channel.sends.lock().unwrap().insert(
+            event.id,
+            PendingSend {
+                operation: operation.clone(),
+                dispatched: false,
+            },
+        );
+        let mut acknowledged = None;
         let result = operation
             .wait(async {
                 self.relay
@@ -612,7 +716,8 @@ impl Peer {
                             }) = RelayMessage::from_json(raw.text.as_bytes())
                                 && event_id == event.id
                             {
-                                return Ok((status, message.into_owned()));
+                                acknowledged = Some((status, message.into_owned()));
+                                return Ok(());
                             }
                         }
                         Frame::Overflow => return Err(SocialError::Relay),
@@ -622,7 +727,7 @@ impl Peer {
             })
             .await;
         drop(guard);
-        result
+        acknowledged.ok_or_else(|| result.err().unwrap_or(SocialError::Relay))
     }
 
     pub(crate) async fn fetch_exact(
@@ -677,6 +782,18 @@ mod tests {
         assert!(matches!(received.try_recv(), Ok(Frame::Text(raw)) if raw.text.contains("NOTICE")));
 
         let event_id = EventId::from_hex(&"00".repeat(32)).unwrap();
+        incoming.0.sends.lock().unwrap().insert(
+            event_id,
+            PendingSend {
+                operation: Operation::new(
+                    CancellationToken::new(),
+                    crate::SocialCancellation::new(),
+                    CancellationToken::new(),
+                    None,
+                ),
+                dispatched: true,
+            },
+        );
         let acknowledgement = format!(r#"["OK","{event_id}",false,"blocked: reason"]"#);
         incoming.observe(&acknowledgement);
         match received.try_recv().unwrap() {
@@ -695,5 +812,48 @@ mod tests {
             Frame::Overflow => panic!("unexpected overflow"),
             Frame::Disconnected => panic!("unexpected disconnect"),
         }
+    }
+
+    #[test]
+    fn acknowledgement_is_ignored_until_the_event_flush_starts() {
+        let frames = broadcast::channel(4).0;
+        let mut received = frames.subscribe();
+        let channel = Arc::new(RelayChannel {
+            frames,
+            sends: Mutex::default(),
+        });
+        let id = EventId::from_hex(&"11".repeat(32)).unwrap();
+        channel.sends.lock().unwrap().insert(
+            id,
+            PendingSend {
+                operation: Operation::new(
+                    CancellationToken::new(),
+                    crate::SocialCancellation::new(),
+                    CancellationToken::new(),
+                    None,
+                ),
+                dispatched: false,
+            },
+        );
+        let incoming = Incoming(
+            channel.clone(),
+            Arc::new(Semaphore::new(MAX_FRAME_QUEUE_BYTES)),
+        );
+        let acknowledgement = format!(r#"["OK","{id}",true,""]"#);
+        incoming.observe(&acknowledgement);
+        assert!(matches!(
+            received.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        channel
+            .sends
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .dispatched = true;
+        incoming.observe(&acknowledgement);
+        assert!(matches!(received.try_recv(), Ok(Frame::Text(_))));
     }
 }

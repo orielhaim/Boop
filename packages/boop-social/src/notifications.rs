@@ -489,6 +489,60 @@ fn pending_sources(
     Ok((sources, next, total != 0))
 }
 
+fn reprocess_cached_pending(
+    store: &AccountStore,
+    viewer: PublicKey,
+    cursor: usize,
+) -> Result<(bool, usize, bool), SocialError> {
+    let cutoff = crate::time::shift(crate::time::now(), -RETAIN).as_second();
+    let total: i64 = store
+        .private
+        .query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM social_notification_pending
+             WHERE created_at>=?1 GROUP BY event_id)",
+            [cutoff],
+            |row| row.get(0),
+        )
+        .map_err(private_error)?;
+    let total = usize::try_from(total).map_err(|_| SocialError::PrivateStorage)?;
+    let offset = if total == 0 { 0 } else { cursor % total };
+    let mut query = store
+        .private
+        .prepare_cached(
+            "SELECT event_id FROM social_notification_pending
+             WHERE created_at>=?3 GROUP BY event_id
+             ORDER BY max(created_at),event_id LIMIT ?1 OFFSET ?2",
+        )
+        .map_err(private_error)?;
+    let ids = query
+        .query_map(
+            (MAX_PENDING_SOURCES_BATCH as i64, offset as i64, cutoff),
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(private_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(private_error)?;
+    drop(query);
+    let read = ReadView::new(&store.public()?.db, &store.private, viewer, false)?;
+    let mut changed = false;
+    for raw in ids {
+        let id = EventId::from_hex(&raw).map_err(|_| SocialError::PrivateStorage)?;
+        if let Some(event) = read.event(id)? {
+            changed |= record(store, viewer, &event, &read)?;
+        }
+    }
+    if changed {
+        prune(store, viewer)?;
+        store.notify_notifications();
+    }
+    let next = if total == 0 {
+        0
+    } else {
+        (offset + MAX_PENDING_SOURCES_BATCH.min(total - offset)) % total
+    };
+    Ok((changed, next, total != 0))
+}
+
 fn pending_count(db: &Connection) -> Result<u32, SocialError> {
     db.query_row(
         "SELECT count(DISTINCT event_id) FROM social_notification_pending WHERE created_at>=?1",
@@ -565,7 +619,7 @@ fn resolve_pending_for(
         changed |= record(store, viewer, &event, &read)?;
     }
     if changed {
-        prune(store)?;
+        prune(store, viewer)?;
     }
     Ok(changed)
 }
@@ -576,8 +630,9 @@ fn record(
     event: &Event,
     read: &ReadView<'_>,
 ) -> Result<bool, SocialError> {
-    if event.created_at.as_secs()
-        < crate::time::shift(crate::time::now(), -RETAIN).as_second() as u64
+    if event.is_expired()
+        || event.created_at.as_secs()
+            < crate::time::shift(crate::time::now(), -RETAIN).as_second() as u64
     {
         return clear_pending(store, event.id);
     }
@@ -602,7 +657,7 @@ fn record(
     Ok((changed != 0) | clear_pending(store, event.id)?)
 }
 
-fn prune(store: &AccountStore) -> Result<(), SocialError> {
+fn prune(store: &AccountStore, viewer: PublicKey) -> Result<(), SocialError> {
     let cutoff = crate::time::shift(crate::time::now(), -RETAIN).as_second();
     store
         .private
@@ -612,19 +667,52 @@ fn prune(store: &AccountStore) -> Result<(), SocialError> {
             (cutoff, MAX_ROWS),
         )
         .map_err(|_| SocialError::PrivateStorage)?;
-    prune_pending(store)?;
+    prune_pending(store, viewer, false)?;
     Ok(())
 }
 
-fn prune_pending(store: &AccountStore) -> Result<bool, SocialError> {
-    store
+fn prune_pending(
+    store: &AccountStore,
+    viewer: PublicKey,
+    check_expiration: bool,
+) -> Result<bool, SocialError> {
+    let mut changed = store
         .private
         .execute(
             "DELETE FROM social_notification_pending WHERE created_at < ?1",
             [crate::time::shift(crate::time::now(), -RETAIN).as_second()],
         )
         .map(|deleted| deleted != 0)
-        .map_err(private_error)
+        .map_err(private_error)?;
+    if !check_expiration {
+        return Ok(changed);
+    }
+    let ids = {
+        let mut query = store
+            .private
+            .prepare_cached("SELECT DISTINCT event_id FROM social_notification_pending")
+            .map_err(private_error)?;
+        query
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(private_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(private_error)?
+    };
+    let read = ReadView::new(&store.public()?.db, &store.private, viewer, false)?;
+    for raw in ids {
+        let id = EventId::from_hex(&raw).map_err(|_| SocialError::PrivateStorage)?;
+        if read.event(id)?.is_some_and(|event| event.is_expired()) {
+            changed |= store
+                .private
+                .execute(
+                    "DELETE FROM social_notification_pending WHERE event_id=?1",
+                    [raw],
+                )
+                .map_err(private_error)?
+                != 0;
+        }
+    }
+    Ok(changed)
 }
 
 pub(crate) fn committed(
@@ -664,7 +752,7 @@ pub(crate) fn committed(
         let read = ReadView::new(&store.public()?.db, &store.private, viewer, false)?;
         changed = record(store, viewer, event, &read)?;
         if changed {
-            prune(store)?;
+            prune(store, viewer)?;
         }
     }
     if changed || event.kind == Kind::EventDeletion {
@@ -718,7 +806,7 @@ fn record_matching(
             }
         })
         .map_err(crate::storage::public_error)??;
-    prune(store)?;
+    prune(store, viewer)?;
     writes.commit().map_err(private_error)?;
     Ok(changed)
 }
@@ -781,19 +869,31 @@ pub(crate) async fn observe_inbox(
         return;
     };
     let viewer = signer.account;
-    let setup = operation(&stop, None);
-    let Ok((mut changes, mut notifications, has_pending)) = session
-        .with_store(&setup, |store| {
-            scan(store, viewer)?;
-            Ok((
-                store.changes.subscribe(),
-                store.notification_revision.subscribe(),
-                pending_count(&store.private)? != 0,
-            ))
-        })
-        .await
-    else {
-        return;
+    let (mut changes, mut notifications, has_pending, mut commits) = loop {
+        let setup = operation(&stop, None);
+        match session
+            .with_store(&setup, |store| {
+                let changes = store.changes.subscribe();
+                let commits = store.collect_view_commits();
+                scan(store, viewer)?;
+                Ok((
+                    changes,
+                    store.notification_revision.subscribe(),
+                    pending_count(&store.private)? != 0,
+                    commits,
+                ))
+            })
+            .await
+        {
+            Ok(state) => break state,
+            Err(SocialError::Cancelled | SocialError::Retired) => return,
+            Err(_) => {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
+        }
     };
     let mut scope = None;
     let mut live = None;
@@ -801,11 +901,39 @@ pub(crate) async fn observe_inbox(
     let mut last_resolution_attempt = None;
     let mut resolution_due = has_pending.then(Instant::now);
     let mut resolution_cursor = (0, 0);
+    let mut recover_commits = false;
     loop {
         let op = operation(&stop, Some(session.options.deadline()));
+        if recover_commits {
+            let result = session
+                .with_store(&op, |store| {
+                    let (next, events) = store.committed_since(commits, |note| {
+                        let Ok(kind) = u16::try_from(note.kind()) else {
+                            return false;
+                        };
+                        LIVE_KINDS.contains(&kind)
+                            || kind == 5
+                            || note.pubkey() == viewer.as_bytes() && post_kind(Kind::from(kind))
+                    })?;
+                    if let Some(events) = events {
+                        for event in events {
+                            op.check()?;
+                            store.process_notification_commit(&event)?;
+                        }
+                    } else {
+                        scan(store, viewer)?;
+                    }
+                    Ok(next)
+                })
+                .await;
+            if let Ok(next) = result {
+                commits = next;
+                recover_commits = false;
+            }
+        }
         let revision = session
             .with_store(&op, |store| {
-                Ok((store.cache_epoch, store.public()?.graph_revision()))
+                Ok((store.cache_epoch(), store.public()?.graph_revision()))
             })
             .await;
         if let Ok(revision) = revision
@@ -827,7 +955,7 @@ pub(crate) async fn observe_inbox(
                     .map_err(|_| SocialError::PrivateStorage)?
                     .collect::<Result<Vec<String>, _>>()
                     .map_err(|_| SocialError::PrivateStorage)?;
-                Ok((store.cache_epoch, routes))
+                Ok((store.cache_epoch(), routes))
             })
             .await;
         if let Ok(next) = next
@@ -891,11 +1019,21 @@ pub(crate) async fn observe_inbox(
             Err(SocialError::Retired | SocialError::Cancelled) => break,
             Err(_) => Some(Duration::from_secs(15)),
         };
+        let retry = if recover_commits {
+            Some(
+                retry
+                    .unwrap_or(Duration::from_secs(2))
+                    .min(Duration::from_secs(2)),
+            )
+        } else {
+            retry
+        };
         let resolution_due_at = resolution_due;
         tokio::select! {
             () = stop.cancelled() => break,
             updated = changes.changed() => {
                 if updated.is_err() { break; }
+                recover_commits = true;
             }
             updated = notifications.changed() => {
                 if updated.is_err() { break; }
@@ -931,6 +1069,20 @@ pub(crate) async fn observe_inbox(
                 let mut attempted = false;
                 let mut next_cursor = resolution_cursor;
                 if let Some((_, urls)) = &scope {
+                    if urls.is_empty() {
+                        let pending_op = operation(&stop, Some(session.options.deadline()));
+                        if let Ok((changed, next, _)) = session.with_store(&pending_op, |store| {
+                            let changed = prune_pending(store, viewer, true)?;
+                            let (reprocessed, next, pending) = reprocess_cached_pending(store, viewer, resolution_cursor.1)?;
+                            if changed {
+                                store.notify_notifications();
+                            }
+                            Ok((changed || reprocessed, next, pending))
+                        }).await {
+                            attempted = changed;
+                            next_cursor.1 = next;
+                        }
+                    }
                     for url in urls {
                         let (did_attempt, candidate_cursor) = resolve_pending_targets(
                             session.clone(),
@@ -993,13 +1145,13 @@ async fn deliver_one(
     signer: &crate::host::AccountSigner,
     op: &crate::runtime::Operation,
 ) -> Result<bool, SocialError> {
+    let now = crate::time::now();
     let (pending, progress) = session
         .with_store(op, |store| {
             if !store.moderation.ready() {
                 return Ok((None, false));
             }
             crate::moderation::refresh_distance(store, signer.account, op)?;
-            let now = crate::time::now();
             let cutoff = crate::time::shift(now, -DELIVERY_AGE).as_second();
             let mut query = store.private.prepare_cached(
             "SELECT id,kind,event_id,author,created_at,read,delivered FROM social_notifications
@@ -1043,10 +1195,37 @@ async fn deliver_one(
         return Ok(progress);
     };
     op.wait(signer.authorize()).await?;
-    if !session
-        .with_store(op, |store| available(store, &item, signer.account))
-        .await?
-    {
+    let eligible = session
+        .with_store(op, |store| {
+            if !store.moderation.ready() {
+                return Ok(None);
+            }
+            let queued: bool = store.private.query_row(
+                "SELECT EXISTS(SELECT 1 FROM social_notifications
+                 WHERE id=?1 AND read=0 AND delivered IN (0,4) AND delivery_due<=?2)",
+                (&item.id, now.as_second()),
+                |row| row.get(0),
+            ).map_err(private_error)?;
+            if !queued {
+                return Ok(None);
+            }
+            let eligible = available(store, &item, signer.account)?;
+            if !eligible
+                && store
+                    .private
+                    .execute(
+                        "UPDATE social_notifications SET delivered=3 WHERE id=?1 AND delivered IN (0,4)",
+                        [&item.id],
+                    )
+                    .map_err(private_error)?
+                    != 0
+            {
+                store.notify_notifications();
+            }
+            Ok(Some(eligible))
+        })
+        .await?;
+    if eligible != Some(true) {
         return Ok(false);
     }
     let dispatch = op.wait(async {
@@ -1070,10 +1249,9 @@ async fn deliver_one(
     let (status, due) = match delivered {
         Ok(()) => (1, 0),
         Err(SocialError::NotificationPermissionUnavailable) => (2, 0),
-        Err(SocialError::NotificationDeliveryFailed) => (
-            4,
-            crate::time::shift(crate::time::now(), DELIVERY_RETRY).as_second(),
-        ),
+        Err(SocialError::NotificationDeliveryFailed) => {
+            (4, crate::time::shift(now, DELIVERY_RETRY).as_second())
+        }
         Err(error) => return Err(error),
     };
     session.with_store(op, |store| {
@@ -1167,14 +1345,21 @@ async fn resolve_pending_targets(
                     |row| row.get(0),
                 )
                 .map_err(private_error)?;
-            if !configured {
-                return Ok((Vec::new(), cursor, false));
-            }
-            if prune_pending(store)? {
+            if prune_pending(store, viewer, true)? {
                 store.notify_notifications();
             }
+            let (reprocessed, cached_cursor, has_cached) =
+                reprocess_cached_pending(store, viewer, cursor.1)?;
+            if !configured {
+                return Ok((
+                    Vec::new(),
+                    (cursor.0, cached_cursor),
+                    reprocessed || has_cached,
+                ));
+            }
             let (targets, next_target, has_targets) = pending_targets(store, viewer, cursor.0)?;
-            let (sources, next_source, has_sources) = pending_sources(store, viewer, cursor.1)?;
+            let (sources, next_source, has_sources) =
+                pending_sources(store, viewer, cached_cursor)?;
             let mut requests =
                 Vec::with_capacity(MAX_PENDING_TARGETS_BATCH + MAX_PENDING_SOURCES_BATCH);
             let mut targets = targets.into_iter();
@@ -1190,8 +1375,15 @@ async fn resolve_pending_targets(
             }
             Ok((
                 requests,
-                (next_target, next_source),
-                has_targets || has_sources,
+                (
+                    next_target,
+                    if has_sources {
+                        next_source
+                    } else {
+                        cached_cursor
+                    },
+                ),
+                has_targets || has_sources || reprocessed || has_cached,
             ))
         })
         .await
@@ -1338,6 +1530,9 @@ impl SocialSession {
             session.ensure_blocks(&op).await?;
             let viewer = session.account_signer()?.account;
             session.with_store(&op, |store| {
+                if !store.moderation.ready() {
+                    return Err(SocialError::ModerationUnavailable);
+                }
                 crate::moderation::refresh_distance(store, viewer, &op)?;
                 let cursor = cursor.as_deref().map(|value| {
                     let (time, id) = value.split_once(':').ok_or(SocialError::InvalidConfiguration)?;

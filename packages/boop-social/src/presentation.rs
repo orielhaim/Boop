@@ -25,6 +25,7 @@ const RELATED_LIMIT: usize = 512;
 const MAX_REFERENCE_LOOKUPS: usize = 192;
 const MAX_HINTS: usize = 8;
 pub(crate) const MAX_TAG_INDEX_BYTES: usize = 246;
+pub(crate) const POST_KINDS: &[u16] = &[1, 6, 16, 20, 21, 22, 1068, 1111, 30023, 34235, 34236];
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Enum)]
 pub enum ContentTarget {
@@ -201,8 +202,7 @@ impl Target {
 
     pub(crate) fn aliases(event: &Event) -> impl Iterator<Item = Self> {
         std::iter::once(Self::Event(event.id)).chain(
-            event
-                .coordinate()
+            protocol::coordinate(event)
                 .and_then(validate_coordinate)
                 .map(Self::Address),
         )
@@ -211,7 +211,7 @@ impl Target {
     pub(crate) fn matches(&self, event: &Event) -> bool {
         match self {
             Self::Event(id) => *id == event.id,
-            Self::Address(address) => event.coordinate().as_ref() == Some(address),
+            Self::Address(address) => protocol::coordinate(event).as_ref() == Some(address),
             Self::External(_) => false,
         }
     }
@@ -463,21 +463,7 @@ pub(crate) fn repost_reference(event: &Event) -> Option<Reference> {
             }),
         _ => return None,
     };
-    let id = event
-        .tags
-        .iter()
-        .rev()
-        .find_map(|tag| match Nip18Tag::try_from(tag) {
-            Ok(Nip18Tag::Event { id, relay_hint }) => {
-                Some(Reference::new(Target::Event(id), relay_hint, kind))
-            }
-            _ => None,
-        });
-    id.or_else(|| {
-        let kind = kind?;
-        if !kind.is_addressable() {
-            return None;
-        }
+    let address = kind.filter(|kind| kind.is_addressable()).and_then(|kind| {
         event
             .tags
             .iter()
@@ -490,6 +476,18 @@ pub(crate) fn repost_reference(event: &Event) -> Option<Reference> {
                     relay_hint,
                     Some(kind),
                 )),
+                _ => None,
+            })
+    });
+    address.or_else(|| {
+        event
+            .tags
+            .iter()
+            .rev()
+            .find_map(|tag| match Nip18Tag::try_from(tag) {
+                Ok(Nip18Tag::Event { id, relay_hint }) => {
+                    Some(Reference::new(Target::Event(id), relay_hint, kind))
+                }
                 _ => None,
             })
     })
@@ -943,7 +941,7 @@ impl<'a> ReadView<'a> {
             &[
                 ('e', &[1, 6, 7, 16, 1018, 1111]),
                 ('a', &[7, 16, 1111]),
-                ('q', &[1, 20, 1111, 30023]),
+                ('q', POST_KINDS),
             ],
         );
         let (mut related, scan_limited) = self.read_related(&engagement_filters, RELATED_LIMIT)?;
@@ -1230,10 +1228,9 @@ pub(crate) fn withdrawals(
         let mut indexed: HashMap<Target, Vec<&Event>> = HashMap::new();
         let mut unindexed: HashMap<Target, Vec<&Event>> = HashMap::new();
         for &event in &events {
-            for alias in Target::aliases(event).filter(|target| {
-                !matches!(target, Target::Address(address) if !address.kind.is_addressable())
-            }) {
-                if matches!(&alias, Target::Address(address) if address.to_string().len() > MAX_TAG_INDEX_BYTES) {
+            for alias in Target::aliases(event) {
+                if matches!(&alias, Target::Address(address) if address.to_string().len() > MAX_TAG_INDEX_BYTES)
+                {
                     unindexed.entry(alias).or_default().push(event);
                 } else {
                     indexed.entry(alias).or_default().push(event);
@@ -1666,16 +1663,17 @@ fn aggregate_engagement(
                 _ => {}
             }
         }
-        let quote = (post_kind(event.kind)
-            && !matches!(event.kind, Kind::Repost | Kind::GenericRepost))
-        .then(|| event.tags.iter().find_map(quote_reference))
-        .flatten();
-        if let Some(reference) = quote
-            && let Some(quoted) = resolved.get(&reference.target)
-            && let Some(summary) = result.get_mut(&quoted.id)
-            && quoted.id != event.id
-        {
-            summary.known_quotes += 1;
+        if post_kind(event.kind) {
+            let mut quoted_ids = HashSet::new();
+            for reference in event.tags.iter().filter_map(quote_reference) {
+                if let Some(quoted) = resolved.get(&reference.target)
+                    && let Some(summary) = result.get_mut(&quoted.id)
+                    && quoted.id != event.id
+                    && quoted_ids.insert(quoted.id)
+                {
+                    summary.known_quotes += 1;
+                }
+            }
         }
     }
     for (id, summary) in &mut result {

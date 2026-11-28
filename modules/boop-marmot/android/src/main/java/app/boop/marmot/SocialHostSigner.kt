@@ -25,6 +25,7 @@ internal class SocialHostSigner(
   private val cipherWithMdk: suspend (String, String, Boolean) -> String,
   private val readBlockList: suspend (String) -> HostModerationSnapshot,
   private val waitForBlockListChange: suspend (String, ULong) -> HostModerationSnapshot,
+  private val readAuthoritativeIdentity: suspend (String, IdentityKind) -> String?,
   private val postNotification: suspend (HostNotification) -> Unit,
 ) : HostSigner {
   @Volatile private var sessionGeneration: ULong? = null
@@ -168,6 +169,21 @@ internal class SocialHostSigner(
     return writeIdentity != null
   }
 
+  override suspend fun authoritativeIdentity(account: String, generation: ULong, kind: IdentityKind): String? {
+    authorize(account, generation)
+    val event = try {
+      readAuthoritativeIdentity(account, kind)
+    } catch (_: CancellationException) {
+      throw HostException.Cancelled()
+    } catch (error: HostException) {
+      throw error
+    } catch (_: Throwable) {
+      throw HostException.IdentityUnavailable()
+    }
+    authorize(account, generation)
+    return event
+  }
+
   override suspend fun mutateIdentity(request: HostIdentityRequest) {
     authorize(request.account, request.generation)
     val writer = writeIdentity ?: throw HostException.Unauthorized()
@@ -178,11 +194,6 @@ internal class SocialHostSigner(
       throw HostException.Cancelled()
     } catch (error: HostException) {
       throw error
-    } catch (_: Throwable) {
-      throw HostException.SigningFailed()
-    }
-    try {
-      authorize(request.account, request.generation)
     } catch (_: Throwable) {
       throw HostException.SigningFailed()
     }

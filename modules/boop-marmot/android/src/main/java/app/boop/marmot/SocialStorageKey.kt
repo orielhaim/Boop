@@ -66,6 +66,20 @@ internal object SocialStorageKey {
       try {
         output.write(sealed)
         file.finishWrite(output)
+        val committed = DataInputStream(file.openRead()).use { input ->
+          val value = ByteArray(ivSize + keySize + tagSize)
+          input.readFully(value)
+          check(input.read() == -1)
+          value
+        }
+        cipher.init(Cipher.DECRYPT_MODE, wrapper, GCMParameterSpec(128, committed, 0, ivSize))
+        cipher.updateAAD(alias.toByteArray(Charsets.US_ASCII))
+        val verified = cipher.doFinal(committed, ivSize, committed.size - ivSize)
+        try {
+          check(verified.contentEquals(key))
+        } finally {
+          verified.fill(0)
+        }
       } catch (error: Throwable) {
         file.failWrite(output)
         throw error

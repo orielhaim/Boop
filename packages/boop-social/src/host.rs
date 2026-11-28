@@ -61,6 +61,12 @@ pub trait HostSigner: Send + Sync {
         generation: u64,
         kind: IdentityKind,
     ) -> Result<bool, HostError>;
+    async fn authoritative_identity(
+        &self,
+        account: String,
+        generation: u64,
+        kind: IdentityKind,
+    ) -> Result<Option<String>, HostError>;
     async fn mutate_identity(&self, request: HostIdentityRequest) -> Result<(), HostError>;
     async fn transform_private_list(&self, request: PrivateListCipher)
     -> Result<String, HostError>;
@@ -184,39 +190,23 @@ impl AccountSigner {
         Ok(owned)
     }
 
-    pub(crate) async fn mutate_identity(
+    pub(crate) fn identity_request(
         &self,
         change: IdentityChange,
         base: IdentityBase,
         proposed: Option<UnsignedEvent>,
-    ) -> Result<(), SocialError> {
-        if !self.identity_owned(change.kind()).await? {
-            return Err(SocialError::Unauthorized);
+    ) -> HostIdentityRequest {
+        HostIdentityRequest {
+            version: 1,
+            account: self.account.to_hex(),
+            generation: self.generation,
+            base,
+            change,
+            unsigned_json: proposed.map(|mut event| {
+                event.ensure_id();
+                event.as_json()
+            }),
         }
-        self.host
-            .mutate_identity(HostIdentityRequest {
-                version: 1,
-                account: self.account.to_hex(),
-                generation: self.generation,
-                base,
-                change,
-                unsigned_json: proposed.map(|mut event| {
-                    event.ensure_id();
-                    event.as_json()
-                }),
-            })
-            .await
-            .map_err(|error| match error {
-                HostError::Unauthorized => SocialError::Unauthorized,
-                HostError::IdentityMismatch => SocialError::IdentityMismatch,
-                HostError::IdentityConflict => SocialError::IdentityConflict,
-                HostError::IdentityUnavailable => SocialError::IdentityUnavailable,
-                _ => SocialError::HostIdentityMutation,
-            })?;
-        self.authorize()
-            .await
-            .map_err(|_| SocialError::HostIdentityMutation)?;
-        Ok(())
     }
 }
 

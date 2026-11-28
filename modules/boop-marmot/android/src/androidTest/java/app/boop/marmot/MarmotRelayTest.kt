@@ -130,7 +130,7 @@ class MarmotRelayTest {
         withTimeout(10_000) {
           while (publishedId == null) {
             val status = checkNotNull(session.publicationStatus(token))
-            if (status.state == PublicationState.ACKNOWLEDGED || status.state == PublicationState.REPLICATED) {
+            if (!status.localCachePending && (status.state == PublicationState.ACKNOWLEDGED || status.state == PublicationState.REPLICATED)) {
               publishedId = checkNotNull(status.eventId)
             } else {
               delay(20)

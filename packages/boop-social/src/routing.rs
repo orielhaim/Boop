@@ -16,6 +16,7 @@ const MAX_CONFIGURED_RELAYS: usize = 64;
 const MAX_NIP65_DECLARATIONS: i64 = 20_000;
 const MAX_DISCOVERY_ATTEMPTS: i64 = 50_000;
 const MAX_DISCOVERY_AUTHORS_PER_RELAY: usize = 96;
+const MAX_READ_ROUTES: usize = 64;
 
 /// A relay selected by the account for public social traffic.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -188,11 +189,8 @@ impl Routing {
             .filter(|relay| relay.read)
             .map(|relay| relay.url.clone())
             .collect::<Vec<_>>();
-        let hints = canonical_candidates(hints, allow_loopback)
-            .into_iter()
-            .take(4)
-            .collect::<Vec<_>>();
-        let mut routes = BTreeMap::<String, Vec<PublicKey>>::new();
+        let hints = canonical_candidates(hints, allow_loopback);
+        let mut candidates = BTreeMap::<PublicKey, Vec<String>>::new();
         for author in authors {
             let mut selected = best(
                 &gossip,
@@ -203,14 +201,52 @@ impl Routing {
             .await?;
             selected.truncate(4);
             if selected.is_empty() {
-                selected.extend(
-                    if hints.is_empty() { &fallback } else { &hints }
-                        .iter()
-                        .cloned(),
-                );
+                // Hints can identify useful read relays, while configured relays
+                // remain the account's fallback when a hint is stale or sparse.
+                selected.extend(hints.iter().take(2).cloned());
+                for url in &fallback {
+                    if selected.len() == 4 {
+                        break;
+                    }
+                    if !selected.contains(url) {
+                        selected.push(url.clone());
+                    }
+                }
+                for url in hints.iter().skip(2) {
+                    if selected.len() == 4 {
+                        break;
+                    }
+                    if !selected.contains(url) {
+                        selected.push(url.clone());
+                    }
+                }
+                selected.truncate(4);
             }
-            for url in selected {
-                routes.entry(url).or_default().push(*author);
+            selected.sort();
+            selected.dedup();
+            if !selected.is_empty() {
+                candidates.entry(*author).or_insert(selected);
+            }
+        }
+
+        let mut routes = BTreeMap::<String, Vec<PublicKey>>::new();
+        for (author, urls) in &candidates {
+            routes.entry(urls[0].clone()).or_default().push(*author);
+        }
+        if routes.len() > MAX_READ_ROUTES {
+            return Err(SocialError::Busy);
+        }
+        // Keep every author on one relay, then spend the remaining route budget on
+        // additional mirrors. This bounds the mixed union without losing coverage.
+        for (author, urls) in &candidates {
+            for url in urls.iter().skip(1) {
+                if !routes.contains_key(url) && routes.len() == MAX_READ_ROUTES {
+                    continue;
+                }
+                let route = routes.entry(url.clone()).or_default();
+                if !route.contains(author) {
+                    route.push(*author);
+                }
             }
         }
         Ok(routes)

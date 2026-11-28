@@ -7,6 +7,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rm,
   writeFile,
 } from "node:fs/promises";
 import { availableParallelism } from "node:os";
@@ -63,6 +64,28 @@ function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object";
 }
 
+function hostTarget() {
+  const host = /^host: (\S+)$/m.exec(
+    run(["rustc", "-vV"], { capture: true }),
+  )?.[1];
+  if (!host) throw new Error("Rust did not report its host target");
+  return host;
+}
+
+async function requireTargets(rustTargets: string[]) {
+  for (const target of rustTargets) {
+    const lib = run(["rustc", "--print", "target-libdir", "--target", target], {
+      capture: true,
+    });
+    const files = await readdir(lib).catch(() => []);
+    if (!files.some((name) => /^libstd-.*\.rlib$/.test(name))) {
+      throw new Error(
+        `Install the Rust target with rustup target add ${target}`,
+      );
+    }
+  }
+}
+
 async function fingerprint(configuration: unknown) {
   const hash = createHash("sha256");
   hash.update(
@@ -73,7 +96,7 @@ async function fingerprint(configuration: unknown) {
       bun: Bun.version,
       environment: Object.entries(env)
         .filter(([name]) =>
-          /^(?:CARGO_(?:BUILD|PROFILE|TARGET)|RUSTFLAGS|RUSTUP_TOOLCHAIN$|RUSTC(?:_|$)|CC(?:_|$)|CFLAGS(?:_|$)|AR(?:_|$)|MAKEFLAGS$|OPENSSL_|IPHONEOS_DEPLOYMENT_TARGET$)/.test(
+          /^(?:CARGO_(?:BUILD|PROFILE|TARGET|ENCODED_RUSTFLAGS$)|RUSTFLAGS|RUSTUP_TOOLCHAIN$|RUSTC(?:_|$)|CC(?:_|$)|CFLAGS(?:_|$)|AR(?:_|$)|MAKEFLAGS$|OPENSSL_|IPHONEOS_DEPLOYMENT_TARGET$)/.test(
             name,
           ),
         )
@@ -165,6 +188,8 @@ async function generateBindings(
       "cargo",
       "run",
       "--locked",
+      "--target",
+      hostTarget(),
       "--features",
       "bindgen",
       "--bin",
@@ -188,7 +213,7 @@ async function generateBindings(
 async function ndkRoot() {
   const explicit = env.ANDROID_NDK_HOME ?? env.ANDROID_NDK_ROOT;
   if (explicit) return resolve(explicit);
-  const sdk = env.ANDROID_HOME ?? env.ANDROID_SDK_ROOT;
+  const sdk = env.ANDROID_SDK_ROOT ?? env.ANDROID_HOME;
   if (!sdk) throw new Error("Set ANDROID_NDK_HOME or ANDROID_HOME");
   const directory = join(sdk, "ndk");
   if (env.BOOP_SOCIAL_NDK_VERSION)
@@ -343,7 +368,9 @@ function auditAndroid(library: string, llvmBin: string, require16K: boolean) {
     { capture: true },
   );
   if (
-    /NEEDED[^\n]*\[(?:libmarmot|libsqlite|libcrypto|libsodium)/.test(headers)
+    /NEEDED[^\n]*\[(?:libmarmot|libsqlite|(?:lib)?sqlcipher|libcrypto|libsodium)/i.test(
+      headers,
+    )
   ) {
     throw new Error(
       "Social unexpectedly links another SDK or unbundled crypto or storage",
@@ -378,6 +405,7 @@ function auditAndroid(library: string, llvmBin: string, require16K: boolean) {
 
 async function android(abiValue: string | undefined, output?: string) {
   const abis = parseAbis(abiValue);
+  await requireTargets(abis.map(({ rustTarget }) => rustTarget));
   const dest = resolve(output ?? join(root, "native", "android"));
   const ndk = (await ndkRoot()).replaceAll("\\", "/");
   const ndkProperties = await readFile(join(ndk, "source.properties"), "utf8");
@@ -408,89 +436,160 @@ async function android(abiValue: string | undefined, output?: string) {
   const libraries = abis.map(({ name }) =>
     join("jniLibs", name, "libboop_social.so"),
   );
-  const files = [kotlinPath, ...libraries];
-  if (await isCurrent(dest, input, files)) {
+  const requested = new Set(abis.map(({ name }) => name));
+  const otherAbis = [...targets.keys()].filter((name) => !requested.has(name));
+  const files = [kotlinPath, "jniLibs"];
+  if (
+    (
+      await Promise.all(
+        otherAbis.map((abi) =>
+          Bun.file(join(dest, "jniLibs", abi, "libboop_social.so")).exists(),
+        ),
+      )
+    ).every((exists) => !exists) &&
+    (await isCurrent(dest, input, files))
+  ) {
     console.info(dest);
     return;
   }
 
   await mkdir(dest, { recursive: true });
-  for (const [index, abi] of abis.entries()) {
-    const library = libraries[index];
-    if (!library) throw new Error("Android artifact mapping is incomplete");
-    const abiInput = await fingerprint({
-      platform: "android",
-      abi,
-      ndk,
-      ndkProperties,
-    });
-    const abiDirectory = join(dest, "jniLibs", abi.name);
-    const name = basename(library);
-    if (await isCurrent(abiDirectory, abiInput, [name])) continue;
-    const key = abi.rustTarget.replaceAll("-", "_");
-    const nativeLibs = windows
-      ? await windowsSodium(abi, llvmBin, ndkProperties)
-      : {};
-    const require16K = abi.name === "x86_64" || abi.name === "arm64-v8a";
-    const rustflags = [
-      "-C",
-      `link-arg=--target=${abi.clangTarget}`,
-      ...(require16K
-        ? [
-            "-C",
-            "link-arg=-Wl,-z,max-page-size=16384",
-            "-C",
-            "link-arg=-Wl,-z,common-page-size=16384",
-          ]
-        : []),
-    ].join(" ");
-    run(
-      [
-        "cargo",
-        "rustc",
-        "--locked",
-        "--release",
-        "--target",
-        abi.rustTarget,
-        "--lib",
-        "--",
+  await mkdir(staging, { recursive: true });
+  const stagedDirectory = await mkdtemp(join(staging, "android-"));
+  try {
+    const rebuilt: {
+      directory: string;
+      artifact: string;
+      input: string;
+      name: string;
+    }[] = [];
+    let firstArtifact: string | undefined;
+    for (const [index, abi] of abis.entries()) {
+      const library = libraries[index];
+      if (!library) throw new Error("Android artifact mapping is incomplete");
+      const abiInput = await fingerprint({
+        platform: "android",
+        abi,
+        ndk,
+        ndkProperties,
+      });
+      const abiDirectory = join(dest, "jniLibs", abi.name);
+      const name = basename(library);
+      if (await isCurrent(abiDirectory, abiInput, [name])) {
+        firstArtifact ??= join(dest, library);
+        continue;
+      }
+      const key = abi.rustTarget.replaceAll("-", "_");
+      const nativeLibs = windows
+        ? await windowsSodium(abi, llvmBin, ndkProperties)
+        : {};
+      const require16K = abi.name === "x86_64" || abi.name === "arm64-v8a";
+      const requiredFlags = [
         "-C",
-        "link-arg=-Wl,--exclude-libs,ALL",
-      ],
-      {
-        environment: {
-          ...env,
-          ...nativeLibs,
-          ANDROID_NDK_HOME: ndk,
-          ANDROID_NDK_ROOT: ndk,
-          [`CARGO_TARGET_${key.toUpperCase()}_LINKER`]: clang,
-          [`CARGO_TARGET_${key.toUpperCase()}_RUSTFLAGS`]: rustflags,
-          [`CC_${key}`]: clang,
-          [`CFLAGS_${key}`]: `--target=${abi.clangTarget}`,
-          [`AR_${key}`]: tool("llvm-ar"),
-          [`RANLIB_${key}`]: tool("llvm-ranlib"),
+        `link-arg=--target=${abi.clangTarget}`,
+        ...(require16K
+          ? [
+              "-C",
+              "link-arg=-Wl,-z,max-page-size=16384",
+              "-C",
+              "link-arg=-Wl,-z,common-page-size=16384",
+            ]
+          : []),
+      ];
+      const targetFlags = `CARGO_TARGET_${key.toUpperCase()}_RUSTFLAGS`;
+      const globalFlags =
+        env.CARGO_ENCODED_RUSTFLAGS !== undefined ||
+        env.RUSTFLAGS !== undefined;
+      run(
+        [
+          "cargo",
+          "rustc",
+          "--locked",
+          "--release",
+          "--target",
+          abi.rustTarget,
+          "--lib",
+          "--",
+          ...(globalFlags ? requiredFlags : []),
+          "-C",
+          "link-arg=-Wl,--exclude-libs,ALL",
+        ],
+        {
+          environment: {
+            ...env,
+            ...nativeLibs,
+            ANDROID_NDK_HOME: ndk,
+            ANDROID_NDK_ROOT: ndk,
+            [`CARGO_TARGET_${key.toUpperCase()}_LINKER`]: clang,
+            [targetFlags]: [env[targetFlags], ...requiredFlags]
+              .filter(Boolean)
+              .join(" "),
+            [`CC_${key}`]: clang,
+            [`CFLAGS_${key}`]: `--target=${abi.clangTarget}`,
+            [`AR_${key}`]: tool("llvm-ar"),
+            [`RANLIB_${key}`]: tool("llvm-ranlib"),
+          },
         },
-      },
-    );
-    const binary = join(targetDir, abi.rustTarget, "release", name);
-    auditAndroid(binary, llvmBin, require16K);
-    await mkdir(abiDirectory, { recursive: true });
-    await copyFile(binary, join(dest, library));
-    await writeProvenance(abiDirectory, abiInput, [name]);
+      );
+      const binary = join(targetDir, abi.rustTarget, "release", name);
+      auditAndroid(binary, llvmBin, require16K);
+      const artifact = join(stagedDirectory, library);
+      await mkdir(dirname(artifact), { recursive: true });
+      await copyFile(binary, artifact);
+      firstArtifact ??= artifact;
+      rebuilt.push({
+        directory: abiDirectory,
+        artifact,
+        input: abiInput,
+        name,
+      });
+    }
+    if (!firstArtifact) throw new Error("Select at least one Android ABI");
+    const stagedKotlin = join(stagedDirectory, "kotlin");
+    await generateBindings(firstArtifact, "kotlin", stagedKotlin);
+    if (
+      (await fingerprint({ platform: "android", abis, ndk, ndkProperties })) !==
+      input
+    ) {
+      throw new Error(
+        "Social sources changed during the Android build. Run it again.",
+      );
+    }
+    await rm(join(dest, "provenance.json"), { force: true });
+    for (const abi of otherAbis) {
+      await rm(join(dest, "jniLibs", abi), { recursive: true, force: true });
+    }
+    for (const abi of rebuilt) {
+      await rm(join(abi.directory, "provenance.json"), { force: true });
+    }
+    for (const abi of rebuilt) {
+      await mkdir(abi.directory, { recursive: true });
+      await copyFile(abi.artifact, join(abi.directory, abi.name));
+    }
+    await cp(stagedKotlin, join(dest, "kotlin"), {
+      recursive: true,
+      force: true,
+    });
+    if (
+      (await fingerprint({ platform: "android", abis, ndk, ndkProperties })) !==
+      input
+    ) {
+      await rm(join(dest, "provenance.json"), { force: true });
+      for (const abi of rebuilt) {
+        await rm(join(abi.directory, "provenance.json"), { force: true });
+      }
+      throw new Error(
+        "Social sources changed while publishing the Android build. Run it again.",
+      );
+    }
+    for (const abi of rebuilt) {
+      await writeProvenance(abi.directory, abi.input, [basename(abi.artifact)]);
+    }
+    await writeProvenance(dest, input, files);
+    console.info(dest);
+  } finally {
+    await rm(stagedDirectory, { recursive: true, force: true });
   }
-  const metadata = libraries[0];
-  if (!metadata) throw new Error("Select at least one Android ABI");
-  await generateBindings(join(dest, metadata), "kotlin", join(dest, "kotlin"));
-  if (
-    (await fingerprint({ platform: "android", abis, ndk, ndkProperties })) !==
-    input
-  ) {
-    throw new Error(
-      "Social sources changed during the Android build. Run it again.",
-    );
-  }
-  await writeProvenance(dest, input, files);
-  console.info(dest);
 }
 
 const plist = (platform: string) => `<?xml version="1.0" encoding="UTF-8"?>
@@ -528,93 +627,98 @@ async function ios(output?: string) {
 
   await mkdir(staging, { recursive: true });
   const work = await mkdtemp(join(staging, "ios-"));
-  const linker = join(staging, `apple-linker-${input.slice(0, 16)}`);
-  await copyFile(join(import.meta.dir, "apple-linker.sh"), linker);
-  await chmod(linker, 0o755);
-  const swift = join(work, "swift");
-  const slices = [
-    { target: "aarch64-apple-ios", platform: "iPhoneOS" },
-    { target: "aarch64-apple-ios-sim", platform: "iPhoneSimulator" },
-  ];
-  const xcframework = ["xcodebuild", "-create-xcframework"];
-  for (const [index, slice] of slices.entries()) {
-    run(
-      [
-        "cargo",
-        "rustc",
-        "--locked",
-        "--release",
-        "--target",
-        slice.target,
-        "--lib",
-        "--crate-type",
-        "cdylib",
-        "--",
-        "-C",
-        `linker=${linker}`,
-        "-C",
-        `link-arg=-Wl,-install_name,@rpath/${framework}.framework/${framework}`,
-      ],
-      {
-        environment: {
-          ...env,
-          IPHONEOS_DEPLOYMENT_TARGET: iosDeploymentTarget,
+  try {
+    const linker = join(work, "apple-linker");
+    await copyFile(join(import.meta.dir, "apple-linker.sh"), linker);
+    await chmod(linker, 0o755);
+    const swift = join(work, "swift");
+    const slices = [
+      { target: "aarch64-apple-ios", platform: "iPhoneOS" },
+      { target: "aarch64-apple-ios-sim", platform: "iPhoneSimulator" },
+    ];
+    await requireTargets(slices.map(({ target }) => target));
+    const xcframework = ["xcodebuild", "-create-xcframework"];
+    for (const [index, slice] of slices.entries()) {
+      run(
+        [
+          "cargo",
+          "rustc",
+          "--locked",
+          "--release",
+          "--target",
+          slice.target,
+          "--lib",
+          "--crate-type",
+          "cdylib",
+          "--",
+          "-C",
+          `linker=${linker}`,
+          "-C",
+          `link-arg=-Wl,-install_name,@rpath/${framework}.framework/${framework}`,
+        ],
+        {
+          environment: {
+            ...env,
+            IPHONEOS_DEPLOYMENT_TARGET: iosDeploymentTarget,
+          },
         },
-      },
-    );
-    const binary = join(
-      targetDir,
-      slice.target,
-      "release",
-      "libboop_social.dylib",
-    );
-    requireSocialExports(
-      run(["xcrun", "nm", "-gUj", binary], { capture: true }).split(/\r?\n/),
-    );
-    const dependencies = run(["xcrun", "otool", "-L", binary], {
-      capture: true,
-    });
-    if (
-      /\b(?:MarmotKit|libmarmot|libsqlite|libcrypto|libsodium)\b/.test(
-        dependencies,
-      )
-    ) {
-      throw new Error(
-        "Social unexpectedly links another SDK or unbundled crypto or storage",
       );
+      const binary = join(
+        targetDir,
+        slice.target,
+        "release",
+        "libboop_social.dylib",
+      );
+      requireSocialExports(
+        run(["xcrun", "nm", "-gUj", binary], { capture: true }).split(/\r?\n/),
+      );
+      const dependencies = run(["xcrun", "otool", "-L", binary], {
+        capture: true,
+      });
+      if (
+        /(?:^|[\s/])(?:MarmotKit|libmarmot|libsqlite|(?:lib)?sqlcipher|libcrypto|libsodium)/i.test(
+          dependencies,
+        )
+      ) {
+        throw new Error(
+          "Social unexpectedly links another SDK or unbundled crypto or storage",
+        );
+      }
+      if (index === 0) await generateBindings(binary, "swift", swift);
+      const bundle = join(work, slice.target, `${framework}.framework`);
+      await mkdir(join(bundle, "Headers"), { recursive: true });
+      await mkdir(join(bundle, "Modules"), { recursive: true });
+      await copyFile(binary, join(bundle, framework));
+      await writeFile(join(bundle, "Info.plist"), plist(slice.platform));
+      await copyFile(
+        join(swift, `${framework}.h`),
+        join(bundle, "Headers", `${framework}.h`),
+      );
+      await copyFile(
+        join(import.meta.dir, "ios-framework.modulemap"),
+        join(bundle, "Modules", "module.modulemap"),
+      );
+      xcframework.push("-framework", bundle);
     }
-    if (index === 0) await generateBindings(binary, "swift", swift);
-    const bundle = join(work, slice.target, `${framework}.framework`);
-    await mkdir(join(bundle, "Headers"), { recursive: true });
-    await mkdir(join(bundle, "Modules"), { recursive: true });
-    await copyFile(binary, join(bundle, framework));
-    await writeFile(join(bundle, "Info.plist"), plist(slice.platform));
+    const xcframeworkName = `${framework}.xcframework`;
+    run([...xcframework, "-output", join(work, xcframeworkName)]);
+    if ((await fingerprint(configuration)) !== input)
+      throw new Error(
+        "Social sources changed during the iOS build. Run it again.",
+      );
+    await mkdir(dest, { recursive: true });
+    await cp(join(work, xcframeworkName), join(dest, xcframeworkName), {
+      recursive: true,
+    });
     await copyFile(
-      join(swift, `${framework}.h`),
-      join(bundle, "Headers", `${framework}.h`),
+      join(swift, "BoopSocial.swift"),
+      join(dest, "BoopSocial.swift"),
     );
-    await copyFile(
-      join(import.meta.dir, "ios-framework.modulemap"),
-      join(bundle, "Modules", "module.modulemap"),
-    );
-    xcframework.push("-framework", bundle);
+    await writeProvenance(dest, input, artifacts);
+    console.info(dest);
+  } finally {
+    await rm(work, { recursive: true, force: true });
   }
-  const xcframeworkName = `${framework}.xcframework`;
-  run([...xcframework, "-output", join(work, xcframeworkName)]);
-  if ((await fingerprint(configuration)) !== input)
-    throw new Error(
-      "Social sources changed during the iOS build. Run it again.",
-    );
-  await mkdir(dest, { recursive: true });
-  await cp(join(work, xcframeworkName), join(dest, xcframeworkName), {
-    recursive: true,
-  });
-  await copyFile(
-    join(swift, "BoopSocial.swift"),
-    join(dest, "BoopSocial.swift"),
-  );
-  await writeProvenance(dest, input, artifacts);
-  console.info(dest);
 }
 
 const [platform, argument, output] = process.argv.slice(2);
@@ -626,7 +730,10 @@ switch (platform) {
     await ios(argument);
     break;
   case "bindings": {
-    run(["cargo", "build", "--locked", "--lib"], { environment: hostEnv });
+    const target = hostTarget();
+    run(["cargo", "build", "--locked", "--lib", "--target", target], {
+      environment: hostEnv,
+    });
     const binary = windows
       ? "boop_social.dll"
       : process.platform === "darwin"
@@ -634,12 +741,12 @@ switch (platform) {
         : "libboop_social.so";
     const dest = resolve(argument ?? join(root, "native", "bindings"));
     await generateBindings(
-      join(hostTargetDir, "debug", binary),
+      join(hostTargetDir, target, "debug", binary),
       "kotlin",
       join(dest, "kotlin"),
     );
     await generateBindings(
-      join(hostTargetDir, "debug", binary),
+      join(hostTargetDir, target, "debug", binary),
       "swift",
       join(dest, "swift"),
     );

@@ -25,6 +25,7 @@ const PUBLIC: &str = "public";
 const PRUNED: &str = "public-pruned";
 const BACKUP: &str = "public-before-prune";
 const VIEW_COMMIT_LIMIT: usize = 256;
+pub(crate) const MAX_RELAY_PROVENANCE_BYTES: usize = 232;
 
 pub(crate) struct PublicStore {
     pub(crate) db: Ndb,
@@ -154,7 +155,10 @@ impl PublicStore {
         }
         let message = format!("[\"EVENT\",{}]", event.as_json());
         let mut meta = IngestMetadata::new().client(true);
-        if let Some(relay) = relay.filter(|relay| relay.len() <= 232) {
+        if let Some(relay) = relay {
+            if relay.len() > MAX_RELAY_PROVENANCE_BYTES {
+                return Err(SocialError::UnsafeRelay);
+            }
             meta = meta.relay(relay);
         }
         self.db
@@ -254,14 +258,14 @@ pub(crate) struct AccountStore {
     viewer: PublicKey,
     pub(crate) graph: crate::graph::GraphCache,
     pub(crate) public: Option<PublicStore>,
-    pub(crate) unconfirmed: Option<EventId>,
     pub(crate) private: Connection,
     pub(crate) directory: PathBuf,
     pub(crate) changes: watch::Sender<u64>,
     view_revision: AtomicU64,
     commit_sequence: u64,
     view_commits: VecDeque<NoteKey>,
-    pub(crate) cache_epoch: u64,
+    notification_commits: VecDeque<EventId>,
+    pub(crate) cache_generation: Arc<AtomicU64>,
     pub(crate) reset_epoch: u64,
     pub(crate) moderation: crate::moderation::Moderation,
     pub(crate) moderation_revision: Arc<AtomicU64>,
@@ -308,7 +312,7 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        if version > 6 {
+        if version > 7 {
             return Err(SocialError::UnsupportedSchema);
         }
         private
@@ -362,11 +366,11 @@ impl AccountStore {
         private
             .pragma_update(None, "max_page_count", 16_384)
             .map_err(private_error)?;
-        crate::publication::recover(&mut private)?;
-        crate::publication::maintain(&private)?;
         let public_dir = directory.join(PUBLIC);
         let backup = directory.join(BACKUP);
-        if !public_dir.exists() && backup.is_dir() {
+        if !public_dir.join("data.mdb").is_file() && backup.is_dir() {
+            crate::sync::clear_coverage(&private)?;
+            remove_directory(&public_dir)?;
             std::fs::rename(&backup, &public_dir).map_err(|_| SocialError::Filesystem)?;
         }
         remove_directory(&directory.join(PRUNED))?;
@@ -377,6 +381,7 @@ impl AccountStore {
         let public = match PublicStore::open(&public_dir, cache_mib, Some(changes.clone())) {
             Ok(public) => public,
             Err(_) if backup.is_dir() => {
+                crate::sync::clear_coverage(&private)?;
                 remove_directory(&public_dir)?;
                 std::fs::rename(&backup, &public_dir).map_err(|_| SocialError::Filesystem)?;
                 PublicStore::open(&public_dir, cache_mib, Some(changes.clone()))?
@@ -418,20 +423,42 @@ impl AccountStore {
                 .map_err(private_error)?;
             update.commit().map_err(private_error)?;
         }
+        if version < 7 {
+            let update = private.transaction().map_err(private_error)?;
+            update.execute_batch(
+                "ALTER TABLE publication_relays
+                    ADD COLUMN local_pending INTEGER NOT NULL DEFAULT 0 CHECK (local_pending IN (0, 1));
+                 ALTER TABLE publication_relays ADD COLUMN local_due_at INTEGER;
+                 ALTER TABLE publication_relays ADD COLUMN local_attempts INTEGER NOT NULL DEFAULT 0;
+                 CREATE INDEX publication_local_due ON publication_relays(local_due_at)
+                    WHERE local_pending=1;
+                 UPDATE publication_relays SET local_pending=1, local_due_at=0
+                    WHERE state='acknowledged' AND EXISTS (
+                        SELECT 1 FROM publications p JOIN signed_events s ON s.id=p.event_id
+                        WHERE p.token=publication_relays.token
+                    );",
+            ).map_err(private_error)?;
+            update
+                .pragma_update(None, "user_version", 7)
+                .map_err(private_error)?;
+            update.commit().map_err(private_error)?;
+        }
+        crate::publication::recover(&mut private)?;
+        crate::publication::maintain(&private)?;
         remove_directory(&backup)?;
         crate::media::reset_downloads(&directory)?;
         Ok(Self {
             viewer,
             graph: crate::graph::GraphCache::new(account),
             public: Some(public),
-            unconfirmed: None,
             private,
             directory,
             changes,
             view_revision: AtomicU64::new(0),
             commit_sequence: 0,
             view_commits: VecDeque::new(),
-            cache_epoch: 0,
+            notification_commits: VecDeque::new(),
+            cache_generation: Default::default(),
             reset_epoch: 0,
             moderation,
             moderation_revision: Arc::new(AtomicU64::new(0)),
@@ -467,14 +494,6 @@ impl AccountStore {
         Ok(changed)
     }
 
-    pub(crate) fn confirm_commit(&mut self, id: EventId) -> Result<Option<Event>, SocialError> {
-        let committed = self.public()?.typed_event(id)?;
-        if committed.is_some() && self.unconfirmed == Some(id) {
-            self.unconfirmed = None;
-        }
-        Ok(committed)
-    }
-
     pub(crate) fn signed(&self, id: EventId) -> Result<Option<String>, SocialError> {
         self.private
             .query_row(
@@ -489,7 +508,7 @@ impl AccountStore {
     pub(crate) fn reset_cache(&mut self, cache_mib: u32) -> Result<(), SocialError> {
         crate::sync::clear_coverage(&self.private)?;
         self.invalidate_cache()?;
-        self.reset_epoch = self.cache_epoch;
+        self.reset_epoch = self.cache_epoch();
         drop(self.public.take());
         clear_public_files(&self.directory)?;
         self.public = Some(PublicStore::open(
@@ -599,13 +618,18 @@ impl AccountStore {
         }
     }
 
+    pub(crate) fn cache_epoch(&self) -> u64 {
+        self.cache_generation.load(Ordering::Acquire)
+    }
+
     fn invalidate_cache(&mut self) -> Result<(), SocialError> {
-        self.cache_epoch = self
-            .cache_epoch
+        let epoch = self
+            .cache_epoch()
             .checked_add(1)
             .ok_or(SocialError::Runtime)?;
-        self.unconfirmed = None;
+        self.cache_generation.store(epoch, Ordering::Release);
         self.view_commits.clear();
+        self.notification_commits.clear();
         self.lists.0.clear();
         self.moderation.invalidate_mutes();
         self.notify_moderation();
@@ -657,6 +681,50 @@ impl AccountStore {
             }
         }
         Ok(false)
+    }
+
+    pub(crate) fn committed_since(
+        &mut self,
+        previous: ViewRevision,
+        interested: impl Fn(&Note<'_>) -> bool,
+    ) -> Result<(ViewRevision, Option<Vec<Event>>), SocialError> {
+        let current = self.collect_view_commits();
+        let count = (current.commits - previous.commits) as usize;
+        if count > self.view_commits.len() {
+            return Ok((current, None));
+        }
+        if count == 0 {
+            return Ok((current, Some(Vec::new())));
+        }
+        let public = self.public()?;
+        let transaction = Transaction::new(&public.db).map_err(public_error)?;
+        let mut events = Vec::new();
+        for key in self
+            .view_commits
+            .iter()
+            .skip(self.view_commits.len() - count)
+        {
+            let note = public
+                .db
+                .get_note_by_key(&transaction, *key)
+                .map_err(public_error)?;
+            let id = EventId::from_byte_array(*note.id());
+            if interested(&note) && !self.notification_commits.contains(&id) {
+                events.push(crate::presentation::event_from_note(&note)?);
+            }
+        }
+        Ok((current, Some(events)))
+    }
+
+    pub(crate) fn process_notification_commit(&mut self, event: &Event) -> Result<(), SocialError> {
+        if !self.notification_commits.contains(&event.id) {
+            crate::notifications::committed(self, self.viewer, event)?;
+            if self.notification_commits.len() == VIEW_COMMIT_LIMIT {
+                self.notification_commits.pop_front();
+            }
+            self.notification_commits.push_back(event.id);
+        }
+        Ok(())
     }
 
     pub(crate) fn notify_notifications(&self) {
@@ -777,6 +845,10 @@ mod tests {
                  DROP TABLE social_notification_pending;
                  DROP TABLE social_notification_resolution_state;
                  ALTER TABLE relay_coverage DROP COLUMN coverage_since;
+                 DROP INDEX publication_local_due;
+                 ALTER TABLE publication_relays DROP COLUMN local_pending;
+                 ALTER TABLE publication_relays DROP COLUMN local_due_at;
+                 ALTER TABLE publication_relays DROP COLUMN local_attempts;
                  PRAGMA user_version=5;",
                 )
                 .unwrap();
@@ -827,14 +899,21 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::missing_active_database(false)]
+    #[case::corrupt_active_database(true)]
     #[tokio::test]
-    async fn interrupted_cache_replacement_recovers_the_readable_backup() {
+    async fn interrupted_cache_replacement_recovers_the_readable_backup(#[case] corrupt: bool) {
         let dir = tempfile::tempdir().unwrap();
         let keys = Keys::generate();
         let account = keys.public_key().to_hex();
         let open =
             || AccountStore::open(dir.path(), &account, Zeroizing::new(vec![42; 32]), 16).unwrap();
         let store = open();
+        store.private.execute(
+            "INSERT INTO relay_coverage(relay,scope,through) VALUES ('wss://example.test', 'test', 42)",
+            [],
+        ).unwrap();
         let event = EventBuilder::new(Kind::TextNote, "cache before prune")
             .finalize(&keys)
             .unwrap();
@@ -851,7 +930,9 @@ mod tests {
         let active = account_dir.join(PUBLIC);
         std::fs::rename(&active, account_dir.join(BACKUP)).unwrap();
         std::fs::create_dir(&active).unwrap();
-        std::fs::write(active.join("data.mdb"), "incomplete cache replacement").unwrap();
+        if corrupt {
+            std::fs::write(active.join("data.mdb"), "incomplete cache replacement").unwrap();
+        }
 
         let recovered = open();
         assert_eq!(
@@ -859,6 +940,14 @@ mod tests {
             Some(event)
         );
         assert!(!account_dir.join(BACKUP).exists());
+        assert_eq!(
+            recovered
+                .private
+                .query_row("SELECT count(*) FROM relay_coverage", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0,
+        );
     }
 
     #[tokio::test]

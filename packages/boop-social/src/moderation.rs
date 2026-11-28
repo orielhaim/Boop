@@ -59,6 +59,7 @@ pub(crate) struct Moderation {
     local: Mutes,
     published: Mutes,
     mute_head: Option<EventId>,
+    mute_expiration: Option<jiff::Timestamp>,
     mutes_ready: bool,
     pub(crate) host_mute_list: Option<crate::HostMuteList>,
     host_revision: Option<u64>,
@@ -248,6 +249,12 @@ impl Moderation {
 
     pub(crate) fn set_mutes(&mut self, event: Option<&Event>, private: &[Tag], ready: bool) {
         self.mute_head = event.map(|event| event.id);
+        self.mute_expiration = event.and_then(|event| {
+            crate::time::expiration_cutoff(
+                event.tags.expiration(),
+                crate::time::to_nostr(crate::time::now()),
+            )
+        });
         self.published = Mutes::default();
         if let Some(event) = event {
             self.published
@@ -257,7 +264,16 @@ impl Moderation {
     }
 
     pub(crate) fn ready(&self) -> bool {
-        self.blocks.is_some() && self.mutes_ready
+        self.blocks.is_some()
+            && self.mutes_ready
+            && self
+                .mute_expiration
+                .is_none_or(|expiration| expiration > crate::time::now())
+    }
+
+    pub(crate) fn next_expiration(&self) -> Option<jiff::Timestamp> {
+        self.mute_expiration
+            .filter(|expiration| *expiration > crate::time::now())
     }
 
     pub(crate) fn invalidate_mutes(&mut self) {
@@ -382,7 +398,7 @@ pub(crate) fn refresh_distance(
         let read = crate::presentation::ReadView::new(&public.db, &store.private, viewer, false)?;
         store.graph.discover(
             &read,
-            (store.cache_epoch, public.graph_revision()),
+            (store.cache_epoch(), public.graph_revision()),
             viewer,
             op,
         )?;
@@ -419,7 +435,13 @@ impl SocialSession {
                         .block_list(self.account.clone(), self.generation)
                         .await?)
                 })
-                .await?;
+                .await
+                .map_err(|error| match error {
+                    SocialError::IdentityUnavailable | SocialError::HostSigning => {
+                        SocialError::ModerationUnavailable
+                    }
+                    error => error,
+                })?;
             let fallback = snapshot.mute_list.is_none();
             self.with_store(op, |store| {
                 if store.moderation.update_host(snapshot)? {
@@ -535,17 +557,16 @@ pub(crate) async fn refresh_mutes(
     operation: &Operation,
 ) -> Result<(), SocialError> {
     let signer = session.account_signer()?;
-    if session
-        .with_store(operation, |store| {
-            Ok(store.moderation.host_mute_list.is_some())
-        })
-        .await?
-    {
-        return Ok(());
-    }
     let coordinate = Coordinate::new(Kind::MuteList, signer.account);
     let (head, needs_private, revision) = session
         .with_store(operation, |store| {
+            if store.moderation.host_mute_list.is_some() {
+                return Ok((
+                    None,
+                    false,
+                    store.moderation_revision.load(Ordering::Acquire),
+                ));
+            }
             let public = store.public()?;
             let head = match crate::lists::retained_head(
                 &store.private,
@@ -556,7 +577,11 @@ pub(crate) async fn refresh_mutes(
                 _ => None,
             };
             let changed = store.moderation.mute_head != head.as_ref().map(|event| event.id)
-                || !store.moderation.mutes_ready;
+                || !store.moderation.mutes_ready
+                || store
+                    .moderation
+                    .mute_expiration
+                    .is_some_and(|expiration| expiration <= crate::time::now());
             if changed {
                 if head.as_ref().is_none_or(|head| head.content.is_empty()) {
                     store.moderation.set_mutes(head.as_ref(), &[], true);
@@ -590,9 +615,18 @@ pub(crate) async fn refresh_mutes(
             if store.moderation.ready() {
                 return Ok(());
             }
+            let current = crate::lists::retained_head(
+                &store.private,
+                &coordinate,
+                store.public()?.latest(&coordinate)?,
+            )?;
             if store.moderation.host_mute_list.is_none()
                 && store.moderation.mute_head == Some(head.id)
                 && store.moderation_revision.load(Ordering::Acquire) == revision
+                && current
+                    .as_ref()
+                    .is_some_and(|current| current.id == head.id && !current.is_expired())
+                && !store.withdrawn(&head)?
             {
                 store.moderation.set_mutes(Some(&head), &tags, true);
                 store.lists.insert(coordinate, head.id, tags);

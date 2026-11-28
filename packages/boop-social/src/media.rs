@@ -484,7 +484,10 @@ struct PublicDns {
 }
 
 impl PublicDns {
-    async fn address(&self, endpoint: RelayEndpoint) -> Result<std::net::SocketAddr, SocialError> {
+    async fn addresses(
+        &self,
+        endpoint: RelayEndpoint,
+    ) -> Result<Vec<std::net::SocketAddr>, SocialError> {
         endpoint
             .resolve(self.permits.clone(), &self.operation)
             .await
@@ -506,10 +509,12 @@ impl Resolve for PublicDns {
         Box::pin(async move {
             let endpoint =
                 RelayEndpoint::parse(&host, false).map_err(|_| SocialError::UnsafeMedia)?;
-            let mut address = dns.address(endpoint).await?;
+            let mut addresses = dns.addresses(endpoint).await?;
             // Reqwest applies the port from the validated URL after DNS resolution.
-            address.set_port(0);
-            Ok(Box::new(std::iter::once(address)) as Addrs)
+            for address in &mut addresses {
+                address.set_port(0);
+            }
+            Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }
 }
@@ -534,11 +539,14 @@ async fn blossom_client(
     if pin_origin {
         let endpoint = public_endpoint(&url).ok_or(SocialError::UnsafeMedia)?;
         let host = url.domain().ok_or(SocialError::UnsafeMedia)?;
-        let address = operation
+        let mut addresses = operation
             .limited_to(connect)
-            .wait(dns.address(endpoint))
+            .wait(dns.addresses(endpoint))
             .await?;
-        builder = builder.resolve(host, address);
+        for address in &mut addresses {
+            address.set_port(0);
+        }
+        builder = builder.resolve_to_addrs(host, &addresses);
     } else {
         builder = builder.dns_resolver(Arc::new(dns));
     }

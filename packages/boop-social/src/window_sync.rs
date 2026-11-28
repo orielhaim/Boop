@@ -44,6 +44,7 @@ struct RoutesForWindow {
     feed: Routes,
     related: Routes,
     live: Routes,
+    unrouted: bool,
 }
 
 pub(crate) async fn run(
@@ -60,7 +61,7 @@ pub(crate) async fn run(
         if stop.is_cancelled() {
             break;
         }
-        let Some((request, history, plan)) =
+        let Some((request, history, plan, lane)) =
             window.upgrade().and_then(|window| window.network_plan())
         else {
             break;
@@ -75,7 +76,7 @@ pub(crate) async fn run(
                 &stop,
                 &operation,
                 &plan,
-                (request, history),
+                (request, history, lane),
                 &mut state,
             )
             .await;
@@ -112,7 +113,8 @@ pub(crate) async fn run(
 #[derive(Default)]
 struct SyncState {
     feed: Routes,
-    request: Option<(u64, History)>,
+    request: Option<(u64, History, sync::WindowHistoryLane)>,
+    cache_epoch: Option<u64>,
     history_complete: bool,
     latest_through: Option<Timestamp>,
     history_attempts: Attempts,
@@ -121,7 +123,6 @@ struct SyncState {
     live: Option<(Routes, DropGuard, Instant)>,
     live_offset: usize,
     more_unattempted: bool,
-    older_page: bool,
 }
 
 async fn update(
@@ -130,10 +131,13 @@ async fn update(
     stop: &CancellationToken,
     operation: &Operation,
     plan: &Plan,
-    requested: (u64, History),
+    requested: (u64, History, sync::WindowHistoryLane),
     state: &mut SyncState,
 ) -> Result<(bool, WindowSync), SocialError> {
-    let (request, history) = requested;
+    let (_, history, lane) = requested;
+    let cache_epoch = session
+        .with_store(operation, |store| Ok(store.cache_epoch()))
+        .await?;
     let routes = route(session, network, operation, plan).await?;
     state.more_unattempted = false;
     if routes.feed.is_empty() && routes.related.is_empty() {
@@ -169,27 +173,20 @@ async fn update(
     } else if rotate_live && let Some((_, _, since)) = &mut state.live {
         *since = Instant::now();
     }
-    let same_request = state
-        .request
-        .is_some_and(|(previous_request, _)| request == previous_request);
-    let requested_older_page = state
-        .request
-        .is_some_and(|(previous_request, previous_history)| {
-            request != previous_request && history.until <= previous_history.since
-        });
-    let new_history = state.request != Some((request, history)) || state.feed != routes.feed;
+    if state.cache_epoch.replace(cache_epoch) != Some(cache_epoch) {
+        state.request = None;
+        state.related_attempts.clear();
+    }
+    let new_history = state.request != Some(requested) || state.feed != routes.feed;
     if new_history {
         state.history_attempts.clear();
         state.history_complete = false;
         state.catch_up = None;
         state.latest_through = None;
-        if !same_request {
-            state.older_page = requested_older_page;
-        }
     }
     let historical = !state.history_complete;
     let now = time::now();
-    let mut incomplete = false;
+    let mut incomplete = routes.unrouted;
     if historical
         || state.catch_up.is_some()
         || state
@@ -214,10 +211,8 @@ async fn update(
         let work = operation.reserve(Duration::from_millis(300));
         let lane = if !historical {
             sync::WindowHistoryLane::CatchUp
-        } else if state.older_page {
-            sync::WindowHistoryLane::Older
         } else {
-            sync::WindowHistoryLane::Latest
+            lane
         };
         let range_complete = sync_history(
             HistorySync {
@@ -235,7 +230,7 @@ async fn update(
         state.more_unattempted = attempts.len() < routes.feed.values().map(Vec::len).sum();
         if historical {
             state.feed = routes.feed;
-            state.request = Some((request, history));
+            state.request = Some(requested);
             state.history_complete = range_complete;
         }
         if range_complete {
@@ -254,6 +249,13 @@ async fn update(
         &mut state.related_attempts,
     )
     .await;
+    if session
+        .with_store(operation, |store| Ok(store.cache_epoch()))
+        .await?
+        != cache_epoch
+    {
+        return Err(SocialError::CommitUnconfirmed);
+    }
     let complete = state.history_complete;
     Ok((
         complete,
@@ -349,14 +351,12 @@ async fn route(
                 .map(|relay| relay.url.clone()),
         );
     }
-    let mut read = routing
-        .read_routes(&authors, &[], session.options.allow_loopback_relay)
+    let read = routing
+        .read_routes(&authors, &fallback, session.options.allow_loopback_relay)
         .await?;
-    if read.is_empty() {
-        for relay in &fallback {
-            read.insert(relay.clone(), authors.clone());
-        }
-    }
+    let routed: std::collections::HashSet<_> = read.values().flatten().copied().collect();
+    let unrouted = !matches!(plan.network, FeedNetwork::Selected(_))
+        && authors.iter().any(|author| !routed.contains(author));
     let mut feed = Routes::new();
     if plan.network != FeedNetwork::PublicReferences {
         for filter in &plan.filters {
@@ -418,6 +418,7 @@ async fn route(
         feed,
         related,
         live,
+        unrouted,
     })
 }
 
@@ -434,9 +435,13 @@ fn route_filter(
                 .copied()
                 .filter(|key| authors.contains(key))
                 .collect();
-            if !authors.is_empty() {
+            for authors in authors
+                .into_iter()
+                .collect::<Vec<_>>()
+                .chunks(sync::AUTHORS_PER_FILTER)
+            {
                 let mut filter = filter.clone();
-                filter.authors = Some(authors);
+                filter.authors = Some(authors.iter().copied().collect());
                 add(out, url, filter);
             }
         }
@@ -488,6 +493,7 @@ async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> bool {
                     Ok(reports.last().is_some_and(|last| {
                         last.state == CoverageState::Complete
                             && last.until == time::to_nostr(history.until).as_secs()
+                            && last.complete_through == Some(last.until)
                     }))
                 })
             })
@@ -536,9 +542,13 @@ async fn sync_related(
             })
             .collect();
         available.sort_by_key(|(key, _)| attempted.get(key).map(|(at, _)| *at));
+        let (exact, broad): (Vec<_>, Vec<_>) = available
+            .into_iter()
+            .partition(|(_, filter)| filter.ids.is_some());
         batches.extend(
-            available
+            exact
                 .chunks(RELATED_BATCH)
+                .chain(broad.chunks(RELATED_BATCH))
                 .map(|batch| (url.clone(), batch.to_vec())),
         );
     }
@@ -602,7 +612,8 @@ pub(crate) async fn follow(
             let _permit = network.live_slot(&setup).await?;
             let peer = network.peer(&url, &setup).await?;
             peer.connect(&setup).await?;
-            sync::live_filters(&session, &peer, &url, &filters, &mut since, &operation).await
+            let lease = operation.limited_to(Duration::from_secs(10));
+            sync::live_filters(&session, &peer, &url, &filters, &mut since, &lease).await
         }
         .await;
         if matches!(result, Err(SocialError::Cancelled | SocialError::Retired)) {

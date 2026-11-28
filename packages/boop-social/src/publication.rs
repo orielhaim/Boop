@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use bitcoin_hashes::sha256;
@@ -61,6 +61,7 @@ pub struct Publication {
     pub event_id: Option<String>,
     pub state: PublicationState,
     pub cancelled: bool,
+    pub local_cache_pending: bool,
     pub relays: Vec<RelayPublication>,
 }
 
@@ -69,6 +70,13 @@ pub(crate) struct Attempt {
     pub(crate) relay_url: String,
     pub(crate) event: Event,
     number: u32,
+}
+
+pub(crate) struct LocalIngestion {
+    token: String,
+    pub(crate) event: Event,
+    pub(crate) relay_url: String,
+    attempts: u32,
 }
 
 pub(crate) enum AttemptOutcome {
@@ -163,7 +171,7 @@ pub(crate) fn maintain(db: &Connection) -> Result<(), SocialError> {
         "DELETE FROM signed_events AS s WHERE NOT EXISTS (
             SELECT 1 FROM publications p WHERE p.event_id=s.id AND (
                 EXISTS (SELECT 1 FROM publication_relays r WHERE r.token=p.token AND
-                    (r.due_at IS NOT NULL OR r.state='publishing'))
+                    (r.due_at IS NOT NULL OR r.state='publishing' OR r.local_pending=1))
                 OR (p.created_at>=?1 AND (p.cancelled=0 OR EXISTS (
                     SELECT 1 FROM publication_relays r WHERE r.token=p.token
                     AND (r.uncertain=1 OR r.state='acknowledged')
@@ -194,6 +202,9 @@ pub(crate) fn retry_wait(db: &Connection) -> Result<Option<Duration>, SocialErro
             WHERE p.event_id IS NOT NULL AND p.cancelled=0 AND r.due_at IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM publication_relays held
                 WHERE held.url=r.url AND held.state='publishing')
+            UNION ALL
+            SELECT min(r.local_due_at) FROM publication_relays r
+            WHERE r.local_pending=1 AND r.local_due_at>=0
          )",
             [],
             |row| row.get(0),
@@ -237,6 +248,16 @@ pub(crate) fn release_receipts(db: &mut Connection, tokens: &[String]) -> Result
         if unresolved {
             return Err(SocialError::HostIdentityMutation);
         }
+        let local_pending: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM publication_relays WHERE token=?1 AND local_pending=1)",
+                [token],
+                |row| row.get(0),
+            )
+            .map_err(private_error)?;
+        if local_pending {
+            return Err(SocialError::Busy);
+        }
         tx.execute(
             "DELETE FROM host_identity_receipts WHERE token=?1 AND complete=1",
             [token],
@@ -255,6 +276,12 @@ pub(crate) fn recover(db: &mut Connection) -> Result<(), SocialError> {
     let tx = db.transaction().map_err(private_error)?;
     tx.execute("UPDATE publications SET signing=0 WHERE signing=1", [])
         .map_err(private_error)?;
+    tx.execute(
+        "UPDATE publication_relays SET local_due_at=?1
+         WHERE local_pending=1 AND local_due_at=-1",
+        [time::now().as_second()],
+    )
+    .map_err(private_error)?;
     let rows = {
         let mut query = tx
             .prepare_cached(
@@ -304,65 +331,63 @@ pub(crate) fn states_for_events(
     let ids = serde_json::json!(ids.iter().map(EventId::to_hex).collect::<Vec<_>>()).to_string();
     let mut statement = db
         .prepare_cached(
-            "SELECT p.event_id, p.token, p.cancelled, r.state, r.uncertain
+            "SELECT p.event_id, p.cancelled, r.url, r.state, r.uncertain
          FROM json_each(?1) wanted
          JOIN publications p ON p.event_id=wanted.value
          LEFT JOIN publication_relays r ON r.token=p.token
-         ORDER BY p.event_id, p.created_at DESC, p.token",
+         ORDER BY p.event_id, p.created_at DESC, p.token, r.url",
         )
         .map_err(private_error)?;
     let rows = statement
         .query_map([ids], |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<bool>>(4)?,
             ))
         })
         .map_err(private_error)?;
-    let mut tokens = Vec::new();
+    let mut events =
+        HashMap::<EventId, (bool, BTreeMap<String, (RelayPublicationState, bool)>)>::new();
     for row in rows {
-        let (id, token, cancelled, state, uncertain) = row.map_err(private_error)?;
-        if tokens
-            .last()
-            .is_none_or(|(_, last, _, _): &(EventId, String, bool, Vec<_>)| last != &token)
-        {
-            let id = EventId::from_hex(&id).map_err(|_| SocialError::PrivateStorage)?;
-            tokens.push((id, token, cancelled, Vec::new()));
-        }
-        if let Some(state) = state {
-            tokens
-                .last_mut()
-                .unwrap()
-                .3
-                .push((decode_relay_state(&state)?, uncertain.unwrap_or(false)));
+        let (id, cancelled, url, state, uncertain) = row.map_err(private_error)?;
+        let id = EventId::from_hex(&id).map_err(|_| SocialError::PrivateStorage)?;
+        let (all_cancelled, receipts) = events.entry(id).or_insert_with(|| (true, BTreeMap::new()));
+        *all_cancelled &= cancelled;
+        if let (Some(url), Some(state)) = (url, state) {
+            let receipt = (decode_relay_state(&state)?, uncertain.unwrap_or(false));
+            receipts
+                .entry(url)
+                .and_modify(|current| {
+                    if receipt_rank(receipt) > receipt_rank(*current) {
+                        *current = receipt;
+                    }
+                })
+                .or_insert(receipt);
         }
     }
     let mut result = HashMap::new();
-    for (id, _, cancelled, receipts) in tokens {
-        let state = publication_state(&receipts, true, false, cancelled, 0);
-        result
-            .entry(id)
-            .and_modify(|current| {
-                if matches!(
-                    state,
-                    PublicationState::Acknowledged
-                        | PublicationState::Replicated
-                        | PublicationState::PartiallyReplicated
-                ) && !matches!(
-                    *current,
-                    PublicationState::Acknowledged
-                        | PublicationState::Replicated
-                        | PublicationState::PartiallyReplicated
-                ) {
-                    *current = state;
-                }
-            })
-            .or_insert(state);
+    for (id, (cancelled, receipts)) in events {
+        let receipts = receipts.into_values().collect::<Vec<_>>();
+        result.insert(id, publication_state(&receipts, true, false, cancelled, 0));
     }
     Ok(result)
+}
+
+fn receipt_rank((state, uncertain): (RelayPublicationState, bool)) -> u8 {
+    use RelayPublicationState as R;
+    match (state, uncertain) {
+        (R::Acknowledged, _) => 6,
+        (_, true) => 5,
+        (R::PossiblyPublished, false) => 5,
+        (R::Publishing, _) => 4,
+        (R::RetryPending, _) => 3,
+        (R::Pending, _) => 2,
+        (R::Rejected, _) => 1,
+        (R::Cancelled | R::Skipped, _) => 0,
+    }
 }
 
 pub(crate) fn status_for_request(
@@ -595,15 +620,17 @@ pub(crate) fn status(db: &Connection, token: &str) -> Result<Option<Publication>
     let mut query = db
         .prepare_cached(
             "SELECT r.url, r.state, r.attempts,
-                max(r.due_at,coalesce(b.retry_at,0)), r.uncertain FROM publication_relays r
+                max(r.due_at,coalesce(b.retry_at,0)), r.uncertain, r.local_pending FROM publication_relays r
              LEFT JOIN publication_relay_backoff b ON b.url=r.url
              WHERE token=?1 ORDER BY r.url",
         )
         .map_err(private_error)?;
     let mut relays = Vec::new();
+    let mut local_cache_pending = false;
     let now = time::now().as_second();
     let mut rows = query.query([token]).map_err(private_error)?;
     while let Some(row) = rows.next().map_err(private_error)? {
+        local_cache_pending |= row.get::<_, bool>(5).map_err(private_error)?;
         let state: String = row.get(1).map_err(private_error)?;
         let state = decode_relay_state(&state)?;
         let due_at: Option<i64> = row.get(3).map_err(private_error)?;
@@ -639,6 +666,7 @@ pub(crate) fn status(db: &Connection, token: &str) -> Result<Option<Publication>
         event_id,
         state,
         cancelled,
+        local_cache_pending,
         relays,
     }))
 }
@@ -747,8 +775,18 @@ pub(crate) fn finish_attempt(
         AttemptOutcome::Retry => ("retry", false, retry_at),
     };
     tx.execute(
-        "UPDATE publication_relays SET state=?3, uncertain=?4, due_at=?5 WHERE token=?1 AND url=?2",
-        (&attempt.token, &attempt.relay_url, state, uncertain, due_at),
+        "UPDATE publication_relays SET state=?3, uncertain=?4, due_at=?5,
+         local_pending=CASE WHEN ?3='acknowledged' THEN 1 ELSE local_pending END,
+         local_due_at=CASE WHEN ?3='acknowledged' THEN ?6 ELSE local_due_at END
+         WHERE token=?1 AND url=?2",
+        (
+            &attempt.token,
+            &attempt.relay_url,
+            state,
+            uncertain,
+            due_at,
+            time::now().as_second(),
+        ),
     )
     .map_err(private_error)?;
     if let Some(retry_at) = due_at {
@@ -761,6 +799,74 @@ pub(crate) fn finish_attempt(
         .map_err(private_error)?;
     }
     tx.commit().map_err(private_error)
+}
+
+pub(crate) fn claim_local_ingestion(
+    db: &mut Connection,
+) -> Result<Option<LocalIngestion>, SocialError> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(private_error)?;
+    let row: Option<(String, String, String, u32)> = tx
+        .query_row(
+            "SELECT p.token, r.url, s.event, r.local_attempts
+             FROM publication_relays r JOIN publications p USING(token)
+             JOIN signed_events s ON s.id=p.event_id
+             WHERE r.local_pending=1 AND r.local_due_at>=0 AND r.local_due_at<=?1
+             ORDER BY r.local_due_at, p.created_at, p.token, r.url LIMIT 1",
+            [time::now().as_second()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(private_error)?;
+    let Some((token, relay_url, raw, previous_attempts)) = row else {
+        return Ok(None);
+    };
+    let event = admit_event(&raw).map_err(|_| SocialError::PrivateStorage)?;
+    let attempts = previous_attempts
+        .checked_add(1)
+        .ok_or(SocialError::PrivateStorage)?;
+    tx.execute(
+        "UPDATE publication_relays SET local_due_at=-1, local_attempts=?4
+         WHERE token=?1 AND url=?2 AND local_pending=1 AND local_due_at>=0 AND local_due_at<=?3",
+        (&token, &relay_url, time::now().as_second(), attempts),
+    )
+    .map_err(private_error)?;
+    tx.commit().map_err(private_error)?;
+    Ok(Some(LocalIngestion {
+        token,
+        event,
+        relay_url,
+        attempts,
+    }))
+}
+
+pub(crate) fn finish_local_ingestion(
+    db: &Connection,
+    ingestion: &LocalIngestion,
+    committed: bool,
+) -> Result<(), SocialError> {
+    if committed {
+        db.execute(
+            "UPDATE publication_relays SET local_pending=0, local_due_at=NULL
+             WHERE token=?1 AND url=?2 AND local_pending=1 AND local_due_at=-1 AND local_attempts=?3",
+            (&ingestion.token, &ingestion.relay_url, ingestion.attempts),
+        )
+        .map_err(private_error)?;
+    } else {
+        let retry_at = time::shift(
+            time::now(),
+            retry_delay(ingestion.event.id, ingestion.attempts),
+        )
+        .as_second();
+        db.execute(
+            "UPDATE publication_relays SET local_due_at=?4
+             WHERE token=?1 AND url=?2 AND local_pending=1 AND local_due_at=-1 AND local_attempts=?3",
+            (&ingestion.token, &ingestion.relay_url, ingestion.attempts, retry_at),
+        )
+        .map_err(private_error)?;
+    }
+    Ok(())
 }
 
 fn set_relay_backoff(db: &Connection, url: &str, retry_at: i64) -> Result<(), SocialError> {
@@ -899,6 +1005,13 @@ mod tests {
         .unwrap();
         migrate(db).unwrap();
         crate::identity::migrate(db).unwrap();
+        db.execute_batch(
+            "ALTER TABLE publication_relays
+                ADD COLUMN local_pending INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE publication_relays ADD COLUMN local_due_at INTEGER;
+             ALTER TABLE publication_relays ADD COLUMN local_attempts INTEGER NOT NULL DEFAULT 0;",
+        )
+        .unwrap();
     }
 
     #[fixture]
@@ -1035,7 +1148,7 @@ mod tests {
         ));
         assert!(matches!(
             crate::identity::host_receipt(&db, "host", "pending intent"),
-            Err(SocialError::HostIdentityMutation)
+            Ok(crate::identity::HostReceipt::Uncertain)
         ));
     }
 
@@ -1116,6 +1229,89 @@ mod tests {
             enqueue(&mut db, "token", "other", &changed_time, &relay_urls),
             Err(SocialError::PublicationConflict)
         ));
+    }
+
+    #[rstest]
+    fn acknowledged_publication_retries_local_ingestion_with_backoff(mut db: Connection) {
+        let keys = Keys::generate();
+        let url = "wss://one.example";
+        enqueue(&mut db, "local-ingest", "test", &note(&keys), &[url.into()]).unwrap();
+        let event = sign(&mut db, "local-ingest", &keys);
+        let attempt = claim_attempt(&mut db).unwrap().unwrap();
+        finish_attempt(&mut db, &attempt, AttemptOutcome::Accepted).unwrap();
+
+        let first = claim_local_ingestion(&mut db).unwrap().unwrap();
+        assert_eq!(first.event, event);
+        assert_eq!(first.relay_url, url);
+        let status = required_status(&db, "local-ingest").unwrap();
+        assert_eq!(status.state, PublicationState::Acknowledged);
+        assert!(status.local_cache_pending);
+        finish_local_ingestion(&db, &first, false).unwrap();
+        assert!(claim_local_ingestion(&mut db).unwrap().is_none());
+
+        let retry_at: i64 = db
+            .query_row(
+                "SELECT local_due_at FROM publication_relays WHERE token='local-ingest'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE publication_relays SET local_due_at=?1 WHERE token='local-ingest'",
+            [time::now().as_second()],
+        )
+        .unwrap();
+        let retry = claim_local_ingestion(&mut db).unwrap().unwrap();
+        assert_eq!(retry.attempts, 2);
+        assert_eq!(retry.event.id, first.event.id);
+        finish_local_ingestion(&db, &retry, true).unwrap();
+        assert!(
+            !required_status(&db, "local-ingest")
+                .unwrap()
+                .local_cache_pending
+        );
+        assert!(
+            db.query_row::<bool, _, _>(
+                "SELECT local_pending=0 FROM publication_relays WHERE token='local-ingest'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        );
+        assert!(retry_at > time::now().as_second());
+        assert!(release_receipts(&mut db, &["local-ingest".into()]).is_ok());
+    }
+
+    #[rstest]
+    fn event_replication_merges_distinct_relay_receipts_across_tokens(db: Connection) {
+        let id = EventId::from_hex(&"22".repeat(32)).unwrap();
+        db.execute(
+            "INSERT INTO publications(token,request,unsigned_event,created_at,event_id)
+             VALUES ('older','older','',1,?1), ('newer','newer','',2,?1)",
+            [id.to_hex()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO publication_relays(token,url,state) VALUES
+                ('older','wss://one.example','acknowledged'),
+                ('newer','wss://one.example','pending'),
+                ('newer','wss://two.example','pending');",
+        )
+        .unwrap();
+
+        assert_eq!(
+            states_for_events(&db, &[id]).unwrap().get(&id),
+            Some(&PublicationState::PartiallyReplicated)
+        );
+        db.execute(
+            "UPDATE publication_relays SET state='acknowledged' WHERE token='newer'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            states_for_events(&db, &[id]).unwrap().get(&id),
+            Some(&PublicationState::Replicated)
+        );
     }
 
     #[rstest]

@@ -204,7 +204,9 @@ impl<'a, 'db> Reconstruction<'a, 'db> {
             let links = reply_references(&cursor);
             let cursor_kind = cursor.kind;
             path.events.push(cursor);
-            if let Some(root) = &links.root {
+            if let Some(root) = &links.root
+                && links.explicit_root
+            {
                 self.hint(root);
                 if preferred.is_none() {
                     preferred = Some(root.clone());
@@ -440,11 +442,12 @@ impl<'a, 'db> Reconstruction<'a, 'db> {
             if let Some(root) = &edge.root {
                 self.hint(root);
             }
-            if detached_node {
+            if detached_node
+                && let Some(parent) = self.resolve(&edge.parent.target)?
+                && (!edge.parent.matches(&parent) || !valid_parent(event.kind, parent.kind))
+            {
                 self.inconsistent = true;
-                if !matches!(edge.parent.target, Target::External(_)) {
-                    self.unavailable.insert(edge.parent.target.clone());
-                }
+                continue;
             }
             output.push(ThreadReply {
                 post_id: event.id.to_hex(),

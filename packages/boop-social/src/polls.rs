@@ -81,15 +81,20 @@ pub(crate) fn project(
     let multiple = poll.r#type == PollType::MultipleChoice;
     let mut summary: BTreeMap<String, (u32, bool)> = BTreeMap::new();
     for (author, response) in votes {
-        let selections: BTreeSet<_> = response
+        let mut seen = BTreeSet::new();
+        let selections = response
             .tags
             .iter()
             .filter_map(|tag| match Nip88Tag::try_from(tag).ok()? {
                 Nip88Tag::PollResponse(choice) => Some(choice),
                 _ => None,
             })
-            .take(if multiple { 32 } else { 1 })
-            .collect();
+            .take(if multiple { response.tags.len() } else { 1 })
+            .filter(|choice| {
+                poll.options.iter().any(|option| option.id == *choice)
+                    && seen.insert(choice.clone())
+            })
+            .take(32);
         for choice in selections {
             let entry = summary.entry(choice).or_default();
             entry.0 += 1;
@@ -203,12 +208,14 @@ impl SocialSession {
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Publication, SocialError> {
         let id = EventId::from_hex(&poll_id).map_err(|_| SocialError::InvalidEvent)?;
-        if !(1..=32).contains(&choices.len()) || choices.iter().any(|id| !valid_option(id, "vote"))
-        {
+        if choices.len() > 128 || choices.iter().any(|id| !valid_option(id, "vote")) {
             return Err(SocialError::InvalidEvent);
         }
         choices.sort_unstable();
         choices.dedup();
+        if !(1..=32).contains(&choices.len()) {
+            return Err(SocialError::InvalidEvent);
+        }
         let request = serde_json::to_string(&(1018u16, id, &choices))
             .map_err(|_| SocialError::InvalidEvent)?;
         self.run(cancellation, move |session, op, _| async move {
@@ -254,6 +261,11 @@ impl SocialSession {
                 .into_event_builder()
                 .tag(Tag::public_key(event.pubkey))
                 .finalize_unsigned(signer.account);
+            if unsigned.created_at < event.created_at
+                || poll.ends_at.is_some_and(|ends| unsigned.created_at > ends)
+            {
+                return Err(SocialError::InvalidEvent);
+            }
             unsigned.ensure_id();
             crate::protocol::validate_unsigned(&unsigned)?;
             let urls = poll

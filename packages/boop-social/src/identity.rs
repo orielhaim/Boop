@@ -113,11 +113,18 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
     .map_err(private_error)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HostReceipt {
+    Missing,
+    Confirmed,
+    Uncertain,
+}
+
 pub(crate) fn host_receipt(
     db: &Connection,
     token: &str,
     request: &str,
-) -> Result<bool, SocialError> {
+) -> Result<HostReceipt, SocialError> {
     let existing: Option<(String, bool)> = db
         .query_row(
             "SELECT request, complete FROM host_identity_receipts WHERE token=?1",
@@ -130,13 +137,13 @@ pub(crate) fn host_receipt(
         Some((old, _)) if old != publication::fingerprint(request) => {
             Err(SocialError::PublicationConflict)
         }
-        Some((_, true)) => Ok(true),
-        Some((_, false)) => Err(SocialError::HostIdentityMutation),
+        Some((_, true)) => Ok(HostReceipt::Confirmed),
+        Some((_, false)) => Ok(HostReceipt::Uncertain),
         None => {
             if publication::status_for_request(db, token, request)?.is_some() {
                 return Err(SocialError::PublicationConflict);
             }
-            Ok(false)
+            Ok(HostReceipt::Missing)
         }
     }
 }
@@ -155,8 +162,10 @@ pub(crate) fn claim_host_receipt(
     token: &str,
     request: &str,
 ) -> Result<(), SocialError> {
-    if host_receipt(db, token, request)? {
-        return Err(SocialError::PublicationConflict);
+    match host_receipt(db, token, request)? {
+        HostReceipt::Missing => {}
+        HostReceipt::Confirmed => return Err(SocialError::PublicationConflict),
+        HostReceipt::Uncertain => return Err(SocialError::HostIdentityMutation),
     }
     let count: u32 = db
         .query_row("SELECT count(*) FROM host_identity_receipts", [], |row| {
@@ -174,16 +183,85 @@ pub(crate) fn claim_host_receipt(
     Ok(())
 }
 
+pub(crate) fn mute_change_observed(
+    head: crate::HostMuteList,
+    base: &IdentityBase,
+    change: &IdentityChange,
+) -> Result<bool, SocialError> {
+    let Some(id) = head.event_id.and_then(|id| EventId::from_hex(&id).ok()) else {
+        return Ok(false);
+    };
+    if !is_successor(base, id) {
+        return Ok(false);
+    }
+    let IdentityChange::SetMuteListEntry {
+        entry,
+        privacy,
+        present,
+    } = change
+    else {
+        return Ok(false);
+    };
+    let requested = entry.tag(crate::ListKind::Mutes)?;
+    let tags = match privacy {
+        crate::ListPrivacy::Public => head.public_tags,
+        crate::ListPrivacy::Private => head.private_tags,
+    };
+    let found = tags
+        .into_iter()
+        .filter_map(|tag| Tag::parse(tag).ok())
+        .any(|tag| {
+            crate::ListEntry::from_tag(&tag, crate::ListKind::Mutes)
+                .and_then(|entry| entry.tag(crate::ListKind::Mutes).ok())
+                .is_some_and(|tag| tag == requested)
+        });
+    Ok(found == *present)
+}
+
+pub(crate) fn is_successor(base: &IdentityBase, current: EventId) -> bool {
+    match base {
+        IdentityBase::Current { event_id } => {
+            EventId::from_hex(event_id).is_ok_and(|previous| previous != current)
+        }
+        IdentityBase::Initialize => true,
+    }
+}
+
+pub(crate) fn change_observed(
+    account: PublicKey,
+    event: &Event,
+    base: &IdentityBase,
+    change: &IdentityChange,
+) -> bool {
+    is_successor(base, event.id)
+        && matches!(
+            prepare(
+                account,
+                &IdentityBase::Current {
+                    event_id: event.id.to_hex()
+                },
+                Some(event),
+                change
+            ),
+            Ok(None)
+        )
+}
+
 pub(crate) fn finish_host_receipt(
     db: &Connection,
     token: &str,
     outcome: &Result<(), SocialError>,
+    dispatched: bool,
 ) -> Result<(), SocialError> {
     let statement = match outcome {
         Ok(()) => "UPDATE host_identity_receipts SET complete=1 WHERE token=?1 AND complete=0",
-        Err(SocialError::IdentityConflict | SocialError::IdentityUnavailable) => {
-            "DELETE FROM host_identity_receipts WHERE token=?1 AND complete=0"
-        }
+        Err(
+            SocialError::IdentityConflict
+            | SocialError::IdentityUnavailable
+            | SocialError::Unauthorized
+            | SocialError::IdentityMismatch,
+        ) => "DELETE FROM host_identity_receipts WHERE token=?1 AND complete=0",
+        Err(_) if !dispatched => "DELETE FROM host_identity_receipts WHERE token=?1 AND complete=0",
         Err(_) => return Ok(()),
     };
     let rows = db.execute(statement, [token]).map_err(private_error)?;
@@ -378,6 +456,7 @@ fn modify_relay_tags(
     }
     let mut replacement = Vec::with_capacity(tags.len() + 1);
     let mut inserted = false;
+    let mut seen_extensions = std::collections::BTreeSet::new();
     for tag in tags.drain(..) {
         if !matches(&tag) {
             replacement.push(tag);
@@ -386,9 +465,13 @@ fn modify_relay_tags(
         let extensions = tag.as_slice().get(3..).unwrap_or_default();
         if !inserted && (read || write) {
             append_relay_role(&mut replacement, url, read, write, extensions);
+            seen_extensions.insert(extensions.to_vec());
             inserted = true;
-        } else if !extensions.is_empty() && (read || write) {
-            append_relay_role(&mut replacement, url, read, write, extensions);
+        } else if !extensions.is_empty()
+            && (read || write)
+            && seen_extensions.insert(extensions.to_vec())
+        {
+            append_relay_role(&mut replacement, url, read, write && !read, extensions);
         }
     }
     if !inserted && (read || write) {
@@ -415,7 +498,9 @@ fn append_relay_role(
     for role in roles {
         let mut fields = vec!["r".to_owned(), url.to_owned()];
         fields.extend(role.map(str::to_owned));
-        fields.extend_from_slice(extensions);
+        if *role != Some("write") || !read {
+            fields.extend_from_slice(extensions);
+        }
         tags.push(Tag::parse(fields).expect("nonempty r tag"));
     }
 }
@@ -589,7 +674,10 @@ mod tests {
         migrate(&connection).unwrap();
         let token = "host-edit";
         let request = "follow-one-account";
-        assert!(!host_receipt(&connection, token, request).unwrap());
+        assert_eq!(
+            host_receipt(&connection, token, request).unwrap(),
+            HostReceipt::Missing
+        );
         claim_host_receipt(&connection, token, request).unwrap();
         drop(connection);
 
@@ -608,13 +696,28 @@ mod tests {
             &connection,
             rejected,
             &Err(SocialError::IdentityUnavailable),
+            true,
         )
         .unwrap();
-        assert!(!host_receipt(&connection, rejected, request).unwrap());
+        assert_eq!(
+            host_receipt(&connection, rejected, request).unwrap(),
+            HostReceipt::Missing
+        );
 
         let confirmed = "host-confirmed";
         claim_host_receipt(&connection, confirmed, request).unwrap();
-        finish_host_receipt(&connection, confirmed, &Ok(())).unwrap();
-        assert!(host_receipt(&connection, confirmed, request).unwrap());
+        finish_host_receipt(&connection, confirmed, &Ok(()), true).unwrap();
+        assert_eq!(
+            host_receipt(&connection, confirmed, request).unwrap(),
+            HostReceipt::Confirmed
+        );
+
+        let cancelled = "cancelled-before-dispatch";
+        claim_host_receipt(&connection, cancelled, request).unwrap();
+        finish_host_receipt(&connection, cancelled, &Err(SocialError::Cancelled), false).unwrap();
+        assert_eq!(
+            host_receipt(&connection, cancelled, request).unwrap(),
+            HostReceipt::Missing
+        );
     }
 }

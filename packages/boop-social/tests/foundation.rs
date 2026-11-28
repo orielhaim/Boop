@@ -1,12 +1,13 @@
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use boop_social::{
-    HostError, HostSigner, PublicationState, SessionPolicy, SignEventRequest, SigningPurpose,
-    SocialCancellation, SocialEngine, SocialError, SocialSession,
+    HostError, HostSigner, IdentityBase, IdentityChange, IdentityKind, ProfileField,
+    PublicationState, SessionPolicy, SignEventRequest, SigningPurpose, SocialCancellation,
+    SocialEngine, SocialError, SocialSession,
 };
 use nostr::event::SignEvent;
 use nostr::prelude::{Event, Keys, Kind, Tag, Timestamp, UnsignedEvent};
@@ -33,6 +34,8 @@ struct TestSigner {
     signing: Signing,
     entered: Notify,
     authorizations: AtomicUsize,
+    owns_profile: AtomicBool,
+    authoritative_profile: Mutex<Option<Event>>,
     blocked: watch::Sender<boop_social::HostModerationSnapshot>,
     delivered: watch::Sender<Vec<String>>,
 }
@@ -47,6 +50,8 @@ impl TestSigner {
             signing,
             entered: Notify::new(),
             authorizations: AtomicUsize::new(0),
+            owns_profile: AtomicBool::new(false),
+            authoritative_profile: Mutex::new(None),
             blocked: watch::channel(boop_social::HostModerationSnapshot {
                 revision: 0,
                 blocked: Vec::new(),
@@ -101,13 +106,46 @@ impl HostSigner for TestSigner {
         &self,
         _: String,
         _: u64,
-        _: boop_social::IdentityKind,
+        kind: IdentityKind,
     ) -> Result<bool, HostError> {
-        Ok(false)
+        Ok(kind == IdentityKind::Profile && self.owns_profile.load(Ordering::Acquire))
     }
 
-    async fn mutate_identity(&self, _: boop_social::HostIdentityRequest) -> Result<(), HostError> {
-        Err(HostError::Unauthorized)
+    async fn authoritative_identity(
+        &self,
+        _: String,
+        _: u64,
+        kind: IdentityKind,
+    ) -> Result<Option<String>, HostError> {
+        if kind != IdentityKind::Profile {
+            return Err(HostError::IdentityUnavailable);
+        }
+        Ok(self
+            .authoritative_profile
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Event::as_json))
+    }
+
+    async fn mutate_identity(
+        &self,
+        request: boop_social::HostIdentityRequest,
+    ) -> Result<(), HostError> {
+        if !self.owns_profile.load(Ordering::Acquire) {
+            return Err(HostError::Unauthorized);
+        }
+        let event = UnsignedEvent::from_json(request.unsigned_json.unwrap()).unwrap();
+        let event = self.keys.sign_event(event).unwrap();
+        assert!(
+            self.authoritative_profile
+                .lock()
+                .unwrap()
+                .replace(event)
+                .is_none(),
+            "host mutation was dispatched twice"
+        );
+        Err(HostError::SigningFailed)
     }
 
     async fn authorize(&self, account: String, generation: u64) -> Result<(), HostError> {
@@ -173,6 +211,45 @@ async fn sign(session: &Arc<SocialSession>) -> Result<String, SocialError> {
 
 #[rstest]
 #[tokio::test]
+async fn uncertain_identity_receipt_reconciles_from_authoritative_host_without_dispatch(
+    root: TempDir,
+) {
+    let engine = SocialEngine::new(options(&root, 5_000, true)).unwrap();
+    let host = TestSigner::new(Signing::Correct);
+    host.owns_profile.store(true, Ordering::Release);
+    let session = enable(&engine, &host).await;
+    let relay = LocalRelay::builder().build();
+    relay.run().await.unwrap();
+    session
+        .clone()
+        .configure_relays(vec![write_relay(relay.url().await.to_string())])
+        .await
+        .unwrap();
+    let change = IdentityChange::SetProfileField {
+        field: ProfileField::Name,
+        value: Some("Profile from authoritative host".to_owned()),
+    };
+    let mutate = |session: Arc<SocialSession>| {
+        session.mutate_identity(
+            "profile-write".to_owned(),
+            IdentityBase::Initialize,
+            change.clone(),
+            SocialCancellation::new(),
+        )
+    };
+    assert!(matches!(
+        mutate(session.clone()).await,
+        Err(SocialError::HostIdentityMutation)
+    ));
+    engine.clone().retire(session.generation()).await.unwrap();
+    let reopened = enable(&engine, &host).await;
+    assert!(mutate(reopened).await.unwrap().is_none());
+    engine.shutdown().await.unwrap();
+    relay.shutdown();
+}
+
+#[rstest]
+#[tokio::test]
 async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(root: TempDir) {
     let signer = TestSigner::new(Signing::Correct);
     let engine = SocialEngine::new(options(&root, 10_000, true)).unwrap();
@@ -196,10 +273,11 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(r
         .await
         .unwrap();
     let job = await_publication(&session, "round-trip", Duration::from_secs(5), |job| {
-        matches!(
-            job.state,
-            PublicationState::Replicated | PublicationState::Acknowledged
-        )
+        !job.local_cache_pending
+            && matches!(
+                job.state,
+                PublicationState::Replicated | PublicationState::Acknowledged
+            )
     })
     .await;
     let returned = session
@@ -320,12 +398,22 @@ async fn refuses_mismatched_identity(root: TempDir) {
 #[rstest]
 #[tokio::test]
 async fn cancellation_lock_and_switch_revoke_in_flight_signing(root: TempDir) {
+    async fn wait_for_signer(
+        signer: &TestSigner,
+        operation: &mut tokio::task::JoinHandle<Result<String, SocialError>>,
+    ) {
+        tokio::select! {
+            () = signer.entered.notified() => {}
+            result = operation => panic!("signing ended before reaching the signer: {result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(4)) => panic!("signer was never reached"),
+        }
+    }
     let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
     let old_signer = TestSigner::new(Signing::Pending);
     let old = enable(&engine, &old_signer).await;
     let cancel = SocialCancellation::new();
-    let operation = tokio::spawn(old.clone().sign_note("cancel".into(), cancel.clone()));
-    old_signer.entered.notified().await;
+    let mut operation = tokio::spawn(old.clone().sign_note("cancel".into(), cancel.clone()));
+    wait_for_signer(&old_signer, &mut operation).await;
     assert!(matches!(sign(&old).await, Err(SocialError::Busy)));
     cancel.cancel();
     assert!(matches!(
@@ -333,11 +421,11 @@ async fn cancellation_lock_and_switch_revoke_in_flight_signing(root: TempDir) {
         Err(SocialError::Cancelled)
     ));
 
-    let operation = tokio::spawn(
+    let mut operation = tokio::spawn(
         old.clone()
             .sign_note("lock".into(), SocialCancellation::new()),
     );
-    old_signer.entered.notified().await;
+    wait_for_signer(&old_signer, &mut operation).await;
     old.clone()
         .set_policy(SessionPolicy {
             unlocked: false,
@@ -350,11 +438,11 @@ async fn cancellation_lock_and_switch_revoke_in_flight_signing(root: TempDir) {
         Err(SocialError::Cancelled)
     ));
 
-    let operation = tokio::spawn(
+    let mut operation = tokio::spawn(
         old.clone()
             .sign_note("switch".into(), SocialCancellation::new()),
     );
-    old_signer.entered.notified().await;
+    wait_for_signer(&old_signer, &mut operation).await;
     let new_signer = TestSigner::new(Signing::Correct);
     let active = enable(&engine, &new_signer).await;
     assert!(matches!(
@@ -464,8 +552,8 @@ async fn corrupt_cache_can_be_reset_and_root_lock_releases_after_shutdown(root: 
 
     engine.clone().shutdown().await.unwrap();
     engine.clone().shutdown().await.unwrap();
-    drop(engine);
     let replacement = SocialEngine::new(options(&root, 5000, false)).unwrap();
+    drop(engine);
     let restored = enable(&replacement, &signer).await;
     assert!(restored.recent_notes(20).await.unwrap().is_empty());
     replacement.shutdown().await.unwrap();

@@ -22,6 +22,8 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("inline content pattern")
 });
+static HASHTAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[\p{L}\p{M}\p{N}_]+\z").expect("hashtag pattern"));
 static LINKS: LazyLock<LinkFinder> = LazyLock::new(|| {
     let mut finder = LinkFinder::new();
     finder.kinds(&[LinkKind::Url]);
@@ -108,19 +110,60 @@ pub(crate) fn sanitize_text(text: &str) -> Cow<'_, str> {
     let mut ranges = LINKS
         .links(&text)
         .filter(|link| contains_secret_identifier(link.as_str()));
-    let Some(first) = ranges.next() else {
+    if let Some(first) = ranges.next() {
+        let mut redacted = String::new();
+        let mut end = 0;
+        for link in std::iter::once(first).chain(ranges) {
+            redacted.push_str(&text[end..link.start()]);
+            redacted.push_str(REDACTED);
+            end = link.end();
+        }
+        redacted.push_str(&text[end..]);
+        redact_encoded(Cow::Owned(redacted))
+    } else {
         drop(ranges);
+        redact_encoded(text)
+    }
+}
+
+fn redact_encoded(text: Cow<'_, str>) -> Cow<'_, str> {
+    if !contains_secret_identifier(&text) {
         return text;
-    };
+    }
+    // Match on a decoded ASCII projection and translate byte offsets back to the original text.
+    let mut decoded = String::with_capacity(text.len());
+    let mut offsets = Vec::with_capacity(text.len() + 1);
+    let mut offset = 0;
+    while offset < text.len() {
+        offsets.push(offset);
+        let byte = text.as_bytes()[offset];
+        let escape = (byte == b'%')
+            .then(|| text.get(offset + 1..offset + 3))
+            .flatten()
+            .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        offset += if escape.is_some() { 3 } else { 1 };
+        let value = escape.unwrap_or(byte);
+        decoded.push(if value.is_ascii() {
+            char::from(value)
+        } else {
+            ' '
+        });
+    }
+    offsets.push(offset);
     let mut redacted = String::new();
     let mut end = 0;
-    for link in std::iter::once(first).chain(ranges) {
-        redacted.push_str(&text[end..link.start()]);
+    for found in SECRET.find_iter(&decoded) {
+        redacted.push_str(&text[end..offsets[found.start()]]);
         redacted.push_str(REDACTED);
-        end = link.end();
+        end = offsets[found.end()];
     }
     redacted.push_str(&text[end..]);
     Cow::Owned(redacted)
+}
+
+pub(crate) fn valid_hashtag(text: &str) -> bool {
+    text.len() <= 128 && HASHTAG.is_match(text)
 }
 
 pub(crate) fn contains_secret_identifier(text: &str) -> bool {
@@ -435,8 +478,9 @@ mod tests {
         let public = keys.public_key().to_bech32().unwrap();
         let secret = keys.secret_key().to_bech32().unwrap();
         let secret_url = format!("https://example.com/nsec%31{}", &secret[5..]);
+        let encoded = format!("nostr%3Ansec%31{}", &secret[5..]);
         let input = format!(
-            "**plain** nostr:{public} #עברית :hello: https://example.com/path, nostr:{secret} {secret_url}"
+            "**plain** nostr:{public} #עברית :hello: https://example.com/path, nostr:{secret} {secret_url} עברית({encoded})."
         );
         let event = EventBuilder::new(Kind::TextNote, &input)
             .tag(Tag::parse(["emoji", "hello", "https://example.com/hello.png"]).unwrap())
@@ -449,6 +493,7 @@ mod tests {
             input
                 .replace(&format!("nostr:{secret}"), REDACTED)
                 .replace(&secret_url, REDACTED)
+                .replace(&encoded, REDACTED)
         );
         assert!(doc.nodes.iter().any(
             |node| matches!(node, ContentNode::Text { text } if text.starts_with("**plain**"))

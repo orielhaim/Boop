@@ -3,7 +3,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use nostr::nips::nip10::TextNoteReplyBuilder;
 use nostr::nips::nip18::{Nip18Tag, RepostBuilder};
-use nostr::nips::nip22::CommentBuilder;
+use nostr::nips::nip22::{self, CommentBuilder, CommentTarget};
 use nostr::nips::nip25::ReactionBuilder;
 use nostr::nips::nip30::Nip30Tag;
 use nostr::prelude::{
@@ -159,7 +159,7 @@ fn text_and_tags(post: &PostComposition) -> Result<(String, Vec<Tag>), SocialErr
     }
     let mut tags = Vec::new();
     for hashtag in &post.hashtags {
-        if !crate::lists::safe_text(hashtag, 128) || hashtag.chars().any(char::is_whitespace) {
+        if !content::valid_hashtag(hashtag) {
             return Err(SocialError::InvalidEvent);
         }
         tags.push(Tag::hashtag(hashtag));
@@ -215,6 +215,16 @@ fn reply_builder(
 ) -> Result<EventBuilder, SocialError> {
     let parent = read_target(read, &Target::parse(&parent)?)?;
     let ancestry = reply_references(&parent);
+    if ancestry
+        .root
+        .as_ref()
+        .is_some_and(|root| matches!(root.target, Target::External(_)))
+        && let Some(root @ CommentTarget::External { .. }) = nip22::extract_root(&parent)
+    {
+        return Ok(CommentBuilder::new(text, &parent)
+            .root(root)
+            .into_event_builder());
+    }
     let root = match ancestry.root.or(ancestry.parent) {
         Some(reference) if !reference.target.matches(&parent) => {
             read_target(read, &reference.target)?
@@ -326,6 +336,9 @@ fn read_action(
     operation: &Operation,
     action: Action,
 ) -> Result<EventBuilder, SocialError> {
+    if !store.moderation.ready() {
+        return Err(SocialError::ModerationUnavailable);
+    }
     crate::moderation::refresh_distance(store, account, operation)?;
     let view = ReadView::new(&store.public()?.db, &store.private, account, false)?
         .with_state(&store.moderation, &store.lists)

@@ -17,12 +17,16 @@ def prepareMarmotKit = tasks.register('prepareMarmotKit', Exec) {
 def socialAbiSet = java.security.MessageDigest.getInstance('SHA-256')
   .digest(abis.toString().getBytes('UTF-8')).encodeHex().toString().take(12)
 def socialSdk = layout.buildDirectory.dir("generated/boopSocial/${socialAbiSet}").get().asFile
+def androidSdkDirectory = androidComponents.sdkComponents.sdkDirectory
 def prepareBoopSocial = tasks.register('prepareBoopSocial', Exec) {
   workingDir file('../../..')
   // The SDK checks the toolchain, source, ABI and artifact hashes on every invocation.
   commandLine 'bun', 'packages/boop-social/scripts/build-native.ts', 'android', abis,
     socialSdk.absolutePath
   environment 'BOOP_SOCIAL_NDK_VERSION', rootProject.ext.ndkVersion.toString()
+  doFirst {
+    environment 'ANDROID_SDK_ROOT', androidSdkDirectory.get().asFile.absolutePath
+  }
 }
 
 android {

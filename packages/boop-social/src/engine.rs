@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tokio::runtime::{Handle, Runtime};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 use zeroize::Zeroizing;
 
 use crate::host::{AccountSigner, parse_account};
@@ -17,7 +17,8 @@ pub struct SocialEngine {
     handle: Handle,
     options: SocialOptions,
     state: AsyncMutex<State>,
-    shutting_down: AsyncMutex<()>,
+    shutdown_started: Mutex<bool>,
+    shutdown_finished: watch::Sender<bool>,
     dns: Arc<Semaphore>,
 }
 
@@ -41,7 +42,8 @@ impl SocialEngine {
             storage_lock: Mutex::new(Some(storage_lock)),
             options,
             state: AsyncMutex::new(State::default()),
-            shutting_down: AsyncMutex::new(()),
+            shutdown_started: Mutex::new(false),
+            shutdown_finished: watch::channel(false).0,
             dns: Arc::new(Semaphore::new(1)),
         }))
     }
@@ -85,7 +87,9 @@ impl SocialEngine {
                     generation: state.generation,
                     host: signer,
                 }))),
+                cache_generation: store.cache_generation.clone(),
                 store: Arc::new(AsyncMutex::new(Some(store))),
+                cache_readers: Default::default(),
                 runtime: self.handle.clone(),
                 options: self.options.clone(),
                 authorization: Mutex::default(),
@@ -137,24 +141,33 @@ impl SocialEngine {
     }
 
     pub async fn shutdown(self: Arc<Self>) -> Result<(), SocialError> {
-        let _shutdown = self.shutting_down.lock().await;
-        if self.runtime.lock().unwrap().is_none() {
-            return Ok(());
+        let mut finished = self.shutdown_finished.subscribe();
+        {
+            let mut started = self.shutdown_started.lock().unwrap();
+            if !*started {
+                let engine = self.clone();
+                std::thread::Builder::new()
+                    .name("boop-social-shutdown".to_owned())
+                    .spawn(move || {
+                        let runtime = engine.runtime.lock().unwrap().take().unwrap();
+                        runtime.block_on(async {
+                            let mut state = engine.state.lock().await;
+                            state.closed = true;
+                            state.retire().await;
+                        });
+                        runtime.shutdown_background();
+                        drop(engine.storage_lock.lock().unwrap().take());
+                        engine.shutdown_finished.send_replace(true);
+                    })
+                    .map_err(|_| SocialError::Runtime)?;
+                *started = true;
+            }
         }
-        let handle = self.handle.clone();
-        let engine = self.clone();
-        let result = spawn(&handle, async move {
-            let mut state = engine.state.lock().await;
-            state.closed = true;
-            state.retire().await;
-            Ok(())
-        })
-        .await;
-        if let Some(runtime) = self.runtime.lock().unwrap().take() {
-            runtime.shutdown_background();
-        }
-        drop(self.storage_lock.lock().unwrap().take());
-        result
+        finished
+            .wait_for(|finished| *finished)
+            .await
+            .map_err(|_| SocialError::Runtime)?;
+        Ok(())
     }
 }
 
@@ -224,5 +237,45 @@ impl Drop for SocialEngine {
                 runtime.shutdown_background();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_shutdown_wait_does_not_keep_the_storage_root_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let options = SocialOptions {
+            storage_root: root.path().to_str().unwrap().to_owned(),
+            cache_mib: 16,
+            operation_timeout_ms: 2_500,
+            allow_loopback_relay: false,
+        };
+        let engine = SocialEngine::new(options.clone()).unwrap();
+        let active = engine.state.lock().await;
+        {
+            let mut shutdown = Box::pin(engine.clone().shutdown());
+            assert!(futures::poll!(&mut shutdown).is_pending());
+        }
+        assert!(matches!(
+            SocialEngine::new(options.clone()),
+            Err(SocialError::Busy)
+        ));
+        drop(active);
+        let mut finished = engine.shutdown_finished.subscribe();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            finished.wait_for(|finished| *finished),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        SocialEngine::new(options)
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
     }
 }

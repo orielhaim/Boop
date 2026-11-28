@@ -385,10 +385,10 @@ fn save_progress(
 }
 
 fn narrower_continuation(since: UtcTimestamp, until: UtcTimestamp) -> Option<Continuation> {
-    let width = (until - since).as_secs() / 2;
-    (width > 0).then_some(Continuation {
+    let distance = (until - since).as_secs();
+    (distance > 0).then_some(Continuation {
         since,
-        width: SignedDuration::from_secs(width),
+        width: SignedDuration::from_secs((distance - 1) / 2),
     })
 }
 
@@ -540,11 +540,12 @@ mod tests {
     }
 
     #[test]
-    fn truncated_ranges_do_not_persist_zero_width_continuations() {
+    fn truncated_ranges_split_inclusive_endpoints() {
         let start = time::from_seconds(100).unwrap();
         assert!(narrower_continuation(start, start).is_none());
-        assert!(narrower_continuation(start, time::from_seconds(101).unwrap()).is_none());
-        let continuation = narrower_continuation(start, time::from_seconds(102).unwrap()).unwrap();
+        let singleton = narrower_continuation(start, time::from_seconds(101).unwrap()).unwrap();
+        assert!(singleton.width.is_zero());
+        let continuation = narrower_continuation(start, time::from_seconds(103).unwrap()).unwrap();
         assert_eq!(continuation.since, start);
         assert_eq!(continuation.width.as_secs(), 1);
     }
@@ -753,13 +754,14 @@ impl Default for Response {
 }
 
 async fn close(peer: &Peer, id: &SubscriptionId) {
-    if tokio::time::timeout(
-        Duration::from_millis(250),
-        peer.relay.unsubscribe(id).into_future(),
-    )
-    .await
-    .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            peer.relay.unsubscribe(id).into_future(),
+        )
+        .await,
+        Ok(Ok(_))
+    ) {
         peer.relay.disconnect();
     }
 }
@@ -1016,7 +1018,7 @@ enum ScopeIdentity {
     Window(WindowHistoryLane),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WindowHistoryLane {
     Latest,
     CatchUp,
@@ -1101,7 +1103,7 @@ pub(crate) async fn history(
                     scope.range.since,
                     scope.stable(),
                 )?,
-                store.cache_epoch,
+                store.cache_epoch(),
             ))
         })
         .await?;
@@ -1132,6 +1134,9 @@ pub(crate) async fn history(
             .until(time::to_nostr(until));
         let local = session
             .with_store(operation, |store| {
+                if store.cache_epoch() != cache_epoch {
+                    return Err(SocialError::CommitUnconfirmed);
+                }
                 store.public()?.reconcile_items_from(
                     &filter,
                     MAX_NEG_ITEMS as i32,
@@ -1174,28 +1179,30 @@ pub(crate) async fn history(
                 }
             }
         }
-        let resume = match report.state {
-            CoverageState::Complete if until < scope.range.until => Some(Continuation {
+        let advance = || {
+            (until < scope.range.until).then(|| Continuation {
                 since: time::shift(until, time::SECOND),
                 width: if width.is_zero() {
                     time::SECOND
                 } else {
                     (width * 2).min(HISTORY_STEP)
                 },
-            }),
-            CoverageState::LimitTruncated => narrower_continuation(since, until),
+            })
+        };
+        let resume = match report.state {
+            CoverageState::Complete => advance(),
+            CoverageState::LimitTruncated => narrower_continuation(since, until).or_else(advance),
             _ => None,
         };
-        let clear_resume = (report.state == CoverageState::LimitTruncated && resume.is_none())
-            .then_some(Continuation {
-                since,
-                width: until - since,
-            });
+        let clear_resume = resume.is_none().then_some(Continuation { since, width });
         let complete = report.state == CoverageState::Complete;
+        // A saturated second can be skipped for traversal, but never for the coverage frontier.
+        let contiguous = since <= coverage_since
+            || complete_through.is_some_and(|through| report.since <= through.saturating_add(1));
         if complete || report.state == CoverageState::LimitTruncated {
             match session
                 .with_store(operation, |store| {
-                    if store.cache_epoch != cache_epoch {
+                    if store.cache_epoch() != cache_epoch {
                         return Err(SocialError::CommitUnconfirmed);
                     }
                     save_progress(
@@ -1203,7 +1210,7 @@ pub(crate) async fn history(
                         relay_url,
                         &key,
                         ProgressUpdate {
-                            through: complete.then_some(report.until),
+                            through: (complete && contiguous).then_some(report.until),
                             resume,
                             coverage_since,
                             stable: scope.stable(),
@@ -1237,13 +1244,15 @@ pub(crate) async fn history(
         if !matches!(
             state,
             CoverageState::Complete | CoverageState::LimitTruncated
-        ) || (state == CoverageState::LimitTruncated && since == until)
-        {
+        ) {
             break;
         }
         let Some(next) = resume else { break };
         since = next.since;
         width = next.width;
+    }
+    if !session.cache_epoch_matches(cache_epoch) {
+        return Err(SocialError::CommitUnconfirmed);
     }
     Ok(reports)
 }

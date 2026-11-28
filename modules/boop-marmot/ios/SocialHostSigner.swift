@@ -11,6 +11,7 @@ actor SocialHostSigner: HostSigner {
   private let cipherWithMdk: @Sendable (String, String, Bool) async throws -> String
   private let readBlockList: @Sendable (String) async throws -> HostModerationSnapshot
   private let waitForBlockListChange: @Sendable (String, UInt64) async throws -> HostModerationSnapshot
+  private let readAuthoritativeIdentity: @Sendable (String, IdentityKind) async throws -> String?
   private let postNotification: @Sendable (HostNotification) async throws -> Void
   private var sessionGeneration: UInt64?
 
@@ -23,6 +24,7 @@ actor SocialHostSigner: HostSigner {
     cipherWithMdk: @escaping @Sendable (String, String, Bool) async throws -> String,
     readBlockList: @escaping @Sendable (String) async throws -> HostModerationSnapshot,
     waitForBlockListChange: @escaping @Sendable (String, UInt64) async throws -> HostModerationSnapshot,
+    readAuthoritativeIdentity: @escaping @Sendable (String, IdentityKind) async throws -> String?,
     postNotification: @escaping @Sendable (HostNotification) async throws -> Void
   ) {
     self.account = account
@@ -33,6 +35,7 @@ actor SocialHostSigner: HostSigner {
     self.cipherWithMdk = cipherWithMdk
     self.readBlockList = readBlockList
     self.waitForBlockListChange = waitForBlockListChange
+    self.readAuthoritativeIdentity = readAuthoritativeIdentity
     self.postNotification = postNotification
   }
 
@@ -180,6 +183,22 @@ actor SocialHostSigner: HostSigner {
     return true
   }
 
+  func authoritativeIdentity(account: String, generation: UInt64, kind: IdentityKind) async throws -> String? {
+    try await authorize(account: account, generation: generation)
+    let event: String?
+    do {
+      event = try await readAuthoritativeIdentity(account, kind)
+    } catch is CancellationError {
+      throw HostError.Cancelled
+    } catch let error as HostError {
+      throw error
+    } catch {
+      throw HostError.IdentityUnavailable
+    }
+    try await authorize(account: account, generation: generation)
+    return event
+  }
+
   func mutateIdentity(request: HostIdentityRequest) async throws {
     try await authorize(account: request.account, generation: request.generation)
     guard request.version == 1 else { throw HostError.Unauthorized }
@@ -189,11 +208,6 @@ actor SocialHostSigner: HostSigner {
       throw HostError.Cancelled
     } catch let error as HostError {
       throw error
-    } catch {
-      throw HostError.SigningFailed
-    }
-    do {
-      try await authorize(account: request.account, generation: request.generation)
     } catch {
       throw HostError.SigningFailed
     }
@@ -208,7 +222,7 @@ struct SocialPolicy: Sendable {
   var permits: Bool { enabled && foreground && unlocked }
 }
 
-private actor SocialTransitionGate {
+actor SocialTransitionGate {
   private var held = false
   private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -227,6 +241,18 @@ private actor SocialTransitionGate {
       waiters.removeFirst().resume()
     }
   }
+
+  func withLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
+    await acquire()
+    do {
+      let result = try await operation()
+      release()
+      return result
+    } catch {
+      release()
+      throw error
+    }
+  }
 }
 
 /// Native-only owner for Social and its MDK-backed host capability.
@@ -237,6 +263,7 @@ actor SocialNativeOwner {
   private var policy = SocialPolicy()
   private var engine: SocialEngine?
   private var session: SocialSession?
+  private var retiringGeneration: UInt64?
   private var foregroundGeneration: UInt64 = 0
 
   init(runtime: Runtime, foreground: @escaping @Sendable () -> Bool) {
@@ -246,12 +273,12 @@ actor SocialNativeOwner {
 
   /// A new session starts denied; the native feature owner must opt it in explicitly.
   func activate(
-    account: String, storageRoot: String, storageKey: Data,
+    account: String, storageRoot: String,
     foreground: Bool, foregroundGeneration: UInt64
   ) async throws -> SocialSession {
     await transitionGate.acquire()
     do {
-      await retireCurrent()
+      try await retireCurrent()
       if foregroundGeneration >= self.foregroundGeneration {
         self.foregroundGeneration = foregroundGeneration
         policy = SocialPolicy(foreground: foreground)
@@ -293,6 +320,9 @@ actor SocialNativeOwner {
         readBlockList: { account in
           try await runtime.socialBlockList(account: account, foreground: foreground)
         },
+        readAuthoritativeIdentity: { account, kind in
+          try await runtime.socialIdentityHead(account: account, kind: kind, foreground: foreground)
+        },
         waitForBlockListChange: { account, previous in
           try await runtime.socialWaitForBlockListChange(account: account, previous: previous, foreground: foreground)
         },
@@ -300,6 +330,8 @@ actor SocialNativeOwner {
           try await postSocialNotification(request)
         }
       )
+      var storageKey = try SocialStorageKey.load(account: account)
+      defer { storageKey.resetBytes(in: 0..<storageKey.count) }
       let opened = try await engine.activate(account: account, signer: hostSigner, storageKey: storageKey)
       await hostSigner.bindGeneration(opened.generation())
       try opened.setPolicy(policy: SessionPolicy(
@@ -316,7 +348,7 @@ actor SocialNativeOwner {
 
   /// `unlocked` is supplied by the native owner of application security state.
   func setPolicy(current: SocialSession, enabled: Bool, unlocked: Bool) throws {
-    guard session === current else { return }
+    guard session === current, retiringGeneration != current.generation() else { return }
     policy = SocialPolicy(enabled: enabled, foreground: policy.foreground, unlocked: unlocked)
     try current.setPolicy(policy: SessionPolicy(
       enabled: enabled, foreground: policy.foreground, unlocked: unlocked
@@ -332,20 +364,25 @@ actor SocialNativeOwner {
     ))
   }
 
-  func retire(account: String? = nil) async {
+  func retire(account: String? = nil) async throws {
     await transitionGate.acquire()
-    guard account == nil || session?.account() == account else {
+    do {
+      guard account == nil || session?.account() == account else {
+        await transitionGate.release()
+        return
+      }
+      try await retireCurrent()
       await transitionGate.release()
-      return
+    } catch {
+      await transitionGate.release()
+      throw error
     }
-    await retireCurrent()
-    await transitionGate.release()
   }
 
   func removeAccount(_ account: String, storageRoot: String) async throws {
     await transitionGate.acquire()
     do {
-      if session?.account() == account { await retireCurrent() }
+      if session?.account() == account { try await retireCurrent() }
       if engine == nil {
         engine = try SocialEngine(options: SocialOptions(
           storageRoot: storageRoot, cacheMib: 64, operationTimeoutMs: 5_000,
@@ -363,7 +400,7 @@ actor SocialNativeOwner {
   func shutdown() async throws {
     await transitionGate.acquire()
     do {
-      await retireCurrent()
+      try await retireCurrent()
       try await engine?.shutdown()
       engine = nil
       await transitionGate.release()
@@ -375,12 +412,14 @@ actor SocialNativeOwner {
 
   private func currentPolicy() -> SocialPolicy { policy }
 
-  private func retireCurrent() async {
+  private func retireCurrent() async throws {
     policy = SocialPolicy(foreground: policy.foreground)
     let current = session
-    session = nil
     guard let current else { return }
+    retiringGeneration = current.generation()
     current.invalidate()
-    try? await engine?.retire(generation: current.generation())
+    try await engine?.retire(generation: current.generation())
+    if session === current { session = nil }
+    retiringGeneration = nil
   }
 }

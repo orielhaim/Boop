@@ -5,13 +5,12 @@ use nostr::prelude::{Coordinate, Event, EventId, Filter, Kind, PublicKey, Tag, T
 use nostrdb::Note;
 
 use crate::host::parse_account;
-use crate::presentation::{ReadView, event_from_note, native_filter};
+use crate::presentation::{POST_KINDS, ReadView, event_from_note, native_filter};
 use crate::protocol;
 use crate::runtime::Operation;
 use crate::storage::public_error;
 use crate::{SocialError, relay};
 
-const POST_KINDS: &[u16] = &[1, 6, 16, 20, 21, 22, 1068, 1111, 30023, 34235, 34236];
 const LOCAL_AUTHORS: usize = 12;
 const BOOKMARK_BATCH: usize = 48;
 const NDB_SEARCH_LIMIT: usize = 128;

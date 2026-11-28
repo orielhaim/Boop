@@ -91,12 +91,8 @@ pub(crate) fn migrate_withdrawals(db: &Connection) -> Result<(), SocialError> {
 }
 
 fn withdrawal_keys(event: &Event) -> impl Iterator<Item = String> {
-    std::iter::once(event.id.to_hex()).chain(
-        event
-            .coordinate()
-            .filter(|coordinate| coordinate.kind.is_addressable())
-            .map(|coordinate| coordinate.to_string()),
-    )
+    std::iter::once(event.id.to_hex())
+        .chain(crate::protocol::coordinate(event).map(|coordinate| coordinate.to_string()))
 }
 
 pub(crate) fn own_withdrawals(
@@ -175,7 +171,7 @@ fn select_retained_head(
         .map_err(|_| SocialError::PrivateStorage)?;
     let head = if let Some((raw, id, created_at, withdrawn)) = retained {
         let stored = crate::protocol::admit(&raw)?;
-        if stored.coordinate().as_ref() != Some(address)
+        if crate::protocol::coordinate(&stored).as_ref() != Some(address)
             || stored.id.to_hex() != id
             || stored.created_at.as_secs() as i64 != created_at
         {
@@ -200,7 +196,7 @@ fn retained_heads(
     db: &Connection,
     owner: PublicKey,
     kind: Kind,
-) -> Result<Vec<Event>, SocialError> {
+) -> Result<Vec<(Event, bool)>, SocialError> {
     let mut statement = db
         .prepare("SELECT coordinate FROM private_list_heads ORDER BY coordinate")
         .map_err(|_| SocialError::PrivateStorage)?;
@@ -213,7 +209,7 @@ fn retained_heads(
         .into_iter()
         .filter_map(|raw| match Coordinate::parse(&raw) {
             Ok(coordinate) if coordinate.public_key == owner && coordinate.kind == kind => {
-                Some(retained_head(db, &coordinate, None))
+                Some(select_retained_head(db, &coordinate, None))
             }
             Ok(_) => None,
             Err(_) => Some(Err(SocialError::PrivateStorage)),
@@ -235,7 +231,7 @@ pub(crate) fn retain_identity_event(
         return Ok(false);
     }
     if is_list(event.kind)
-        && let Some(address) = event.coordinate()
+        && let Some(address) = crate::protocol::coordinate(event)
     {
         let changed = db.execute(
             "INSERT INTO private_list_heads(coordinate,id,created_at,event)
@@ -264,7 +260,11 @@ pub(crate) fn retain_identity_event(
                 "e" => EventId::from_hex(value).ok().map(|id| id.to_hex()),
                 "a" => Coordinate::parse(value)
                     .ok()
-                    .filter(|address| address.kind.is_addressable() && address.public_key == viewer)
+                    .filter(|address| {
+                        address.public_key == viewer
+                            && (address.kind.is_addressable()
+                                || address.kind.is_replaceable() && address.identifier.is_empty())
+                    })
                     .map(|address| address.to_string()),
                 _ => None,
             };
@@ -383,7 +383,7 @@ impl ListEntry {
         Ok(tag)
     }
 
-    fn from_tag(tag: &Tag, kind: ListKind) -> Option<Self> {
+    pub(crate) fn from_tag(tag: &Tag, kind: ListKind) -> Option<Self> {
         let [name, value, ..] = tag.as_slice() else {
             return None;
         };
@@ -550,36 +550,48 @@ impl SocialSession {
         let head = self
             .with_store(op, |store| {
                 let public = store.public()?;
-                match retained_head(&store.private, coordinate, public.latest(coordinate)?)? {
-                    Some(head)
-                        if !head.is_expired()
-                            && !store.withdrawn(&head)?
-                            && store
-                                .lists
-                                .0
-                                .get(coordinate)
-                                .is_none_or(|(id, _)| *id != head.id) =>
-                    {
-                        Ok(Some(head))
-                    }
-                    _ => Ok(None),
+                let head =
+                    match retained_head(&store.private, coordinate, public.latest(coordinate)?)? {
+                        Some(head) if !head.is_expired() && !store.withdrawn(&head)? => Some(head),
+                        _ => None,
+                    };
+                if let Some(head) = &head
+                    && store
+                        .lists
+                        .0
+                        .get(coordinate)
+                        .is_some_and(|(id, _)| *id == head.id)
+                {
+                    return Ok(None);
                 }
+                if store.lists.0.remove(coordinate).is_some() {
+                    store.notify_views();
+                }
+                Ok(head)
             })
             .await?;
         let Some(head) = head else { return Ok(()) };
         let tags = op.wait(decrypt(&signer, &head)).await?;
         self.with_store(op, |store| {
-            if retained_head(
+            let current = retained_head(
                 &store.private,
                 coordinate,
                 store.public()?.latest(coordinate)?,
-            )?
-            .is_some_and(|current| current.id == head.id)
+            )?;
+            if let Some(current) = current
+                && current.id == head.id
+                && !current.is_expired()
+                && !store.withdrawn(&current)?
             {
                 store.lists.insert(coordinate.clone(), head.id, tags);
                 store.notify_views();
+                Ok(())
+            } else {
+                if store.lists.0.remove(coordinate).is_some() {
+                    store.notify_views();
+                }
+                Err(SocialError::IdentityUnavailable)
             }
-            Ok(())
         })
         .await
     }
@@ -650,35 +662,37 @@ impl SocialSession {
                     )?;
                     let filter = Filter::new().kind(kind.kind()).author(owner);
                     let (events, mut scan_limited) = read.read_related(&[filter], 512)?;
-                    let mut heads = BTreeMap::<Coordinate, Event>::new();
+                    let mut heads = BTreeMap::<Coordinate, (Event, bool)>::new();
                     for event in events {
                         op.check()?;
-                        if let Some(coordinate) = event.coordinate()
+                        if let Some(coordinate) = crate::protocol::coordinate(&event)
                             && heads
                                 .get(&coordinate)
-                                .is_none_or(|current| crate::protocol::wins(&event, current))
+                                .is_none_or(|(current, _)| crate::protocol::wins(&event, current))
                         {
-                            heads.insert(coordinate, event);
+                            heads.insert(coordinate, (event, false));
                         }
                     }
                     if owner == viewer {
-                        for event in retained_heads(&store.private, owner, kind.kind())? {
+                        for (event, withdrawn) in
+                            retained_heads(&store.private, owner, kind.kind())?
+                        {
                             op.check()?;
-                            let Some(coordinate) = event.coordinate() else {
+                            let Some(coordinate) = crate::protocol::coordinate(&event) else {
                                 return Err(SocialError::PrivateStorage);
                             };
-                            if heads
-                                .get(&coordinate)
-                                .is_none_or(|current| crate::protocol::wins(&event, current))
-                            {
-                                heads.insert(coordinate, event);
+                            if heads.get(&coordinate).is_none_or(|(current, _)| {
+                                event.id == current.id || crate::protocol::wins(&event, current)
+                            }) {
+                                heads.insert(coordinate, (event, withdrawn));
                             }
                         }
                     }
-                    let withdrawals = read.withdrawals(&heads.values().collect::<Vec<_>>())?;
+                    let withdrawals = read
+                        .withdrawals(&heads.values().map(|(event, _)| event).collect::<Vec<_>>())?;
                     let mut lists = Vec::new();
-                    for (coordinate, event) in heads {
-                        if event.is_expired() || withdrawals.contains(&event.id) {
+                    for (coordinate, (event, withdrawn)) in heads {
+                        if withdrawn || event.is_expired() || withdrawals.contains(&event.id) {
                             continue;
                         }
                         let address = ListAddress {
@@ -774,21 +788,28 @@ impl SocialSession {
                     .iter()
                     .filter_map(|tag| ListEntry::from_tag(tag, address.kind))
                     .collect();
-                session
+                let current = session
                     .with_store(&operation, |store| {
-                        if retained_head(
+                        let current = retained_head(
                             &store.private,
                             &coordinate,
                             store.public()?.latest(&coordinate)?,
-                        )?
-                        .is_some_and(|head| head.id == event.id)
-                        {
+                        )?;
+                        let current = if let Some(head) = current {
+                            head.id == event.id && !head.is_expired() && !store.withdrawn(&head)?
+                        } else {
+                            false
+                        };
+                        if current {
                             store.lists.insert(coordinate, event.id, tags);
                             store.notify_views();
                         }
-                        Ok(())
+                        Ok(current)
                     })
                     .await?;
+                if !current {
+                    return Ok(None);
+                }
                 Some(items)
             } else {
                 None
@@ -849,10 +870,19 @@ impl SocialSession {
                             format!("{base:?}:{entry:?}:{privacy:?}:{present}").as_bytes()
                         )
                     );
+                    let change = crate::IdentityChange::SetMuteListEntry {
+                        entry,
+                        privacy,
+                        present,
+                    };
                     if session
-                        .with_store(&operation, |store| {
-                            crate::identity::host_receipt(&store.private, &token, &request)
-                        })
+                        .resolve_host_receipt(
+                            &operation,
+                            &token,
+                            &request,
+                            &signer,
+                            (&base, &change),
+                        )
                         .await?
                     {
                         return Ok(None);
@@ -862,15 +892,8 @@ impl SocialSession {
                             &operation,
                             &token,
                             &request,
-                            signer.mutate_identity(
-                                crate::IdentityChange::SetMuteListEntry {
-                                    entry,
-                                    privacy,
-                                    present,
-                                },
-                                base,
-                                None,
-                            ),
+                            &signer,
+                            Some(signer.identity_request(change, base, None)),
                         )
                         .await
                         .map(|()| None);

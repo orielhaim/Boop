@@ -86,7 +86,8 @@ pub(crate) fn validate_cached_payload(event: &Event) -> Result<PublicEventClass,
 
 pub(crate) fn validate_unsigned(event: &UnsignedEvent) -> Result<(), SocialError> {
     validate_payload(event.kind, event.created_at, &event.tags, &event.content)?;
-    if crate::content::contains_secret_identifier(&event.content)
+    if event.tags.iter().any(|tag| tag.kind() == "expiration")
+        || crate::content::contains_secret_identifier(&event.content)
         || event.tags.iter().any(|tag| {
             tag.as_slice()
                 .iter()
@@ -163,6 +164,14 @@ pub(crate) fn replacement_filter(coordinate: &Coordinate) -> Filter {
     }
 }
 
+pub(crate) fn coordinate(event: &Event) -> Option<Coordinate> {
+    if event.kind.is_replaceable() {
+        Some(Coordinate::new(event.kind, event.pubkey))
+    } else {
+        event.coordinate()
+    }
+}
+
 pub(crate) fn withdraws(request: &Event, target: &Event) -> bool {
     request.kind == Kind::EventDeletion
         && target.kind != Kind::EventDeletion
@@ -174,9 +183,9 @@ pub(crate) fn withdraws(request: &Event, target: &Event) -> bool {
             };
             match name.as_str() {
                 "e" => EventId::from_hex(value).is_ok_and(|id| id == target.id),
-                "a" => Coordinate::parse(value).ok().is_some_and(|coordinate| {
-                    target.kind.is_addressable() && Some(coordinate) == target.coordinate()
-                }),
+                "a" => Coordinate::parse(value)
+                    .ok()
+                    .is_some_and(|address| Some(address) == coordinate(target)),
                 _ => false,
             }
         })
@@ -224,9 +233,16 @@ impl PublicEventInfo {
                         .and_then(|hint| crate::relay::canonical_url(hint, allow_loopback).ok()),
                 };
                 match name.as_str() {
-                    "e" | "E" | "q" => {
-                        reference.event_id = Some(EventId::from_hex(value).ok()?.to_hex())
-                    }
+                    "e" | "E" => reference.event_id = Some(EventId::from_hex(value).ok()?.to_hex()),
+                    "q" => match crate::presentation::quote_reference(tag)?.target {
+                        crate::presentation::Target::Event(id) => {
+                            reference.event_id = Some(id.to_hex())
+                        }
+                        crate::presentation::Target::Address(address) => {
+                            reference.coordinate = Some(address.to_string())
+                        }
+                        crate::presentation::Target::External(_) => return None,
+                    },
                     "a" | "A" => {
                         let coordinate = Coordinate::parse(value).ok()?;
                         coordinate.public_key.xonly().ok()?;
@@ -250,7 +266,7 @@ impl PublicEventInfo {
             author: event.pubkey.to_hex(),
             kind: event.kind.as_u16(),
             class: classify(event.kind)?,
-            coordinate: event.coordinate().map(|coordinate| coordinate.to_string()),
+            coordinate: coordinate(event).map(|coordinate| coordinate.to_string()),
             expired: event.is_expired(),
             withdrawn: false,
             references,

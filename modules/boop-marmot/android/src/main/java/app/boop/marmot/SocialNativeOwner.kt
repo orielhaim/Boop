@@ -3,6 +3,7 @@ package app.boop.marmot
 import app.boop.social.ffi.SocialEngine
 import app.boop.social.ffi.SocialOptions
 import app.boop.social.ffi.SocialSession
+import app.boop.social.ffi.HostException
 import app.boop.social.ffi.HostModerationSnapshot
 import app.boop.social.ffi.HostNotification
 import app.boop.social.ffi.HostIdentityRequest
@@ -19,6 +20,9 @@ internal class SocialNativeOwner(
   private val readBlockList: suspend (String) -> HostModerationSnapshot,
   private val waitForBlockListChange: suspend (String, ULong) -> HostModerationSnapshot,
   private val postNotification: suspend (HostNotification) -> Unit,
+  private val readAuthoritativeIdentity: suspend (String, app.boop.social.ffi.IdentityKind) -> String? = { _, _ ->
+    throw HostException.IdentityUnavailable()
+  },
   allowLoopbackRelay: Boolean = false,
   private val writeIdentity: (suspend (HostIdentityRequest) -> Unit)? = null,
 ) {
@@ -34,6 +38,7 @@ internal class SocialNativeOwner(
     ),
   )
   @Volatile private var session: SocialSession? = null
+  private var retiringGeneration: ULong? = null // Guarded by policyMonitor.
   private var foregroundGeneration = 0L
   private var closed = false
 
@@ -63,6 +68,7 @@ internal class SocialNativeOwner(
       cipherWithMdk = cipherWithMdk,
       readBlockList = readBlockList,
       waitForBlockListChange = waitForBlockListChange,
+      readAuthoritativeIdentity = readAuthoritativeIdentity,
       postNotification = postNotification,
     )
     val opened = engine.activate(account, hostSigner, storageKey)
@@ -93,7 +99,7 @@ internal class SocialNativeOwner(
   /** `unlocked` must be supplied by the native owner of app security state. */
   fun setAuthorization(current: SocialSession, enabled: Boolean, unlocked: Boolean) {
     synchronized(policyMonitor) {
-      if (session !== current) return
+      if (session !== current || retiringGeneration == current.generation()) return
       val next = policy.updateAndGet { it.copy(enabled = enabled, unlocked = unlocked) }
       runCatching { current.setPolicy(next.ffi()) }
     }
@@ -121,12 +127,18 @@ internal class SocialNativeOwner(
       val foreground = policy.get().foreground
       policy.set(SocialPolicy(foreground = foreground))
       session.also {
-        session = null
-        it?.invalidate()
+        if (it != null) {
+          retiringGeneration = it.generation()
+          it.invalidate()
+        }
       }
     }
     if (current != null) {
       engine.retire(current.generation())
+      synchronized(policyMonitor) {
+        if (session === current) session = null
+        retiringGeneration = null
+      }
     }
   }
 }

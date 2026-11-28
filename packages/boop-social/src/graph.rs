@@ -470,7 +470,7 @@ pub(crate) fn read_graph<'a>(
 ) -> Result<(ReadView<'a>, &'a GraphCache), SocialError> {
     let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
     // A write that races this snapshot must leave a newer revision for the next reader.
-    let revision = (store.cache_epoch, public.graph_revision());
+    let revision = (store.cache_epoch(), public.graph_revision());
     let read = ReadView::new(&public.db, &store.private, viewer, allow_loopback)?;
     store.graph.refresh(&read, revision, viewer, operation)?;
     Ok((read, &store.graph))

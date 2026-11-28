@@ -97,6 +97,15 @@ impl HostSigner for TestSigner {
         Ok(false)
     }
 
+    async fn authoritative_identity(
+        &self,
+        _: String,
+        _: u64,
+        _: IdentityKind,
+    ) -> Result<Option<String>, HostError> {
+        Err(HostError::IdentityUnavailable)
+    }
+
     async fn mutate_identity(&self, _: HostIdentityRequest) -> Result<(), HostError> {
         Err(HostError::Unauthorized)
     }
@@ -288,7 +297,7 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
         .await
         .unwrap();
     let published = await_publication(&session, "typed-reply", Duration::from_secs(8), |state| {
-        state.state == PublicationState::Acknowledged
+        state.state == PublicationState::Acknowledged && !state.local_cache_pending
     })
     .await;
     session
@@ -477,7 +486,9 @@ async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
         &session,
         "private-bookmark",
         Duration::from_secs(10),
-        |publication| publication.state == PublicationState::Acknowledged,
+        |publication| {
+            publication.state == PublicationState::Acknowledged && !publication.local_cache_pending
+        },
     )
     .await;
     let raw = session
@@ -679,6 +690,7 @@ async fn notification_relay_is_explicit_and_receives_addressed_activity(
     .unwrap();
     assert_eq!(page.notifications[0].event_id, mention.id.to_hex());
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -784,6 +796,7 @@ async fn notification_resolution_fetches_an_uncached_old_parent_by_id(
     assert!(!compacted.resolution_incomplete);
     assert!(compacted.coverage[0].complete_through.unwrap() >= covered_through);
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -867,6 +880,7 @@ async fn notification_history_covers_an_offline_burst_beyond_one_relay_page(
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(actual, expected);
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -996,7 +1010,7 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
         .await
         .unwrap();
     let poll = await_publication(&session, "poll", Duration::from_secs(10), |state| {
-        state.state == PublicationState::Acknowledged
+        state.state == PublicationState::Acknowledged && !state.local_cache_pending
     })
     .await
     .event_id
@@ -1093,7 +1107,7 @@ async fn report_is_confirmed_bound_to_author_and_idempotent_after_cache_reset(
         .await
         .unwrap();
     let acknowledged = await_publication(&session, &token, Duration::from_secs(8), |publication| {
-        publication.state == PublicationState::Acknowledged
+        publication.state == PublicationState::Acknowledged && !publication.local_cache_pending
     })
     .await;
     let json = session
@@ -1120,6 +1134,7 @@ async fn report_is_confirmed_bound_to_author_and_idempotent_after_cache_reset(
         .unwrap();
     assert_eq!(repeat.event_id, acknowledged.event_id);
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -1298,6 +1313,7 @@ async fn follow_list_edges_beyond_128_are_used_and_budget_is_reported(
     );
     window.close_window();
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -1655,6 +1671,7 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
     assert_eq!(related.posts.len(), 2);
     window.close_window();
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[derive(Clone)]
@@ -1670,7 +1687,8 @@ struct TestRelay {
     url: String,
     received: mpsc::Receiver<Event>,
     requests: mpsc::Receiver<Filter>,
-    task: JoinHandle<()>,
+    stop: tokio_util::sync::CancellationToken,
+    task: Option<JoinHandle<()>>,
 }
 
 impl TestRelay {
@@ -1681,118 +1699,142 @@ impl TestRelay {
         let (request_sender, requests) = mpsc::channel(256);
         let stored = Arc::new(stored);
         let attempts = Arc::new(AtomicUsize::new(0));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stopping = stop.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
                 let stream = tokio::select! {
-                    result = listener.accept() => result.unwrap().0,
+                    biased;
                     completed = connections.join_next(), if !connections.is_empty() => {
                         completed.unwrap().unwrap();
                         continue;
                     }
+                    () = stopping.cancelled() => break,
+                    result = listener.accept() => result.unwrap().0,
                 };
                 let stored = stored.clone();
                 let attempts = attempts.clone();
                 let sender = sender.clone();
                 let request_sender = request_sender.clone();
                 let history = history.clone();
+                let stopping = stopping.clone();
                 connections.spawn(async move {
-                    let Ok(mut socket) = accept_async(stream).await else {
-                        return;
-                    };
-                    while let Some(Ok(frame)) = socket.next().await {
-                        let Message::Text(text) = frame else { continue };
-                        let message = ClientMessage::from_json(text.as_str()).unwrap();
-                        let reply = match message {
-                            ClientMessage::Event(event) => {
-                                sender.send((*event).clone()).await.unwrap();
-                                if lose_first_ack && attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                                    return;
-                                }
-                                RelayMessage::ok(event.id, true, "")
-                            }
-                            ClientMessage::Req {
-                                subscription_id,
-                                filters,
-                            } => {
-                                for filter in filters {
-                                    let _ = request_sender.try_send(filter.clone().into_owned());
-                                    for event in stored
-                                        .iter()
-                                        .filter(|event| {
-                                            filter.match_event(
-                                                event,
-                                                MatchEventOptions::default().nip50(!matches!(
-                                                    history,
-                                                    History::IgnoresSearch
-                                                )),
-                                            )
-                                        })
-                                        .take(filter.limit.unwrap_or(usize::MAX))
-                                    {
-                                        let event = RelayMessage::event(
-                                            (*subscription_id).clone(),
-                                            event.clone(),
+                    stopping
+                        .run_until_cancelled(async move {
+                            let Ok(mut socket) = accept_async(stream).await else {
+                                return;
+                            };
+                            while let Some(Ok(frame)) = socket.next().await {
+                                let Message::Text(text) = frame else { continue };
+                                let message = ClientMessage::from_json(text.as_str()).unwrap();
+                                let reply = match message {
+                                    ClientMessage::Event(event) => {
+                                        sender.send((*event).clone()).await.unwrap();
+                                        if lose_first_ack
+                                            && attempts.fetch_add(1, Ordering::Relaxed) == 0
+                                        {
+                                            return;
+                                        }
+                                        RelayMessage::ok(event.id, true, "")
+                                    }
+                                    ClientMessage::Req {
+                                        subscription_id,
+                                        filters,
+                                    } => {
+                                        for filter in filters {
+                                            let _ = request_sender
+                                                .try_send(filter.clone().into_owned());
+                                            for event in stored
+                                                .iter()
+                                                .filter(|event| {
+                                                    filter.match_event(
+                                                        event,
+                                                        MatchEventOptions::default().nip50(
+                                                            !matches!(
+                                                                history,
+                                                                History::IgnoresSearch
+                                                            ),
+                                                        ),
+                                                    )
+                                                })
+                                                .take(filter.limit.unwrap_or(usize::MAX))
+                                            {
+                                                let event = RelayMessage::event(
+                                                    (*subscription_id).clone(),
+                                                    event.clone(),
+                                                );
+                                                if socket
+                                                    .send(Message::text(event.as_json()))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        match &history {
+                                            History::Eose | History::IgnoresSearch => {
+                                                RelayMessage::eose((*subscription_id).clone())
+                                            }
+                                            History::Disconnect => return,
+                                            History::Hold(entered) => {
+                                                entered.notify_one();
+                                                std::future::pending().await
+                                            }
+                                            History::Live(event) => {
+                                                let eose =
+                                                    RelayMessage::eose((*subscription_id).clone());
+                                                if socket
+                                                    .send(Message::text(eose.as_json()))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                                RelayMessage::event(
+                                                    (*subscription_id).clone(),
+                                                    (**event).clone(),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    ClientMessage::NegOpen {
+                                        subscription_id, ..
+                                    } => {
+                                        // A relay without NIP-77 support should drive the historical REQ fallback.
+                                        let error = format!(
+                                            r#"["NEG-ERR","{}","unsupported: test relay"]"#,
+                                            subscription_id.as_str()
                                         );
-                                        if socket
-                                            .send(Message::text(event.as_json()))
-                                            .await
-                                            .is_err()
-                                        {
+                                        if socket.send(Message::text(error)).await.is_err() {
                                             return;
                                         }
+                                        continue;
                                     }
-                                }
-                                match &history {
-                                    History::Eose | History::IgnoresSearch => {
-                                        RelayMessage::eose((*subscription_id).clone())
+                                    ClientMessage::Auth(_) => {
+                                        panic!("public traffic authenticated")
                                     }
-                                    History::Disconnect => return,
-                                    History::Hold(entered) => {
-                                        entered.notify_one();
-                                        std::future::pending().await
-                                    }
-                                    History::Live(event) => {
-                                        let eose = RelayMessage::eose((*subscription_id).clone());
-                                        if socket.send(Message::text(eose.as_json())).await.is_err()
-                                        {
-                                            return;
-                                        }
-                                        RelayMessage::event(
-                                            (*subscription_id).clone(),
-                                            (**event).clone(),
-                                        )
-                                    }
-                                }
-                            }
-                            ClientMessage::NegOpen {
-                                subscription_id, ..
-                            } => {
-                                // A relay without NIP-77 support should drive the historical REQ fallback.
-                                let error = format!(
-                                    r#"["NEG-ERR","{}","unsupported: test relay"]"#,
-                                    subscription_id.as_str()
-                                );
-                                if socket.send(Message::text(error)).await.is_err() {
+                                    _ => continue,
+                                };
+                                if socket.send(Message::text(reply.as_json())).await.is_err() {
                                     return;
                                 }
-                                continue;
                             }
-                            ClientMessage::Auth(_) => panic!("public traffic authenticated"),
-                            _ => continue,
-                        };
-                        if socket.send(Message::text(reply.as_json())).await.is_err() {
-                            return;
-                        }
-                    }
+                        })
+                        .await;
                 });
+            }
+            while let Some(result) = connections.join_next().await {
+                result.unwrap();
             }
         });
         Self {
             url,
             received,
             requests,
-            task,
+            stop,
+            task: Some(task),
         }
     }
 
@@ -1815,11 +1857,21 @@ impl TestRelay {
             .unwrap()
             .unwrap()
     }
+
+    async fn shutdown(mut self) {
+        self.stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), self.task.take().unwrap())
+            .await
+            .expect("relay fixture did not stop")
+            .expect("relay fixture failed");
+    }
 }
 
 impl Drop for TestRelay {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -2022,6 +2074,7 @@ async fn only_opted_in_search_queries_relays_and_rejects_off_topic_events(
             .is_none()
     );
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -2089,6 +2142,7 @@ async fn in_flight_relay_search_cancels_on_supersession_or_lock(
         Err(SocialError::Cancelled)
     ));
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 fn query(author: &Keys, since: u64, until: u64) -> SyncQuery {
@@ -2173,6 +2227,8 @@ async fn committed_eose_and_duplicate_history_are_distinct_from_a_disconnect(
     assert_eq!(good.received, 0);
     assert_eq!(good.complete_through, Some(now));
     engine.shutdown().await.unwrap();
+    complete.shutdown().await;
+    incomplete.shutdown().await;
 }
 
 #[rstest]
@@ -2211,6 +2267,55 @@ async fn timestamp_coverage_requires_a_complete_relay_response(
         "{report:?}"
     );
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn saturated_second_preserves_the_gap_and_ingests_later_history(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let second = Timestamp::now().as_secs() - 10;
+    let first = note(&author, second, "first");
+    let second_event = note(&author, second + 1, "repeated at the limit");
+    let last = note(&author, second + 2, "after the gap");
+    let mut events = vec![first];
+    events.extend(std::iter::repeat_n(second_event, 128));
+    events.push(last.clone());
+    let relay = TestRelay::run(History::Eose, events, false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let reports = session
+        .clone()
+        .synchronize(
+            query(&author, second, second + 2),
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        reports.iter().any(|report| report.since == second + 1
+            && report.until == second + 1
+            && report.state == CoverageState::LimitTruncated),
+        "{reports:?}"
+    );
+    assert_eq!(reports.last().unwrap().complete_through, Some(second));
+    assert!(
+        session
+            .cached_event(last.id.to_hex())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -2266,6 +2371,7 @@ async fn relay_eose_cannot_checkpoint_an_event_when_the_lmdb_map_is_full(
             .is_none()
     );
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -2312,6 +2418,7 @@ async fn subscription_commits_an_event_sent_after_eose_and_cancels(
         Err(SocialError::Cancelled)
     ));
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -2448,6 +2555,9 @@ async fn nip65_discovery_routes_authors_to_their_outbox_as_one_scope(
         );
     }
     engine.shutdown().await.unwrap();
+    outbox.shutdown().await;
+    inbox.shutdown().await;
+    discovery.shutdown().await;
 }
 
 #[rstest]
@@ -2548,6 +2658,8 @@ async fn lost_ack_retries_the_original_signed_event_after_account_reopen(
     );
     window.close_window();
     engine.shutdown().await.unwrap();
+    stable.shutdown().await;
+    unreliable.shutdown().await;
 }
 
 #[rstest]
