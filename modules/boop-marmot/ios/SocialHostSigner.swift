@@ -156,7 +156,8 @@ actor SocialHostSigner: HostSigner {
   }
 
   private func permitsPublicMediaUpload(_ event: [String: Any]) -> Bool {
-    guard event["content"] as? String == "Upload public social media",
+    guard let content = event["content"] as? String, content.utf8.count <= 256,
+      !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       let tags = event["tags"] as? [[String]], tags.count == 4,
       let created = event["created_at"] as? Int else { return false }
     var fields: [String: String] = [:]
@@ -171,7 +172,7 @@ actor SocialHostSigner: HostSigner {
       let server = fields["server"], server.utf8.count <= 253,
       server.range(of: #"\A[a-z0-9-]+(\.[a-z0-9-]+)+\z"#, options: .regularExpression) != nil,
       let expiration = fields["expiration"].flatMap(Int.init) else { return false }
-    return ((now - 60)...now).contains(created) && ((now + 1)...(now + 91)).contains(expiration)
+    return ((now - 60)...now).contains(created) && ((now + 1)...(now + 300)).contains(expiration)
   }
 
   func identityOwned(account: String, generation: UInt64, kind: IdentityKind) async throws -> Bool {

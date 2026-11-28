@@ -48,7 +48,9 @@ pub use lists::{
     ListAddress, ListChange, ListEntry, ListKind, ListPrivacy, SocialList, SocialListInventory,
     SocialListSummary,
 };
-pub use media::{MediaAttachment, PublicMediaDownload, PublicMediaUpload};
+pub use media::{
+    MediaAttachment, PostAttachment, PublicMediaDownload, PublicMediaLimits, PublicMediaSource,
+};
 pub use moderation::{ModerationSettings, ReportReason, ReportRequest, SensitiveMediaPolicy};
 pub use notifications::{
     HostNotification, NotificationCoverage, NotificationDelivery, NotificationKind,

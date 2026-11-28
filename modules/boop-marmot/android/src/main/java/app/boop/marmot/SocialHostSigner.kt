@@ -143,7 +143,8 @@ internal class SocialHostSigner(
   }
 
   private fun permitsPublicMediaUpload(event: JSONObject): Boolean {
-    if (event.optString("content") != "Upload public social media") return false
+    val content = event.opt("content") as? String ?: return false
+    if (content.isBlank() || content.toByteArray(Charsets.UTF_8).size > 256) return false
     val tags = event.optJSONArray("tags") ?: return false
     if (tags.length() != 4) return false
     val fields = mutableMapOf<String, String>()
@@ -159,7 +160,7 @@ internal class SocialHostSigner(
     val now = System.currentTimeMillis() / 1000
     return fields["t"] == "upload" && hash.matches(Regex("[0-9a-f]{64}")) &&
       server.length <= 253 && server.matches(Regex("[a-z0-9-]+(\\.[a-z0-9-]+)+")) &&
-      created in (now - 60)..now && expiration in (now + 1)..(now + 91)
+      created in (now - 60)..now && expiration in (now + 1)..(now + 300)
   }
 
   override suspend fun identityOwned(account: String, generation: ULong, kind: IdentityKind): Boolean {

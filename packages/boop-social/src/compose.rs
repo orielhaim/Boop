@@ -29,6 +29,8 @@ pub struct PostComposition {
     pub hashtags: Vec<String>,
     pub mentioned_authors: Vec<String>,
     pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::PostAttachment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
@@ -146,7 +148,7 @@ fn read_draft(db: &Connection, id: &str) -> Result<Option<LocalDraft>, SocialErr
     .transpose()
 }
 
-fn text_and_tags(post: &PostComposition) -> Result<Vec<Tag>, SocialError> {
+fn text_and_tags(post: &PostComposition) -> Result<(String, Vec<Tag>), SocialError> {
     if post.text.len() > crate::config::MAX_NOTE_BYTES
         || post.text.contains('\0')
         || content::contains_secret_identifier(&post.text)
@@ -168,7 +170,11 @@ fn text_and_tags(post: &PostComposition) -> Result<Vec<Tag>, SocialError> {
     if post.sensitive {
         tags.push(Tag::parse(["content-warning"]).map_err(|_| SocialError::InvalidEvent)?);
     }
-    Ok(tags)
+    let text = crate::media::compose_attachments(post.text.clone(), &post.attachments, &mut tags)?;
+    if text.len() > crate::config::MAX_NOTE_BYTES {
+        return Err(SocialError::InvalidEvent);
+    }
+    Ok((text, tags))
 }
 
 impl DraftContent {
@@ -231,21 +237,21 @@ fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, S
         | DraftContent::Reply { post, .. }
         | DraftContent::Quote { post, .. } => post,
     };
-    let tags = text_and_tags(post)?;
+    let (text, tags) = text_and_tags(post)?;
     let builder = match content {
-        DraftContent::Post { post } => {
-            if post.text.trim().is_empty() {
+        DraftContent::Post { .. } => {
+            if text.trim().is_empty() {
                 return Err(SocialError::InvalidEvent);
             }
-            EventBuilder::new(Kind::TextNote, post.text)
+            EventBuilder::new(Kind::TextNote, text)
         }
-        DraftContent::Reply { post, parent } => {
-            if post.text.trim().is_empty() {
+        DraftContent::Reply { parent, .. } => {
+            if text.trim().is_empty() {
                 return Err(SocialError::InvalidEvent);
             }
-            reply_builder(read, parent, post.text)?
+            reply_builder(read, parent, text)?
         }
-        DraftContent::Quote { post, target } => {
+        DraftContent::Quote { target, .. } => {
             let event = read_target(read, &Target::parse(&target)?)?;
             let quote = match event.coordinate().filter(|_| event.kind.is_addressable()) {
                 Some(coordinate) => Nip18Tag::QuoteAddress {
@@ -258,7 +264,7 @@ fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, S
                     public_key: Some(event.pubkey),
                 },
             };
-            EventBuilder::new(Kind::TextNote, post.text)
+            EventBuilder::new(Kind::TextNote, text)
                 .tag(quote)
                 .tag(Tag::public_key(event.pubkey))
         }

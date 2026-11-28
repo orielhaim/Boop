@@ -1,41 +1,42 @@
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use bitcoin_hashes::{HashEngine as _, sha256};
-use nostr::event::{FinalizeUnsignedEvent, IntoEventBuilder};
+use bitcoin_hashes::sha256;
 use nostr::nips::nip94::Nip94Tag;
-use nostr::nips::nipb7::NipB7Tag;
-use nostr::prelude::{Coordinate, Event, Kind, PublicKey, Tag};
-use nostr_blossom::prelude::{
-    BlobDescriptor, BlossomAuthorization, BlossomAuthorizationScope, BlossomAuthorizationVerb,
+use nostr::prelude::{
+    AsyncGetPublicKey, AsyncSignEvent, Coordinate, Event, Kind, PublicKey, Tag, UnsignedEvent,
 };
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderValue, LOCATION};
-use reqwest::{Client, Method, Response, StatusCode};
-use tempfile::TempPath;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use nostr_blossom::prelude::{
+    BlossomClient, BlossomUri, DownloadOptions, Error as BlossomError,
+    ErrorKind as BlossomErrorKind, extract_sha256, server_urls,
+};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use serde::{Deserialize, Serialize};
+use tempfile::{NamedTempFile, TempPath};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::content::{contains_secret_identifier, content_links, sanitize_text};
+use crate::host::AccountSigner;
 use crate::relay::RelayEndpoint;
 use crate::runtime::Operation;
-use crate::{Publication, SocialCancellation, SocialError, SocialSession};
+use crate::{SocialCancellation, SocialError, SocialSession};
 
 const MAX_ATTACHMENTS: usize = 8;
 const MAX_ORIGINS: usize = 6;
-const MAX_UPLOAD: usize = 16 * 1024 * 1024;
-const MAX_DOWNLOAD: u64 = 64 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const MAX_MEDIA_BYTES: u64 = 512 * MIB;
+const DEFAULT_MEDIA_BYTES: u64 = 256 * MIB;
+const MAX_STAGE_CHUNK: usize = MIB as usize;
 const DOWNLOADS_DIRECTORY: &str = "public-media-staging";
-pub(crate) const UPLOAD_CONTENT: &str = "Upload public social media";
 
 static MEDIA_TRANSFERS: Semaphore = Semaphore::const_new(2);
-static MEDIA_LEASES: Semaphore = Semaphore::const_new(8);
+static MEDIA_FILES: Semaphore = Semaphore::const_new(8);
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct MediaAttachment {
@@ -53,12 +54,80 @@ pub struct MediaAttachment {
     pub blossom_author: Option<String>,
 }
 
-#[derive(uniffi::Record)]
-pub struct PublicMediaUpload {
-    pub server: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct PostAttachment {
+    pub url: String,
     pub mime_type: String,
-    /// Bytes explicitly supplied for public upload by the host. No private media handle is accepted.
-    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub size: u64,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub alt: Option<String>,
+}
+
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct PublicMediaLimits {
+    pub max_bytes: u64,
+    pub timeout_secs: u32,
+    pub idle_timeout_secs: u32,
+}
+
+impl PublicMediaLimits {
+    fn checked(limits: Option<Self>) -> Result<Self, SocialError> {
+        let limits = limits.unwrap_or(Self {
+            max_bytes: DEFAULT_MEDIA_BYTES,
+            timeout_secs: 300,
+            idle_timeout_secs: 45,
+        });
+        if !(1..=MAX_MEDIA_BYTES).contains(&limits.max_bytes)
+            || !(1..=1800).contains(&limits.timeout_secs)
+            || !(1..=1800).contains(&limits.idle_timeout_secs)
+        {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        Ok(limits)
+    }
+
+    fn timeout(self) -> Duration {
+        Duration::from_secs(self.timeout_secs.into())
+    }
+}
+
+struct UploadFile {
+    file: NamedTempFile,
+    size: u64,
+    _permit: SemaphorePermit<'static>,
+}
+
+#[derive(uniffi::Object)]
+pub struct PublicMediaSource {
+    file: AsyncMutex<Option<UploadFile>>,
+    stop: CancellationToken,
+    session: Weak<SocialSession>,
+}
+
+#[uniffi::export]
+impl PublicMediaSource {
+    pub fn release(&self) {
+        self.stop.cancel();
+    }
+
+    pub fn staged_bytes(&self) -> Result<u64, SocialError> {
+        if self.stop.is_cancelled() {
+            return Err(SocialError::Cancelled);
+        }
+        let file = self.file.try_lock().map_err(|_| SocialError::Busy)?;
+        if self.stop.is_cancelled() {
+            return Err(SocialError::Cancelled);
+        }
+        Ok(file.as_ref().ok_or(SocialError::Cancelled)?.size)
+    }
+}
+
+impl Drop for PublicMediaSource {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 struct DownloadFile {
@@ -143,20 +212,8 @@ pub(crate) fn safe_public_url(input: &str) -> Option<Url> {
     Some(url)
 }
 
-fn canonical_server(url: &str) -> Option<Url> {
-    let url = safe_public_url(url)?;
-    if !matches!(url.host(), Some(url::Host::Domain(domain)) if !domain.ends_with('.'))
-        || url.query().is_some()
-        || url.path() != "/"
-    {
-        return None;
-    }
-    Some(url)
-}
-
 fn hash_from_url(url: &Url) -> Option<sha256::Hash> {
-    let stem = url.path_segments()?.next_back()?.split('.').next()?;
-    stem.parse().ok()
+    extract_sha256(url.path())
 }
 
 fn mime(value: &str) -> Option<String> {
@@ -358,325 +415,384 @@ fn attachment_tags(event: &Event, links: &HashSet<&str>) -> Vec<MediaAttachment>
         .collect()
 }
 
-fn upload_note_tag(attachment: &MediaAttachment, url: &Url) -> Result<Vec<String>, SocialError> {
-    let hash = attachment
-        .sha256
-        .as_deref()
-        .ok_or(SocialError::InvalidMedia)?
-        .parse::<sha256::Hash>()
-        .map_err(|_| SocialError::InvalidMedia)?;
-    if hash_from_url(url).is_some_and(|embedded| embedded != hash) {
-        return Err(SocialError::MediaIntegrity);
+pub(crate) fn compose_attachments(
+    mut text: String,
+    attachments: &[PostAttachment],
+    tags: &mut Vec<Tag>,
+) -> Result<String, SocialError> {
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(SocialError::InvalidMedia);
     }
-    let mime = attachment
-        .mime_type
-        .as_deref()
-        .and_then(mime)
-        .ok_or(SocialError::InvalidMedia)?;
-    let mut fields = vec![
-        "imeta".to_owned(),
-        format!("url {url}"),
-        format!("m {mime}"),
-        format!("x {hash}"),
-    ];
-    if let Some(size) = attachment.size {
-        fields.push(format!("size {size}"));
-    }
-    if let Some((width, height)) = attachment
-        .width
-        .zip(attachment.height)
-        .filter(|(w, h)| *w > 0 && *h > 0)
-    {
-        fields.push(format!("dim {width}x{height}"));
-    }
-    if let Some(alt) = attachment
-        .alt
-        .as_deref()
-        .map(str::trim)
-        .filter(|alt| !alt.is_empty())
-    {
-        if contains_secret_identifier(alt) {
+    let inline: HashSet<_> = content_links(&text).collect();
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for attachment in attachments {
+        let url = safe_public_url(&attachment.url).ok_or(SocialError::UnsafeMedia)?;
+        if !seen.insert(url.clone()) {
             return Err(SocialError::InvalidMedia);
         }
-        fields.push(format!("alt {alt}"));
-    }
-    Ok(fields)
-}
-
-async fn checked_client(
-    session: &SocialSession,
-    url: &Url,
-    operation: &Operation,
-) -> Result<Client, SocialError> {
-    let endpoint = public_endpoint(url).ok_or(SocialError::UnsafeMedia)?;
-    let host = url.host_str().ok_or(SocialError::UnsafeMedia)?;
-    let address = endpoint
-        .resolve(session.dns.clone(), operation)
-        .await
-        .map_err(|error| match error {
-            SocialError::UnsafeRelay => SocialError::UnsafeMedia,
-            SocialError::Relay => SocialError::MediaTransfer,
-            error => error,
-        })?;
-    Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .retry(reqwest::retry::never())
-        .resolve(host, address)
-        .build()
-        .map_err(|_| SocialError::MediaTransfer)
-}
-
-async fn download_response(
-    session: &SocialSession,
-    mut url: Url,
-    expected: Option<sha256::Hash>,
-    operation: &Operation,
-) -> Result<Response, SocialError> {
-    for redirect in 0..=2 {
-        operation.check()?;
-        let client = checked_client(session, &url, operation).await?;
-        let response = operation
-            .wait(async {
-                client
-                    .get(url.clone())
-                    .header(ACCEPT_ENCODING, "identity")
-                    .send()
-                    .await
-                    .map_err(|_| SocialError::MediaTransfer)
-            })
-            .await?;
-        if response.status() == StatusCode::OK {
-            return Ok(response);
-        }
-        if !matches!(
-            response.status(),
-            StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
-        ) || redirect == 2
-        {
-            break;
-        }
-        let location = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or(SocialError::MediaTransfer)?;
-        let next = url.join(location).map_err(|_| SocialError::UnsafeMedia)?;
-        let next = safe_public_url(next.as_str()).ok_or(SocialError::UnsafeMedia)?;
-        if expected.is_none_or(|hash| hash_from_url(&next) != Some(hash)) {
-            return Err(SocialError::UnsafeMedia);
-        }
-        url = next;
-    }
-    Err(SocialError::MediaTransfer)
-}
-
-async fn save_download(
-    directory: &Path,
-    mut response: Response,
-    expected: Option<sha256::Hash>,
-    expected_size: Option<u64>,
-) -> Result<(TempPath, u64, String, sha256::Hash), SocialError> {
-    let mime_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| mime(value.split(';').next()?.trim()))
-        .unwrap_or_else(|| "application/octet-stream".to_owned());
-    let declared = response.content_length();
-    if declared.is_some_and(|size| size > MAX_DOWNLOAD) {
-        return Err(SocialError::MediaTooLarge);
-    }
-    if declared
-        .zip(expected_size)
-        .is_some_and(|(actual, expected)| actual != expected)
-    {
-        return Err(SocialError::MediaIntegrity);
-    }
-    let named = tempfile::NamedTempFile::new_in(directory).map_err(|_| SocialError::Filesystem)?;
-    let (file, path) = named.into_parts();
-    let mut file = tokio::fs::File::from_std(file);
-    let mut digest = sha256::Hash::engine();
-    let mut total = 0_u64;
-    while let Some(bytes) = response
-        .chunk()
-        .await
-        .map_err(|_| SocialError::MediaTransfer)?
-    {
-        total += bytes.len() as u64;
-        if total > MAX_DOWNLOAD {
-            return Err(SocialError::MediaTooLarge);
-        }
-        if expected_size.is_some_and(|size| total > size) {
+        let hash: sha256::Hash = attachment
+            .sha256
+            .parse()
+            .map_err(|_| SocialError::InvalidMedia)?;
+        if hash_from_url(&url).is_some_and(|embedded| embedded != hash) {
             return Err(SocialError::MediaIntegrity);
         }
-        digest.input(&bytes);
-        file.write_all(&bytes)
+        let media_type = mime(&attachment.mime_type).ok_or(SocialError::InvalidMedia)?;
+        let mut fields = vec![
+            "imeta".to_owned(),
+            format!("url {url}"),
+            format!("m {media_type}"),
+            format!("x {hash}"),
+            format!("size {}", attachment.size),
+        ];
+        match (attachment.width, attachment.height) {
+            (Some(width), Some(height)) if width > 0 && height > 0 => {
+                fields.push(format!("dim {width}x{height}"));
+            }
+            (None, None) => {}
+            _ => return Err(SocialError::InvalidMedia),
+        }
+        if let Some(alt) = attachment
+            .alt
+            .as_deref()
+            .map(str::trim)
+            .filter(|alt| !alt.is_empty())
+        {
+            if !crate::lists::safe_text(alt, 1024) || contains_secret_identifier(alt) {
+                return Err(SocialError::InvalidMedia);
+            }
+            fields.push(format!("alt {alt}"));
+        }
+        tags.push(Tag::parse(fields).map_err(|_| SocialError::InvalidMedia)?);
+        if !inline.contains(url.as_str()) {
+            missing.push(url);
+        }
+    }
+    for url in missing {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(url.as_str());
+    }
+    Ok(text)
+}
+
+struct PublicDns {
+    permits: Arc<Semaphore>,
+    operation: Operation,
+}
+
+impl PublicDns {
+    async fn address(&self, endpoint: RelayEndpoint) -> Result<std::net::SocketAddr, SocialError> {
+        endpoint
+            .resolve(self.permits.clone(), &self.operation)
             .await
-            .map_err(|_| SocialError::Filesystem)?;
-    }
-    let hash = sha256::Hash::from_engine(digest);
-    if declared.is_some_and(|declared| declared != total)
-        || expected_size.is_some_and(|size| size != total)
-        || expected.is_some_and(|value| value != hash)
-    {
-        return Err(SocialError::MediaIntegrity);
-    }
-    file.flush().await.map_err(|_| SocialError::Filesystem)?;
-    Ok((path, total, mime_type, hash))
-}
-
-async fn supports_put(client: &Client, url: Url) -> bool {
-    let Ok(response) = client.request(Method::OPTIONS, url).send().await else {
-        return false;
-    };
-    response.status().is_success()
-        && ["allow", "access-control-allow-methods"]
-            .into_iter()
-            .all(|name| {
-                response
-                    .headers()
-                    .get_all(name)
-                    .iter()
-                    .filter_map(|value| value.to_str().ok())
-                    .any(|value| value.split(',').any(|method| method.trim() == "PUT"))
+            .map_err(|error| match error {
+                SocialError::UnsafeRelay => SocialError::UnsafeMedia,
+                SocialError::Relay => SocialError::MediaTransfer,
+                error => error,
             })
+    }
 }
 
-fn upload_authorization(
-    account: PublicKey,
-    server: &Url,
-    hash: sha256::Hash,
-) -> nostr::prelude::UnsignedEvent {
-    let now = crate::time::now();
-    BlossomAuthorization::new(
-        UPLOAD_CONTENT.to_owned(),
-        crate::time::to_nostr(crate::time::shift(now, jiff::SignedDuration::from_secs(90))),
-        BlossomAuthorizationVerb::Upload,
-        BlossomAuthorizationScope::BlobSha256Hashes(vec![hash]),
-    )
-    .into_event_builder()
-    .tag(
-        Tag::parse(["server", server.host_str().expect("validated server")])
-            .expect("valid server tag"),
-    )
-    .custom_created_at(crate::time::to_nostr(crate::time::shift(
-        now,
-        -crate::time::SECOND,
-    )))
-    .finalize_unsigned(account)
+impl Resolve for PublicDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = format!("wss://{}", name.as_str());
+        let dns = Self {
+            permits: self.permits.clone(),
+            operation: self.operation.clone(),
+        };
+        Box::pin(async move {
+            let endpoint =
+                RelayEndpoint::parse(&host, false).map_err(|_| SocialError::UnsafeMedia)?;
+            let mut address = dns.address(endpoint).await?;
+            // Reqwest applies the port from the validated URL after DNS resolution.
+            address.set_port(0);
+            Ok(Box::new(std::iter::once(address)) as Addrs)
+        })
+    }
 }
 
-async fn upload_descriptor(mut response: Response) -> Result<BlobDescriptor, SocialError> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| SocialError::MediaUploadUncertain)?
-    {
-        if bytes.len() + chunk.len() > 16 * 1024 {
-            return Err(SocialError::MediaUploadUncertain);
+async fn blossom_client(
+    session: &SocialSession,
+    url: Url,
+    operation: &Operation,
+    limits: PublicMediaLimits,
+    pin_origin: bool,
+) -> Result<BlossomClient, SocialError> {
+    let connect = session.options.deadline();
+    let dns = PublicDns {
+        permits: session.dns.clone(),
+        operation: operation.clone(),
+    };
+    let mut builder = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .connect_timeout(connect)
+        .read_timeout(Duration::from_secs(limits.idle_timeout_secs.into()));
+    if pin_origin {
+        let endpoint = public_endpoint(&url).ok_or(SocialError::UnsafeMedia)?;
+        let host = url.domain().ok_or(SocialError::UnsafeMedia)?;
+        let address = operation
+            .limited_to(connect)
+            .wait(dns.address(endpoint))
+            .await?;
+        builder = builder.resolve(host, address);
+    } else {
+        builder = builder.dns_resolver(Arc::new(dns));
+    }
+    BlossomClient::with_http_builder(url, builder).map_err(media_error)
+}
+
+fn media_error(error: BlossomError) -> SocialError {
+    use std::error::Error as _;
+    match error.kind() {
+        BlossomErrorKind::UploadUncertain => SocialError::MediaUploadUncertain,
+        BlossomErrorKind::UploadRejected => SocialError::MediaUploadRejected,
+        BlossomErrorKind::Limit => SocialError::MediaTooLarge,
+        BlossomErrorKind::Integrity => SocialError::MediaIntegrity,
+        BlossomErrorKind::Invalid | BlossomErrorKind::Malformed => SocialError::UnsafeMedia,
+        BlossomErrorKind::Io => SocialError::Filesystem,
+        _ => {
+            let mut cause = error.source();
+            while let Some(error) = cause {
+                if let Some(error) = error.downcast_ref::<SocialError>() {
+                    return error.clone();
+                }
+                cause = error.source();
+            }
+            SocialError::MediaTransfer
         }
-        bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(|_| SocialError::MediaUploadUncertain)
 }
 
-async fn check_upload_response(
-    response: Response,
-    author: PublicKey,
-    hash: sha256::Hash,
-    size: usize,
-    mime_type: String,
-) -> Result<MediaAttachment, SocialError> {
-    match response.status() {
-        StatusCode::OK | StatusCode::CREATED => {}
-        StatusCode::BAD_REQUEST
-        | StatusCode::UNAUTHORIZED
-        | StatusCode::PAYMENT_REQUIRED
-        | StatusCode::FORBIDDEN
-        | StatusCode::NOT_FOUND
-        | StatusCode::METHOD_NOT_ALLOWED
-        | StatusCode::CONFLICT
-        | StatusCode::LENGTH_REQUIRED
-        | StatusCode::PAYLOAD_TOO_LARGE
-        | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        | StatusCode::TOO_MANY_REQUESTS => {
-            return Err(SocialError::MediaTransfer);
+struct MediaSigner {
+    account: Arc<AccountSigner>,
+    session: Arc<SocialSession>,
+    operation: Operation,
+}
+
+impl std::fmt::Debug for MediaSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.account.fmt(f)
+    }
+}
+
+impl AsyncGetPublicKey for MediaSigner {
+    type Error = SocialError;
+
+    fn get_public_key_async(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<PublicKey, SocialError>> + Send + '_>> {
+        Box::pin(async { Ok(self.account.account) })
+    }
+}
+
+impl AsyncSignEvent for MediaSigner {
+    type Error = SocialError;
+
+    fn sign_event_async(
+        &self,
+        event: UnsignedEvent,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Event, SocialError>> + Send + '_>> {
+        Box::pin(async move {
+            let _signing = self
+                .operation
+                .wait(async { Ok(self.session.signing.lock().await) })
+                .await?;
+            self.operation
+                .wait(self.account.sign_media_upload(event))
+                .await
+        })
+    }
+}
+
+impl PublicMediaSource {
+    fn check_owner(&self, session: &Arc<SocialSession>) -> Result<(), SocialError> {
+        if !self.session.ptr_eq(&Arc::downgrade(session)) {
+            return Err(SocialError::Unauthorized);
         }
-        _ => return Err(SocialError::MediaUploadUncertain),
+        if self.stop.is_cancelled() {
+            return Err(SocialError::Cancelled);
+        }
+        Ok(())
     }
-    let descriptor = upload_descriptor(response).await?;
-    let public_url =
-        safe_public_url(descriptor.url.as_str()).ok_or(SocialError::MediaUploadUncertain)?;
-    if descriptor.sha256 != hash
-        || usize::try_from(descriptor.size).ok() != Some(size)
-        || hash_from_url(&public_url) != Some(hash)
-    {
-        return Err(SocialError::MediaUploadUncertain);
-    }
-    let mut attachment = attachment(&public_url, author);
-    attachment.mime_type = Some(mime_type);
-    attachment.size = Some(u64::from(descriptor.size));
-    Ok(attachment)
 }
 
 #[uniffi::export]
 impl SocialSession {
-    /// Queues a public kind-1 note with NIP-92 metadata for the specified public attachments.
-    pub async fn enqueue_public_media_note(
+    /// Opens account-owned staging for bytes the host explicitly selected for public upload.
+    pub async fn begin_public_media_upload(
         self: Arc<Self>,
-        token: String,
-        mut content: String,
-        attachments: Vec<MediaAttachment>,
         cancellation: Arc<SocialCancellation>,
-    ) -> Result<Publication, SocialError> {
-        if attachments.len() > MAX_ATTACHMENTS || contains_secret_identifier(&content) {
+    ) -> Result<Arc<PublicMediaSource>, SocialError> {
+        let deadline = self.options.deadline();
+        self.run_with_budget(
+            cancellation,
+            Some(deadline),
+            |session, operation, _| async move {
+                let permit = MEDIA_FILES.try_acquire().map_err(|_| SocialError::Busy)?;
+                let file = session
+                    .with_store(&operation, |store| {
+                        NamedTempFile::new_in(store.directory.join(DOWNLOADS_DIRECTORY))
+                            .map_err(|_| SocialError::Filesystem)
+                    })
+                    .await?;
+                let source = Arc::new(PublicMediaSource {
+                    file: AsyncMutex::new(Some(UploadFile {
+                        file,
+                        size: 0,
+                        _permit: permit,
+                    })),
+                    stop: operation.policy_token().child_token(),
+                    session: Arc::downgrade(&session),
+                });
+                let weak = Arc::downgrade(&source);
+                let stop = source.stop.clone();
+                session.tasks.spawn(async move {
+                    stop.cancelled().await;
+                    if let Some(source) = weak.upgrade() {
+                        let file = source.file.lock().await.take();
+                        tokio::task::block_in_place(|| drop(file));
+                    }
+                });
+                Ok(source)
+            },
+        )
+        .await
+    }
+
+    /// Appends up to one MiB. After cancellation, query staged_bytes before retrying.
+    pub async fn append_public_media(
+        self: Arc<Self>,
+        source: Arc<PublicMediaSource>,
+        offset: u64,
+        bytes: Vec<u8>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<u64, SocialError> {
+        if bytes.is_empty() || bytes.len() > MAX_STAGE_CHUNK {
             return Err(SocialError::InvalidMedia);
         }
-        let inline: HashSet<_> = content_links(&content).collect();
-        let mut missing = Vec::new();
-        let mut tags = Vec::with_capacity(attachments.len());
-        let mut seen = HashSet::new();
-        for attachment in &attachments {
-            let url = safe_public_url(&attachment.url).ok_or(SocialError::UnsafeMedia)?;
-            if !seen.insert(url.clone()) {
+        let deadline = self.options.deadline();
+        self.run_with_budget(
+            cancellation,
+            Some(deadline),
+            move |session, operation, _| async move {
+                source.check_owner(&session)?;
+                let mut file = source.file.try_lock().map_err(|_| SocialError::Busy)?;
+                let stage = file.as_mut().ok_or(SocialError::Cancelled)?;
+                if stage.size != offset {
+                    return Err(SocialError::InvalidMedia);
+                }
+                let total = offset + bytes.len() as u64;
+                if total > MAX_MEDIA_BYTES {
+                    return Err(SocialError::MediaTooLarge);
+                }
+                operation.check()?;
+                source.check_owner(&session)?;
+                tokio::task::block_in_place(|| {
+                    if stage.file.write_all(&bytes).is_err() {
+                        source.stop.cancel();
+                        return Err(SocialError::Filesystem);
+                    }
+                    stage.size = total;
+                    Ok(total)
+                })
+            },
+        )
+        .await
+    }
+
+    /// Sends the staged bytes to the specified public Blossom server.
+    pub async fn upload_public_media(
+        self: Arc<Self>,
+        source: Arc<PublicMediaSource>,
+        server: String,
+        mime_type: String,
+        limits: Option<PublicMediaLimits>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<PostAttachment, SocialError> {
+        let limits = PublicMediaLimits::checked(limits)?;
+        let media_type = mime(&mime_type).ok_or(SocialError::InvalidMedia)?;
+        let server = safe_public_url(&server)
+            .filter(|url| url.domain().is_some())
+            .ok_or(SocialError::UnsafeMedia)?;
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let attempt = dispatched.clone();
+        self.run_with_budget(cancellation, Some(limits.timeout()), move |session, operation, _| async move {
+            source.check_owner(&session)?;
+            let _transfer = MEDIA_TRANSFERS.try_acquire().map_err(|_| SocialError::Busy)?;
+            let file = source.file.try_lock().map_err(|_| SocialError::Busy)?;
+            let stage = file.as_ref().ok_or(SocialError::Cancelled)?;
+            if stage.size == 0 {
                 return Err(SocialError::InvalidMedia);
             }
-            tags.push(upload_note_tag(attachment, &url)?);
-            if !inline.contains(url.as_str()) {
-                missing.push(url);
+            if stage.size > limits.max_bytes {
+                return Err(SocialError::MediaTooLarge);
             }
-        }
-        for url in missing {
-            if !content.is_empty() {
-                content.push('\n');
+            let reader = tokio::task::block_in_place(|| stage.file.reopen())
+                .map(tokio::fs::File::from_std)
+                .map_err(|_| SocialError::Filesystem)?;
+            let client = blossom_client(&session, server, &operation, limits, true).await?;
+            let signer = MediaSigner {
+                account: session.account_signer()?,
+                session,
+                operation: operation.clone(),
+            };
+            let descriptor = operation.wait(async {
+                tokio::select! {
+                    biased;
+                    () = source.stop.cancelled() => Err(SocialError::Cancelled),
+                    result = client.upload_seekable(
+                        reader, limits.max_bytes, Some(media_type.clone()), None, Some(&signer),
+                        || {
+                            operation.check().map_err(|error| BlossomError::new(BlossomErrorKind::Other, error))?;
+                            attempt.store(true, Ordering::Release);
+                            Ok(())
+                        },
+                    ) => result.map_err(media_error),
+                }
+            }).await?;
+            let url = safe_public_url(descriptor.url.as_str())
+                .ok_or(SocialError::MediaUploadUncertain)?;
+            Ok(PostAttachment {
+                url: url.to_string(),
+                mime_type: mime(&descriptor.mime_type).unwrap_or(media_type),
+                sha256: descriptor.sha256.to_string(),
+                size: descriptor.size,
+                width: None,
+                height: None,
+                alt: None,
+            })
+        }).await.map_err(|error| match error {
+            SocialError::Cancelled | SocialError::Deadline if dispatched.load(Ordering::Acquire) => {
+                SocialError::MediaUploadUncertain
             }
-            content.push_str(url.as_str());
-        }
-        self.enqueue_public_event(token, 1, content, tags, cancellation)
-            .await
+            error => error,
+        })
     }
 
     /// This request is explicit. The SDK never downloads media while building a presentation.
     pub async fn download_public_media(
         self: Arc<Self>,
         attachment: MediaAttachment,
+        limits: Option<PublicMediaLimits>,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Arc<PublicMediaDownload>, SocialError> {
+        let limits = PublicMediaLimits::checked(limits)?;
         self.run_with_budget(
             cancellation,
-            Some(Duration::from_secs(90)),
+            Some(limits.timeout()),
             move |session, operation, _| async move {
                 let _transfer = MEDIA_TRANSFERS
                     .try_acquire()
                     .map_err(|_| SocialError::Busy)?;
-                let permit = MEDIA_LEASES.try_acquire().map_err(|_| SocialError::Busy)?;
+                let permit = MEDIA_FILES.try_acquire().map_err(|_| SocialError::Busy)?;
                 let primary = safe_public_url(&attachment.url).ok_or(SocialError::UnsafeMedia)?;
-                let explicit_hash = attachment
+                let explicit = attachment
                     .sha256
-                    .as_ref()
+                    .as_deref()
                     .map(|hash| {
                         hash.parse::<sha256::Hash>()
                             .map_err(|_| SocialError::InvalidMedia)
@@ -684,92 +800,100 @@ impl SocialSession {
                     .transpose()?;
                 let path_hash = hash_from_url(&primary);
                 if path_hash
-                    .zip(explicit_hash)
+                    .zip(explicit)
                     .is_some_and(|(path, metadata)| path != metadata)
                 {
                     return Err(SocialError::MediaIntegrity);
                 }
-                let expected = explicit_hash.or(path_hash);
-                if attachment.size.is_some_and(|size| size > MAX_DOWNLOAD) {
+                let expected_hash = explicit.or(path_hash);
+                if attachment.size.is_some_and(|size| size > limits.max_bytes) {
                     return Err(SocialError::MediaTooLarge);
                 }
-                let mut candidates = vec![primary];
-                for url in attachment
-                    .fallbacks
-                    .iter()
-                    .take(MAX_ORIGINS - 1)
-                    .filter_map(|url| safe_public_url(url))
-                {
-                    if !candidates.contains(&url) {
-                        candidates.push(url);
-                    }
-                }
-                let directory = session
+                let (directory, servers) = session
                     .with_store(&operation, |store| {
-                        if let Some((author, hash)) =
-                            attachment.blossom_author.as_deref().zip(expected)
-                            && let Ok(author) = PublicKey::from_hex(author)
+                        let mut servers = Vec::new();
+                        if let Some(author) = attachment
+                            .blossom_author
+                            .as_deref()
+                            .and_then(|author| PublicKey::from_hex(author).ok())
+                            .filter(|_| expected_hash.is_some())
                             && let Ok(public) = store.public()
                             && let Ok(Some(event)) =
                                 public.latest(&Coordinate::new(Kind::BlossomServerList, author))
                             && !event.is_expired()
                             && store.withdrawn(&event).is_ok_and(|withdrawn| !withdrawn)
                         {
-                            for tag in event.tags.iter() {
-                                if candidates.len() >= MAX_ORIGINS {
-                                    break;
-                                }
-                                let Ok(NipB7Tag::Server(url)) = NipB7Tag::try_from(tag) else {
-                                    continue;
-                                };
-                                if let Some(mut url) = canonical_server(url.as_str()) {
-                                    url.set_path(&hash.to_string());
-                                    if !candidates.contains(&url) {
-                                        candidates.push(url);
-                                    }
-                                }
-                            }
+                            servers = server_urls(&event);
                         }
-                        Ok(store.directory.join(DOWNLOADS_DIRECTORY))
+                        Ok((store.directory.join(DOWNLOADS_DIRECTORY), servers))
                     })
                     .await?;
-                let mut last_error = SocialError::MediaTransfer;
-                for url in candidates {
-                    operation.check()?;
-                    let attempt = operation.limited_to(Duration::from_secs(45));
-                    let response = download_response(
-                        &session,
-                        url,
-                        expected,
-                        &attempt.limited_to(session.options.deadline()),
+                let mirrors = expected_hash
+                    .map(|hash| {
+                        BlossomUri::new(hash, "bin").candidate_urls(
+                            servers
+                                .into_iter()
+                                .filter(|url| safe_public_url(url.as_str()).is_some())
+                                .take(MAX_ORIGINS - 1),
+                            [],
+                        )
+                    })
+                    .unwrap_or_default();
+                let client =
+                    blossom_client(&session, primary.clone(), &operation, limits, false).await?;
+                let mut seen = HashSet::new();
+                let urls = std::iter::once(primary)
+                    .chain(
+                        attachment
+                            .fallbacks
+                            .iter()
+                            .take(MAX_ORIGINS - 1)
+                            .filter_map(|url| safe_public_url(url)),
                     )
-                    .await;
-                    let downloaded = match response {
-                        Ok(response) => {
-                            attempt
-                                .wait(save_download(
-                                    &directory,
-                                    response,
-                                    expected,
-                                    attachment.size,
-                                ))
+                    .chain(mirrors)
+                    .filter(|url| seen.insert(url.clone()))
+                    .take(MAX_ORIGINS);
+                let options = DownloadOptions {
+                    max_bytes: limits.max_bytes,
+                    expected_size: attachment.size,
+                    expected_hash,
+                    max_redirects: 4,
+                };
+                let mut last_error = SocialError::MediaTransfer;
+                for url in urls {
+                    operation.check()?;
+                    let file = tokio::task::block_in_place(|| NamedTempFile::new_in(&directory))
+                        .map_err(|_| SocialError::Filesystem)?;
+                    let (file, path) = file.into_parts();
+                    let mut file = tokio::fs::File::from_std(file);
+                    let download = operation
+                        .wait(async {
+                            client
+                                .download_to(url, &mut file, options, |url| {
+                                    safe_public_url(url.as_str()).is_some()
+                                })
                                 .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match downloaded {
-                        Ok((path, size, mime_type, hash)) => {
-                            operation.check()?;
+                                .map_err(media_error)
+                        })
+                        .await;
+                    drop(file);
+                    match download {
+                        Ok(download) => {
+                            let mime_type = download
+                                .content_type
+                                .as_deref()
+                                .and_then(|value| mime(value.split(';').next()?.trim()))
+                                .unwrap_or_else(|| "application/octet-stream".to_owned());
                             let download = Arc::new(PublicMediaDownload {
                                 file: Mutex::new(Some(DownloadFile {
                                     path,
                                     _permit: permit,
                                 })),
                                 stop: operation.policy_token().child_token(),
-                                size,
+                                size: download.size,
                                 mime_type,
-                                sha256: hash.to_string(),
-                                hash_verified: expected.is_some(),
+                                sha256: download.sha256.to_string(),
+                                hash_verified: expected_hash.is_some(),
                             });
                             let weak = Arc::downgrade(&download);
                             let stop = download.stop.clone();
@@ -781,9 +905,11 @@ impl SocialSession {
                             });
                             return Ok(download);
                         }
-                        Err(error @ (SocialError::Cancelled | SocialError::Filesystem)) => {
-                            return Err(error);
-                        }
+                        Err(
+                            error @ (SocialError::Cancelled
+                            | SocialError::Deadline
+                            | SocialError::Filesystem),
+                        ) => return Err(error),
                         Err(error) => last_error = error,
                     }
                 }
@@ -792,96 +918,7 @@ impl SocialSession {
         )
         .await
     }
-
-    /// The caller has already chosen to put these exact bytes on a public Blossom server.
-    pub async fn upload_public_media(
-        self: Arc<Self>,
-        upload: PublicMediaUpload,
-        cancellation: Arc<SocialCancellation>,
-    ) -> Result<MediaAttachment, SocialError> {
-        let dispatched = Arc::new(AtomicBool::new(false));
-        let attempt = dispatched.clone();
-        self.run_with_budget(
-            cancellation,
-            Some(Duration::from_secs(60)),
-            move |session, operation, _| async move {
-                let _transfer = MEDIA_TRANSFERS
-                    .try_acquire()
-                    .map_err(|_| SocialError::Busy)?;
-                if upload.bytes.is_empty() {
-                    return Err(SocialError::InvalidMedia);
-                }
-                if upload.bytes.len() > MAX_UPLOAD {
-                    return Err(SocialError::MediaTooLarge);
-                }
-                let mime_type = mime(&upload.mime_type).ok_or(SocialError::InvalidMedia)?;
-                let server = canonical_server(&upload.server).ok_or(SocialError::UnsafeMedia)?;
-                let mut url = server.clone();
-                let hash = sha256::Hash::hash(&upload.bytes);
-                url.set_path(&hash.to_string());
-                let size = upload.bytes.len();
-                let client = checked_client(
-                    &session,
-                    &server,
-                    &operation.limited_to(session.options.deadline()),
-                )
-                .await?;
-                let discovery = operation.limited_to(Duration::from_secs(3));
-                if !discovery
-                    .wait(async { Ok(supports_put(&client, url.clone()).await) })
-                    .await
-                    .unwrap_or(false)
-                {
-                    operation.check()?;
-                    url.set_path("/upload");
-                }
-                let signer = session.account_signer()?;
-                let authorization = {
-                    let _signing = operation
-                        .wait(async { Ok(session.signing.lock().await) })
-                        .await?;
-                    operation
-                        .wait(signer.sign_media_upload(upload_authorization(
-                            signer.account,
-                            &server,
-                            hash,
-                        )))
-                        .await?
-                };
-                let auth = URL_SAFE_NO_PAD.encode(authorization.as_json());
-                let mut header = HeaderValue::from_str(&format!("Nostr {auth}"))
-                    .map_err(|_| SocialError::InvalidMedia)?;
-                header.set_sensitive(true);
-                operation.check()?;
-                operation
-                    .wait(async {
-                        attempt.store(true, Ordering::Release);
-                        let response = client
-                            .put(url)
-                            .header(CONTENT_TYPE, mime_type.as_str())
-                            .header("X-SHA-256", hash.to_string())
-                            .header(reqwest::header::AUTHORIZATION, header)
-                            .body(upload.bytes)
-                            .send()
-                            .await
-                            .map_err(|_| SocialError::MediaUploadUncertain)?;
-                        check_upload_response(response, signer.account, hash, size, mime_type).await
-                    })
-                    .await
-            },
-        )
-        .await
-        .map_err(|error| match error {
-            SocialError::Cancelled | SocialError::Deadline
-                if dispatched.load(Ordering::Acquire) =>
-            {
-                SocialError::MediaUploadUncertain
-            }
-            error => error,
-        })
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,27 +966,6 @@ mod tests {
         assert_eq!(entries[0].fallbacks, ["https://mirror.example.net/a.png"]);
     }
 
-    #[test]
-    fn blossom_upload_auth_binds_verb_domain_blob_and_expiration() {
-        let account = Keys::generate().public_key();
-        let hash = sha256::Hash::hash(b"my public photo");
-        let server = canonical_server("https://blossom.example.org").unwrap();
-        let event = upload_authorization(account, &server, hash);
-        let scope: Vec<_> = event.tags.iter().map(Tag::as_slice).collect();
-        assert_eq!(event.kind, Kind::BlossomAuth);
-        assert_eq!(event.pubkey, account);
-        assert!(scope.contains(&&["server".to_owned(), "blossom.example.org".to_owned()][..]));
-        assert!(scope.contains(&&["t".to_owned(), "upload".to_owned()][..]));
-        assert!(scope.contains(&&["x".to_owned(), hash.to_string()][..]));
-        let expiration = scope
-            .iter()
-            .find(|fields| fields[0] == "expiration")
-            .unwrap()[1]
-            .parse::<u64>()
-            .unwrap();
-        assert_eq!(expiration - event.created_at.as_secs(), 91);
-    }
-
     #[rstest]
     #[case::plaintext("http://example.org")]
     #[case::loopback("https://127.0.0.1")]
@@ -958,83 +974,5 @@ mod tests {
     #[case::credentials("https://user@example.org")]
     fn public_media_rejects_unadmitted_destinations(#[case] url: &str) {
         assert!(safe_public_url(url).is_none());
-    }
-
-    #[tokio::test]
-    async fn an_unverified_download_never_gets_a_readable_lease() {
-        let make_response = || {
-            let http = tokio_tungstenite::tungstenite::http::Response::builder()
-                .header("Content-Type", "image/png")
-                .body(b"sample".as_slice())
-                .unwrap();
-            Response::from(http)
-        };
-        let staging = tempfile::tempdir().unwrap();
-        assert!(matches!(
-            save_download(
-                staging.path(),
-                make_response(),
-                Some(sha256::Hash::hash(b"other")),
-                None
-            )
-            .await,
-            Err(SocialError::MediaIntegrity)
-        ));
-        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
-        let hash = sha256::Hash::hash(b"sample");
-        let (path, size, mime_type, actual) =
-            save_download(staging.path(), make_response(), Some(hash), Some(6))
-                .await
-                .unwrap();
-        assert_eq!((size, mime_type.as_str(), actual), (6, "image/png", hash));
-        assert_eq!(std::fs::read(&path).unwrap(), b"sample");
-        drop(path);
-        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn upload_timeout_and_unverified_success_leave_outcome_uncertain() {
-        let author = Keys::generate().public_key();
-        let hash = sha256::Hash::hash(b"sample");
-        let check = |status, body| {
-            let http = tokio_tungstenite::tungstenite::http::Response::builder()
-                .status(status)
-                .body(body)
-                .unwrap();
-            check_upload_response(
-                Response::from(http),
-                author,
-                hash,
-                6,
-                "image/png".to_owned(),
-            )
-        };
-        let descriptor = serde_json::json!({
-            "url": format!("https://example.org/{hash}.png"),
-            "sha256": hash.to_string(),
-            "size": 6,
-            "type": "image/png",
-            "uploaded": 1772019044,
-        })
-        .to_string();
-        assert!(matches!(
-            check(StatusCode::REQUEST_TIMEOUT, String::new()).await,
-            Err(SocialError::MediaUploadUncertain)
-        ));
-        assert!(matches!(
-            check(StatusCode::UNAUTHORIZED, String::new()).await,
-            Err(SocialError::MediaTransfer)
-        ));
-        assert!(matches!(
-            check(
-                StatusCode::CREATED,
-                descriptor.replace("example.org", "127.0.0.1")
-            )
-            .await,
-            Err(SocialError::MediaUploadUncertain)
-        ));
-        let confirmed = check(StatusCode::CREATED, descriptor).await.unwrap();
-        assert_eq!(confirmed.sha256, Some(hash.to_string()));
-        assert_eq!(confirmed.size, Some(6));
     }
 }

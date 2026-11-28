@@ -127,7 +127,8 @@ impl AccountSigner {
     ) -> Result<Event, SocialError> {
         if event.kind != Kind::BlossomAuth
             || event.pubkey != self.account
-            || event.content != crate::media::UPLOAD_CONTENT
+            || event.content.trim().is_empty()
+            || event.content.len() > 256
             || event.tags.len() != 4
         {
             return Err(SocialError::Unauthorized);

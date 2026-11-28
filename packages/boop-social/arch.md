@@ -982,7 +982,7 @@ Prevent unsafe HTML rendering, dangerous URI handling, and accidental exposure o
 
 ## 3.7 Media
 
-Support NIP-92 metadata and Blossom public media operations.
+Support NIP-92 metadata and Blossom public media operations. The pinned `nostr-blossom` client handles public transfers, BUD-01 redirect rules, endpoint discovery, scoped signing and integrity checks. The SDK supplies an HTTPS-only transport with DNS admission, account-scoped staging and file leases, and cancellation tied to the active account. Typed composition uses the same attachment descriptors for posts, replies, quotes and encrypted drafts.
 
 Separate:
 

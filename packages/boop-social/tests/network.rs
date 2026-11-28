@@ -138,7 +138,9 @@ fn note(keys: &Keys, time: u64, content: &str) -> Event {
 async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
     #[future(awt)] account: TestAccount,
 ) {
-    use boop_social::{ContentTarget, DraftContent, PostComposition, ProfileLookup};
+    use boop_social::{
+        ContentTarget, DraftContent, PostAttachment, PostComposition, ProfileLookup,
+    };
 
     let TestAccount {
         engine,
@@ -192,6 +194,8 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
             .await
             .unwrap();
     }
+    let hash = bitcoin_hashes::sha256::Hash::hash(b"media").to_string();
+    let media_url = format!("https://cdn.example.org/{hash}.png");
     let draft = session
         .clone()
         .create_draft(DraftContent::Reply {
@@ -200,6 +204,15 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
                 hashtags: vec!["נוסטר".into()],
                 mentioned_authors: Vec::new(),
                 sensitive: false,
+                attachments: vec![PostAttachment {
+                    url: media_url.clone(),
+                    mime_type: "image/png".into(),
+                    sha256: hash.clone(),
+                    size: 5,
+                    width: Some(1),
+                    height: Some(1),
+                    alt: Some("Draft image".into()),
+                }],
             },
             parent: ContentTarget::Event {
                 id: parent.id.to_hex(),
@@ -294,6 +307,13 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
     )
     .unwrap();
     assert_eq!(event.kind, Kind::TextNote);
+    assert!(event.content.ends_with(&media_url));
+    assert!(event.tags.iter().any(|tag| {
+        let fields = tag.as_slice();
+        fields.first().is_some_and(|name| name == "imeta")
+            && fields.contains(&format!("url {media_url}"))
+            && fields.contains(&format!("x {hash}"))
+    }));
     assert!(event.tags.event_ids().any(|target| target == parent.id));
     assert!(
         event
@@ -325,6 +345,75 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
         .unwrap();
     assert_eq!(repeated.event_id.as_deref(), Some(id.as_str()));
     engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn upload_staging_is_bounded_and_retired_with_the_account(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::{PublicMediaLimits, SessionPolicy};
+
+    let source = account
+        .session
+        .clone()
+        .begin_public_media_upload(SocialCancellation::new())
+        .await
+        .unwrap();
+    for offset in 0..17_u64 {
+        let size = account
+            .session
+            .clone()
+            .append_public_media(
+                source.clone(),
+                offset * 1024 * 1024,
+                vec![42; 1024 * 1024],
+                SocialCancellation::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(size, (offset + 1) * 1024 * 1024);
+    }
+    assert!(matches!(
+        account
+            .session
+            .clone()
+            .append_public_media(source.clone(), 0, vec![1], SocialCancellation::new(),)
+            .await,
+        Err(SocialError::InvalidMedia)
+    ));
+    assert_eq!(source.staged_bytes().unwrap(), 17 * 1024 * 1024);
+    assert!(matches!(
+        account
+            .session
+            .clone()
+            .upload_public_media(
+                source.clone(),
+                "https://unused.example.org".into(),
+                "image/png".into(),
+                Some(PublicMediaLimits {
+                    max_bytes: 16 * 1024 * 1024,
+                    timeout_secs: 1,
+                    idle_timeout_secs: 1
+                }),
+                SocialCancellation::new(),
+            )
+            .await,
+        Err(SocialError::MediaTooLarge)
+    ));
+    account
+        .session
+        .clone()
+        .set_policy(SessionPolicy::default())
+        .unwrap();
+    assert!(matches!(source.staged_bytes(), Err(SocialError::Cancelled)));
+    account.engine.shutdown().await.unwrap();
+    let directory = account
+        ._root
+        .path()
+        .join(account.signer.0.public_key().to_hex())
+        .join("public-media-staging");
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
 }
 
 #[rstest]

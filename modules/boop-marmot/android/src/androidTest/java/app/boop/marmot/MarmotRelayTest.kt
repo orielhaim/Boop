@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.ipf.marmotkit.*
 import app.boop.social.ffi.DraftContent
+import app.boop.social.ffi.PostAttachment
 import app.boop.social.ffi.PostComposition
 import app.boop.social.ffi.SocialCancellation
 import app.boop.social.ffi.PublicationState
@@ -97,6 +98,15 @@ class MarmotRelayTest {
       SocialCancellation().use { session.ingestEvent(signed, it) }
       assertTrue(session.recentNotes(10u).any { JSONObject(it).getString("id") == signedEvent.getString("id") })
 
+      SocialCancellation().use { cancellation ->
+        session.beginPublicMediaUpload(cancellation).use { source ->
+          assertEquals(4uL, session.appendPublicMedia(source, 0uL, "blob".encodeToByteArray(), cancellation))
+          assertEquals(4uL, source.stagedBytes())
+          source.release()
+          assertTrue(runCatching { source.stagedBytes() }.isFailure)
+        }
+      }
+
       if (relay != null) {
         session.configureRelays(listOf(RelayConfig(url = relay, read = true, write = true, discovery = false)))
         val token = UUID.randomUUID().toString()
@@ -105,6 +115,15 @@ class MarmotRelayTest {
           hashtags = emptyList(),
           mentionedAuthors = emptyList(),
           sensitive = false,
+          attachments = listOf(PostAttachment(
+            url = "https://cdn.example.org/fixture.png",
+            mimeType = "image/png",
+            sha256 = "a".repeat(64),
+            size = 4uL,
+            width = null,
+            height = null,
+            alt = null,
+          )),
         )))
         SocialCancellation().use { session.publishDraft(token, draft.id, draft.revision, it) }
         var publishedId: String? = null
@@ -121,6 +140,7 @@ class MarmotRelayTest {
         val cached = checkNotNull(session.cachedEvent(checkNotNull(publishedId)))
         assertEquals(publishedId, JSONObject(cached).getString("id"))
         assertEquals(createdAccount, JSONObject(cached).getString("pubkey"))
+        assertTrue(JSONObject(cached).getString("content").endsWith("https://cdn.example.org/fixture.png"))
         assertTrue(session.recentNotes(10u).any { JSONObject(it).getString("id") == publishedId })
         session.discardDraft(draft.id, draft.revision)
         assertNull(session.readDraft(draft.id))

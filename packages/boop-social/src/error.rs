@@ -24,7 +24,7 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for HostError {
     }
 }
 
-#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[derive(Clone, Debug, thiserror::Error, uniffi::Error)]
 pub enum SocialError {
     #[error("Invalid configuration")]
     InvalidConfiguration,
@@ -74,6 +74,8 @@ pub enum SocialError {
     MediaTooLarge,
     #[error("Public media did not match its content hash or size")]
     MediaIntegrity,
+    #[error("The server rejected the public upload")]
+    MediaUploadRejected,
     #[error("The server may have received the public upload")]
     MediaUploadUncertain,
     #[error("Storage path or I/O failure")]
