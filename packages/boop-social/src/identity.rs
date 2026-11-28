@@ -85,6 +85,11 @@ pub enum IdentityChange {
         pubkey: String,
         muted: bool,
     },
+    SetMuteListEntry {
+        entry: crate::ListEntry,
+        privacy: crate::ListPrivacy,
+        present: bool,
+    },
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -189,7 +194,7 @@ impl IdentityChange {
             Self::SetProfileField { .. } => IdentityKind::Profile,
             Self::SetFollow { .. } => IdentityKind::Follows,
             Self::SetRelay { .. } => IdentityKind::RelayDeclaration,
-            Self::SetMutedAccount { .. } => IdentityKind::Mutes,
+            Self::SetMutedAccount { .. } | Self::SetMuteListEntry { .. } => IdentityKind::Mutes,
         }
     }
 
@@ -205,6 +210,9 @@ impl IdentityChange {
             }
             Self::SetFollow { pubkey, .. } | Self::SetMutedAccount { pubkey, .. } => {
                 parse_account(pubkey)?;
+            }
+            Self::SetMuteListEntry { entry, .. } => {
+                entry.tag(crate::ListKind::Mutes)?;
             }
             Self::SetRelay { url, read, write } => {
                 if url.len() > 512 || RelayUrl::parse(url).is_err() {
@@ -226,14 +234,9 @@ pub(crate) fn prepare(
     change: &IdentityChange,
 ) -> Result<Option<UnsignedEvent>, SocialError> {
     let kind = change.kind().event_kind();
-    match (base, current) {
-        (IdentityBase::Current { event_id }, Some(event))
-            if EventId::from_hex(event_id).ok() == Some(event.id)
-                && event.pubkey == account
-                && event.kind == kind => {}
-        (IdentityBase::Initialize, None) => {}
-        (IdentityBase::Current { .. }, None) => return Err(SocialError::IdentityUnavailable),
-        _ => return Err(SocialError::IdentityConflict),
+    check_base(base, current)?;
+    if current.is_some_and(|event| event.pubkey != account || event.kind != kind) {
+        return Err(SocialError::IdentityConflict);
     }
     let mut tags: Vec<Tag> = current
         .map(|event| event.tags.iter().cloned().collect())
@@ -270,6 +273,7 @@ pub(crate) fn prepare(
         IdentityChange::SetMutedAccount { pubkey, muted } => {
             modify_person_tag(&mut tags, pubkey, *muted)
         }
+        IdentityChange::SetMuteListEntry { .. } => return Err(SocialError::Unauthorized),
         IdentityChange::SetRelay { url, read, write } => {
             modify_relay_tags(&mut tags, url, *read, *write)?
         }
@@ -277,6 +281,28 @@ pub(crate) fn prepare(
     if !changed {
         return Ok(None);
     }
+    let mut unsigned = UnsignedEvent::new(account, successor_time(current)?, kind, tags, content);
+    unsigned.ensure_id();
+    protocol::validate_unsigned(&unsigned)?;
+    Ok(Some(unsigned))
+}
+
+pub(crate) fn check_base(base: &IdentityBase, current: Option<&Event>) -> Result<(), SocialError> {
+    match (base, current) {
+        (IdentityBase::Current { event_id }, Some(event))
+            if EventId::from_hex(event_id).ok() == Some(event.id) =>
+        {
+            Ok(())
+        }
+        (IdentityBase::Initialize, None) => Ok(()),
+        (IdentityBase::Current { .. }, None) => Err(SocialError::IdentityUnavailable),
+        _ => Err(SocialError::IdentityConflict),
+    }
+}
+
+pub(crate) fn successor_time(
+    current: Option<&Event>,
+) -> Result<nostr::prelude::Timestamp, SocialError> {
     let now = crate::time::now();
     let timestamp = match current {
         Some(event) => crate::time::from_seconds(event.created_at.as_secs())
@@ -288,16 +314,7 @@ pub(crate) fn prepare(
     if timestamp - now > jiff::SignedDuration::from_mins(5) {
         return Err(SocialError::IdentityConflict);
     }
-    let mut unsigned = UnsignedEvent::new(
-        account,
-        crate::time::to_nostr(timestamp),
-        kind,
-        tags,
-        content,
-    );
-    unsigned.ensure_id();
-    protocol::validate_unsigned(&unsigned)?;
-    Ok(Some(unsigned))
+    Ok(crate::time::to_nostr(timestamp))
 }
 
 fn modify_person_tag(tags: &mut Vec<Tag>, pubkey: &str, present: bool) -> bool {

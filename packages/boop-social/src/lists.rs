@@ -1,0 +1,806 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bitcoin_hashes::sha256;
+use nostr::nips::nip51::Nip51Tag;
+use nostr::prelude::{Coordinate, Event, EventId, Filter, Kind, PublicKey, Tag, UnsignedEvent};
+use rusqlite::{Connection, OptionalExtension};
+use zeroize::Zeroizing;
+
+use crate::host::{AccountSigner, parse_account};
+use crate::{
+    IdentityBase, IdentityKind, Publication, SocialCancellation, SocialError, SocialSession,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ListKind {
+    Mutes,
+    Pins,
+    Bookmarks,
+    Interests,
+    FollowSet,
+    BookmarkSet,
+    ArticleSet,
+    VideoSet,
+    PictureSet,
+    KindMuteSet,
+    InterestSet,
+    StarterPack,
+    MediaStarterPack,
+}
+
+impl ListKind {
+    fn kind(self) -> Kind {
+        Kind::from(match self {
+            Self::Mutes => 10000,
+            Self::Pins => 10001,
+            Self::Bookmarks => 10003,
+            Self::Interests => 10015,
+            Self::FollowSet => 30000,
+            Self::BookmarkSet => 30003,
+            Self::ArticleSet => 30004,
+            Self::VideoSet => 30005,
+            Self::PictureSet => 30006,
+            Self::KindMuteSet => 30007,
+            Self::InterestSet => 30015,
+            Self::StarterPack => 39089,
+            Self::MediaStarterPack => 39092,
+        })
+    }
+}
+
+pub(crate) fn is_list(kind: Kind) -> bool {
+    matches!(
+        kind.as_u16(),
+        10000
+            | 10001
+            | 10003
+            | 10015
+            | 30000
+            | 30003
+            | 30004
+            | 30005
+            | 30006
+            | 30007
+            | 30015
+            | 39089
+            | 39092
+    )
+}
+
+pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "CREATE TABLE private_list_heads (
+        coordinate TEXT PRIMARY KEY, id TEXT NOT NULL, created_at INTEGER NOT NULL,
+        event TEXT NOT NULL, withdrawn INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;",
+    )
+    .map_err(|_| SocialError::PrivateStorage)
+}
+
+pub(crate) fn retained_head(
+    db: &Connection,
+    address: &Coordinate,
+    cached: Option<Event>,
+) -> Result<Option<Event>, SocialError> {
+    let retained: Option<(String, bool)> = db
+        .query_row(
+            "SELECT event,withdrawn FROM private_list_heads WHERE coordinate=?1",
+            [address.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| SocialError::PrivateStorage)?;
+    let Some((raw, withdrawn)) = retained else {
+        return Ok(cached);
+    };
+    let stored = crate::protocol::admit(&raw)?;
+    if cached
+        .as_ref()
+        .is_some_and(|event| crate::protocol::wins(event, &stored))
+    {
+        return Ok(cached);
+    }
+    Ok((!withdrawn).then_some(stored))
+}
+
+pub(crate) fn committed(
+    db: &Connection,
+    viewer: PublicKey,
+    event: &Event,
+) -> Result<(), SocialError> {
+    if event.pubkey != viewer {
+        return Ok(());
+    }
+    if is_list(event.kind)
+        && let Some(address) = event.coordinate()
+    {
+        db.execute(
+            "INSERT INTO private_list_heads(coordinate,id,created_at,event)
+             SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM private_list_heads WHERE coordinate=?1)
+                OR (?5 AND (SELECT COUNT(*) FROM private_list_heads) < 256)
+             ON CONFLICT(coordinate) DO UPDATE SET id=excluded.id, created_at=excluded.created_at,
+               event=excluded.event, withdrawn=0
+             WHERE excluded.created_at>private_list_heads.created_at
+                OR (excluded.created_at=private_list_heads.created_at AND excluded.id<private_list_heads.id)",
+            (address.to_string(), event.id.to_hex(), event.created_at.as_secs() as i64,
+                event.as_json(), !event.content.is_empty()),
+        ).map_err(|_| SocialError::PrivateStorage)?;
+    } else if event.kind == Kind::EventDeletion {
+        let ids = serde_json::json!(
+            event
+                .tags
+                .event_ids()
+                .map(|id| id.to_hex())
+                .collect::<Vec<_>>()
+        )
+        .to_string();
+        let coordinates = serde_json::json!(
+            event
+                .tags
+                .iter()
+                .filter_map(|tag| {
+                    let [name, value, ..] = tag.as_slice() else {
+                        return None;
+                    };
+                    (name == "a")
+                        .then(|| Coordinate::parse(value).ok())
+                        .flatten()
+                        .filter(|address| {
+                            address.kind.is_addressable() && address.public_key == viewer
+                        })
+                        .map(|address| address.to_string())
+                })
+                .collect::<Vec<_>>()
+        )
+        .to_string();
+        db.execute(
+            "UPDATE private_list_heads SET withdrawn=1 WHERE created_at<=?1
+              AND (id IN (SELECT value FROM json_each(?2))
+                OR coordinate IN (SELECT value FROM json_each(?3)))",
+            (event.created_at.as_secs() as i64, ids, coordinates),
+        )
+        .map_err(|_| SocialError::PrivateStorage)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ListAddress {
+    pub kind: ListKind,
+    pub identifier: Option<String>,
+}
+
+impl ListAddress {
+    fn coordinate(&self, owner: PublicKey) -> Result<Coordinate, SocialError> {
+        let kind = self.kind.kind();
+        let identifier = self.identifier.as_deref().unwrap_or_default();
+        if self.identifier.is_some() != kind.is_addressable()
+            || (kind.is_addressable() && !safe_text(identifier, 180))
+            || (self.kind == ListKind::KindMuteSet
+                && identifier
+                    .parse::<u16>()
+                    .ok()
+                    .is_none_or(|value| value.to_string() != identifier))
+        {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        Ok(Coordinate::new(kind, owner).identifier(identifier))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ListEntry {
+    Author { public_key: String },
+    Event { event_id: String },
+    Address { coordinate: String },
+    Hashtag { hashtag: String },
+    Word { word: String },
+}
+
+impl ListEntry {
+    pub(crate) fn tag(&self, kind: ListKind) -> Result<Tag, SocialError> {
+        use ListKind::*;
+        let tag = match self {
+            Self::Author { public_key }
+                if matches!(
+                    kind,
+                    Mutes | FollowSet | KindMuteSet | StarterPack | MediaStarterPack
+                ) =>
+            {
+                Nip51Tag::PublicKey(parse_account(public_key)?).into()
+            }
+            Self::Event { event_id }
+                if matches!(
+                    kind,
+                    Mutes | Pins | Bookmarks | BookmarkSet | ArticleSet | VideoSet | PictureSet
+                ) =>
+            {
+                Nip51Tag::Event(EventId::from_hex(event_id).map_err(|_| SocialError::InvalidEvent)?)
+                    .into()
+            }
+            Self::Address { coordinate }
+                if matches!(
+                    kind,
+                    Bookmarks | BookmarkSet | ArticleSet | VideoSet | PictureSet
+                ) =>
+            {
+                let coordinate =
+                    Coordinate::parse(coordinate).map_err(|_| SocialError::InvalidEvent)?;
+                if !coordinate.kind.is_addressable() || !safe_text(&coordinate.identifier, 180) {
+                    return Err(SocialError::InvalidEvent);
+                }
+                coordinate
+                    .public_key
+                    .xonly()
+                    .map_err(|_| SocialError::InvalidEvent)?;
+                Tag::parse(["a".to_owned(), coordinate.to_string()])
+                    .map_err(|_| SocialError::InvalidEvent)?
+            }
+            Self::Hashtag { hashtag } if matches!(kind, Mutes | Interests | InterestSet) => {
+                let value = crate::moderation::fold(hashtag.trim_start_matches('#'));
+                if !safe_text(&value, 180) || value.chars().any(char::is_whitespace) {
+                    return Err(SocialError::InvalidEvent);
+                }
+                Nip51Tag::Hashtag(value).into()
+            }
+            Self::Word { word } if kind == Mutes => {
+                let value = crate::moderation::fold(word.trim());
+                if !safe_text(&value, 180) {
+                    return Err(SocialError::InvalidEvent);
+                }
+                Nip51Tag::Word(value).into()
+            }
+            _ => return Err(SocialError::InvalidEvent),
+        };
+        Ok(tag)
+    }
+
+    fn from_tag(tag: &Tag, kind: ListKind) -> Option<Self> {
+        let [name, value, ..] = tag.as_slice() else {
+            return None;
+        };
+        let value = value.clone();
+        let entry = match name.as_str() {
+            "p" => Self::Author {
+                public_key: parse_account(&value.to_ascii_lowercase()).ok()?.to_hex(),
+            },
+            "e" => Self::Event { event_id: value },
+            "a" => Self::Address { coordinate: value },
+            "t" => Self::Hashtag { hashtag: value },
+            "word" => Self::Word { word: value },
+            _ => return None,
+        };
+        let normalized = entry.tag(kind).ok()?;
+        let value = normalized.content()?.to_owned();
+        Some(match entry {
+            Self::Author { .. } => Self::Author { public_key: value },
+            Self::Event { .. } => Self::Event { event_id: value },
+            Self::Address { .. } => Self::Address { coordinate: value },
+            Self::Hashtag { .. } => Self::Hashtag { hashtag: value },
+            Self::Word { .. } => Self::Word { word: value },
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ListPrivacy {
+    Public,
+    Private,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ListChange {
+    SetEntry {
+        privacy: ListPrivacy,
+        entry: ListEntry,
+        present: bool,
+    },
+    SetTitle {
+        title: Option<String>,
+    },
+}
+
+#[derive(uniffi::Record)]
+pub struct SocialList {
+    pub event_id: String,
+    pub owner: String,
+    pub address: ListAddress,
+    pub title: Option<String>,
+    pub public_entries: Vec<ListEntry>,
+    pub private_entries: Option<Vec<ListEntry>>,
+}
+
+#[derive(uniffi::Record)]
+pub struct SocialListSummary {
+    pub event_id: String,
+    pub address: ListAddress,
+    pub title: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct SocialListInventory {
+    pub lists: Vec<SocialListSummary>,
+    pub scan_limited: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ListCache(pub(crate) BTreeMap<Coordinate, (EventId, Vec<Tag>)>);
+
+impl ListCache {
+    pub(crate) fn insert(&mut self, coordinate: Coordinate, event: EventId, tags: Vec<Tag>) {
+        if self.0.len() >= 32 && !self.0.contains_key(&coordinate) {
+            let evict = self
+                .0
+                .keys()
+                .find(|key| key.kind != Kind::MuteList)
+                .cloned();
+            if let Some(evict) = evict {
+                self.0.remove(&evict);
+            }
+        }
+        self.0.insert(coordinate, (event, tags));
+    }
+}
+
+pub(crate) fn safe_text(text: &str, max: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= max
+        && !text.chars().any(char::is_control)
+        && !crate::content::contains_secret_identifier(text)
+}
+
+pub(crate) fn encrypted_payload(data: &str, legacy: bool) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    if data.len() > crate::config::MAX_EVENT_BYTES {
+        return false;
+    }
+    if legacy && let Some((ciphertext, iv)) = data.split_once("?iv=") {
+        return STANDARD.decode(iv).is_ok_and(|iv| iv.len() == 16)
+            && STANDARD
+                .decode(ciphertext)
+                .is_ok_and(|bytes| !bytes.is_empty() && bytes.len() % 16 == 0);
+    }
+    STANDARD
+        .decode(data)
+        .is_ok_and(|bytes| bytes.len() >= 99 && bytes[0] == 2)
+}
+
+pub(crate) async fn decrypt(
+    signer: &AccountSigner,
+    event: &Event,
+) -> Result<Vec<Tag>, SocialError> {
+    if event.content.is_empty() {
+        return Ok(Vec::new());
+    }
+    if event.pubkey != signer.account || !is_list(event.kind) {
+        return Err(SocialError::Unauthorized);
+    }
+    if !encrypted_payload(&event.content, true) {
+        return Err(SocialError::InvalidEvent);
+    }
+    let payload = Zeroizing::new(signer.transform_list(false, event.content.clone()).await?);
+    if payload.len() > crate::config::MAX_EVENT_BYTES {
+        return Err(SocialError::InvalidEvent);
+    }
+    let tags: Vec<Tag> = serde_json::from_str(&payload).map_err(|_| SocialError::InvalidEvent)?;
+    if tags.len() > 512
+        || tags.iter().any(|tag| {
+            tag.len() > 16
+                || tag
+                    .as_slice()
+                    .iter()
+                    .any(|value| value.len() > 4096 || value.contains('\0'))
+        })
+    {
+        return Err(SocialError::InvalidEvent);
+    }
+    Ok(tags)
+}
+
+fn title(event: &Event) -> Option<String> {
+    event
+        .tags
+        .iter()
+        .find(|tag| tag.kind() == "title")
+        .and_then(Tag::content)
+        .filter(|title| safe_text(title, 512))
+        .map(str::to_owned)
+}
+
+impl SocialSession {
+    pub(crate) async fn load_private_list(
+        &self,
+        coordinate: &Coordinate,
+        op: &crate::runtime::Operation,
+    ) -> Result<(), SocialError> {
+        let signer = self.account_signer()?;
+        if coordinate.public_key != signer.account {
+            return Err(SocialError::Unauthorized);
+        }
+        let head = self.with_store(op, |store| {
+            let public = store.public()?;
+            match retained_head(&store.private, coordinate, public.latest(coordinate)?)? {
+                Some(head)
+                    if !head.is_expired()
+                        && !public.withdrawn(&head)?
+                        && store
+                            .lists
+                            .0
+                            .get(coordinate)
+                            .is_none_or(|(id, _)| *id != head.id) =>
+                {
+                    Ok(Some(head))
+                }
+                _ => Ok(None),
+            }
+        })?;
+        let Some(head) = head else { return Ok(()) };
+        let tags = op.wait(decrypt(&signer, &head)).await?;
+        self.with_store(op, |store| {
+            if retained_head(
+                &store.private,
+                coordinate,
+                store.public()?.latest(coordinate)?,
+            )?
+            .is_some_and(|current| current.id == head.id)
+            {
+                store.lists.insert(coordinate.clone(), head.id, tags);
+                store.notify_views();
+            }
+            Ok(())
+        })
+    }
+}
+
+#[uniffi::export]
+impl SocialSession {
+    pub async fn list_inventory(
+        self: Arc<Self>,
+        owner: String,
+        kind: ListKind,
+        limit: u32,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<SocialListInventory, SocialError> {
+        let owner = parse_account(&owner)?;
+        if !(1..=100).contains(&limit) {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        self.run(cancellation, move |session, op, _| async move {
+            session.with_store(&op, |store| {
+                let viewer = session.account_signer()?.account;
+                let public = store.public()?;
+                let read =
+                    crate::presentation::ReadView::new(&public.db, &store.private, viewer, false)?;
+                let filter = Filter::new().kind(kind.kind()).author(owner);
+                let (events, mut scan_limited) = read.read_related(&[filter], 512)?;
+                let mut heads = BTreeMap::<Coordinate, Event>::new();
+                for event in events {
+                    op.check()?;
+                    if let Some(coordinate) = event.coordinate()
+                        && heads
+                            .get(&coordinate)
+                            .is_none_or(|current| crate::protocol::wins(&event, current))
+                    {
+                        heads.insert(coordinate, event);
+                    }
+                }
+                let withdrawals = read.withdrawals(&heads.values().collect::<Vec<_>>())?;
+                let mut lists = Vec::new();
+                for (coordinate, event) in heads {
+                    if event.is_expired() || withdrawals.contains(&event.id) {
+                        continue;
+                    }
+                    let address = ListAddress {
+                        kind,
+                        identifier: coordinate
+                            .kind
+                            .is_addressable()
+                            .then_some(coordinate.identifier),
+                    };
+                    if address.coordinate(owner).is_err() {
+                        continue;
+                    }
+                    if lists.len() == limit as usize {
+                        scan_limited = true;
+                        break;
+                    }
+                    lists.push(SocialListSummary {
+                        event_id: event.id.to_hex(),
+                        address,
+                        title: title(&event),
+                    });
+                }
+                Ok(SocialListInventory {
+                    lists,
+                    scan_limited,
+                })
+            })
+        })
+        .await
+    }
+
+    pub async fn read_list(
+        self: Arc<Self>,
+        owner: String,
+        address: ListAddress,
+        include_private: bool,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Option<SocialList>, SocialError> {
+        let owner = parse_account(&owner)?;
+        let coordinate = address.coordinate(owner)?;
+        self.run(cancellation, move |session, operation, _| async move {
+            let signer = session.account_signer()?;
+            if include_private && owner != signer.account {
+                return Err(SocialError::Unauthorized);
+            }
+            if address.kind == ListKind::Mutes && owner == signer.account {
+                session.ensure_blocks(&operation).await?;
+                let owned = session.with_store(&operation, |store| {
+                    Ok(store.moderation.host_mute_list.clone())
+                })?;
+                if let Some(list) = owned {
+                    let entries = |tags: Vec<Vec<String>>| {
+                        tags.into_iter()
+                            .filter_map(|tag| {
+                                ListEntry::from_tag(&Tag::parse(tag).ok()?, ListKind::Mutes)
+                            })
+                            .collect()
+                    };
+                    return Ok(list.event_id.map(|event_id| SocialList {
+                        event_id,
+                        owner: owner.to_hex(),
+                        title: None,
+                        address,
+                        public_entries: entries(list.public_tags),
+                        private_entries: include_private.then(|| entries(list.private_tags)),
+                    }));
+                }
+            }
+            let Some(event) = session.with_store(&operation, |store| {
+                let public = store.public()?;
+                let mut event = public.latest(&coordinate)?;
+                if include_private {
+                    event = retained_head(&store.private, &coordinate, event)?;
+                }
+                match event {
+                    Some(event) if !event.is_expired() && !public.withdrawn(&event)? => {
+                        Ok(Some(event))
+                    }
+                    _ => Ok(None),
+                }
+            })?
+            else {
+                return Ok(None);
+            };
+            let private_entries = if include_private {
+                let tags = operation.wait(decrypt(&signer, &event)).await?;
+                let items = tags
+                    .iter()
+                    .filter_map(|tag| ListEntry::from_tag(tag, address.kind))
+                    .collect();
+                session.with_store(&operation, |store| {
+                    if retained_head(
+                        &store.private,
+                        &coordinate,
+                        store.public()?.latest(&coordinate)?,
+                    )?
+                    .is_some_and(|head| head.id == event.id)
+                    {
+                        store.lists.insert(coordinate, event.id, tags);
+                        store.notify_views();
+                    }
+                    Ok(())
+                })?;
+                Some(items)
+            } else {
+                None
+            };
+            Ok(Some(SocialList {
+                event_id: event.id.to_hex(),
+                owner: owner.to_hex(),
+                address: address.clone(),
+                title: title(&event),
+                public_entries: event
+                    .tags
+                    .iter()
+                    .filter_map(|tag| ListEntry::from_tag(tag, address.kind))
+                    .collect(),
+                private_entries,
+            }))
+        })
+        .await
+    }
+
+    pub async fn edit_list(
+        self: Arc<Self>,
+        token: String,
+        address: ListAddress,
+        base: IdentityBase,
+        change: ListChange,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Option<Publication>, SocialError> {
+        self.run(
+            cancellation,
+            move |session, operation, network| async move {
+                let _guard = operation
+                    .wait(async { Ok(session.identity_changes.lock().await) })
+                    .await?;
+                let signer = session.account_signer()?;
+                let coordinate = address.coordinate(signer.account)?;
+                if address.kind == ListKind::Mutes
+                    && operation
+                        .wait(signer.identity_owned(IdentityKind::Mutes))
+                        .await?
+                {
+                    let ListChange::SetEntry {
+                        privacy,
+                        entry,
+                        present,
+                    } = change
+                    else {
+                        return Err(SocialError::InvalidConfiguration);
+                    };
+                    let entry = ListEntry::from_tag(&entry.tag(address.kind)?, address.kind)
+                        .ok_or(SocialError::InvalidEvent)?;
+                    if matches!(entry, ListEntry::Author { .. }) && privacy == ListPrivacy::Public {
+                        return Err(SocialError::Unauthorized);
+                    }
+                    let request = format!(
+                        "host-mute-list:{}",
+                        sha256::Hash::hash(
+                            format!("{base:?}:{entry:?}:{privacy:?}:{present}").as_bytes()
+                        )
+                    );
+                    if session.with_store(&operation, |store| {
+                        crate::identity::host_receipt(&store.private, &token, &request)
+                    })? {
+                        return Ok(None);
+                    }
+                    return session
+                        .delegate_identity(
+                            &operation,
+                            &token,
+                            &request,
+                            signer.mutate_identity(
+                                crate::IdentityChange::SetMuteListEntry {
+                                    entry,
+                                    privacy,
+                                    present,
+                                },
+                                base,
+                                None,
+                            ),
+                        )
+                        .await
+                        .map(|()| None);
+                }
+                // Keep private mutation details out of publication request records.
+                let request = format!(
+                    "list:{}",
+                    sha256::Hash::hash(format!("{coordinate}:{base:?}:{change:?}").as_bytes())
+                );
+                if let Some(existing) = session.with_store(&operation, |store| {
+                    crate::publication::status_for_request(&store.private, &token, &request)
+                })? {
+                    return Ok(Some(existing));
+                }
+                let latest = session
+                    .identity_head(&network, &coordinate, &operation)
+                    .await?;
+                crate::identity::check_base(&base, latest.as_ref())?;
+                let mut tags: Vec<Tag> = latest
+                    .as_ref()
+                    .map(|event| event.tags.iter().cloned().collect())
+                    .unwrap_or_default();
+                let mut content = latest
+                    .as_ref()
+                    .map(|event| event.content.clone())
+                    .unwrap_or_default();
+                if latest.is_none() && coordinate.kind.is_addressable() {
+                    tags.push(Tag::identifier(coordinate.identifier.clone()));
+                }
+                let changed = match change {
+                    ListChange::SetEntry {
+                        privacy,
+                        entry,
+                        present,
+                    } => {
+                        let entry = ListEntry::from_tag(&entry.tag(address.kind)?, address.kind)
+                            .ok_or(SocialError::InvalidEvent)?;
+                        let edit = |tags: &mut Vec<Tag>| -> Result<bool, SocialError> {
+                            let matches = |tag: &Tag| {
+                                ListEntry::from_tag(tag, address.kind).as_ref() == Some(&entry)
+                            };
+                            if present {
+                                if tags.iter().any(matches) {
+                                    return Ok(false);
+                                }
+                                tags.push(entry.tag(address.kind)?);
+                                Ok(true)
+                            } else {
+                                let previous = tags.len();
+                                tags.retain(|tag| !matches(tag));
+                                Ok(previous != tags.len())
+                            }
+                        };
+                        match privacy {
+                            ListPrivacy::Public => edit(&mut tags)?,
+                            ListPrivacy::Private => {
+                                let mut private = match &latest {
+                                    Some(event) => operation.wait(decrypt(&signer, event)).await?,
+                                    None => Vec::new(),
+                                };
+                                let changed = edit(&mut private)?;
+                                if changed {
+                                    if private.len() > 512 {
+                                        return Err(SocialError::InvalidEvent);
+                                    }
+                                    content = if private.is_empty() {
+                                        String::new()
+                                    } else {
+                                        let json = serde_json::to_string(&private)
+                                            .map_err(|_| SocialError::InvalidEvent)?;
+                                        let encrypted = operation
+                                            .wait(signer.transform_list(true, json))
+                                            .await?;
+                                        if encrypted.is_empty()
+                                            || !encrypted_payload(&encrypted, false)
+                                        {
+                                            return Err(SocialError::InvalidEvent);
+                                        }
+                                        encrypted
+                                    };
+                                }
+                                changed
+                            }
+                        }
+                    }
+                    ListChange::SetTitle { title } => {
+                        if !coordinate.kind.is_addressable()
+                            || title.as_deref().is_some_and(|title| !safe_text(title, 512))
+                        {
+                            return Err(SocialError::InvalidEvent);
+                        }
+                        let previous = tags
+                            .iter()
+                            .find(|tag| tag.kind() == "title")
+                            .and_then(Tag::content);
+                        if previous == title.as_deref() {
+                            false
+                        } else {
+                            tags.retain(|tag| tag.kind() != "title");
+                            if let Some(title) = title {
+                                tags.push(
+                                    Tag::parse(["title".to_owned(), title])
+                                        .map_err(|_| SocialError::InvalidEvent)?,
+                                );
+                            }
+                            true
+                        }
+                    }
+                };
+                if !changed {
+                    return Ok(None);
+                }
+                let mut unsigned = UnsignedEvent::new(
+                    signer.account,
+                    crate::identity::successor_time(latest.as_ref())?,
+                    coordinate.kind,
+                    tags,
+                    content,
+                );
+                unsigned.ensure_id();
+                crate::protocol::validate_unsigned(&unsigned)?;
+                session
+                    .enqueue(&operation, &token, &request, &unsigned)
+                    .await
+                    .map(Some)
+            },
+        )
+        .await
+    }
+}

@@ -1,0 +1,646 @@
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use nostr::nips::nip56::Report;
+use nostr::prelude::{Coordinate, Event, EventId, Kind, PublicKey, Tag, Timestamp, UnsignedEvent};
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::presentation::{PostVisibility, Target, reply_references};
+use crate::runtime::Operation;
+use crate::{Publication, SocialCancellation, SocialError, SocialSession};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum SensitiveMediaPolicy {
+    Show,
+    #[default]
+    Warn,
+    Hide,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct ModerationSettings {
+    pub muted_authors: Vec<String>,
+    pub muted_words: Vec<String>,
+    pub muted_hashtags: Vec<String>,
+    pub hidden_events: Vec<String>,
+    pub excluded_kinds: Vec<u16>,
+    pub sensitive_media: SensitiveMediaPolicy,
+    pub filter_spam: bool,
+    #[serde(default)]
+    pub max_social_distance: Option<u8>,
+}
+
+impl Default for ModerationSettings {
+    fn default() -> Self {
+        Self {
+            muted_authors: Vec::new(),
+            muted_words: Vec::new(),
+            muted_hashtags: Vec::new(),
+            hidden_events: Vec::new(),
+            excluded_kinds: Vec::new(),
+            sensitive_media: SensitiveMediaPolicy::Warn,
+            filter_spam: true,
+            max_social_distance: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Moderation {
+    settings: ModerationSettings,
+    pub(crate) blocks: Option<HashSet<PublicKey>>,
+    local: Mutes,
+    published: Mutes,
+    mute_head: Option<EventId>,
+    pub(crate) host_mute_list: Option<crate::HostMuteList>,
+    host_revision: Option<u64>,
+}
+
+#[derive(Default)]
+struct Mutes {
+    authors: HashSet<PublicKey>,
+    events: HashSet<EventId>,
+    hashtags: HashSet<String>,
+    words: HashSet<String>,
+}
+
+impl Mutes {
+    fn add(&mut self, tags: impl IntoIterator<Item = impl AsRef<[String]>>) {
+        for tag in tags {
+            let [name, value, ..] = tag.as_ref() else {
+                continue;
+            };
+            match name.as_str() {
+                "p" => self
+                    .authors
+                    .extend(crate::host::parse_account(&value.to_ascii_lowercase()).ok()),
+                "e" => self.events.extend(EventId::from_hex(value).ok()),
+                "t" if crate::lists::safe_text(value, 180) => {
+                    self.hashtags.insert(fold(value));
+                }
+                "word" if crate::lists::safe_text(value, 180) => {
+                    self.words.insert(fold(value));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn matches(&self, event: &Event) -> bool {
+        if self.authors.contains(&event.pubkey) || self.events.contains(&event.id) {
+            return true;
+        }
+        if !self.events.is_empty() {
+            let thread = reply_references(event);
+            if thread.root.iter().chain(thread.parent.iter()).any(|reference| {
+                matches!(&reference.target, Target::Event(id) if self.events.contains(id))
+            }) {
+                return true;
+            }
+        }
+        if !self.hashtags.is_empty() && event.tags.iter().any(|tag| {
+            matches!(tag.as_slice(), [name, value, ..] if name == "t" && self.hashtags.contains(&fold(value)))
+        }) {
+            return true;
+        }
+        (!self.words.is_empty() || !self.hashtags.is_empty()) && {
+            let content = fold(&event.content);
+            let boundaries_set: HashSet<_> = content
+                .split_word_bound_indices()
+                .map(|(index, _)| index)
+                .chain([content.len()])
+                .collect();
+            self.words.iter().any(|word| {
+                content.match_indices(word).any(|(index, value)| {
+                    boundaries_set.contains(&index)
+                        && boundaries_set.contains(&(index + value.len()))
+                })
+            }) || content.split('#').skip(1).any(|tail| {
+                let end = tail
+                    .find(|ch: char| {
+                        ch.is_whitespace()
+                            || (!ch.is_alphanumeric()
+                                && ch != '_'
+                                && !unicode_normalization::char::is_combining_mark(ch))
+                    })
+                    .unwrap_or(tail.len());
+                self.hashtags.contains(&tail[..end])
+            })
+        }
+    }
+}
+
+pub(crate) fn fold(text: &str) -> String {
+    text.nfkc().flat_map(char::to_lowercase).nfc().collect()
+}
+
+pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "CREATE TABLE moderation_settings (
+        id INTEGER PRIMARY KEY CHECK(id=0), document TEXT NOT NULL
+    );",
+    )
+    .map_err(|_| SocialError::PrivateStorage)
+}
+
+impl Moderation {
+    pub(crate) fn load(db: &Connection) -> Result<Self, SocialError> {
+        let document: Option<String> = db
+            .query_row(
+                "SELECT document FROM moderation_settings WHERE id=0",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| SocialError::PrivateStorage)?;
+        let mut state = Self::default();
+        if let Some(document) = document {
+            let settings =
+                serde_json::from_str(&document).map_err(|_| SocialError::PrivateStorage)?;
+            state.apply(settings)?;
+        }
+        Ok(state)
+    }
+
+    fn apply(&mut self, mut settings: ModerationSettings) -> Result<(), SocialError> {
+        if settings
+            .max_social_distance
+            .is_some_and(|distance| !(1..=2).contains(&distance))
+        {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        if [
+            settings.muted_authors.len(),
+            settings.muted_words.len(),
+            settings.muted_hashtags.len(),
+            settings.hidden_events.len(),
+            settings.excluded_kinds.len(),
+        ]
+        .into_iter()
+        .any(|len| len > 1024)
+        {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        settings.muted_authors.sort();
+        settings.muted_authors.dedup();
+        let authors = settings
+            .muted_authors
+            .iter()
+            .map(|key| crate::host::parse_account(key))
+            .collect::<Result<_, _>>()?;
+        let events = settings
+            .hidden_events
+            .iter()
+            .map(|id| EventId::from_hex(id).map_err(|_| SocialError::InvalidEvent))
+            .collect::<Result<_, _>>()?;
+        for value in settings
+            .muted_words
+            .iter_mut()
+            .chain(&mut settings.muted_hashtags)
+        {
+            *value = fold(value.trim());
+            if !crate::lists::safe_text(value, 180) {
+                return Err(SocialError::InvalidConfiguration);
+            }
+        }
+        for value in &mut settings.muted_hashtags {
+            *value = value.trim_start_matches('#').to_owned();
+            if value.is_empty() || value.chars().any(char::is_whitespace) {
+                return Err(SocialError::InvalidConfiguration);
+            }
+        }
+        self.local = Mutes {
+            authors,
+            events,
+            hashtags: settings.muted_hashtags.iter().cloned().collect(),
+            words: settings.muted_words.iter().cloned().collect(),
+        };
+        self.settings = settings;
+        Ok(())
+    }
+
+    pub(crate) fn set_mutes(&mut self, event: Option<&Event>, private: &[Tag]) {
+        self.mute_head = event.map(|event| event.id);
+        self.published = Mutes::default();
+        if let Some(event) = event {
+            self.published
+                .add(event.tags.iter().chain(private).map(Tag::as_slice));
+        }
+    }
+
+    pub(crate) fn deactivate(&mut self) {
+        self.blocks = None;
+        self.host_mute_list = None;
+        self.host_revision = None;
+        self.set_mutes(None, &[]);
+    }
+
+    fn update_host(
+        &mut self,
+        snapshot: crate::HostModerationSnapshot,
+    ) -> Result<bool, SocialError> {
+        if self
+            .host_revision
+            .is_some_and(|revision| revision >= snapshot.revision)
+            && self.blocks.is_some()
+        {
+            return Ok(false);
+        }
+        let blocks = parse_blocks(&snapshot.blocked)?;
+        if let Some(list) = &snapshot.mute_list {
+            if list
+                .event_id
+                .as_deref()
+                .is_some_and(|id| EventId::from_hex(id).is_err())
+                || [&list.public_tags, &list.private_tags]
+                    .into_iter()
+                    .any(|tags| {
+                        tags.len() > 512
+                            || tags.iter().any(|tag| {
+                                tag.len() > 16 || tag.iter().any(|field| field.len() > 4096)
+                            })
+                    })
+            {
+                return Err(SocialError::InvalidEvent);
+            }
+            self.published = Mutes::default();
+            self.published
+                .add(list.public_tags.iter().chain(&list.private_tags));
+        }
+        self.host_mute_list = snapshot.mute_list;
+        self.host_revision = Some(snapshot.revision);
+        self.blocks = Some(blocks);
+        Ok(true)
+    }
+
+    pub(crate) fn max_social_distance(&self) -> Option<u8> {
+        self.settings.max_social_distance
+    }
+
+    pub(crate) fn decision(
+        &self,
+        event: &Event,
+        distances: Option<&BTreeMap<PublicKey, u8>>,
+    ) -> PostVisibility {
+        if self
+            .blocks
+            .as_ref()
+            .is_none_or(|blocks| blocks.contains(&event.pubkey))
+        {
+            return PostVisibility::Blocked;
+        }
+        if self.settings.excluded_kinds.contains(&event.kind.as_u16()) {
+            return PostVisibility::Filtered;
+        }
+        if let Some(maximum) = self.max_social_distance()
+            && distances
+                .and_then(|distances| distances.get(&event.pubkey))
+                .is_none_or(|distance| *distance > maximum)
+        {
+            return PostVisibility::Filtered;
+        }
+        if self.local.events.contains(&event.id) {
+            return PostVisibility::Hidden;
+        }
+        if self.local.matches(event) || self.published.matches(event) {
+            return PostVisibility::Muted;
+        }
+        if self.settings.filter_spam
+            && (event.tags.public_keys().take(33).count() > 32
+                || linkify::LinkFinder::new()
+                    .links(&event.content)
+                    .take(17)
+                    .count()
+                    > 16)
+        {
+            return PostVisibility::Filtered;
+        }
+        if event.tags.iter().any(|tag| tag.kind() == "content-warning") {
+            return match self.settings.sensitive_media {
+                SensitiveMediaPolicy::Show => PostVisibility::Visible,
+                SensitiveMediaPolicy::Warn => PostVisibility::Sensitive,
+                SensitiveMediaPolicy::Hide => PostVisibility::Hidden,
+            };
+        }
+        PostVisibility::Visible
+    }
+
+    pub(crate) fn author_muted(&self, author: PublicKey) -> bool {
+        self.local.authors.contains(&author) || self.published.authors.contains(&author)
+    }
+}
+
+pub(crate) fn refresh_distance(
+    store: &mut crate::storage::AccountStore,
+    viewer: PublicKey,
+    op: &Operation,
+) -> Result<(), SocialError> {
+    if store.moderation.max_social_distance().is_some() {
+        let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
+        let read = crate::presentation::ReadView::new(&public.db, &store.private, viewer, false)?;
+        store.graph.discover(
+            &read,
+            (store.cache_epoch, public.graph_revision()),
+            viewer,
+            op,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn operation(stop: &CancellationToken, budget: Option<Duration>) -> Operation {
+    Operation::new(
+        stop.clone(),
+        SocialCancellation::new(),
+        CancellationToken::new(),
+        budget,
+    )
+}
+
+impl SocialSession {
+    pub(crate) async fn ensure_blocks(&self, op: &Operation) -> Result<(), SocialError> {
+        if self.with_store(op, |store| Ok(store.moderation.blocks.is_some()))? {
+            return Ok(());
+        }
+        let signer = self.account_signer()?;
+        let snapshot = op
+            .wait(async {
+                Ok(signer
+                    .host
+                    .block_list(self.account.clone(), self.generation)
+                    .await?)
+            })
+            .await?;
+        self.with_store(op, |store| {
+            if store.moderation.update_host(snapshot)? {
+                store.notify_views();
+                store.notify_notifications();
+            }
+            Ok(())
+        })
+    }
+}
+
+fn parse_blocks(keys: &[String]) -> Result<HashSet<PublicKey>, SocialError> {
+    if keys.len() > 32_768 {
+        return Err(SocialError::InvalidConfiguration);
+    }
+    keys.iter()
+        .map(|key| crate::host::parse_account(key))
+        .collect()
+}
+
+pub(crate) async fn observe_blocks(session: &SocialSession, stop: CancellationToken) {
+    let Ok(signer) = session.account_signer() else {
+        return;
+    };
+    let mut previous = None;
+    while !stop.is_cancelled() {
+        let op = operation(&stop, None);
+        let result = if let Some(revision) = previous {
+            op.wait(async {
+                Ok(signer
+                    .host
+                    .observe_block_list(session.account.clone(), session.generation, revision)
+                    .await?)
+            })
+            .await
+        } else {
+            op.limited_to(session.options.deadline())
+                .wait(async {
+                    Ok(signer
+                        .host
+                        .block_list(session.account.clone(), session.generation)
+                        .await?)
+                })
+                .await
+        };
+        match result.and_then(|snapshot| {
+            let revision = snapshot.revision;
+            if previous.is_some_and(|previous| previous >= revision) {
+                return Err(SocialError::IdentityUnavailable);
+            }
+            session.with_store(&op, |store| {
+                if store.moderation.update_host(snapshot)? {
+                    store.notify_views();
+                    store.notify_notifications();
+                }
+                Ok(())
+            })?;
+            Ok(revision)
+        }) {
+            Ok(revision) => previous = Some(revision),
+            Err(SocialError::Cancelled | SocialError::Retired) => break,
+            Err(_) => {
+                previous = None;
+                let _ = session.with_store(&op, |store| {
+                    if store.moderation.blocks.is_some() {
+                        store.moderation.deactivate();
+                        store.notify_views();
+                        store.notify_notifications();
+                    }
+                    Ok(())
+                });
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn refresh_mutes(
+    session: &SocialSession,
+    operation: &Operation,
+) -> Result<(), SocialError> {
+    let signer = session.account_signer()?;
+    if session.with_store(operation, |store| {
+        Ok(store.moderation.host_mute_list.is_some())
+    })? {
+        return Ok(());
+    }
+    let coordinate = Coordinate::new(Kind::MuteList, signer.account);
+    let (head, changed) = session.with_store(operation, |store| {
+        let public = store.public()?;
+        let head = match public.latest(&coordinate)? {
+            Some(event) if !event.is_expired() && !public.withdrawn(&event)? => Some(event),
+            _ => None,
+        };
+        let changed = store.moderation.mute_head != head.as_ref().map(|event| event.id);
+        if changed {
+            store.moderation.set_mutes(head.as_ref(), &[]);
+            store.lists.0.remove(&coordinate);
+            store.notify_views();
+            store.notify_notifications();
+        }
+        let needs_private = head.as_ref().is_some_and(|head| {
+            !head.content.is_empty() && !store.lists.0.contains_key(&coordinate)
+        });
+        Ok((head, needs_private))
+    })?;
+    if !changed {
+        return Ok(());
+    }
+    let Some(head) = head else { return Ok(()) };
+    let tags = operation
+        .wait(crate::lists::decrypt(&signer, &head))
+        .await?;
+    session.with_store(operation, |store| {
+        if store.moderation.host_mute_list.is_none() && store.moderation.mute_head == Some(head.id)
+        {
+            store.moderation.set_mutes(Some(&head), &tags);
+            store.lists.insert(coordinate, head.id, tags);
+            store.notify_views();
+            store.notify_notifications();
+        }
+        Ok(())
+    })
+}
+
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum ReportReason {
+    Nudity,
+    Malware,
+    Profanity,
+    Illegal,
+    Spam,
+    Impersonation,
+    Other,
+}
+
+impl From<ReportReason> for Report {
+    fn from(reason: ReportReason) -> Self {
+        match reason {
+            ReportReason::Nudity => Self::Nudity,
+            ReportReason::Malware => Self::Malware,
+            ReportReason::Profanity => Self::Profanity,
+            ReportReason::Illegal => Self::Illegal,
+            ReportReason::Spam => Self::Spam,
+            ReportReason::Impersonation => Self::Impersonation,
+            ReportReason::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct ReportRequest {
+    pub author: String,
+    pub event_id: Option<String>,
+    pub reason: ReportReason,
+    pub details: String,
+    pub confirmed: bool,
+}
+
+#[uniffi::export]
+impl SocialSession {
+    pub async fn moderation_settings(self: Arc<Self>) -> Result<ModerationSettings, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session.with_store(&operation, |store| Ok(store.moderation.settings.clone()))
+            },
+        )
+        .await
+    }
+
+    pub async fn set_moderation_settings(
+        self: Arc<Self>,
+        settings: ModerationSettings,
+    ) -> Result<(), SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                let mut next = Moderation::default();
+                next.apply(settings)?;
+                let document = serde_json::to_string(&next.settings)
+                    .map_err(|_| SocialError::PrivateStorage)?;
+                session.with_store(&operation, |store| {
+                    store
+                        .private
+                        .execute(
+                            "INSERT INTO moderation_settings VALUES(0,?1)
+                    ON CONFLICT(id) DO UPDATE SET document=excluded.document",
+                            [document],
+                        )
+                        .map_err(|_| SocialError::PrivateStorage)?;
+                    store.moderation.settings = next.settings;
+                    store.moderation.local = next.local;
+                    store.notify_views();
+                    store.notify_notifications();
+                    Ok(())
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn submit_report(
+        self: Arc<Self>,
+        token: String,
+        report: ReportRequest,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Publication, SocialError> {
+        let author = crate::host::parse_account(&report.author)?;
+        if !report.confirmed
+            || report.details.len() > 1024
+            || report.details.contains('\0')
+            || crate::content::contains_secret_identifier(&report.details)
+        {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        let id = report
+            .event_id
+            .as_deref()
+            .map(EventId::from_hex)
+            .transpose()
+            .map_err(|_| SocialError::InvalidEvent)?;
+        let reason = Report::from(report.reason).to_string();
+        self.run(cancellation, move |session, operation, _| async move {
+            let request = serde_json::to_string(&(1984u16, author, id, &reason, &report.details))
+                .map_err(|_| SocialError::InvalidEvent)?;
+            if let Some(existing) = session.with_store(&operation, |store| {
+                crate::publication::status_for_request(&store.private, &token, &request)
+            })? {
+                return Ok(existing);
+            }
+            let signer = session.account_signer()?;
+            let mut authors = vec!["p".into(), author.to_hex()];
+            if id.is_none() {
+                authors.push(reason.clone());
+            }
+            let mut tags = vec![Tag::parse(authors).map_err(|_| SocialError::InvalidEvent)?];
+            if let Some(id) = id {
+                let event = session
+                    .with_store(&operation, |store| store.public()?.event(id))?
+                    .ok_or(SocialError::InvalidEvent)
+                    .and_then(|raw| crate::protocol::admit(&raw))?;
+                if event.pubkey != author {
+                    return Err(SocialError::InvalidEvent);
+                }
+                tags.push(
+                    Tag::parse(["e".to_owned(), id.to_hex(), reason])
+                        .map_err(|_| SocialError::InvalidEvent)?,
+                );
+            }
+            let mut unsigned = UnsignedEvent::new(
+                signer.account,
+                Timestamp::now(),
+                Kind::from(1984),
+                tags,
+                report.details,
+            );
+            unsigned.ensure_id();
+            crate::protocol::validate_unsigned(&unsigned)?;
+            session
+                .enqueue(&operation, &token, &request, &unsigned)
+                .await
+        })
+        .await
+    }
+}

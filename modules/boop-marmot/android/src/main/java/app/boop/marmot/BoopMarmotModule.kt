@@ -16,9 +16,13 @@ import android.util.Size
 import android.os.SystemClock
 import android.util.Log
 import app.boop.social.ffi.HostException
+import app.boop.social.ffi.HostModerationSnapshot
+import app.boop.social.ffi.HostMuteList
 import app.boop.social.ffi.HostIdentityRequest
 import app.boop.social.ffi.IdentityBase
 import app.boop.social.ffi.IdentityChange
+import app.boop.social.ffi.ListEntry
+import app.boop.social.ffi.ListPrivacy
 import app.boop.social.ffi.SocialSession
 import dev.ipf.marmotkit.*
 import expo.modules.kotlin.exception.CodedException
@@ -1767,6 +1771,14 @@ class BoopMarmotModule : Module() {
         signWithMdk = { key, event ->
           withSocialMdk(key) { kit -> kit.signNostrEvent(key, event) }
         },
+        cipherWithMdk = { key, payload, encrypt ->
+          withSocialMdk(key) { kit -> kit.nostrCipher(key, key, payload, encrypt || !payload.contains("?iv="), encrypt) }
+        },
+        readBlockList = { key -> readSocialModeration(key, null) },
+        waitForBlockListChange = ::readSocialModeration,
+        postNotification = { notification ->
+          postSocialNotification(context, notification.id)
+        },
         writeIdentity = ::mutateSocialIdentityWithMdk,
       ).also { socialOwner = it }
     }
@@ -1823,6 +1835,21 @@ class BoopMarmotModule : Module() {
     }
   }
 
+  private suspend fun readSocialModeration(key: String, revision: ULong?): HostModerationSnapshot =
+    withSocialMdk(key) { kit ->
+      kit.subscribeBlockedUsers(key).use { stream ->
+        var snapshot = stream.snapshot() ?: throw HostException.IdentityUnavailable()
+        while (snapshot.revision == revision) {
+          snapshot = stream.next() ?: throw HostException.IdentityUnavailable()
+        }
+        HostModerationSnapshot(
+          revision = snapshot.revision,
+          blocked = snapshot.users.map { it.publicKey },
+          muteList = HostMuteList(snapshot.muteListEventId, snapshot.publicMutes, snapshot.privateMutes),
+        )
+      }
+    }
+
   private suspend fun mutateSocialIdentityWithMdk(request: HostIdentityRequest) {
     val expected = when (val base = request.base) {
       is IdentityBase.Current -> base.eventId
@@ -1840,6 +1867,25 @@ class BoopMarmotModule : Module() {
         is IdentityChange.SetRelay -> publish(10002)
         is IdentityChange.SetMutedAccount ->
           kit.setSocialMute(request.account, change.pubkey, change.muted, expected)
+        is IdentityChange.SetMuteListEntry -> {
+          val isPrivate = change.privacy == ListPrivacy.PRIVATE
+          when (val entry = change.entry) {
+            is ListEntry.Author -> {
+              if (!isPrivate) throw HostException.Unauthorized()
+              kit.setSocialMute(request.account, entry.publicKey, change.present, expected)
+            }
+            is ListEntry.Event -> kit.setSocialMuteEntry(
+              request.account, "e", entry.eventId, isPrivate, change.present, expected,
+            )
+            is ListEntry.Hashtag -> kit.setSocialMuteEntry(
+              request.account, "t", entry.hashtag, isPrivate, change.present, expected,
+            )
+            is ListEntry.Word -> kit.setSocialMuteEntry(
+              request.account, "word", entry.word, isPrivate, change.present, expected,
+            )
+            is ListEntry.Address -> throw HostException.Unauthorized()
+          }
+        }
       }
       when (outcome) {
         true -> Unit

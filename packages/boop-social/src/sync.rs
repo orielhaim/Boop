@@ -149,10 +149,10 @@ fn advance(db: &Connection, relay: &str, scope: &str, until: u64) -> Result<u64,
     .map(|time| time as u64)
 }
 
-struct Response {
-    events: Vec<Event>,
-    state: CoverageState,
-    invalid: u32,
+pub(crate) struct Response {
+    pub(crate) events: Vec<Event>,
+    pub(crate) state: CoverageState,
+    pub(crate) invalid: u32,
 }
 
 impl Default for Response {
@@ -184,6 +184,16 @@ async fn req(peer: &Peer, filter: &Filter, max: usize, operation: &Operation) ->
 }
 
 async fn req_many(peer: &Peer, filters: &[Filter], max: usize, operation: &Operation) -> Response {
+    req_matching(peer, filters, max, operation, MatchEventOptions::default()).await
+}
+
+pub(crate) async fn req_matching(
+    peer: &Peer,
+    filters: &[Filter],
+    max: usize,
+    operation: &Operation,
+    options: MatchEventOptions,
+) -> Response {
     let id = SubscriptionId::generate();
     let mut receiver = peer.frames();
     let mut response = Response::default();
@@ -205,9 +215,9 @@ async fn req_many(peer: &Peer, filters: &[Filter], max: usize, operation: &Opera
                         }) if *subscription_id == id => {
                             total += 1;
                             if protocol::validate(&event).is_err()
-                                || !filters.iter().any(|filter| {
-                                    filter.match_event(&event, MatchEventOptions::default())
-                                })
+                                || !filters
+                                    .iter()
+                                    .any(|filter| filter.match_event(&event, options))
                             {
                                 response.invalid += 1;
                             } else if seen.insert(event.id) {

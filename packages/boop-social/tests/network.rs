@@ -30,6 +30,50 @@ struct TestSigner(Keys);
 
 #[async_trait::async_trait]
 impl HostSigner for TestSigner {
+    async fn transform_private_list(
+        &self,
+        request: boop_social::PrivateListCipher,
+    ) -> Result<String, HostError> {
+        use nostr::nips::nip44;
+        self.authorize(request.account, request.generation).await?;
+        let key = self.0.secret_key();
+        let owner = self.0.public_key();
+        if request.encrypt {
+            nip44::encrypt(key, &owner, request.payload, nip44::Version::V2)
+        } else {
+            nip44::decrypt(key, &owner, request.payload)
+        }
+        .map_err(|_| HostError::SigningFailed)
+    }
+
+    async fn block_list(
+        &self,
+        _account: String,
+        _generation: u64,
+    ) -> Result<boop_social::HostModerationSnapshot, HostError> {
+        Ok(boop_social::HostModerationSnapshot {
+            revision: 0,
+            blocked: Vec::new(),
+            mute_list: None,
+        })
+    }
+
+    async fn observe_block_list(
+        &self,
+        _account: String,
+        _generation: u64,
+        _revision: u64,
+    ) -> Result<boop_social::HostModerationSnapshot, HostError> {
+        std::future::pending().await
+    }
+
+    async fn deliver_notification(
+        &self,
+        _request: boop_social::HostNotification,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+
     async fn authorize(&self, account: String, generation: u64) -> Result<(), HostError> {
         assert!(generation > 0);
         assert_eq!(account, self.0.public_key().to_hex());
@@ -89,6 +133,138 @@ fn note(keys: &Keys, time: u64, content: &str) -> Event {
     .unwrap()
 }
 
+#[rstest]
+#[tokio::test]
+async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::{IdentityBase, ListAddress, ListChange, ListEntry, ListKind, ListPrivacy};
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let relay = LocalRelay::builder().build();
+    relay.run().await.unwrap();
+    session
+        .clone()
+        .configure_relays(vec![write_relay(relay.url().await.to_string())])
+        .await
+        .unwrap();
+    let author = Keys::generate();
+    let target = note(
+        &author,
+        Timestamp::now().as_secs(),
+        "public post bookmarked privately",
+    );
+    session
+        .clone()
+        .ingest_event(target.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let address = ListAddress {
+        kind: ListKind::Bookmarks,
+        identifier: None,
+    };
+    let entry = ListEntry::Event {
+        event_id: target.id.to_hex(),
+    };
+    let change = ListChange::SetEntry {
+        privacy: ListPrivacy::Private,
+        entry: entry.clone(),
+        present: true,
+    };
+    for _ in 0..2 {
+        let publication = session
+            .clone()
+            .edit_list(
+                "private-bookmark".into(),
+                address.clone(),
+                IdentityBase::Initialize,
+                change.clone(),
+                SocialCancellation::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(publication.token, "private-bookmark");
+    }
+    let publication = await_publication(
+        &session,
+        "private-bookmark",
+        Duration::from_secs(10),
+        |publication| publication.state == PublicationState::Acknowledged,
+    )
+    .await;
+    let raw = session
+        .clone()
+        .cached_event(publication.event_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!raw.contains(&target.id.to_hex()));
+    assert!(Event::from_json(raw).unwrap().tags.is_empty());
+    let list = session
+        .clone()
+        .read_list(
+            signer.0.public_key().to_hex(),
+            address.clone(),
+            true,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(list.public_entries.is_empty());
+    assert_eq!(list.private_entries.unwrap(), std::slice::from_ref(&entry));
+    assert!(matches!(
+        session
+            .clone()
+            .read_list(
+                author.public_key().to_hex(),
+                address.clone(),
+                true,
+                SocialCancellation::new()
+            )
+            .await,
+        Err(SocialError::Unauthorized)
+    ));
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::PrivateBookmarks { identifier: None },
+            5,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let snapshot = window.snapshot().unwrap();
+    assert_eq!(snapshot.info.sync, WindowSync::Local);
+    assert_eq!(
+        snapshot
+            .posts
+            .iter()
+            .map(|post| post.id.as_str())
+            .collect::<Vec<_>>(),
+        [target.id.to_hex()]
+    );
+    window.close_window();
+    session.clone().reset_cache().await.unwrap();
+    let retained = session
+        .read_list(
+            signer.0.public_key().to_hex(),
+            address,
+            true,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.private_entries.unwrap(), [entry]);
+    engine.shutdown().await.unwrap();
+}
+
 async fn wait_window(
     window: &SocialWindow,
     predicate: impl Fn(&boop_social::WindowSnapshot) -> bool,
@@ -107,6 +283,227 @@ async fn wait_window(
     })
     .await
     .expect("expected window state")
+}
+
+#[rstest]
+#[tokio::test]
+async fn notification_relay_is_explicit_and_receives_addressed_activity(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let author = Keys::generate();
+    let mention = author
+        .sign_event(UnsignedEvent::new(
+            author.public_key(),
+            Timestamp::now(),
+            Kind::TextNote,
+            [Tag::public_key(signer.0.public_key())],
+            "incoming",
+        ))
+        .unwrap();
+    let relay = TestRelay::run(History::Live(Arc::new(mention.clone())), Vec::new(), false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let before = session.clone().notifications(10, None).await.unwrap();
+    assert!(before.notifications.is_empty());
+    session
+        .clone()
+        .configure_notification_relays(vec![relay.url.clone()])
+        .await
+        .unwrap();
+    let page = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut revision = before.revision;
+        loop {
+            session
+                .clone()
+                .observe_notifications(revision, SocialCancellation::new())
+                .await
+                .unwrap();
+            let page = session.clone().notifications(10, None).await.unwrap();
+            if !page.notifications.is_empty() {
+                break page;
+            }
+            revision = page.revision;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(page.notifications[0].event_id, mention.id.to_hex());
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::{PollChoice, PollDraft};
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let relay = LocalRelay::builder().build();
+    relay.run().await.unwrap();
+    let url = relay.url().await.to_string();
+    session
+        .clone()
+        .publish_poll(
+            "poll".into(),
+            PollDraft {
+                question: "Which option?".into(),
+                choices: vec![
+                    PollChoice {
+                        id: "one".into(),
+                        label: "First".into(),
+                    },
+                    PollChoice {
+                        id: "two".into(),
+                        label: "Second".into(),
+                    },
+                ],
+                multiple: false,
+                ends_at: Some(Timestamp::now().as_secs() + 60),
+                relays: vec![url],
+            },
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let poll = await_publication(&session, "poll", Duration::from_secs(10), |state| {
+        state.state == PublicationState::Acknowledged
+    })
+    .await
+    .event_id
+    .unwrap();
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::Profile {
+                public_key: signer.0.public_key().to_hex(),
+            },
+            5,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    session
+        .clone()
+        .vote_in_poll(
+            "choice".into(),
+            poll,
+            vec!["two".into()],
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let snapshot = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .first()
+            .and_then(|post| post.poll.as_ref())
+            .is_some_and(|poll| poll.choices[1].selected)
+    })
+    .await;
+    let result = snapshot.posts[0].poll.as_ref().unwrap();
+    assert_eq!(result.choices[0].known_votes, 0);
+    assert_eq!(result.choices[1].known_votes, 1);
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn report_is_confirmed_bound_to_author_and_idempotent_after_cache_reset(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::{ReportReason, ReportRequest};
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let event = note(&author, Timestamp::now().as_secs(), "reported event");
+    session
+        .clone()
+        .ingest_event(event.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let relay = TestRelay::run(History::Eose, Vec::new(), false).await;
+    let url = relay.url.clone();
+    session
+        .clone()
+        .configure_relays(vec![write_relay(url)])
+        .await
+        .unwrap();
+    let request = |confirmed, author| ReportRequest {
+        author,
+        confirmed,
+        event_id: Some(event.id.to_hex()),
+        reason: ReportReason::Spam,
+        details: "Example details".into(),
+    };
+    let token = "report".to_owned();
+    for (confirmed, reporter_target) in [
+        (false, author.public_key()),
+        (true, Keys::generate().public_key()),
+    ] {
+        assert!(
+            session
+                .clone()
+                .submit_report(
+                    token.clone(),
+                    request(confirmed, reporter_target.to_hex()),
+                    SocialCancellation::new(),
+                )
+                .await
+                .is_err()
+        );
+    }
+    session
+        .clone()
+        .submit_report(
+            token.clone(),
+            request(true, author.public_key().to_hex()),
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let acknowledged = await_publication(&session, &token, Duration::from_secs(8), |publication| {
+        publication.state == PublicationState::Acknowledged
+    })
+    .await;
+    let json = session
+        .clone()
+        .cached_event(acknowledged.event_id.clone().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let report = Event::from_json(json).unwrap();
+    assert_eq!(report.kind.as_u16(), 1984);
+    assert_eq!(
+        report.tags[0].as_slice(),
+        ["p", &author.public_key().to_hex()]
+    );
+    assert_eq!(report.tags[1].as_slice(), ["e", &event.id.to_hex(), "spam"]);
+    session.clone().reset_cache().await.unwrap();
+    let repeat = session
+        .submit_report(
+            token,
+            request(true, author.public_key().to_hex()),
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeat.event_id, acknowledged.event_id);
+    engine.shutdown().await.unwrap();
 }
 
 #[rstest]
@@ -170,6 +567,169 @@ async fn following_window_requeries_the_verified_follow_scope(#[future(awt)] acc
     .await;
     assert_eq!(after.posts.len(), 1);
     window.close_window();
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let alice = Keys::generate();
+    let bob = Keys::generate();
+    let popular = Keys::generate();
+    let recent = Keys::generate();
+    let outsider = Keys::generate();
+    let time = Timestamp::now().as_secs() - 12;
+    let list = |author: &Keys, kind, keys: &[&Keys], offset| {
+        author
+            .sign_event(UnsignedEvent::new(
+                author.public_key(),
+                Timestamp::from(time + offset),
+                kind,
+                keys.iter().map(|key| Tag::public_key(key.public_key())),
+                "",
+            ))
+            .unwrap()
+    };
+    let popular_note = note(&popular, time, "popular");
+    let recent_note = note(&recent, time + 1, "recent");
+    for event in [
+        list(&signer.0, Kind::ContactList, &[&alice, &bob], 0),
+        list(&alice, Kind::ContactList, &[&popular, &recent], 0),
+        list(&bob, Kind::ContactList, &[&popular], 0),
+        popular_note.clone(),
+        recent_note.clone(),
+        note(&outsider, time + 2, "out of scope"),
+    ] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let candidates = session
+        .clone()
+        .discover_candidates(SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| (
+                candidate.public_key.clone(),
+                candidate.followed_by_connections
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (popular.public_key().to_hex(), 2),
+            (recent.public_key().to_hex(), 1)
+        ]
+    );
+    let window = session
+        .clone()
+        .open_feed(FeedSource::Discover, 8, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        window
+            .snapshot()
+            .unwrap()
+            .posts
+            .into_iter()
+            .map(|post| post.id)
+            .collect::<Vec<_>>(),
+        [recent_note.id.to_hex(), popular_note.id.to_hex()]
+    );
+    let mute = list(&signer.0, Kind::MuteList, &[&popular], 2);
+    session
+        .clone()
+        .ingest_event(mute.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let muted = wait_window(&window, |snapshot| snapshot.posts.len() == 1).await;
+    assert_eq!(muted.posts[0].id, recent_note.id.to_hex());
+    let replacement = list(&alice, Kind::ContactList, &[&popular], 3);
+    session
+        .clone()
+        .ingest_event(replacement.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    assert!(
+        session
+            .clone()
+            .discover_candidates(SocialCancellation::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    wait_window(&window, |snapshot| snapshot.posts.is_empty()).await;
+    let known = session
+        .clone()
+        .graph_connections(
+            recent.public_key().to_hex(),
+            boop_social::GraphDirection::Followers,
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert!(known.public_keys.is_empty());
+    window.close_window();
+
+    let reopened = enable(&engine, &signer).await;
+    assert!(
+        reopened
+            .clone()
+            .discover_candidates(SocialCancellation::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let alice_key = alice.public_key().to_hex();
+    let relationship = reopened
+        .clone()
+        .graph_relationship(alice_key.clone(), SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(relationship.distance, Some(1));
+    let withdrawal = alice
+        .sign_event(UnsignedEvent::new(
+            alice.public_key(),
+            Timestamp::from(time + 4),
+            Kind::EventDeletion,
+            [Tag::event(replacement.id)],
+            "",
+        ))
+        .unwrap();
+    reopened
+        .clone()
+        .ingest_event(withdrawal.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let alice_follows = reopened
+        .clone()
+        .graph_connections(
+            alice_key.clone(),
+            boop_social::GraphDirection::Following,
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert!(alice_follows.public_keys.is_empty());
+    reopened.clone().reset_cache().await.unwrap();
+    let reset = reopened
+        .graph_relationship(alice_key, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(reset.distance, None);
     engine.shutdown().await.unwrap();
 }
 
@@ -366,6 +926,8 @@ enum History {
     Eose,
     Disconnect,
     Live(Arc<Event>),
+    IgnoresSearch,
+    Hold(Arc<tokio::sync::Notify>),
 }
 
 struct TestRelay {
@@ -418,7 +980,13 @@ impl TestRelay {
                                     for event in stored
                                         .iter()
                                         .filter(|event| {
-                                            filter.match_event(event, MatchEventOptions::default())
+                                            filter.match_event(
+                                                event,
+                                                MatchEventOptions::default().nip50(!matches!(
+                                                    history,
+                                                    History::IgnoresSearch
+                                                )),
+                                            )
                                         })
                                         .take(filter.limit.unwrap_or(usize::MAX))
                                     {
@@ -436,8 +1004,14 @@ impl TestRelay {
                                     }
                                 }
                                 match &history {
-                                    History::Eose => RelayMessage::eose((*subscription_id).clone()),
+                                    History::Eose | History::IgnoresSearch => {
+                                        RelayMessage::eose((*subscription_id).clone())
+                                    }
                                     History::Disconnect => return,
+                                    History::Hold(entered) => {
+                                        entered.notify_one();
+                                        std::future::pending().await
+                                    }
                                     History::Live(event) => {
                                         let eose = RelayMessage::eose((*subscription_id).clone());
                                         if socket.send(Message::text(eose.as_json())).await.is_err()
@@ -493,6 +1067,274 @@ impl Drop for TestRelay {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[rstest]
+#[tokio::test]
+async fn search_combines_native_english_and_hebrew_title_matching_without_stale_profiles(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::{ContentTarget, SearchHit, SearchQuery, SearchRequest, SearchScope};
+    use nostr::prelude::{EventBuilder, FinalizeEvent, ToBech32};
+
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let hebrew_author = Keys::generate();
+    let now = Timestamp::now();
+    let english = EventBuilder::new(Kind::TextNote, "Building reliable cache engines")
+        .tag(Tag::hashtag("BoopCache"))
+        .finalize(&author)
+        .unwrap();
+    let hebrew = EventBuilder::new(Kind::LongFormTextNote, "An article.")
+        .tags([
+            Tag::identifier("bilingual-article"),
+            Tag::parse(["title", "שָׁלוֹם עולם"]).unwrap(),
+        ])
+        .finalize(&author)
+        .unwrap();
+    let profile = |key: &Keys, name, time| {
+        EventBuilder::new(
+            Kind::Metadata,
+            serde_json::json!({"name": name}).to_string(),
+        )
+        .custom_created_at(Timestamp::from(time))
+        .finalize(key)
+        .unwrap()
+    };
+    for item in [
+        english.clone(),
+        hebrew.clone(),
+        profile(&author, "שלום עולם", now.as_secs() - 1),
+        profile(&author, "A new name", now.as_secs()),
+        profile(&hebrew_author, "שָׁלוֹם עולם", now.as_secs()),
+    ] {
+        session
+            .clone()
+            .ingest_event(item.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let search = |query| {
+        session.clone().search(
+            SearchRequest {
+                query,
+                limit: 10,
+                remote_relays: vec![],
+            },
+            SocialCancellation::new(),
+        )
+    };
+    let result = search(SearchQuery::Text {
+        text: "שלום עולם".into(),
+        scope: SearchScope::All,
+    })
+    .await
+    .unwrap();
+    assert!(result.relay_coverage.is_empty());
+    assert!(matches!(&result.hits[..],
+        [SearchHit::Post { post, source }, SearchHit::Profile { profile, .. }]
+        if post.id == hebrew.id.to_hex() && source.cached_before_search
+            && profile.public_key == hebrew_author.public_key().to_hex()
+    ));
+    session
+        .clone()
+        .set_moderation_settings(boop_social::ModerationSettings {
+            muted_authors: vec![hebrew_author.public_key().to_hex()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let result = search(SearchQuery::Identifier {
+        identifier: hebrew_author.public_key().to_bech32().unwrap(),
+    })
+    .await
+    .unwrap();
+    assert!(result.hits.is_empty());
+    let result = search(SearchQuery::Text {
+        text: "reliable CACHE".into(),
+        scope: SearchScope::Posts,
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&result.hits[..], [SearchHit::Post { post, .. }] if post.content.as_ref().is_some_and(|content| content.original == "Building reliable cache engines"))
+    );
+    let result = search(SearchQuery::Identifier {
+        identifier: author.public_key().to_bech32().unwrap(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&result.hits[..], [SearchHit::Profile { profile, .. }] if profile.name.as_deref() == Some("A new name"))
+    );
+    let result = search(SearchQuery::Text {
+        text: "#boopcache".into(),
+        scope: SearchScope::All,
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&result.hits[..], [SearchHit::Post { post, .. }] if post.id == english.id.to_hex())
+    );
+    let result = search(SearchQuery::Reference {
+        target: ContentTarget::Address {
+            coordinate: hebrew.coordinate().unwrap().to_string(),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&result.hits[..], [SearchHit::Post { post, .. }] if post.id == hebrew.id.to_hex())
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn only_opted_in_search_queries_relays_and_rejects_off_topic_events(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::{SearchHit, SearchQuery, SearchRequest, SearchScope};
+
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let writer = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let cached = note(&writer, now - 1, "velvet already cached");
+    let incoming = note(&writer, now, "new velvet post");
+    let unrelated = note(&writer, now, "a relay returned this unrelated event");
+    let relay = TestRelay::run(
+        History::IgnoresSearch,
+        vec![cached.clone(), incoming.clone(), unrelated.clone()],
+        false,
+    )
+    .await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(relay.url.clone())])
+        .await
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(cached.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let search = |remote_relays| {
+        session.clone().search(
+            SearchRequest {
+                query: SearchQuery::Text {
+                    text: "velvet".into(),
+                    scope: SearchScope::Posts,
+                },
+                limit: 10,
+                remote_relays,
+            },
+            SocialCancellation::new(),
+        )
+    };
+    let local = search(vec![]).await.unwrap();
+    assert!(
+        matches!(&local.hits[..], [SearchHit::Post { post, source }] if post.id == cached.id.to_hex() && source.remote_relays.is_empty())
+    );
+    assert!(
+        session
+            .clone()
+            .cached_event(incoming.id.to_hex())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let combined = search(vec![relay.url.clone()]).await.unwrap();
+    assert_eq!(combined.relay_coverage.len(), 1);
+    let report = &combined.relay_coverage[0];
+    assert_eq!(report.state, CoverageState::Partial);
+    assert_eq!(report.committed, 2);
+    assert_eq!(report.invalid_or_irrelevant, 1);
+    assert!(matches!(&combined.hits[..], [
+        SearchHit::Post { post: fresh, source: from_relay },
+        SearchHit::Post { post: repeated, source: from_both },
+    ] if fresh.id == incoming.id.to_hex() && !from_relay.cached_before_search
+        && repeated.id == cached.id.to_hex() && from_both.cached_before_search
+        && from_relay.remote_relays == [report.relay_url.clone()]
+        && from_both.remote_relays == [report.relay_url.clone()]));
+    assert!(
+        session
+            .cached_event(unrelated.id.to_hex())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[case::new_input(true)]
+#[case::locked(false)]
+#[tokio::test]
+async fn in_flight_relay_search_cancels_on_supersession_or_lock(
+    #[future(awt)] account: TestAccount,
+    #[case] supersede: bool,
+) {
+    use boop_social::{SearchQuery, SearchRequest, SearchScope};
+
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let relay = TestRelay::run(History::Hold(started.clone()), Vec::new(), false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(relay.url.clone())])
+        .await
+        .unwrap();
+    let pending = tokio::spawn(session.clone().search(
+        SearchRequest {
+            query: SearchQuery::Text {
+                text: "first search".into(),
+                scope: SearchScope::Posts,
+            },
+            limit: 10,
+            remote_relays: vec![relay.url.clone()],
+        },
+        SocialCancellation::new(),
+    ));
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    if supersede {
+        let latest = session
+            .clone()
+            .search(
+                SearchRequest {
+                    query: SearchQuery::Text {
+                        text: "replacement search".into(),
+                        scope: SearchScope::Posts,
+                    },
+                    limit: 10,
+                    remote_relays: vec![],
+                },
+                SocialCancellation::new(),
+            )
+            .await
+            .unwrap();
+        assert!(latest.hits.is_empty());
+    } else {
+        session
+            .clone()
+            .set_policy(boop_social::SessionPolicy {
+                unlocked: false,
+                ..common::ENABLED
+            })
+            .unwrap();
+    }
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(SocialError::Cancelled)
+    ));
+    engine.shutdown().await.unwrap();
 }
 
 fn query(author: &Keys, since: u64, until: u64) -> SyncQuery {

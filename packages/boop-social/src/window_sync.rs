@@ -257,11 +257,6 @@ async fn route(
         for filter in &plan.filters {
             match &plan.network {
                 FeedNetwork::Selected(url) => add(&mut feed, url, filter.clone()),
-                FeedNetwork::Discovery => {
-                    for relay in configured.iter().filter(|relay| relay.discovery).take(8) {
-                        add(&mut feed, &relay.url, filter.clone());
-                    }
-                }
                 _ => route_filter(&mut feed, filter, &fallback, &read),
             }
         }
@@ -487,7 +482,7 @@ async fn with_peer<'a, T>(
     action(peer).await
 }
 
-async fn follow(
+pub(crate) async fn follow(
     session: Arc<SocialSession>,
     network: Arc<Network>,
     stop: CancellationToken,

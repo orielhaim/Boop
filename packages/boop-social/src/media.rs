@@ -213,7 +213,7 @@ fn imeta(fields: &[String], urls: &HashSet<&str>, event: &Event) -> Option<Media
     let tagged_url = tagged_urls.next()?;
     if tagged_urls.next().is_some()
         || fields.len() < 2
-        || (!urls.contains(tagged_url) && !matches!(event.kind.as_u16(), 20..=22))
+        || (!urls.contains(tagged_url) && !matches!(event.kind.as_u16(), 20..=22 | 34235 | 34236))
     {
         return None;
     }

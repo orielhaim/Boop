@@ -3,15 +3,21 @@ mod content;
 mod engine;
 mod error;
 mod feed;
+mod graph;
 mod host;
 mod identity;
+mod lists;
 mod media;
+mod moderation;
+mod notifications;
+mod polls;
 mod presentation;
 mod protocol;
 mod publication;
 mod relay;
 mod routing;
 mod runtime;
+mod search;
 mod session;
 mod storage;
 mod sync;
@@ -25,9 +31,20 @@ pub use content::{ContentDocument, ContentFormat, ContentMark, ContentNode};
 pub use engine::SocialEngine;
 pub use error::{HostError, SocialError};
 pub use feed::FeedSource;
-pub use host::{HostSigner, SignEventRequest, SigningPurpose};
+pub use graph::{DiscoveryCandidate, GraphConnections, GraphDirection, GraphRelationship};
+pub use host::{
+    HostModerationSnapshot, HostMuteList, HostSigner, PrivateListCipher, SignEventRequest,
+    SigningPurpose,
+};
 pub use identity::{HostIdentityRequest, IdentityBase, IdentityChange, IdentityKind, ProfileField};
+pub use lists::{
+    ListAddress, ListChange, ListEntry, ListKind, ListPrivacy, SocialList, SocialListInventory,
+    SocialListSummary,
+};
 pub use media::{MediaAttachment, PublicMediaDownload, PublicMediaUpload};
+pub use moderation::{ModerationSettings, ReportReason, ReportRequest, SensitiveMediaPolicy};
+pub use notifications::{HostNotification, NotificationKind, NotificationPage, SocialNotification};
+pub use polls::{PollChoice, PollDraft, PollResult, PollView};
 pub use presentation::{
     AuthorRelationship, ContentReference, ContentTarget, EngagementSummary, PostKind, PostPreview,
     PostView, PostVisibility, ProfileSummary, ReactionLabel, ReactionSummary,
@@ -37,6 +54,10 @@ pub use publication::{Publication, PublicationState, RelayPublication, RelayPubl
 pub use relay::RequestPriority;
 pub use routing::RelayConfig;
 pub use runtime::SocialCancellation;
+pub use search::{
+    LocalSearchCoverage, SearchHit, SearchObservation, SearchQuery, SearchRelayCoverage,
+    SearchRequest, SearchResult, SearchScope,
+};
 pub use session::SocialSession;
 pub use sync::{Coverage, CoverageState, SyncQuery};
 pub use thread::{ThreadContext, ThreadReply, ThreadView};

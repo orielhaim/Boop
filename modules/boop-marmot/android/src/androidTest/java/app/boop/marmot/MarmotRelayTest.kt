@@ -53,6 +53,11 @@ class MarmotRelayTest {
       val roundTrip = SocialStorageKey.load(context, createdAccount)
       assertArrayEquals(key, roundTrip)
       roundTrip.fill(0)
+      fun moderation(snapshot: BlockListSnapshotFfi) = app.boop.social.ffi.HostModerationSnapshot(
+        snapshot.revision,
+        snapshot.users.map { it.publicKey },
+        app.boop.social.ffi.HostMuteList(snapshot.muteListEventId, snapshot.publicMutes, snapshot.privateMutes),
+      )
       val owner = SocialNativeOwner(
         storageRoot = File(root, "social").canonicalPath,
         allowLoopbackRelay = relay != null,
@@ -60,6 +65,20 @@ class MarmotRelayTest {
           kit.listAccounts().any { it.accountIdHex == requested && it.localSigning && !it.signedOut && !it.unlinked }
         },
         signWithMdk = { requested, event -> kit.signNostrEvent(requested, event) },
+        cipherWithMdk = { requested, payload, encrypt ->
+          kit.nostrCipher(requested, requested, payload, encrypt || !payload.contains("?iv="), encrypt)
+        },
+        readBlockList = { requested ->
+          kit.subscribeBlockedUsers(requested).use { stream -> moderation(checkNotNull(stream.snapshot())) }
+        },
+        waitForBlockListChange = { requested, revision ->
+          kit.subscribeBlockedUsers(requested).use { stream ->
+            var snapshot = checkNotNull(stream.snapshot())
+            while (snapshot.revision == revision) snapshot = checkNotNull(stream.next())
+            moderation(snapshot)
+          }
+        },
+        postNotification = {},
       )
       social = owner
       val session = owner.activate(createdAccount, key, foreground = true)

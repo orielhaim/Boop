@@ -8,6 +8,10 @@ actor SocialHostSigner: HostSigner {
   private let eligible: @Sendable (String) async throws -> Bool
   private let signWithMdk: @Sendable (String, String) async throws -> String
   private let writeIdentity: @Sendable (HostIdentityRequest) async throws -> Void
+  private let cipherWithMdk: @Sendable (String, String, Bool) async throws -> String
+  private let readBlockList: @Sendable (String) async throws -> HostModerationSnapshot
+  private let waitForBlockListChange: @Sendable (String, UInt64) async throws -> HostModerationSnapshot
+  private let postNotification: @Sendable (HostNotification) async throws -> Void
   private var sessionGeneration: UInt64?
 
   init(
@@ -15,13 +19,21 @@ actor SocialHostSigner: HostSigner {
     currentPolicy: @escaping @Sendable () async -> SocialPolicy,
     eligible: @escaping @Sendable (String) async throws -> Bool,
     signWithMdk: @escaping @Sendable (String, String) async throws -> String,
-    writeIdentity: @escaping @Sendable (HostIdentityRequest) async throws -> Void
+    writeIdentity: @escaping @Sendable (HostIdentityRequest) async throws -> Void,
+    cipherWithMdk: @escaping @Sendable (String, String, Bool) async throws -> String,
+    readBlockList: @escaping @Sendable (String) async throws -> HostModerationSnapshot,
+    waitForBlockListChange: @escaping @Sendable (String, UInt64) async throws -> HostModerationSnapshot,
+    postNotification: @escaping @Sendable (HostNotification) async throws -> Void
   ) {
     self.account = account
     self.currentPolicy = currentPolicy
     self.eligible = eligible
     self.signWithMdk = signWithMdk
     self.writeIdentity = writeIdentity
+    self.cipherWithMdk = cipherWithMdk
+    self.readBlockList = readBlockList
+    self.waitForBlockListChange = waitForBlockListChange
+    self.postNotification = postNotification
   }
 
   func bindGeneration(_ generation: UInt64) {
@@ -62,8 +74,10 @@ actor SocialHostSigner: HostSigner {
     }
     switch request.purpose {
     case .publicTextNote where kind == 1 && tags.isEmpty: break
-    case .publicEvent where [1, 6, 7, 16].contains(kind): break
+    case .publicEvent where [1, 6, 7, 16, 20, 21, 22, 1018, 1068, 1111, 30023, 34235, 34236].contains(kind): break
     case .publicMediaUpload where kind == 24242 && permitsPublicMediaUpload(event): break
+    case .publicList where [10001, 10003, 10015, 30000, 30003, 30004, 30005, 30006, 30007, 30015, 39089, 39092].contains(kind): break
+    case .publicReport where kind == 1984: break
     default: throw HostError.Unauthorized
     }
     let signature: String
@@ -83,6 +97,58 @@ actor SocialHostSigner: HostSigner {
     }
     try await authorize(account: request.account, generation: request.generation)
     return signature
+  }
+
+  func transformPrivateList(request: PrivateListCipher) async throws -> String {
+    try await authorize(account: request.account, generation: request.generation)
+    let transformed: String
+    do {
+      transformed = try await cipherWithMdk(account, request.payload, request.encrypt)
+    } catch is CancellationError {
+      throw HostError.Cancelled
+    } catch {
+      throw HostError.IdentityUnavailable
+    }
+    try await authorize(account: request.account, generation: request.generation)
+    return transformed
+  }
+
+  func blockList(account: String, generation: UInt64) async throws -> HostModerationSnapshot {
+    try await readModeration(account: account, generation: generation) { try await readBlockList(account) }
+  }
+
+  func observeBlockList(account: String, generation: UInt64, revision: UInt64) async throws -> HostModerationSnapshot {
+    try await readModeration(account: account, generation: generation) {
+      try await waitForBlockListChange(account, revision)
+    }
+  }
+
+  private func readModeration(
+    account: String, generation: UInt64, read: () async throws -> HostModerationSnapshot
+  ) async throws -> HostModerationSnapshot {
+    try await authorize(account: account, generation: generation)
+    let snapshot: HostModerationSnapshot
+    do {
+      snapshot = try await read()
+    } catch is CancellationError {
+      throw HostError.Cancelled
+    } catch {
+      throw HostError.IdentityUnavailable
+    }
+    try await authorize(account: account, generation: generation)
+    return snapshot
+  }
+
+  func deliverNotification(request: HostNotification) async throws {
+    try await authorize(account: request.account, generation: request.generation)
+    do {
+      try await postNotification(request)
+    } catch is CancellationError {
+      throw HostError.Cancelled
+    } catch {
+      throw HostError.IdentityUnavailable
+    }
+    try await authorize(account: request.account, generation: request.generation)
   }
 
   private func permitsPublicMediaUpload(_ event: [String: Any]) -> Bool {
@@ -215,6 +281,18 @@ actor SocialNativeOwner {
         },
         writeIdentity: { request in
           try await runtime.socialMutateIdentity(request, foreground: foreground)
+        },
+        cipherWithMdk: { account, payload, encrypt in
+          try await runtime.socialCipher(account: account, payload: payload, encrypt: encrypt, foreground: foreground)
+        },
+        readBlockList: { account in
+          try await runtime.socialBlockList(account: account, foreground: foreground)
+        },
+        waitForBlockListChange: { account, previous in
+          try await runtime.socialWaitForBlockListChange(account: account, previous: previous, foreground: foreground)
+        },
+        postNotification: { request in
+          try await postSocialNotification(request)
         }
       )
       let opened = try await engine.activate(account: account, signer: hostSigner, storageKey: storageKey)

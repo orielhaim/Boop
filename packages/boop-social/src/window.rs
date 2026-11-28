@@ -297,6 +297,10 @@ impl SocialWindow {
             .run(
                 cancellation,
                 move |session, operation, network| async move {
+                    session.ensure_blocks(&operation).await?;
+                    if let WindowSource::Feed(Source::PrivateBookmarks(coordinate)) = &source {
+                        session.load_private_list(coordinate, &operation).await?;
+                    }
                     let permit = session
                         .windows
                         .clone()
@@ -428,12 +432,20 @@ impl SocialWindow {
                     request += 1;
                     sync = WindowSync::Syncing;
                 }
+                let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
+                let graph_revision = (store.cache_epoch, public.graph_revision());
+                let discover_source = matches!(&self.source, WindowSource::Feed(Source::Discover));
                 let read = ReadView::new(
-                    &store.public()?.db,
+                    &public.db,
                     &store.private,
                     self.viewer,
                     self.session.options.allow_loopback_relay,
-                )?;
+                )?
+                .with_state(&store.moderation, &store.lists);
+                let graph = store
+                    .graph
+                    .discover(&read, graph_revision, self.viewer, operation)?;
+                let read = read.with_distances(Some(&graph.distances));
                 match &self.source {
                     WindowSource::Thread(target) => {
                         if !matches!(command, None | Some(Command::Refresh)) {
@@ -463,7 +475,8 @@ impl SocialWindow {
                         ))
                     }
                     WindowSource::Feed(source) => {
-                        let query = source.query(&read, self.viewer)?;
+                        let query =
+                            source.query(&read, self.viewer, discover_source.then_some(graph))?;
                         let search_limited = std::cell::Cell::new(false);
                         let page = |upper, lower, count, nearest_lower| {
                             let page =
@@ -574,13 +587,14 @@ impl SocialWindow {
                             authority,
                             network,
                             next_expiration,
+                            graph_inputs,
                         } = query;
                         let plan = Plan {
                             filters,
                             authority,
                             network,
                             missing: projection.missing,
-                            related: projection.related,
+                            related: graph_inputs.into_iter().chain(projection.related).collect(),
                             hints: projection.hints,
                         };
                         let sync = if plan.network == FeedNetwork::Local {
@@ -812,6 +826,12 @@ async fn observe_store(
         let Some(window) = window.upgrade() else {
             break;
         };
+        if let WindowSource::Feed(Source::PrivateBookmarks(coordinate)) = &window.source {
+            let _ = window
+                .session
+                .load_private_list(coordinate, &window.operation())
+                .await;
+        }
         let mut guard = window.state.lock().unwrap();
         let Some(state) = guard.as_mut() else { break };
         if window.project(state, &window.operation(), None).is_err() {

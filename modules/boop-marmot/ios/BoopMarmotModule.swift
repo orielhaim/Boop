@@ -1988,6 +1988,40 @@ actor Runtime {
     }
   }
 
+  func socialCipher(
+    account: String, payload: String, encrypt: Bool, foreground: @Sendable () -> Bool
+  ) async throws -> String {
+    try await withSocialMdk(account, foreground: foreground) { kit in
+      try await kit.nostrCipher(
+        accountRef: account, peer: account, content: payload, nip44: encrypt || !payload.contains("?iv="), encrypt: encrypt
+      )
+    }
+  }
+
+  func socialBlockList(
+    account: String, foreground: @Sendable () -> Bool
+  ) async throws -> HostModerationSnapshot {
+    try await socialWaitForBlockListChange(account: account, previous: nil, foreground: foreground)
+  }
+
+  func socialWaitForBlockListChange(
+    account: String, previous: UInt64?, foreground: @Sendable () -> Bool
+  ) async throws -> HostModerationSnapshot {
+    try await withSocialMdk(account, foreground: foreground) { kit in
+      let stream = try kit.subscribeBlockedUsers(accountRef: account)
+      guard var snapshot = stream.snapshot() else { throw HostError.IdentityUnavailable }
+      while snapshot.revision == previous {
+        guard let next = try await stream.nextCancellable() else { throw HostError.IdentityUnavailable }
+        snapshot = next
+      }
+      return HostModerationSnapshot(
+        revision: snapshot.revision, blocked: snapshot.users.map(\.publicKey),
+        muteList: HostMuteList(eventId: snapshot.muteListEventId, publicTags: snapshot.publicMutes,
+                               privateTags: snapshot.privateMutes)
+      )
+    }
+  }
+
   func socialMutateIdentity(
     _ request: HostIdentityRequest, foreground: @Sendable () -> Bool
   ) async throws {
@@ -2016,6 +2050,32 @@ actor Runtime {
         result = try await kit.setSocialMute(
           accountRef: request.account, target: key, muted: muted, expectedId: expected
         )
+      case .setMuteListEntry(let entry, let privacy, let present):
+        let isPrivate = privacy == .private
+        switch entry {
+        case .author(let key):
+          guard isPrivate else { throw HostError.Unauthorized }
+          result = try await kit.setSocialMute(
+            accountRef: request.account, target: key, muted: present, expectedId: expected
+          )
+        case .event(let eventId):
+          result = try await kit.setSocialMuteEntry(
+            accountRef: request.account, name: "e", value: eventId,
+            isPrivate: isPrivate, present: present, expectedId: expected
+          )
+        case .hashtag(let hashtag):
+          result = try await kit.setSocialMuteEntry(
+            accountRef: request.account, name: "t", value: hashtag,
+            isPrivate: isPrivate, present: present, expectedId: expected
+          )
+        case .word(let word):
+          result = try await kit.setSocialMuteEntry(
+            accountRef: request.account, name: "word", value: word,
+            isPrivate: isPrivate, present: present, expectedId: expected
+          )
+        case .address:
+          throw HostError.Unauthorized
+        }
       }
       guard let result else { throw HostError.IdentityUnavailable }
       guard result else { throw HostError.IdentityConflict }

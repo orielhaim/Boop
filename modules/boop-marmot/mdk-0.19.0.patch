@@ -1987,10 +1987,9 @@ index 0000000..b4c815c
 +    }
 +}
 diff --git a/crates/marmot-app/src/runtime/user_blocks.rs b/crates/marmot-app/src/runtime/user_blocks.rs
-index bdeb529..ea7af63 100644
 --- a/crates/marmot-app/src/runtime/user_blocks.rs
 +++ b/crates/marmot-app/src/runtime/user_blocks.rs
-@@ -56,6 +56,19 @@ impl MarmotAppRuntime {
+@@ -56,6 +56,43 @@
              .set_user_blocked(&account.label, user_account_id_hex, false)
              .await
      }
@@ -2003,8 +2002,32 @@ index bdeb529..ea7af63 100644
 +    ) -> Result<Option<bool>, AppError> {
 +        self.shared.lifecycle().ensure_running()?;
 +        let account = self.accounts.resolve(account_ref)?;
-+        self.accounts.app
++        self.accounts
++            .app
 +            .set_user_blocked_if_current(&account.label, target, muted, Some(expected_id))
++            .await
++    }
++    pub async fn set_social_mute_entry(
++        &self,
++        account_ref: &str,
++        name: &str,
++        value: &str,
++        is_private: bool,
++        present: bool,
++        expected_id: Option<&str>,
++    ) -> Result<Option<bool>, AppError> {
++        self.shared.lifecycle().ensure_running()?;
++        let account = self.accounts.resolve(account_ref)?;
++        self.accounts
++            .app
++            .set_social_mute_entry_if_current(
++                &account.label,
++                name,
++                value,
++                is_private,
++                present,
++                expected_id,
++            )
 +            .await
 +    }
      pub fn get_blocked_users(&self, account_ref: &str) -> Result<Vec<BlockedUser>, AppError> {
@@ -2026,14 +2049,14 @@ index 4faa90c..5567ad0 100644
              .await
              .expect("seed follow list");
 diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_blocks.rs
-index f3d3dab..ba75952 100644
 --- a/crates/marmot-app/src/user_blocks.rs
 +++ b/crates/marmot-app/src/user_blocks.rs
-@@ -235,21 +235,42 @@ impl MarmotApp {
+@@ -235,21 +235,44 @@
          target: &str,
          blocked: bool,
      ) -> Result<(), AppError> {
-+        self.set_user_blocked_if_current(label, target, blocked, None).await?;
++        self.set_user_blocked_if_current(label, target, blocked, None)
++            .await?;
 +        Ok(())
 +    }
 +
@@ -2054,18 +2077,20 @@ index f3d3dab..ba75952 100644
          let _guard = lock.lock().await;
          let storage = self.account_storage(label)?.app_storage();
 -        if storage.pending_block_publication()?.is_none()
-+        if expected.is_none() && storage.pending_block_publication()?.is_none()
++        if expected.is_none()
++            && storage.pending_block_publication()?.is_none()
              && storage.is_user_blocked(&target)? == blocked
          {
 -            return Ok(());
+-        }
+-        self.fetch_block_list(label).await?;
 +            return Ok(Some(true));
 +        }
 +        match self.fetch_block_list(label).await {
 +            Ok(()) => {}
 +            Err(AppError::BlockListUnavailable) if expected.is_some() => return Ok(None),
 +            Err(error) => return Err(error),
-         }
--        self.fetch_block_list(label).await?;
++        }
          let list = storage.stored_block_list()?;
 +        if let Some(expected) = expected {
 +            let actual = (!list.event_id.is_empty()).then_some(list.event_id.as_str());
@@ -2076,7 +2101,7 @@ index f3d3dab..ba75952 100644
          let pending = storage.pending_block_publication()?;
          let retrying_uncertain = pending.is_some();
          let event = if let Some(pending) = pending {
-@@ -260,7 +281,7 @@ impl MarmotApp {
+@@ -260,7 +283,7 @@
                  .map_err(|_| AppError::BlockListUnavailable)?
          } else {
              if storage.is_user_blocked(&target)? == blocked {
@@ -2085,7 +2110,7 @@ index f3d3dab..ba75952 100644
              }
              let mut public = list.public_tags;
              let mut private = list.private_tags;
-@@ -329,7 +350,7 @@ impl MarmotApp {
+@@ -329,7 +352,7 @@
                  storage
                      .clear_block_publication()
                      .map_err(|_| AppError::BlockPublicationUncertain)?;
@@ -2094,11 +2119,185 @@ index f3d3dab..ba75952 100644
              }
              other => {
                  let failures = match &other {
+@@ -357,6 +380,155 @@
+             }
+         }
+     }
++
++    pub(crate) async fn set_social_mute_entry_if_current(
++        &self,
++        label: &str,
++        name: &str,
++        value: &str,
++        is_private: bool,
++        present: bool,
++        expected_id: Option<&str>,
++    ) -> Result<Option<bool>, AppError> {
++        let entry = social_mute_entry(name, value)?;
++        let account = self.account_home.account(label)?;
++        let lock = self.block_update_lock(label).await;
++        let _guard = lock.lock().await;
++        let storage = self.account_storage(label)?.app_storage();
++        match self.fetch_block_list(label).await {
++            Ok(()) => {}
++            Err(AppError::BlockListUnavailable) if expected_id.is_some() => return Ok(None),
++            Err(error) => return Err(error),
++        }
++        let list = storage.stored_block_list()?;
++        let actual = (!list.event_id.is_empty()).then_some(list.event_id.as_str());
++        if expected_id != actual {
++            return Ok(Some(false));
++        }
++
++        let operation = format!(
++            "social:{name}:{}:{value}",
++            if is_private { "private" } else { "public" }
++        );
++        let pending = storage.pending_block_publication()?;
++        let retrying_uncertain = pending.is_some();
++        let event = if let Some(pending) = pending {
++            if pending.target != operation || pending.blocked != present {
++                return Err(AppError::BlockPublicationUncertain);
++            }
++            serde_json::from_str::<NostrTransportEvent>(&pending.event_json)
++                .map_err(|_| AppError::BlockListUnavailable)?
++        } else {
++            let (mut public, mut private) = (list.public_tags, list.private_tags);
++            let entries = if is_private {
++                &mut private
++            } else {
++                &mut public
++            };
++            let existed = entries.iter().any(|tag| tag == &entry);
++            if existed == present {
++                return Ok(Some(true));
++            }
++            if present {
++                entries.push(entry);
++            } else {
++                entries.retain(|tag| tag != &entry);
++            }
++            let signer = self.account_signer_for_summary(&account)?.as_nostr_signer();
++            let own = PublicKey::from_hex(&account.account_id_hex)
++                .map_err(|_| AppError::BlockListUnavailable)?;
++            let content = if private.is_empty() {
++                String::new()
++            } else {
++                signer
++                    .nip44_encrypt(&own, &serde_json::to_string(&private)?)
++                    .await
++                    .map_err(|_| AppError::BlockListUnavailable)?
++            };
++            let tags = public
++                .into_iter()
++                .map(Tag::parse)
++                .collect::<Result<Vec<_>, _>>()
++                .map_err(|_| AppError::BlockListUnavailable)?;
++            let now = crate::unix_now_seconds();
++            let at = now.max(list.event_created_at.saturating_add(1));
++            if at > now.saturating_add(300) {
++                return Err(AppError::BlockListUnavailable);
++            }
++            let signed = EventBuilder::new(Kind::from(MUTE_LIST_KIND as u16), content)
++                .tags(tags)
++                .custom_created_at(Timestamp::from_secs(at))
++                .finalize_async(&SdkSigner(signer.clone()))
++                .await
++                .map_err(|_| AppError::BlockListUnavailable)?;
++            let event = NostrTransportEvent::from_nostr_event(&signed)
++                .map_err(|_| AppError::BlockListUnavailable)?;
++            storage.stage_block_publication(&PendingBlockPublication {
++                target: operation,
++                blocked: present,
++                event_json: serde_json::to_string(&event)?,
++            })?;
++            event
++        };
++        let signer = self.account_signer_for_summary(&account)?.as_nostr_signer();
++        let endpoints = self.outbox_endpoints(
++            &account.account_id_hex,
++            self.block_list_endpoints(&account.account_id_hex),
++        );
++        let result = self
++            .relay_client_for_account_id(&account.account_id_hex, signer)
++            .publish_event(&endpoints, &event, 1)
++            .await;
++        match result {
++            Ok(outcome) if !outcome.accepted.is_empty() => {
++                self.adopt_block_event(label, &event)
++                    .await
++                    .map_err(|_| AppError::BlockPublicationUncertain)?;
++                storage
++                    .clear_block_publication()
++                    .map_err(|_| AppError::BlockPublicationUncertain)?;
++                Ok(Some(true))
++            }
++            other => {
++                let failures = match &other {
++                    Ok(outcome) => outcome.failed.as_slice(),
++                    Err(error) => error.publish_endpoint_failures(),
++                };
++                let definite = !failures.is_empty()
++                    && failures.iter().all(|failure| {
++                        failure.kind != TransportEndpointFailureKind::PossiblyExposed
++                    });
++                if definite && !retrying_uncertain {
++                    storage.clear_block_publication()?;
++                    Err(match &other {
++                        Err(error) => AppError::account_publish_failure(error, || {
++                            AppError::BlockListUnavailable
++                        }),
++                        Ok(_) => AppError::BlockListUnavailable,
++                    })
++                } else {
++                    Err(AppError::BlockPublicationUncertain)
++                }
++            }
++        }
++    }
++}
++
++fn social_mute_entry(name: &str, value: &str) -> Result<Vec<String>, AppError> {
++    if value.is_empty() || value.len() > 180 || value.chars().any(char::is_control) {
++        return Err(AppError::BlockListUnavailable);
++    }
++    let value = match name {
++        "t" if !value.chars().any(char::is_whitespace) && !value.starts_with('#') => {
++            value.to_owned()
++        }
++        "word" if value.trim() == value => value.to_owned(),
++        "e" => nostr::prelude::EventId::from_hex(value)
++            .map_err(|_| AppError::BlockListUnavailable)?
++            .to_hex(),
++        _ => return Err(AppError::BlockListUnavailable),
++    };
++    Ok(vec![name.to_owned(), value])
+ }
+ 
+ fn event_is_newer(event: &NostrTransportEvent, current: &StoredBlockList) -> bool {
 diff --git a/crates/marmot-uniffi/src/commands/user_blocks.rs b/crates/marmot-uniffi/src/commands/user_blocks.rs
-index 51e1a37..002f06d 100644
 --- a/crates/marmot-uniffi/src/commands/user_blocks.rs
 +++ b/crates/marmot-uniffi/src/commands/user_blocks.rs
-@@ -50,6 +50,18 @@ impl BlockListSubscription {
+@@ -22,12 +22,18 @@
+ pub struct BlockListSnapshotFfi {
+     pub revision: u64,
+     pub users: Vec<BlockedUserFfi>,
++    pub mute_list_event_id: Option<String>,
++    pub public_mutes: Vec<Vec<String>>,
++    pub private_mutes: Vec<Vec<String>>,
+ }
+ impl From<marmot_app::BlockListSnapshot> for BlockListSnapshotFfi {
+     fn from(value: marmot_app::BlockListSnapshot) -> Self {
+         Self {
+             revision: value.revision,
+             users: value.users.into_iter().map(Into::into).collect(),
++            mute_list_event_id: value.mute_list_event_id,
++            public_mutes: value.public_mutes,
++            private_mutes: value.private_mutes,
+         }
+     }
+ }
+@@ -50,6 +56,41 @@
  #[marmot_uniffi_macros::on_tokio_runtime]
  #[uniffi::export]
  impl Marmot {
@@ -2109,11 +2308,71 @@ index 51e1a37..002f06d 100644
 +        muted: bool,
 +        expected_id: Option<String>,
 +    ) -> Result<Option<bool>, MarmotKitError> {
-+        Ok(self.runtime
++        Ok(self
++            .runtime
 +            .set_social_mute(&account_ref, &target, muted, expected_id.as_deref())
++            .await?)
++    }
++
++    pub async fn set_social_mute_entry(
++        &self,
++        account_ref: String,
++        name: String,
++        value: String,
++        is_private: bool,
++        present: bool,
++        expected_id: Option<String>,
++    ) -> Result<Option<bool>, MarmotKitError> {
++        Ok(self
++            .runtime
++            .set_social_mute_entry(
++                &account_ref,
++                &name,
++                &value,
++                is_private,
++                present,
++                expected_id.as_deref(),
++            )
 +            .await?)
 +    }
 +
      pub async fn block_user(
          &self,
          account_ref: String,
+diff --git a/crates/storage-sqlite/src/app/transport/user_blocks.rs b/crates/storage-sqlite/src/app/transport/user_blocks.rs
+--- a/crates/storage-sqlite/src/app/transport/user_blocks.rs
++++ b/crates/storage-sqlite/src/app/transport/user_blocks.rs
+@@ -17,6 +17,9 @@
+ pub struct BlockListSnapshot {
+     pub revision: u64,
+     pub users: Vec<BlockedUser>,
++    pub mute_list_event_id: Option<String>,
++    pub public_mutes: Vec<Vec<String>>,
++    pub private_mutes: Vec<Vec<String>>,
+ }
+ 
+ #[derive(Clone, Default)]
+@@ -54,8 +57,11 @@
+ 
+     pub fn block_list_snapshot(&self) -> StorageResult<BlockListSnapshot> {
+         let conn = self.lock()?;
+-        let revision: i64 = conn
+-            .query_row("SELECT revision FROM user_block_list", [], |r| r.get(0))
++        let (revision, event_id, public, private): (i64, String, String, String) = conn
++            .query_row(
++                "SELECT revision,event_id,public_tags,private_tags FROM user_block_list", [],
++                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
++            )
+             .storage()?;
+         let mut stmt = conn.prepare("SELECT public_key, is_private, created_at_ms FROM user_blocks ORDER BY created_at_ms DESC, public_key").storage()?;
+         let users = stmt
+@@ -72,6 +78,9 @@
+         Ok(BlockListSnapshot {
+             revision: crate::i64_to_u64(revision)?,
+             users,
++            mute_list_event_id: (!event_id.is_empty()).then_some(event_id),
++            public_mutes: serde_json::from_str(&public).map_err(json_error)?,
++            private_mutes: serde_json::from_str(&private).map_err(json_error)?,
+         })
+     }
+ 

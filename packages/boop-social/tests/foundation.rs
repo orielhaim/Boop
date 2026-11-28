@@ -9,11 +9,11 @@ use boop_social::{
     SocialCancellation, SocialEngine, SocialError, SocialSession,
 };
 use nostr::event::SignEvent;
-use nostr::prelude::{Event, Keys, Kind, Timestamp, UnsignedEvent};
+use nostr::prelude::{Event, Keys, Kind, Tag, Timestamp, UnsignedEvent};
 use nostr_sdk::prelude::{Client, LocalRelay};
 use rstest::rstest;
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use common::{ENABLED, STORAGE_KEY, await_publication, enable, options, root, write_relay};
 
@@ -33,6 +33,8 @@ struct TestSigner {
     signing: Signing,
     entered: Notify,
     authorizations: AtomicUsize,
+    blocked: watch::Sender<boop_social::HostModerationSnapshot>,
+    delivered: watch::Sender<Vec<String>>,
 }
 
 impl TestSigner {
@@ -45,12 +47,56 @@ impl TestSigner {
             signing,
             entered: Notify::new(),
             authorizations: AtomicUsize::new(0),
+            blocked: watch::channel(boop_social::HostModerationSnapshot {
+                revision: 0,
+                blocked: Vec::new(),
+                mute_list: None,
+            })
+            .0,
+            delivered: watch::channel(Vec::new()).0,
         })
     }
 }
 
 #[async_trait::async_trait]
 impl HostSigner for TestSigner {
+    async fn transform_private_list(
+        &self,
+        _request: boop_social::PrivateListCipher,
+    ) -> Result<String, HostError> {
+        Err(HostError::IdentityUnavailable)
+    }
+
+    async fn block_list(
+        &self,
+        _account: String,
+        _generation: u64,
+    ) -> Result<boop_social::HostModerationSnapshot, HostError> {
+        Ok(self.blocked.borrow().clone())
+    }
+
+    async fn observe_block_list(
+        &self,
+        _account: String,
+        _generation: u64,
+        revision: u64,
+    ) -> Result<boop_social::HostModerationSnapshot, HostError> {
+        let mut changed = self.blocked.subscribe();
+        let current = changed
+            .wait_for(|state| state.revision != revision)
+            .await
+            .map_err(|_| HostError::Cancelled)?;
+        Ok(current.clone())
+    }
+
+    async fn deliver_notification(
+        &self,
+        request: boop_social::HostNotification,
+    ) -> Result<(), HostError> {
+        self.delivered.send_modify(|ids| ids.push(request.id));
+        Ok(())
+    }
+
     async fn identity_owned(
         &self,
         _: String,
@@ -475,4 +521,108 @@ async fn invalidating_the_session_before_publication_sends_no_event(root: TempDi
     reader.shutdown().await;
     engine.shutdown().await.unwrap();
     relay.shutdown();
+}
+
+#[rstest]
+#[tokio::test]
+async fn committed_notifications_use_host_blocks_and_persist_read_state(root: TempDir) {
+    let signer = TestSigner::new(Signing::Correct);
+    let engine = SocialEngine::new(options(&root, 5_000, false)).unwrap();
+    let blocked = Keys::generate();
+    let other = Keys::generate();
+    signer.blocked.send_modify(|state| {
+        state.revision += 1;
+        state.blocked = vec![blocked.public_key().to_hex()];
+    });
+    let session = enable(&engine, &signer).await;
+    let mention = |keys: &Keys, content| {
+        keys.sign_event(UnsignedEvent::new(
+            keys.public_key(),
+            Timestamp::now(),
+            Kind::TextNote,
+            [Tag::public_key(signer.keys.public_key())],
+            content,
+        ))
+        .unwrap()
+    };
+    let withheld = mention(&blocked, "suppressed");
+    let visible = mention(&other, "hello");
+    let mut observed = signer.delivered.subscribe();
+    for event in [&withheld, &visible, &visible] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let id = visible.id.to_hex();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        observed.wait_for(|ids| !ids.is_empty()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(observed.borrow().len(), 1);
+    let page = session.clone().notifications(10, None).await.unwrap();
+    assert_eq!(page.notifications.len(), 1);
+    assert_eq!(
+        page.notifications[0].kind,
+        boop_social::NotificationKind::Mention
+    );
+    assert!(!page.notifications[0].read);
+    session
+        .clone()
+        .mark_notifications_read(vec![id.clone()])
+        .await
+        .unwrap();
+    engine.clone().retire(session.generation()).await.unwrap();
+    let reopened = enable(&engine, &signer).await;
+    let page = reopened.clone().notifications(10, None).await.unwrap();
+    assert_eq!(page.notifications.len(), 1);
+    assert_eq!(page.notifications[0].id, id);
+    assert!(page.notifications[0].read);
+    assert_eq!(observed.borrow().len(), 1);
+    let window = reopened
+        .clone()
+        .open_feed(
+            boop_social::FeedSource::Profile {
+                public_key: other.public_key().to_hex(),
+            },
+            5,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let first = window.snapshot().unwrap();
+    assert_eq!(first.posts[0].id, id);
+    signer.blocked.send_modify(|state| {
+        state.revision += 1;
+        state.mute_list = Some(boop_social::HostMuteList {
+            event_id: Some(id.clone()),
+            public_tags: vec![],
+            private_tags: vec![vec!["word".into(), "HELLO".into()]],
+        });
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut snapshot = first;
+        while !snapshot.posts.is_empty() {
+            window
+                .observe(snapshot.revision, SocialCancellation::new())
+                .await
+                .unwrap();
+            snapshot = window.snapshot().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        reopened
+            .notifications(10, None)
+            .await
+            .unwrap()
+            .notifications
+            .is_empty()
+    );
+    engine.shutdown().await.unwrap();
 }

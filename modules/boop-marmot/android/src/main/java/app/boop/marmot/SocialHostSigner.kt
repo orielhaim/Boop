@@ -2,13 +2,18 @@ package app.boop.marmot
 
 import app.boop.social.ffi.HostException
 import app.boop.social.ffi.HostIdentityRequest
+import app.boop.social.ffi.HostModerationSnapshot
+import app.boop.social.ffi.HostNotification
 import app.boop.social.ffi.HostSigner
 import app.boop.social.ffi.IdentityKind
+import app.boop.social.ffi.PrivateListCipher
 import app.boop.social.ffi.SignEventRequest
 import app.boop.social.ffi.SigningPurpose
 import app.boop.social.ffi.SessionPolicy
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /** Native bridge from the independent Social FFI to this account's MDK signer. */
 internal class SocialHostSigner(
@@ -17,6 +22,10 @@ internal class SocialHostSigner(
   private val eligible: suspend (String) -> Boolean,
   private val signWithMdk: suspend (String, String) -> String,
   private val writeIdentity: (suspend (HostIdentityRequest) -> Unit)?,
+  private val cipherWithMdk: suspend (String, String, Boolean) -> String,
+  private val readBlockList: suspend (String) -> HostModerationSnapshot,
+  private val waitForBlockListChange: suspend (String, ULong) -> HostModerationSnapshot,
+  private val postNotification: suspend (HostNotification) -> Unit,
 ) : HostSigner {
   @Volatile private var sessionGeneration: ULong? = null
 
@@ -52,9 +61,11 @@ internal class SocialHostSigner(
     val kind = event.optInt("kind", -1)
     val permitted = when (request.purpose) {
       SigningPurpose.PUBLIC_TEXT_NOTE -> kind == 1 && tags.length() == 0
-      SigningPurpose.PUBLIC_EVENT -> kind in setOf(1, 6, 7, 16)
-      SigningPurpose.PUBLIC_IDENTITY_STATE -> writeIdentity == null && kind in setOf(0, 3, 10000, 10002)
+      SigningPurpose.PUBLIC_EVENT -> kind in setOf(1, 6, 7, 16, 20, 21, 22, 1018, 1068, 1111, 30023, 34235, 34236)
+      SigningPurpose.PUBLIC_IDENTITY_STATE -> writeIdentity == null && kind in setOf(0, 3, 10002)
       SigningPurpose.PUBLIC_MEDIA_UPLOAD -> kind == 24242 && permitsPublicMediaUpload(event)
+      SigningPurpose.PUBLIC_LIST -> kind in setOf(10001, 10003, 10015, 30000, 30003, 30004, 30005, 30006, 30007, 30015, 39089, 39092)
+      SigningPurpose.PUBLIC_REPORT -> kind == 1984
     }
     if (!permitted || event.optString("pubkey") != account ||
       event.opt("id") !is String || event.opt("created_at") !is Number || event.opt("content") !is String) {
@@ -76,6 +87,55 @@ internal class SocialHostSigner(
     }
     authorize(request.account, request.generation)
     return signature
+  }
+
+  override suspend fun transformPrivateList(request: PrivateListCipher): String {
+    authorize(request.account, request.generation)
+    val transformed = try {
+      cipherWithMdk(account, request.payload, request.encrypt)
+    } catch (_: CancellationException) {
+      throw HostException.Cancelled()
+    } catch (_: Throwable) {
+      throw HostException.IdentityUnavailable()
+    }
+    authorize(request.account, request.generation)
+    return transformed
+  }
+
+  override suspend fun blockList(account: String, generation: ULong): HostModerationSnapshot =
+    readModeration(account, generation) { readBlockList(account) }
+
+  override suspend fun observeBlockList(account: String, generation: ULong, revision: ULong): HostModerationSnapshot =
+    readModeration(account, generation) { waitForBlockListChange(account, revision) }
+
+  private suspend fun readModeration(
+    account: String,
+    generation: ULong,
+    read: suspend () -> HostModerationSnapshot,
+  ): HostModerationSnapshot {
+    authorize(account, generation)
+    val snapshot = try {
+      read()
+    } catch (_: CancellationException) {
+      throw HostException.Cancelled()
+    } catch (_: Throwable) {
+      throw HostException.IdentityUnavailable()
+    }
+    authorize(account, generation)
+    return snapshot
+  }
+
+  override suspend fun deliverNotification(request: HostNotification) {
+    authorize(request.account, request.generation)
+    try {
+      currentCoroutineContext().ensureActive()
+      postNotification(request)
+    } catch (_: CancellationException) {
+      throw HostException.Cancelled()
+    } catch (_: Throwable) {
+      throw HostException.IdentityUnavailable()
+    }
+    authorize(request.account, request.generation)
   }
 
   private fun permitsPublicMediaUpload(event: JSONObject): Boolean {

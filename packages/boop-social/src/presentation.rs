@@ -56,6 +56,9 @@ pub enum PostVisibility {
     Withdrawn,
     Muted,
     Superseded,
+    Blocked,
+    Hidden,
+    Filtered,
 }
 
 impl PostVisibility {
@@ -70,6 +73,7 @@ pub struct AuthorRelationship {
     pub follows: Option<bool>,
     pub follows_you: Option<bool>,
     pub muted: bool,
+    pub social_distance: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Record)]
@@ -128,7 +132,7 @@ impl PostKind {
         Some(match kind.as_u16() {
             1 => Self::Note,
             20 => Self::Picture,
-            21 | 22 => Self::Video,
+            21 | 22 | 34235 | 34236 => Self::Video,
             30023 => Self::Article,
             1111 => Self::Comment,
             6 | 16 => Self::Repost,
@@ -157,6 +161,7 @@ pub struct PostView {
     pub quote: Option<ContentReference>,
     pub repost: Option<ContentReference>,
     pub engagement: EngagementSummary,
+    pub poll: Option<crate::PollView>,
     pub relationship: AuthorRelationship,
     pub publication: Option<PublicationState>,
     pub visibility: PostVisibility,
@@ -428,7 +433,7 @@ fn comment_reference(target: CommentTarget<'_>) -> Option<Reference> {
     })
 }
 
-fn quote_reference(tag: &Tag) -> Option<Reference> {
+pub(crate) fn quote_reference(tag: &Tag) -> Option<Reference> {
     match Nip18Tag::try_from(tag).ok()? {
         Nip18Tag::Quote { id, relay_hint, .. } => {
             Some(Reference::new(Target::Event(id), relay_hint, None))
@@ -562,7 +567,9 @@ pub(crate) fn native_filter(filter: &Filter) -> Result<NativeFilter, SocialError
 pub(crate) fn event_from_note(note: &Note<'_>) -> Result<Event, SocialError> {
     let kind = Kind::from_u16(u16::try_from(note.kind()).map_err(|_| SocialError::InvalidEvent)?);
     protocol::classify(kind)?;
-    if note.is_rumor() {
+    if note.is_rumor()
+        || (crate::lists::is_list(kind) && !crate::lists::encrypted_payload(note.content(), true))
+    {
         return Err(SocialError::InvalidEvent);
     }
     let tags = note
@@ -593,6 +600,9 @@ pub(crate) struct ReadView<'a> {
     private: &'a Connection,
     viewer: PublicKey,
     pub(crate) allow_loopback: bool,
+    moderation: Option<&'a crate::moderation::Moderation>,
+    lists: Option<&'a crate::lists::ListCache>,
+    distances: Option<&'a BTreeMap<PublicKey, u8>>,
 }
 
 pub(crate) struct ProjectedPosts {
@@ -616,7 +626,51 @@ impl<'a> ReadView<'a> {
             private,
             viewer,
             allow_loopback,
+            moderation: None,
+            lists: None,
+            distances: None,
         })
+    }
+
+    pub(crate) fn with_state(
+        mut self,
+        moderation: &'a crate::moderation::Moderation,
+        lists: &'a crate::lists::ListCache,
+    ) -> Self {
+        self.moderation = Some(moderation);
+        self.lists = Some(lists);
+        self
+    }
+
+    pub(crate) fn private_list_head(
+        &self,
+        address: &Coordinate,
+    ) -> Result<Option<Event>, SocialError> {
+        if address.public_key != self.viewer {
+            return Err(SocialError::Unauthorized);
+        }
+        crate::lists::retained_head(self.private, address, self.latest(address)?)
+    }
+
+    pub(crate) fn private_list(&self, coordinate: &Coordinate, head: EventId) -> Option<&[Tag]> {
+        let (id, tags) = self.lists?.0.get(coordinate)?;
+        (head == *id).then_some(tags)
+    }
+
+    pub(crate) fn permits_post(&self, event: &Event) -> bool {
+        self.moderation
+            .is_none_or(|moderation| moderation.decision(event, self.distances).visible())
+    }
+
+    pub(crate) fn with_distances(mut self, distances: Option<&'a BTreeMap<PublicKey, u8>>) -> Self {
+        self.distances = distances;
+        self
+    }
+
+    pub(crate) fn social_distance(&self, author: PublicKey) -> Option<u8> {
+        self.distances
+            .and_then(|distances| distances.get(&author))
+            .copied()
     }
 
     pub(crate) fn event(&self, id: EventId) -> Result<Option<Event>, SocialError> {
@@ -681,7 +735,7 @@ impl<'a> ReadView<'a> {
             .remove(coordinate))
     }
 
-    fn latest_many(
+    pub(crate) fn latest_many(
         &self,
         coordinates: &[Coordinate],
     ) -> Result<BTreeMap<Coordinate, Event>, SocialError> {
@@ -864,7 +918,6 @@ impl<'a> ReadView<'a> {
                 ]
             })
             .collect();
-        state_keys.push(Coordinate::new(Kind::MuteList, self.viewer));
         state_keys.push(Coordinate::new(Kind::ContactList, self.viewer));
         state_keys.sort();
         state_keys.dedup();
@@ -887,7 +940,7 @@ impl<'a> ReadView<'a> {
         let engagement_filters = reference_filters(
             post_targets.iter(),
             &[
-                ('e', &[1, 6, 7, 16, 1111]),
+                ('e', &[1, 6, 7, 16, 1018, 1111]),
                 ('a', &[7, 16, 1111]),
                 ('q', &[1, 20, 1111, 30023]),
             ],
@@ -935,35 +988,6 @@ impl<'a> ReadView<'a> {
             now,
             &withdrawals,
         );
-        let muted = available_state(
-            &author_state,
-            self.viewer,
-            Kind::MuteList,
-            now,
-            &withdrawals,
-        );
-        let mut muted_authors = HashSet::new();
-        let mut muted_events = HashSet::new();
-        let mut muted_hashtags = HashSet::new();
-        if let Some(event) = muted {
-            for tag in event.tags.iter() {
-                let [name, value, ..] = tag.as_slice() else {
-                    continue;
-                };
-                match name.as_str() {
-                    "p" => {
-                        muted_authors.extend(PublicKey::from_hex(value).ok());
-                    }
-                    "e" => {
-                        muted_events.extend(EventId::from_hex(value).ok());
-                    }
-                    "t" => {
-                        muted_hashtags.insert(value.to_lowercase());
-                    }
-                    _ => {}
-                }
-            }
-        }
         let viewer_follows: Option<HashSet<_>> =
             follows.map(|event| event.tags.public_keys().collect());
         let mut profiles = HashMap::new();
@@ -977,14 +1001,6 @@ impl<'a> ReadView<'a> {
                 PostVisibility::Withdrawn
             } else if event.is_expired_at(now) {
                 PostVisibility::Expired
-            } else if muted_authors.contains(&event.pubkey)
-                || muted_events.contains(&event.id)
-                || event.tags.iter().any(|tag| {
-                    matches!(tag.as_slice(), [name, value, ..]
-                    if name == "t" && muted_hashtags.contains(&value.to_lowercase()))
-                })
-            {
-                PostVisibility::Muted
             } else if event
                 .coordinate()
                 .as_ref()
@@ -992,12 +1008,9 @@ impl<'a> ReadView<'a> {
                 .is_some_and(|latest| latest.id != event.id)
             {
                 PostVisibility::Superseded
-            } else if tag_value(event, "content-warning").is_some()
-                || event.tags.iter().any(|tag| match tag.as_slice() {
-                    [name, ..] => name == "content-warning",
-                    _ => false,
-                })
-            {
+            } else if let Some(moderation) = self.moderation {
+                moderation.decision(event, self.distances)
+            } else if event.tags.iter().any(|tag| tag.kind() == "content-warning") {
                 PostVisibility::Sensitive
             } else {
                 PostVisibility::Visible
@@ -1011,6 +1024,18 @@ impl<'a> ReadView<'a> {
             &visibility,
             scan_limited,
         );
+        let mut votes = BTreeMap::<EventId, Vec<&Event>>::new();
+        for vote in related
+            .iter()
+            .filter(|event| event.kind == Kind::PollResponse)
+        {
+            let mut ids = vote.tags.event_ids();
+            if let Some(id) = ids.next()
+                && ids.next().is_none()
+            {
+                votes.entry(id).or_default().push(vote);
+            }
+        }
         let preview = |reference: &Reference| {
             let target = reference.target.view();
             let preview = resolved
@@ -1037,7 +1062,10 @@ impl<'a> ReadView<'a> {
                     &withdrawals,
                 )
                 .map(|event| event.tags.public_keys().any(|key| key == self.viewer)),
-                muted: muted_authors.contains(&event.pubkey),
+                muted: self
+                    .moderation
+                    .is_some_and(|state| state.author_muted(event.pubkey)),
+                social_distance: self.social_distance(event.pubkey),
             };
             let mut references = Vec::new();
             let mut mentions = Vec::new();
@@ -1080,7 +1108,7 @@ impl<'a> ReadView<'a> {
                     None
                 },
                 content: is_public_content.then_some(input.document).flatten(),
-                attachments: if is_public_content {
+                attachments: if state == PostVisibility::Visible {
                     media::attachments(event)
                 } else {
                     Vec::new()
@@ -1100,6 +1128,17 @@ impl<'a> ReadView<'a> {
                     None
                 },
                 engagement: aggregates.remove(&event.id).unwrap_or_default(),
+                poll: if is_public_content && event.kind == Kind::Poll {
+                    crate::polls::project(
+                        event,
+                        votes.get(&event.id).map_or(&[], Vec::as_slice),
+                        self.viewer,
+                        visibility,
+                        scan_limited,
+                    )
+                } else {
+                    None
+                },
                 relationship,
                 publication: publication.get(&event.id).copied(),
                 visibility: state,
@@ -1154,7 +1193,7 @@ impl<'a> ReadView<'a> {
         Ok((events, limited))
     }
 
-    fn withdrawals(&self, targets: &[&Event]) -> Result<HashSet<EventId>, SocialError> {
+    pub(crate) fn withdrawals(&self, targets: &[&Event]) -> Result<HashSet<EventId>, SocialError> {
         let mut index: HashMap<Target, Vec<&Event>> = HashMap::new();
         for event in targets {
             for alias in Target::aliases(event).filter(|target| {
@@ -1232,7 +1271,7 @@ fn bounded_text(value: &str, max: usize) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn profile(author: PublicKey, event: Option<&Event>) -> ProfileSummary {
+pub(crate) fn profile(author: PublicKey, event: Option<&Event>) -> ProfileSummary {
     let data = event
         .and_then(|event| Metadata::from_json(&event.content).ok())
         .unwrap_or_default();

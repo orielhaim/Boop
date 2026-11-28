@@ -1,5 +1,7 @@
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nostr::prelude::{Coordinate, Event, EventId, Filter as NostrFilter, Timestamp};
@@ -12,9 +14,19 @@ use crate::SocialError;
 use crate::config::{MAX_EVENT_BYTES, MAX_QUERY_RESULTS};
 pub(crate) use crate::protocol::admit as admit_event;
 
+const GRAPH_KINDS: [u64; 3] = [3, 5, 10000];
+
 pub(crate) struct PublicStore {
     pub(crate) db: Ndb,
     commits: Option<Subscription>,
+    graph_commits: Option<Subscription>,
+    graph_revision: Arc<GraphRevision>,
+}
+
+#[derive(Default)]
+struct GraphRevision {
+    subscription: AtomicU64,
+    revision: AtomicU64,
 }
 
 impl PublicStore {
@@ -43,17 +55,42 @@ impl PublicStore {
                         })
             });
         let observed = changes.is_some();
+        let graph_revision = Arc::new(GraphRevision::default());
         if let Some(changes) = changes {
-            config = config.set_sub_callback(move |_| {
+            let graph_revision = graph_revision.clone();
+            config = config.set_sub_callback(move |subscription| {
+                if subscription == graph_revision.subscription.load(Ordering::Acquire) {
+                    graph_revision.revision.fetch_add(1, Ordering::Release);
+                }
                 changes.send_modify(|revision| *revision = revision.wrapping_add(1));
             });
         }
         let db = Ndb::new(path.to_str().ok_or(SocialError::Filesystem)?, &config)
             .map_err(public_error)?;
+        let graph_commits = observed
+            .then(|| {
+                db.subscribe(&[Filter::new().kinds(GRAPH_KINDS).build()])
+                    .map_err(public_error)
+            })
+            .transpose()?;
+        if let Some(subscription) = graph_commits {
+            graph_revision
+                .subscription
+                .store(subscription.id(), Ordering::Release);
+        }
         let commits = observed
             .then(|| db.subscribe(&[Filter::new().build()]).map_err(public_error))
             .transpose()?;
-        Ok(Self { db, commits })
+        Ok(Self {
+            db,
+            commits,
+            graph_commits,
+            graph_revision,
+        })
+    }
+
+    pub(crate) fn graph_revision(&self) -> u64 {
+        self.graph_revision.revision.load(Ordering::Acquire)
     }
 
     pub(crate) fn event(&self, id: EventId) -> Result<Option<String>, SocialError> {
@@ -63,6 +100,8 @@ impl PublicStore {
                 if note.is_rumor()
                     || !u16::try_from(note.kind())
                         .is_ok_and(|kind| crate::config::PUBLIC_KINDS.contains(&kind))
+                    || (crate::lists::is_list(nostr::prelude::Kind::from_u16(note.kind() as u16))
+                        && !crate::lists::encrypted_payload(note.content(), true))
                 {
                     return Ok(None);
                 }
@@ -104,6 +143,9 @@ impl PublicStore {
         relay: Option<&str>,
     ) -> Result<(), SocialError> {
         if let Some(subscription) = self.commits {
+            self.db.poll_for_notes(subscription, 64);
+        }
+        if let Some(subscription) = self.graph_commits {
             self.db.poll_for_notes(subscription, 64);
         }
         let message = format!("[\"EVENT\",{}]", event.as_json());
@@ -247,12 +289,16 @@ pub(crate) fn private_error(error: rusqlite::Error) -> SocialError {
 }
 
 pub(crate) struct AccountStore {
+    pub(crate) graph: crate::graph::GraphCache,
     pub(crate) public: Option<PublicStore>,
     pub(crate) unconfirmed: Option<EventId>,
     pub(crate) private: Connection,
     pub(crate) directory: PathBuf,
     pub(crate) changes: watch::Sender<u64>,
     pub(crate) cache_epoch: u64,
+    pub(crate) moderation: crate::moderation::Moderation,
+    pub(crate) lists: crate::lists::ListCache,
+    pub(crate) notification_revision: watch::Sender<u64>,
 }
 
 impl AccountStore {
@@ -288,7 +334,7 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        if version > 3 {
+        if version > 4 {
             return Err(SocialError::UnsupportedSchema);
         }
         if version < 2 {
@@ -313,6 +359,17 @@ impl AccountStore {
                 .map_err(private_error)?;
             transaction.commit().map_err(private_error)?;
         }
+        if version < 4 {
+            let transaction = private.transaction().map_err(private_error)?;
+            crate::moderation::migrate(&transaction)?;
+            crate::notifications::migrate(&transaction)?;
+            crate::lists::migrate(&transaction)?;
+            transaction
+                .pragma_update(None, "user_version", 4)
+                .map_err(private_error)?;
+            transaction.commit().map_err(private_error)?;
+        }
+        let moderation = crate::moderation::Moderation::load(&private)?;
         // Bound retained signed test events independently of the rebuildable cache.
         let pages: u32 = private
             .pragma_update_and_check(None, "max_page_count", 16_384, |row| row.get(0))
@@ -329,12 +386,16 @@ impl AccountStore {
         let public = PublicStore::open(&public_dir, cache_mib, Some(changes.clone()))?;
         crate::media::reset_downloads(&directory)?;
         Ok(Self {
+            graph: crate::graph::GraphCache::new(account),
             public: Some(public),
             unconfirmed: None,
             private,
             directory,
             changes,
             cache_epoch: 0,
+            moderation,
+            lists: Default::default(),
+            notification_revision: watch::channel(0).0,
         })
     }
 
@@ -371,6 +432,10 @@ impl AccountStore {
         let path = self.directory.join("public");
         remove_directory(&path)?;
         self.unconfirmed = None;
+        self.lists.0.clear();
+        if self.moderation.host_mute_list.is_none() {
+            self.moderation.set_mutes(None, &[]);
+        }
         self.public = Some(PublicStore::open(
             &path,
             cache_mib,
@@ -383,6 +448,23 @@ impl AccountStore {
     pub(crate) fn notify_views(&self) {
         self.changes
             .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn notify_notifications(&self) {
+        self.notification_revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn observe_graph_commit(&self, kind: nostr::prelude::Kind) {
+        if GRAPH_KINDS.contains(&u64::from(kind.as_u16()))
+            && let Some(public) = &self.public
+        {
+            public
+                .graph_revision
+                .revision
+                .fetch_add(1, Ordering::Release);
+            self.notify_views();
+        }
     }
 }
 

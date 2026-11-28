@@ -40,6 +40,7 @@ pub struct SocialSession {
     pub(crate) worker: AsyncMutex<()>,
     pub(crate) wake: Notify,
     pub(crate) active_send: Mutex<Option<(String, Arc<SocialCancellation>)>>,
+    pub(crate) active_search: Mutex<Option<Arc<SocialCancellation>>>,
     pub(crate) windows: Arc<Semaphore>,
 }
 
@@ -83,12 +84,22 @@ impl SocialSession {
                 });
                 let session = self.clone();
                 self.tasks.spawn_on(
-                    async move { session.supervise(token, network).await },
+                    async move {
+                        tokio::join!(
+                            session.supervise(token.clone(), network.clone()),
+                            crate::moderation::observe_blocks(&session, token.clone()),
+                            crate::notifications::observe_inbox(session.clone(), network, token),
+                        );
+                    },
                     &self.runtime,
                 );
             }
         } else if let Some(active) = authorization.active.take() {
             active.token.cancel();
+            if let Some(store) = self.store.lock().unwrap().as_mut() {
+                store.lists.0.clear();
+                store.moderation.deactivate();
+            }
         }
         Ok(())
     }
@@ -358,6 +369,18 @@ impl SocialSession {
         {
             return Err(SocialError::PublicStorage);
         }
+        let viewer = self.account_signer()?.account;
+        self.with_store(operation, |store| {
+            if !previously_observed {
+                store.observe_graph_commit(event.kind);
+            }
+            if event.pubkey == viewer
+                && (crate::lists::is_list(event.kind) || event.kind == Kind::EventDeletion)
+            {
+                crate::lists::committed(&store.private, viewer, &event)?;
+            }
+            crate::notifications::committed(store, viewer, &event)
+        })?;
         if let Some(relay) = relay.filter(|relay| relay.len() <= 232) {
             let added = self.with_store(operation, |store| {
                 let public = store.public()?;
@@ -641,7 +664,7 @@ impl SocialSession {
         tags: Vec<Vec<String>>,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Publication, SocialError> {
-        if !matches!(kind, 1 | 6 | 7 | 16) || tags.len() > 128 {
+        if !protocol::publishable_post(Kind::from(kind)) || tags.len() > 128 {
             return Err(SocialError::InvalidEvent);
         }
         validate_note_content(kind, &content)?;
@@ -761,67 +784,9 @@ impl SocialSession {
                 return Ok(Some(existing));
             }
             let coordinate = Coordinate::new(kind.event_kind(), signer.account);
-            let filter = protocol::replacement_filter(&coordinate);
-            session
-                .discover(&network, &[signer.account], &operation)
+            let latest = session
+                .identity_head(&network, &coordinate, &operation)
                 .await?;
-            let routes = session.with_store(&operation, |store| {
-                routing::Routing::load(&store.private, &[signer.account])
-            })?;
-            let configured =
-                session.with_store(&operation, |store| routing::relays(&store.private))?;
-            let mut targets: Vec<_> = configured
-                .into_iter()
-                .filter(|relay| relay.read || relay.write)
-                .map(|relay| relay.url)
-                .collect();
-            targets.extend(
-                routes
-                    .write_routes(&signer.account, &[], session.options.allow_loopback_relay)
-                    .await?,
-            );
-            targets.sort_unstable();
-            targets.dedup();
-            if targets.is_empty() || targets.len() > 16 {
-                return Err(SocialError::IdentityUnavailable);
-            }
-            let mut latest = None;
-            {
-                let responses = futures::stream::iter(targets)
-                    .map(|url| {
-                        let filter = filter.clone();
-                        let network = &network;
-                        let operation = &operation;
-                        let session = &session;
-                        async move {
-                            let _slot = network
-                                .slot(RequestPriority::Interactive, operation)
-                                .await?;
-                            let peer = network.peer(&url, operation).await?;
-                            peer.connect(operation)
-                                .await
-                                .map_err(|_| SocialError::IdentityUnavailable)?;
-                            sync::identity_snapshot(session, &peer, filter, operation).await
-                        }
-                    })
-                    .buffer_unordered(4)
-                    .collect::<Vec<_>>()
-                    .await;
-                for response in responses {
-                    if let Some(event) = response?
-                        && latest
-                            .as_ref()
-                            .is_none_or(|previous| protocol::wins(&event, previous))
-                    {
-                        latest = Some(event);
-                    }
-                }
-            }
-            let cached =
-                session.with_store(&operation, |store| store.public()?.latest(&coordinate))?;
-            if cached.as_ref().map(|event| event.id) != latest.as_ref().map(|event| event.id) {
-                return Err(SocialError::IdentityUnavailable);
-            }
             let unsigned = identity::prepare(signer.account, &base, latest.as_ref(), &change)?;
             if owned {
                 session
@@ -857,7 +822,76 @@ fn validate_note_content(kind: u16, content: &str) -> Result<(), SocialError> {
     Ok(())
 }
 impl SocialSession {
-    async fn delegate_identity(
+    pub(crate) async fn identity_head(
+        &self,
+        network: &Network,
+        coordinate: &Coordinate,
+        operation: &Operation,
+    ) -> Result<Option<Event>, SocialError> {
+        let filter = protocol::replacement_filter(coordinate);
+        self.discover(network, &[coordinate.public_key], operation)
+            .await?;
+        let routes = self.with_store(operation, |store| {
+            routing::Routing::load(&store.private, &[coordinate.public_key])
+        })?;
+        let configured = self.with_store(operation, |store| routing::relays(&store.private))?;
+        let mut targets: Vec<_> = configured
+            .into_iter()
+            .filter(|relay| relay.read || relay.write)
+            .map(|relay| relay.url)
+            .collect();
+        targets.extend(
+            routes
+                .write_routes(
+                    &coordinate.public_key,
+                    &[],
+                    self.options.allow_loopback_relay,
+                )
+                .await?,
+        );
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() || targets.len() > 16 {
+            return Err(SocialError::IdentityUnavailable);
+        }
+        let mut latest = None;
+        {
+            let responses = futures::stream::iter(targets)
+                .map(|url| {
+                    let filter = filter.clone();
+                    let session = self;
+                    async move {
+                        let _slot = network
+                            .slot(RequestPriority::Interactive, operation)
+                            .await?;
+                        let peer = network.peer(&url, operation).await?;
+                        peer.connect(operation)
+                            .await
+                            .map_err(|_| SocialError::IdentityUnavailable)?;
+                        sync::identity_snapshot(session, &peer, filter, operation).await
+                    }
+                })
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
+            for response in responses {
+                if let Some(event) = response?
+                    && latest
+                        .as_ref()
+                        .is_none_or(|previous| protocol::wins(&event, previous))
+                {
+                    latest = Some(event);
+                }
+            }
+        }
+        let cached = self.with_store(operation, |store| store.public()?.latest(coordinate))?;
+        if cached.as_ref().map(|event| event.id) != latest.as_ref().map(|event| event.id) {
+            return Err(SocialError::IdentityUnavailable);
+        }
+        Ok(latest)
+    }
+
+    pub(crate) async fn delegate_identity(
         &self,
         operation: &Operation,
         token: &str,
@@ -964,14 +998,32 @@ impl SocialSession {
             .collect())
     }
 
-    async fn enqueue(
+    pub(crate) async fn enqueue(
         &self,
         operation: &Operation,
         token: &str,
         request: &str,
         unsigned: &UnsignedEvent,
     ) -> Result<Publication, SocialError> {
-        let recipients = if matches!(unsigned.kind.as_u16(), 1 | 6 | 7 | 16) {
+        self.enqueue_to(
+            operation,
+            token,
+            request,
+            unsigned,
+            std::collections::BTreeSet::new(),
+        )
+        .await
+    }
+
+    pub(crate) async fn enqueue_to(
+        &self,
+        operation: &Operation,
+        token: &str,
+        request: &str,
+        unsigned: &UnsignedEvent,
+        destinations: std::collections::BTreeSet<String>,
+    ) -> Result<Publication, SocialError> {
+        let recipients = if protocol::publishable_post(unsigned.kind) {
             unsigned
                 .tags
                 .public_keys()
@@ -988,13 +1040,22 @@ impl SocialSession {
         let routing = self.with_store(operation, |store| {
             routing::Routing::load(&store.private, &authors)
         })?;
-        let mut urls = routing
+        let mut urls: Vec<_> = destinations.into_iter().collect();
+        let routed = routing
             .write_routes(
                 &unsigned.pubkey,
                 &recipients,
                 self.options.allow_loopback_relay,
             )
             .await?;
+        for url in routed {
+            if urls.len() == 16 {
+                break;
+            }
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
         if unsigned.kind == Kind::RelayList {
             for tag in unsigned.tags.iter() {
                 let [name, url, rest @ ..] = tag.as_slice() else {

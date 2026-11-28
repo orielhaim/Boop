@@ -14,6 +14,30 @@ pub enum SigningPurpose {
     PublicEvent,
     PublicIdentityState,
     PublicMediaUpload,
+    PublicList,
+    PublicReport,
+}
+
+#[derive(uniffi::Record)]
+pub struct PrivateListCipher {
+    pub account: String,
+    pub generation: u64,
+    pub encrypt: bool,
+    pub payload: String,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HostModerationSnapshot {
+    pub revision: u64,
+    pub blocked: Vec<String>,
+    pub mute_list: Option<HostMuteList>,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HostMuteList {
+    pub event_id: Option<String>,
+    pub public_tags: Vec<Vec<String>>,
+    pub private_tags: Vec<Vec<String>>,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -38,6 +62,21 @@ pub trait HostSigner: Send + Sync {
         kind: IdentityKind,
     ) -> Result<bool, HostError>;
     async fn mutate_identity(&self, request: HostIdentityRequest) -> Result<(), HostError>;
+    async fn transform_private_list(&self, request: PrivateListCipher)
+    -> Result<String, HostError>;
+    async fn block_list(
+        &self,
+        account: String,
+        generation: u64,
+    ) -> Result<HostModerationSnapshot, HostError>;
+    async fn observe_block_list(
+        &self,
+        account: String,
+        generation: u64,
+        revision: u64,
+    ) -> Result<HostModerationSnapshot, HostError>;
+    async fn deliver_notification(&self, request: crate::HostNotification)
+    -> Result<(), HostError>;
 }
 
 pub(crate) struct AccountSigner {
@@ -63,6 +102,25 @@ pub(crate) fn parse_account(account: &str) -> Result<PublicKey, SocialError> {
 }
 
 impl AccountSigner {
+    pub(crate) async fn transform_list(
+        &self,
+        encrypt: bool,
+        payload: String,
+    ) -> Result<String, SocialError> {
+        self.authorize().await?;
+        let output = self
+            .host
+            .transform_private_list(PrivateListCipher {
+                account: self.account.to_hex(),
+                generation: self.generation,
+                encrypt,
+                payload,
+            })
+            .await?;
+        self.authorize().await?;
+        Ok(output)
+    }
+
     pub(crate) async fn sign_media_upload(
         &self,
         mut event: UnsignedEvent,
@@ -172,17 +230,20 @@ impl AsyncSignEvent for AccountSigner {
             if unsigned.pubkey != self.account {
                 return Err(SocialError::IdentityMismatch);
             }
-            if matches!(
-                unsigned.kind,
-                Kind::TextNote | Kind::Repost | Kind::GenericRepost | Kind::Reaction
-            ) && unsigned.tags.iter().any(|tag| tag.kind() == "expiration")
+            if (crate::protocol::publishable_post(unsigned.kind) || unsigned.kind.as_u16() == 1984)
+                && unsigned.tags.iter().any(|tag| tag.kind() == "expiration")
             {
                 return Err(SocialError::Unauthorized);
             }
             let purpose = match unsigned.kind {
                 Kind::TextNote if unsigned.tags.is_empty() => SigningPurpose::PublicTextNote,
-                Kind::TextNote | Kind::Repost | Kind::GenericRepost | Kind::Reaction => {
-                    SigningPurpose::PublicEvent
+                kind if crate::protocol::publishable_post(kind) => SigningPurpose::PublicEvent,
+                kind if kind.as_u16() == 1984 => SigningPurpose::PublicReport,
+                kind if crate::lists::is_list(kind) => {
+                    if kind == Kind::MuteList && self.identity_owned(IdentityKind::Mutes).await? {
+                        return Err(SocialError::Unauthorized);
+                    }
+                    SigningPurpose::PublicList
                 }
                 kind => {
                     let Some(kind) = IdentityKind::from_kind(kind) else {

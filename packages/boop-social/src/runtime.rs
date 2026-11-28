@@ -23,6 +23,16 @@ impl SocialCancellation {
     }
 }
 
+impl SocialCancellation {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        self.0.cancelled().await;
+    }
+}
+
 pub(crate) fn runtime() -> Result<Runtime, SocialError> {
     Builder::new_multi_thread()
         .thread_name("boop-social")

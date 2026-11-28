@@ -1170,6 +1170,8 @@ Graph expansion, search, and notification processing remain bounded and independ
 
 All functionality operates without a mandatory centralized provider.
 
+The Phase 4 SDK projects the graph from verified NostrDB heads and expands Discover through the existing routed windows. SQLCipher retains private list heads, moderation settings and notification state. Boop supplies revisioned MDK moderation snapshots and self-only list encryption through the native host. Search and notification relay scopes require explicit selection. The [SDK guide](README.md) documents the APIs, ranking policies, coverage, bounds and platform delivery limits.
+
 ---
 
 # Phase 5: Boop integration, optimization, and production readiness
