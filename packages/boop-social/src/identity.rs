@@ -1,0 +1,582 @@
+use nostr::prelude::{Event, EventId, Kind, PublicKey, RelayUrl, Tag, Timestamp, UnsignedEvent};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::Value;
+
+use crate::{SocialError, host::parse_account, protocol, publication, relay::RelayEndpoint};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum IdentityKind {
+    Profile,
+    Follows,
+    RelayDeclaration,
+    Mutes,
+}
+
+impl IdentityKind {
+    pub(crate) fn event_kind(self) -> Kind {
+        match self {
+            Self::Profile => Kind::Metadata,
+            Self::Follows => Kind::ContactList,
+            Self::RelayDeclaration => Kind::RelayList,
+            Self::Mutes => Kind::MuteList,
+        }
+    }
+
+    pub(crate) fn from_kind(kind: Kind) -> Option<Self> {
+        match kind {
+            Kind::Metadata => Some(Self::Profile),
+            Kind::ContactList => Some(Self::Follows),
+            Kind::RelayList => Some(Self::RelayDeclaration),
+            Kind::MuteList => Some(Self::Mutes),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ProfileField {
+    Name,
+    DisplayName,
+    About,
+    Picture,
+    Banner,
+    Nip05,
+    Lud16,
+    Website,
+}
+
+impl ProfileField {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::DisplayName => "display_name",
+            Self::About => "about",
+            Self::Picture => "picture",
+            Self::Banner => "banner",
+            Self::Nip05 => "nip05",
+            Self::Lud16 => "lud16",
+            Self::Website => "website",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum IdentityBase {
+    Current { event_id: String },
+    Initialize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum IdentityChange {
+    SetProfileField {
+        field: ProfileField,
+        value: Option<String>,
+    },
+    SetFollow {
+        pubkey: String,
+        following: bool,
+    },
+    SetRelay {
+        url: String,
+        read: bool,
+        write: bool,
+    },
+    SetMutedAccount {
+        pubkey: String,
+        muted: bool,
+    },
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct HostIdentityRequest {
+    pub version: u16,
+    pub account: String,
+    pub generation: u64,
+    pub base: IdentityBase,
+    pub change: IdentityChange,
+    pub unsigned_json: Option<String>,
+}
+
+pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "CREATE TABLE host_identity_receipts (
+            token TEXT PRIMARY KEY,
+            request TEXT NOT NULL,
+            complete INTEGER NOT NULL DEFAULT 0 CHECK(complete IN (0,1))
+        ) WITHOUT ROWID;",
+    )
+    .map_err(private_error)
+}
+
+pub(crate) fn host_receipt(
+    db: &Connection,
+    token: &str,
+    request: &str,
+) -> Result<bool, SocialError> {
+    let existing: Option<(String, bool)> = db
+        .query_row(
+            "SELECT request, complete FROM host_identity_receipts WHERE token=?1",
+            [token],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(private_error)?;
+    match existing {
+        Some((old, _)) if old != request => Err(SocialError::PublicationConflict),
+        Some((_, true)) => Ok(true),
+        Some((_, false)) => Err(SocialError::HostIdentityMutation),
+        None => {
+            if publication::status_for_request(db, token, request)?.is_some() {
+                return Err(SocialError::PublicationConflict);
+            }
+            Ok(false)
+        }
+    }
+}
+
+pub(crate) fn has_host_receipt(db: &Connection, token: &str) -> Result<bool, SocialError> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_identity_receipts WHERE token=?1)",
+        [token],
+        |row| row.get(0),
+    )
+    .map_err(private_error)
+}
+
+pub(crate) fn claim_host_receipt(
+    db: &Connection,
+    token: &str,
+    request: &str,
+) -> Result<(), SocialError> {
+    if host_receipt(db, token, request)? {
+        return Err(SocialError::PublicationConflict);
+    }
+    db.execute(
+        "INSERT INTO host_identity_receipts(token, request) VALUES (?1, ?2)",
+        (token, request),
+    )
+    .map_err(private_error)?;
+    Ok(())
+}
+
+pub(crate) fn finish_host_receipt(
+    db: &Connection,
+    token: &str,
+    outcome: &Result<(), SocialError>,
+) -> Result<(), SocialError> {
+    let statement = match outcome {
+        Ok(()) => "UPDATE host_identity_receipts SET complete=1 WHERE token=?1 AND complete=0",
+        Err(SocialError::IdentityConflict | SocialError::IdentityUnavailable) => {
+            "DELETE FROM host_identity_receipts WHERE token=?1 AND complete=0"
+        }
+        Err(_) => return Ok(()),
+    };
+    let rows = db.execute(statement, [token]).map_err(private_error)?;
+    if rows != 1 {
+        return Err(SocialError::PrivateStorage);
+    }
+    Ok(())
+}
+
+fn private_error(error: rusqlite::Error) -> SocialError {
+    tracing::warn!(code = ?error.sqlite_error_code(), "host identity receipt operation failed");
+    SocialError::PrivateStorage
+}
+
+impl IdentityChange {
+    pub(crate) fn kind(&self) -> IdentityKind {
+        match self {
+            Self::SetProfileField { .. } => IdentityKind::Profile,
+            Self::SetFollow { .. } => IdentityKind::Follows,
+            Self::SetRelay { .. } => IdentityKind::RelayDeclaration,
+            Self::SetMutedAccount { .. } => IdentityKind::Mutes,
+        }
+    }
+
+    pub(crate) fn validate(&self, allow_loopback: bool) -> Result<(), SocialError> {
+        match self {
+            Self::SetProfileField { value, .. } => {
+                if value
+                    .as_deref()
+                    .is_some_and(|value| value.len() > 4_096 || value.contains('\0'))
+                {
+                    return Err(SocialError::InvalidEvent);
+                }
+            }
+            Self::SetFollow { pubkey, .. } | Self::SetMutedAccount { pubkey, .. } => {
+                parse_account(pubkey)?;
+            }
+            Self::SetRelay { url, read, write } => {
+                if url.len() > 512 || RelayUrl::parse(url).is_err() {
+                    return Err(SocialError::UnsafeRelay);
+                }
+                if *read || *write {
+                    RelayEndpoint::parse(url, allow_loopback)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare(
+    account: PublicKey,
+    base: &IdentityBase,
+    current: Option<&Event>,
+    change: &IdentityChange,
+) -> Result<Option<UnsignedEvent>, SocialError> {
+    let kind = change.kind().event_kind();
+    match (base, current) {
+        (IdentityBase::Current { event_id }, Some(event))
+            if EventId::from_hex(event_id).ok() == Some(event.id)
+                && event.pubkey == account
+                && event.kind == kind => {}
+        (IdentityBase::Initialize, None) => {}
+        (IdentityBase::Current { .. }, None) => return Err(SocialError::IdentityUnavailable),
+        _ => return Err(SocialError::IdentityConflict),
+    }
+    let mut tags: Vec<Tag> = current
+        .map(|event| event.tags.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut content = current
+        .map(|event| event.content.clone())
+        .unwrap_or_default();
+    let changed = match change {
+        IdentityChange::SetProfileField { field, value } => {
+            let mut document = match current {
+                Some(_) => serde_json::from_str(&content).map_err(|_| SocialError::InvalidEvent)?,
+                None => serde_json::Map::new(),
+            };
+            let removed_alias =
+                *field == ProfileField::DisplayName && document.remove("displayName").is_some();
+            let previous = document.get(field.key());
+            let next = value.as_ref().map(|text| Value::String(text.clone()));
+            if previous == next.as_ref() && !removed_alias {
+                false
+            } else {
+                if let Some(next) = next {
+                    document.insert(field.key().to_owned(), next);
+                } else {
+                    document.remove(field.key());
+                }
+                content =
+                    serde_json::to_string(&document).map_err(|_| SocialError::InvalidEvent)?;
+                true
+            }
+        }
+        IdentityChange::SetFollow { pubkey, following } => {
+            modify_person_tag(&mut tags, pubkey, *following)
+        }
+        IdentityChange::SetMutedAccount { pubkey, muted } => {
+            modify_person_tag(&mut tags, pubkey, *muted)
+        }
+        IdentityChange::SetRelay { url, read, write } => {
+            modify_relay_tags(&mut tags, url, *read, *write)?
+        }
+    };
+    if !changed {
+        return Ok(None);
+    }
+    let now = Timestamp::now();
+    let timestamp = current.map_or(now, |event| now.max(event.created_at + 1u64));
+    if timestamp.as_secs() > now.as_secs().saturating_add(300) {
+        return Err(SocialError::IdentityConflict);
+    }
+    let mut unsigned = UnsignedEvent::new(account, timestamp, kind, tags, content);
+    unsigned.ensure_id();
+    protocol::validate_unsigned(&unsigned)?;
+    Ok(Some(unsigned))
+}
+
+fn modify_person_tag(tags: &mut Vec<Tag>, pubkey: &str, present: bool) -> bool {
+    let matches = |tag: &Tag| {
+        tag.kind() == "p"
+            && tag
+                .content()
+                .is_some_and(|key| key.eq_ignore_ascii_case(pubkey))
+    };
+    if present {
+        if tags.iter().any(matches) {
+            return false;
+        }
+        tags.push(Tag::parse(["p", pubkey]).expect("nonempty p tag"));
+        return true;
+    }
+
+    let previous_len = tags.len();
+    tags.retain(|tag| !matches(tag));
+    tags.len() != previous_len
+}
+
+fn modify_relay_tags(
+    tags: &mut Vec<Tag>,
+    url: &str,
+    read: bool,
+    write: bool,
+) -> Result<bool, SocialError> {
+    let canonical = RelayUrl::parse(url).map_err(|_| SocialError::UnsafeRelay)?;
+    let matches = |tag: &Tag| {
+        tag.kind() == "r"
+            && tag.as_slice().get(2).is_none_or(|marker| {
+                marker.eq_ignore_ascii_case("read") || marker.eq_ignore_ascii_case("write")
+            })
+            && tag
+                .content()
+                .and_then(|url| RelayUrl::parse(url).ok())
+                .as_ref()
+                == Some(&canonical)
+    };
+    let mut current = (false, false);
+    for tag in tags.iter().filter(|tag| matches(tag)) {
+        match tag.as_slice().get(2).map(String::as_str) {
+            None => current = (true, true),
+            Some(role) if role.eq_ignore_ascii_case("read") => current.0 = true,
+            Some(role) if role.eq_ignore_ascii_case("write") => current.1 = true,
+            _ => unreachable!(),
+        }
+    }
+    if current == (read, write) {
+        return Ok(false);
+    }
+    let mut replacement = Vec::with_capacity(tags.len() + 1);
+    let mut inserted = false;
+    for tag in tags.drain(..) {
+        if !matches(&tag) {
+            replacement.push(tag);
+            continue;
+        }
+        let extensions = tag.as_slice().get(3..).unwrap_or_default();
+        if !inserted && (read || write) {
+            append_relay_role(&mut replacement, url, read, write, extensions);
+            inserted = true;
+        } else if !extensions.is_empty() && (read || write) {
+            append_relay_role(&mut replacement, url, read, write, extensions);
+        }
+    }
+    if !inserted && (read || write) {
+        append_relay_role(&mut replacement, url, read, write, &[]);
+    }
+    *tags = replacement;
+    Ok(true)
+}
+
+fn append_relay_role(
+    tags: &mut Vec<Tag>,
+    url: &str,
+    read: bool,
+    write: bool,
+    extensions: &[String],
+) {
+    let roles: &[Option<&str>] = match (read, write, extensions.is_empty()) {
+        (true, true, true) => &[None],
+        (true, true, false) => &[Some("read"), Some("write")],
+        (true, false, _) => &[Some("read")],
+        (false, true, _) => &[Some("write")],
+        _ => &[],
+    };
+    for role in roles {
+        let mut fields = vec!["r".to_owned(), url.to_owned()];
+        fields.extend(role.map(str::to_owned));
+        fields.extend_from_slice(extensions);
+        tags.push(Tag::parse(fields).expect("nonempty r tag"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nostr::event::SignEvent;
+    use nostr::prelude::Keys;
+    use serde_json::json;
+
+    use super::*;
+
+    fn state(
+        keys: &Keys,
+        kind: Kind,
+        tags: &[&[&str]],
+        content: &str,
+        timestamp: Timestamp,
+    ) -> Event {
+        let event = UnsignedEvent::new(
+            keys.public_key(),
+            timestamp,
+            kind,
+            tags.iter()
+                .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+            content,
+        );
+        keys.sign_event(event).unwrap()
+    }
+
+    fn base(event: &Event) -> IdentityBase {
+        IdentityBase::Current {
+            event_id: event.id.to_hex(),
+        }
+    }
+
+    #[test]
+    fn stale_and_unavailable_heads_cannot_replace_a_follow_list() {
+        let keys = Keys::generate();
+        let target = Keys::generate().public_key().to_hex();
+        let account = keys.public_key();
+        let first = state(&keys, Kind::ContactList, &[], "first", Timestamp::now());
+        let latest = state(
+            &keys,
+            Kind::ContactList,
+            &[&["extension", "keep"]],
+            "legacy relay map",
+            first.created_at + 1u64,
+        );
+        let change = IdentityChange::SetFollow {
+            pubkey: target.clone(),
+            following: true,
+        };
+        assert!(matches!(
+            prepare(account, &base(&first), Some(&latest), &change),
+            Err(SocialError::IdentityConflict)
+        ));
+        assert!(matches!(
+            prepare(account, &base(&latest), None, &change),
+            Err(SocialError::IdentityUnavailable)
+        ));
+        assert!(matches!(
+            prepare(account, &IdentityBase::Initialize, Some(&latest), &change),
+            Err(SocialError::IdentityConflict)
+        ));
+        let edited = prepare(account, &base(&latest), Some(&latest), &change)
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.content, "legacy relay map");
+        assert_eq!(edited.tags[0].as_slice(), ["extension", "keep"]);
+        assert_eq!(edited.tags[1].as_slice(), ["p", &target]);
+        assert!(edited.created_at > latest.created_at);
+    }
+
+    #[test]
+    fn profile_removal_preserves_extension_metadata_and_tags() {
+        let keys = Keys::generate();
+        let document = json!({"displayName": "old", "name": "keep", "unknown": {"flag": true}});
+        let event = state(
+            &keys,
+            Kind::Metadata,
+            &[&["extension", "opaque", "metadata"]],
+            &document.to_string(),
+            Timestamp::now(),
+        );
+        let edited = prepare(
+            keys.public_key(),
+            &base(&event),
+            Some(&event),
+            &IdentityChange::SetProfileField {
+                field: ProfileField::DisplayName,
+                value: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(edited.tags, event.tags);
+        assert_eq!(
+            serde_json::from_str::<Value>(&edited.content).unwrap(),
+            json!({"name": "keep", "unknown": {"flag": true}})
+        );
+    }
+
+    #[test]
+    fn changing_a_relay_role_preserves_unrelated_and_extension_tags() {
+        let keys = Keys::generate();
+        let current = state(
+            &keys,
+            Kind::RelayList,
+            &[
+                &["r", "wss://relay.example", "read", "extension payload"],
+                &["r", "wss://relay.example", "custom-role", "keep"],
+                &["r", "wss://other.example"],
+            ],
+            "opaque",
+            Timestamp::now(),
+        );
+        let edited = prepare(
+            keys.public_key(),
+            &base(&current),
+            Some(&current),
+            &IdentityChange::SetRelay {
+                url: "wss://relay.example/".into(),
+                read: false,
+                write: true,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            edited.tags[0].as_slice(),
+            ["r", "wss://relay.example/", "write", "extension payload"]
+        );
+        assert!(edited.tags.iter().skip(1).eq(current.tags.iter().skip(1)));
+        assert_eq!(edited.content, current.content);
+    }
+
+    #[test]
+    fn editing_a_public_mute_preserves_encrypted_entries() {
+        let keys = Keys::generate();
+        let target = Keys::generate().public_key().to_hex();
+        let current = state(
+            &keys,
+            Kind::MuteList,
+            &[&["p", &target], &["word", "unchanged"]],
+            "uninterpreted ciphertext",
+            Timestamp::now(),
+        );
+        let edited = prepare(
+            keys.public_key(),
+            &base(&current),
+            Some(&current),
+            &IdentityChange::SetMutedAccount {
+                pubkey: target,
+                muted: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(edited.tags.len(), 1);
+        assert_eq!(edited.tags[0].as_slice(), ["word", "unchanged"]);
+        assert_eq!(edited.content, current.content);
+    }
+
+    #[test]
+    fn interrupted_host_write_keeps_its_claim_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("identity.sqlite");
+        let connection = Connection::open(&path).unwrap();
+        publication::migrate(&connection).unwrap();
+        migrate(&connection).unwrap();
+        let token = "host-edit";
+        let request = "follow-one-account";
+        assert!(!host_receipt(&connection, token, request).unwrap());
+        claim_host_receipt(&connection, token, request).unwrap();
+        drop(connection);
+
+        let connection = Connection::open(&path).unwrap();
+        assert!(matches!(
+            claim_host_receipt(&connection, token, request),
+            Err(SocialError::HostIdentityMutation)
+        ));
+        assert!(matches!(
+            host_receipt(&connection, token, "different-intent"),
+            Err(SocialError::PublicationConflict)
+        ));
+        let rejected = "host-preflight-rejected";
+        claim_host_receipt(&connection, rejected, request).unwrap();
+        finish_host_receipt(
+            &connection,
+            rejected,
+            &Err(SocialError::IdentityUnavailable),
+        )
+        .unwrap();
+        assert!(!host_receipt(&connection, rejected, request).unwrap());
+
+        let confirmed = "host-confirmed";
+        claim_host_receipt(&connection, confirmed, request).unwrap();
+        finish_host_receipt(&connection, confirmed, &Ok(())).unwrap();
+        assert!(host_receipt(&connection, confirmed, request).unwrap());
+    }
+}

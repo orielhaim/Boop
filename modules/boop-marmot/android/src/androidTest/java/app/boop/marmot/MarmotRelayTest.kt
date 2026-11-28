@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.ipf.marmotkit.*
 import app.boop.social.ffi.SocialCancellation
+import app.boop.social.ffi.PublicationState
+import app.boop.social.ffi.RelayConfig
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
@@ -75,11 +77,23 @@ class MarmotRelayTest {
       assertTrue(session.recentNotes(10u).any { JSONObject(it).getString("id") == signedEvent.getString("id") })
 
       if (relay != null) {
-        val published = SocialCancellation().use {
-          session.publishNote(relay, "Published through the controlled local relay", it)
+        session.configureRelays(listOf(RelayConfig(url = relay, read = true, write = true, discovery = false)))
+        val token = UUID.randomUUID().toString()
+        SocialCancellation().use {
+          session.enqueueNote(token, "Published through the controlled local relay", it)
         }
-        val publishedId = JSONObject(published).getString("id")
-        val cached = checkNotNull(session.cachedEvent(publishedId))
+        var publishedId: String? = null
+        withTimeout(10_000) {
+          while (publishedId == null) {
+            val status = checkNotNull(session.publicationStatus(token))
+            if (status.state == PublicationState.ACKNOWLEDGED || status.state == PublicationState.REPLICATED) {
+              publishedId = checkNotNull(status.eventId)
+            } else {
+              delay(20)
+            }
+          }
+        }
+        val cached = checkNotNull(session.cachedEvent(checkNotNull(publishedId)))
         assertEquals(publishedId, JSONObject(cached).getString("id"))
         assertEquals(createdAccount, JSONObject(cached).getString("pubkey"))
         assertTrue(session.recentNotes(10u).any { JSONObject(it).getString("id") == publishedId })

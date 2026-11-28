@@ -1,0 +1,206 @@
+use nostr::prelude::{
+    Coordinate, Event, EventId, Filter, Kind, PublicKey, Tag, Timestamp, UnsignedEvent,
+};
+
+use crate::SocialError;
+use crate::config::{MAX_EVENT_BYTES, PUBLIC_KINDS};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PublicEventClass {
+    Note,
+    Reaction,
+    Repost,
+    Profile,
+    Follows,
+    RelayDeclaration,
+    List,
+    Article,
+    Poll,
+    Comment,
+    Withdrawal,
+}
+
+pub(crate) fn classify(kind: Kind) -> Result<PublicEventClass, SocialError> {
+    use PublicEventClass::*;
+    Ok(match kind.as_u16() {
+        0 => Profile,
+        1 | 20 => Note,
+        3 => Follows,
+        5 => Withdrawal,
+        6 | 16 => Repost,
+        7 => Reaction,
+        1018 | 1068 => Poll,
+        1111 => Comment,
+        10002 => RelayDeclaration,
+        10000 | 30000 | 30003 => List,
+        30023 => Article,
+        _ => return Err(SocialError::InvalidEvent),
+    })
+}
+
+pub(crate) fn admit(raw: &str) -> Result<Event, SocialError> {
+    if raw.len() > MAX_EVENT_BYTES {
+        return Err(SocialError::InvalidEvent);
+    }
+    let event = Event::from_json(raw).map_err(|_| SocialError::InvalidEvent)?;
+    validate(&event)?;
+    Ok(event)
+}
+
+pub(crate) fn validate(event: &Event) -> Result<PublicEventClass, SocialError> {
+    let class = validate_payload(event.kind, event.created_at, &event.tags, &event.content)?;
+    if event.as_json().len() > MAX_EVENT_BYTES {
+        return Err(SocialError::InvalidEvent);
+    }
+    event.verify().map_err(|_| SocialError::InvalidSignature)?;
+    Ok(class)
+}
+
+pub(crate) fn validate_unsigned(event: &UnsignedEvent) -> Result<(), SocialError> {
+    validate_payload(event.kind, event.created_at, &event.tags, &event.content)?;
+    if event.as_json().len() > MAX_EVENT_BYTES - 256 {
+        return Err(SocialError::InvalidEvent);
+    }
+    event.verify_id().map_err(|_| SocialError::InvalidEvent)
+}
+
+fn validate_payload(
+    kind: Kind,
+    created_at: Timestamp,
+    tags: &[Tag],
+    content: &str,
+) -> Result<PublicEventClass, SocialError> {
+    let class = classify(kind)?;
+    if created_at.as_secs() > Timestamp::now().as_secs().saturating_add(600)
+        || tags.len() > 128
+        || tags.iter().any(|tag| {
+            let fields = tag.as_slice();
+            fields.len() > 16
+                || fields
+                    .iter()
+                    .any(|field| field.len() > 4096 || field.contains('\0'))
+        })
+        || content.contains('\0')
+    {
+        return Err(SocialError::InvalidEvent);
+    }
+    if kind.is_addressable()
+        && !tags
+            .iter()
+            .any(|tag| matches!(tag.as_slice(), [name, _, ..] if name == "d"))
+    {
+        return Err(SocialError::InvalidEvent);
+    }
+    Ok(class)
+}
+
+pub(crate) fn wins(candidate: &Event, current: &Event) -> bool {
+    candidate.created_at > current.created_at
+        || (candidate.created_at == current.created_at && candidate.id < current.id)
+}
+
+pub(crate) fn replacement_filter(coordinate: &Coordinate) -> Filter {
+    let filter = Filter::new()
+        .author(coordinate.public_key)
+        .kind(coordinate.kind);
+    if coordinate.kind.is_addressable() {
+        filter.identifier(coordinate.identifier.clone())
+    } else {
+        filter
+    }
+}
+
+pub(crate) fn withdraws(request: &Event, target: &Event) -> bool {
+    request.kind == Kind::EventDeletion
+        && target.kind != Kind::EventDeletion
+        && request.pubkey == target.pubkey
+        && request.created_at >= target.created_at
+        && request.tags.iter().any(|tag| {
+            let [name, value, ..] = tag.as_slice() else {
+                return false;
+            };
+            match name.as_str() {
+                "e" => EventId::from_hex(value).is_ok_and(|id| id == target.id),
+                "a" => Coordinate::parse(value).ok().is_some_and(|coordinate| {
+                    target.kind.is_addressable() && Some(coordinate) == target.coordinate()
+                }),
+                _ => false,
+            }
+        })
+}
+
+pub(crate) fn supported_kinds() -> impl Iterator<Item = Kind> {
+    PUBLIC_KINDS.iter().copied().map(Kind::from)
+}
+
+#[derive(uniffi::Record)]
+pub struct EventReference {
+    pub event_id: Option<String>,
+    pub coordinate: Option<String>,
+    pub public_key: Option<String>,
+    pub relay_hint: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct PublicEventInfo {
+    pub id: String,
+    pub author: String,
+    pub kind: u16,
+    pub class: PublicEventClass,
+    pub coordinate: Option<String>,
+    pub expired: bool,
+    pub withdrawn: bool,
+    pub references: Vec<EventReference>,
+}
+
+impl PublicEventInfo {
+    pub(crate) fn from_verified(event: &Event, allow_loopback: bool) -> Result<Self, SocialError> {
+        let references = event
+            .tags
+            .iter()
+            .filter_map(|tag| {
+                let [name, value, rest @ ..] = tag.as_slice() else {
+                    return None;
+                };
+                let mut reference = EventReference {
+                    event_id: None,
+                    coordinate: None,
+                    public_key: None,
+                    relay_hint: rest
+                        .first()
+                        .and_then(|hint| crate::relay::canonical_url(hint, allow_loopback).ok()),
+                };
+                match name.as_str() {
+                    "e" | "E" | "q" => {
+                        reference.event_id = Some(EventId::from_hex(value).ok()?.to_hex())
+                    }
+                    "a" | "A" => {
+                        let coordinate = Coordinate::parse(value).ok()?;
+                        coordinate.public_key.xonly().ok()?;
+                        if !(coordinate.kind.is_replaceable() || coordinate.kind.is_addressable()) {
+                            return None;
+                        }
+                        reference.coordinate = Some(coordinate.to_string());
+                    }
+                    "p" | "P" => {
+                        let key = PublicKey::from_hex(value).ok()?;
+                        key.xonly().ok()?;
+                        reference.public_key = Some(key.to_hex());
+                    }
+                    _ => return None,
+                }
+                Some(reference)
+            })
+            .collect();
+        Ok(Self {
+            id: event.id.to_hex(),
+            author: event.pubkey.to_hex(),
+            kind: event.kind.as_u16(),
+            class: classify(event.kind)?,
+            coordinate: event.coordinate().map(|coordinate| coordinate.to_string()),
+            expired: event.is_expired(),
+            withdrawn: false,
+            references,
+        })
+    }
+}

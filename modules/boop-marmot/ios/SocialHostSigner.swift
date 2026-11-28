@@ -7,18 +7,21 @@ actor SocialHostSigner: HostSigner {
   private let currentPolicy: @Sendable () async -> SocialPolicy
   private let eligible: @Sendable (String) async throws -> Bool
   private let signWithMdk: @Sendable (String, String) async throws -> String
+  private let writeIdentity: @Sendable (HostIdentityRequest) async throws -> Void
   private var sessionGeneration: UInt64?
 
   init(
     account: String,
     currentPolicy: @escaping @Sendable () async -> SocialPolicy,
     eligible: @escaping @Sendable (String) async throws -> Bool,
-    signWithMdk: @escaping @Sendable (String, String) async throws -> String
+    signWithMdk: @escaping @Sendable (String, String) async throws -> String,
+    writeIdentity: @escaping @Sendable (HostIdentityRequest) async throws -> Void
   ) {
     self.account = account
     self.currentPolicy = currentPolicy
     self.eligible = eligible
     self.signWithMdk = signWithMdk
+    self.writeIdentity = writeIdentity
   }
 
   func bindGeneration(_ generation: UInt64) {
@@ -47,18 +50,20 @@ actor SocialHostSigner: HostSigner {
 
   func signEvent(request: SignEventRequest) async throws -> String {
     try await authorize(account: request.account, generation: request.generation)
-    guard request.version == 1, request.purpose == .publicTextNote else {
-      throw HostError.Unauthorized
-    }
-    guard let data = request.unsignedJson.data(using: .utf8),
+    guard request.version == 1, let data = request.unsignedJson.data(using: .utf8),
       let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       event["pubkey"] as? String == account,
-      event["kind"] as? Int == 1,
-      let tags = event["tags"] as? [Any], tags.isEmpty,
+      let kind = event["kind"] as? Int,
+      let tags = event["tags"] as? [Any],
       event["id"] as? String != nil,
       event["created_at"] as? Int != nil,
       event["content"] as? String != nil else {
       throw HostError.Unauthorized
+    }
+    switch request.purpose {
+    case .publicTextNote where kind == 1 && tags.isEmpty: break
+    case .publicEvent where [1, 6, 7, 16].contains(kind): break
+    default: throw HostError.Unauthorized
     }
     let signature: String
     do {
@@ -77,6 +82,30 @@ actor SocialHostSigner: HostSigner {
     }
     try await authorize(account: request.account, generation: request.generation)
     return signature
+  }
+
+  func identityOwned(account: String, generation: UInt64, kind: IdentityKind) async throws -> Bool {
+    try await authorize(account: account, generation: generation)
+    return true
+  }
+
+  func mutateIdentity(request: HostIdentityRequest) async throws {
+    try await authorize(account: request.account, generation: request.generation)
+    guard request.version == 1 else { throw HostError.Unauthorized }
+    do {
+      try await writeIdentity(request)
+    } catch is CancellationError {
+      throw HostError.Cancelled
+    } catch let error as HostError {
+      throw error
+    } catch {
+      throw HostError.SigningFailed
+    }
+    do {
+      try await authorize(account: request.account, generation: request.generation)
+    } catch {
+      throw HostError.SigningFailed
+    }
   }
 }
 
@@ -163,6 +192,9 @@ actor SocialNativeOwner {
           return try await runtime.socialSignEvent(
             account: account, unsignedJson: event, foreground: foreground
           )
+        },
+        writeIdentity: { request in
+          try await runtime.socialMutateIdentity(request, foreground: foreground)
         }
       )
       let opened = try await engine.activate(account: account, signer: hostSigner, storageKey: storageKey)

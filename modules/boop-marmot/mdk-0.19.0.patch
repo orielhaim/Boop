@@ -33,30 +33,44 @@ index f8ee05e..76b9ce2 100644
          } else if let Some(target) = &self.reply_to {
              AppMessageIntent::Reply {
 diff --git a/crates/marmot-app/src/profile_publication.rs b/crates/marmot-app/src/profile_publication.rs
-index 53adb01..108b61e 100644
+index 53adb01..65ced2b 100644
 --- a/crates/marmot-app/src/profile_publication.rs
 +++ b/crates/marmot-app/src/profile_publication.rs
-@@ -33,7 +33,8 @@ impl MarmotApp {
+@@ -33,7 +33,9 @@ impl MarmotApp {
          );
          self.publish_user_profile_to_endpoints_and_indexers(
              &account.label,
 -            profile,
++            Vec::new(),
 +            serde_json::to_string(&profile_content_json(&profile))?,
 +            0,
              endpoints,
              bootstrap.indexer_relays,
              bootstrap
-@@ -54,7 +55,8 @@ impl MarmotApp {
+@@ -41,6 +43,7 @@ impl MarmotApp {
+                 .into_iter()
+                 .chain(bootstrap.bootstrap_relays)
+                 .collect(),
++            false,
+         )
+         .await
+         .map(|_| ())
+@@ -54,10 +57,13 @@ impl MarmotApp {
      pub(crate) async fn publish_user_profile_to_endpoints_and_indexers(
          &self,
          label: &str,
 -        profile: UserProfileMetadata,
++        tags: Vec<Vec<String>>,
 +        content: String,
 +        minimum_created_at: u64,
          endpoints: Vec<TransportEndpoint>,
          indexer_relays: Vec<TransportEndpoint>,
          declared_relays: Vec<TransportEndpoint>,
-@@ -67,12 +69,12 @@ impl MarmotApp {
++        inline_replication: bool,
+     ) -> Result<u64, AppError> {
+         let observed = self.product_analytics.observed(
+             crate::ProductFamily::Directory,
+@@ -67,12 +73,12 @@ impl MarmotApp {
          let work = async move {
              let account = self.account_home().account(label)?;
              let signer = self.account_signer_for_summary(&account)?;
@@ -65,12 +79,94 @@ index 53adb01..108b61e 100644
 +            let mut event = NostrTransportEvent::new_unsigned_at(
                  account.account_id_hex.clone(),
                  KIND_NOSTR_METADATA,
-                 Vec::new(),
+-                Vec::new(),
++                tags,
                  content,
 +                crate::unix_now_seconds().max(minimum_created_at),
              );
              let indexers = self.public_indexer_publish_endpoints(
                  &indexer_relays,
+@@ -100,12 +106,16 @@ impl MarmotApp {
+             let mut completion =
+                 crate::QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone());
+             completion.add(&event, &endpoints, &outcome);
+-            self.spawn_quorum_cancelled_delivery(completion);
++            self.complete_identity_publication(completion, inline_replication).await;
+             let created_at = event.created_at;
+             if let Some(copy) =
+                 crate::PublicIndexerCopy::new(relay_client, account_id, vec![event], indexers)
+             {
+-                self.spawn_public_indexer_copy(copy);
++                if inline_replication {
++                    copy.run().await;
++                } else {
++                    self.spawn_public_indexer_copy(copy);
++                }
+             }
+             Ok(created_at)
+         };
+@@ -173,8 +183,10 @@ impl MarmotApp {
+             label,
+             tags,
+             String::new(),
++            0,
+             cached_follows,
+             bootstrap,
++            false,
+         )
+         .await
+     }
+@@ -215,8 +227,10 @@ impl MarmotApp {
+             &account.label,
+             tags,
+             current.content,
++            current.created_at.saturating_add(1),
+             follows.clone(),
+             bootstrap,
++            false,
+         )
+         .await?;
+         Ok(follows)
+@@ -229,8 +243,10 @@ impl MarmotApp {
+         label: &str,
+         tags: Vec<Vec<String>>,
+         content: String,
++        minimum_created_at: u64,
+         cached_follows: Vec<String>,
+         bootstrap: AccountRelayListBootstrap,
++        inline_replication: bool,
+     ) -> Result<(), AppError> {
+         let account = self.account_home().account(label)?;
+         let signer = self.account_signer_for_summary(&account)?;
+@@ -244,22 +260,26 @@ impl MarmotApp {
+             .sign_replaceable_identity_event(
+                 label,
+                 nostr_signer.clone(),
+-                &NostrTransportEvent::new_unsigned(
++                &NostrTransportEvent::new_unsigned_at(
+                     account.account_id_hex.clone(),
+                     KIND_NOSTR_CONTACT_LIST,
+                     tags,
+                     content,
++                    crate::unix_now_seconds().max(minimum_created_at),
+                 ),
+             )
+             .await?;
+         let relay_client = self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
+         let outcome = relay_client.publish_event(&endpoints, &event, 1).await?;
++        if outcome.accepted.is_empty() {
++            return Err(AppError::Publish("no relay acknowledged follow list".into()));
++        }
+         let mut completion = crate::QuorumCancelledDelivery::new(
+             relay_client,
+             MemberId::new(hex::decode(&account.account_id_hex)?),
+         );
+         completion.add(&event, &endpoints, &outcome);
+-        self.spawn_quorum_cancelled_delivery(completion);
++        self.complete_identity_publication(completion, inline_replication).await;
+         // Publishing a local kind-3 list must make its own cached edge set
+         // immediately available to the bindings, without admitting every
+         // followed account as a watched directory entry.
 diff --git a/crates/marmot-app/src/runtime/account_worker.rs b/crates/marmot-app/src/runtime/account_worker.rs
 index 98d9197..94b6bfb 100644
 --- a/crates/marmot-app/src/runtime/account_worker.rs
@@ -324,37 +420,47 @@ index c518bd3..053ecc3 100644
              },
              Some(LocalDraftAdmission::Source(revision)),
 diff --git a/crates/marmot-app/src/runtime/mod.rs b/crates/marmot-app/src/runtime/mod.rs
-index dda3ab8..6b2cb12 100644
+index dda3ab8..c7cc0f9 100644
 --- a/crates/marmot-app/src/runtime/mod.rs
 +++ b/crates/marmot-app/src/runtime/mod.rs
-@@ -192,6 +192,7 @@ pub struct MarmotAppRuntime {
+@@ -123,6 +123,7 @@ mod event_routing;
+ mod local_submission_queue;
+ mod local_submissions;
+ mod nip46;
++mod social_identity;
+ mod onboarding;
+ mod presentation;
+ mod presented_chat_list;
+@@ -192,6 +193,8 @@ pub struct MarmotAppRuntime {
      accounts: AccountManager,
      setup: onboarding::SetupState,
      follow_list_updates: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
++    social_relay_updates: Arc<Mutex<()>>,
 +    profile_updates: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
      initial_directory_sync: Arc<Mutex<Option<JoinHandle<()>>>>,
      #[cfg(test)]
      shutdown_test_hook: Arc<StdMutex<Option<ShutdownTestHook>>>,
-@@ -1668,6 +1669,7 @@ impl MarmotAppRuntime {
+@@ -1668,6 +1671,8 @@ impl MarmotAppRuntime {
              accounts,
              setup,
              follow_list_updates: Arc::new(Mutex::new(HashMap::new())),
++            social_relay_updates: Arc::new(Mutex::new(())),
 +            profile_updates: Arc::new(Mutex::new(HashMap::new())),
              initial_directory_sync: Arc::new(Mutex::new(None)),
              #[cfg(test)]
              shutdown_test_hook: Arc::new(StdMutex::new(None)),
-@@ -1902,6 +1904,7 @@ impl MarmotAppRuntime {
+@@ -1902,6 +1907,7 @@ impl MarmotAppRuntime {
      }
- 
+
      pub async fn catch_up_accounts(&self) -> Result<(), AppError> {
 +        self.resume_generated_account_setup().await?;
          let result = self.accounts.catch_up_accounts().await.map(|_| ());
          self.spawn_moderation_report_retries();
          result
-@@ -2474,6 +2477,20 @@ impl MarmotAppRuntime {
+@@ -2474,6 +2480,20 @@ impl MarmotAppRuntime {
              .await
      }
- 
+
 +    /// Access the account's signer without exporting its credential.
 +    pub fn account_nostr_signer(
 +        &self,
@@ -372,7 +478,7 @@ index dda3ab8..6b2cb12 100644
      /// See [`MarmotApp::reveal_nsec`]. mdk#543. `caller_context` is the
      /// privacy-safe surface label recorded in the reveal audit entry.
      pub fn reveal_nsec(
-@@ -5517,7 +5534,7 @@ impl MarmotAppRuntime {
+@@ -5517,7 +5537,7 @@ impl MarmotAppRuntime {
          );
          self.publish_user_profile_to_selected_endpoints(
              &account,
@@ -381,7 +487,7 @@ index dda3ab8..6b2cb12 100644
              &merge_source_relays,
              publish_endpoints,
              bootstrap.indexer_relays,
-@@ -5552,6 +5569,30 @@ impl MarmotAppRuntime {
+@@ -5552,6 +5572,30 @@ impl MarmotAppRuntime {
          account_ref: &str,
          profile: UserProfileMetadata,
          indexer_relays: Vec<TransportEndpoint>,
@@ -412,7 +518,7 @@ index dda3ab8..6b2cb12 100644
      ) -> Result<UserProfileMetadata, AppError> {
          self.shared.lifecycle().ensure_running()?;
          let account = self.accounts.resolve(account_ref)?;
-@@ -5569,7 +5610,7 @@ impl MarmotAppRuntime {
+@@ -5569,7 +5613,7 @@ impl MarmotAppRuntime {
              .account_profile_publish_endpoints(&relay_lists)?;
          self.publish_user_profile_to_selected_endpoints(
              &account,
@@ -421,7 +527,7 @@ index dda3ab8..6b2cb12 100644
              &endpoints,
              endpoints.clone(),
              indexer_relays,
-@@ -5592,18 +5633,51 @@ impl MarmotAppRuntime {
+@@ -5592,18 +5636,51 @@ impl MarmotAppRuntime {
      async fn publish_user_profile_to_selected_endpoints(
          &self,
          account: &AccountSummary,
@@ -443,7 +549,7 @@ index dda3ab8..6b2cb12 100644
 +            .or_default()
 +            .clone();
 +        let _update = lock.lock().await;
-+        let (mut profile, content, minimum_created_at) = match publication {
++        let (mut profile, tags, content, minimum_created_at) = match publication {
 +            ProfilePublication::Replace(profile) => {
 +                let current = self
 +                    .latest_known_user_profile_for_publish(&account.account_id_hex, merge_source_relays)
@@ -453,11 +559,11 @@ index dda3ab8..6b2cb12 100644
 +                    None => profile,
 +                };
 +                let content = serde_json::to_string(&nostr_directory::profile_content_json(&profile))?;
-+                (profile, content, 0)
++                (profile, Vec::new(), content, 0)
 +            }
 +            ProfilePublication::Edit(edits) => {
 +                let directory = self.accounts.app.directory();
-+                let (created_at, fields) = directory
++                let (created_at, tags, fields) = directory
 +                    .fetch_current_profile_document(
 +                        &account.account_id_hex, merge_source_relays.to_vec(),
 +                    ).await?.unwrap_or_default();
@@ -474,26 +580,55 @@ index dda3ab8..6b2cb12 100644
 +                }
 +                let profile = nostr_directory::project_profile_document(&document)
 +                    .ok_or_else(|| AppError::RelayDirectory("invalid profile document".into()))?;
-+                (profile, content, created_at.saturating_add(1))
++                (profile, tags, content, created_at.saturating_add(1))
 +            }
 +        };
          // Cache the published event's own `created_at`. FFI callers pass
          // `created_at == 0` (see `UserProfileMetadataFfi -> UserProfileMetadata`),
          // which loses to any fetched kind-0 in `remember_directory_profile_if_newer`,
-@@ -5616,7 +5690,8 @@ impl MarmotAppRuntime {
+@@ -5616,10 +5693,13 @@ impl MarmotAppRuntime {
              .app
              .publish_user_profile_to_endpoints_and_indexers(
                  &account.label,
 -                profile.clone(),
++                tags,
 +                content,
 +                minimum_created_at,
                  publish_endpoints,
                  indexer_relays,
                  declared_relays,
-@@ -10435,6 +10510,39 @@ fn newest_user_profile(
++                false,
+             )
+             .await?;
+         self.accounts
+@@ -5981,6 +6061,7 @@ impl MarmotAppRuntime {
+         relays: Vec<TransportEndpoint>,
+         bootstrap_relays: Vec<TransportEndpoint>,
+     ) -> Result<AccountRelayListStatus, AppError> {
++        let _update = self.social_relay_updates.lock().await;
+         let account = self.accounts.resolve(account_ref)?;
+         self.accounts
+             .app
+@@ -5995,6 +6076,7 @@ impl MarmotAppRuntime {
+         write_relays: Vec<TransportEndpoint>,
+         bootstrap_relays: Vec<TransportEndpoint>,
+     ) -> Result<AccountRelayListStatus, AppError> {
++        let _update = self.social_relay_updates.lock().await;
+         let account = self.accounts.resolve(account_ref)?;
+         self.accounts
+             .app
+@@ -6039,6 +6121,7 @@ impl MarmotAppRuntime {
+         bootstrap_relays: Vec<TransportEndpoint>,
+         indexer_relays: Vec<TransportEndpoint>,
+     ) -> Result<AccountRelayListStatus, AppError> {
++        let _update = self.social_relay_updates.lock().await;
+         let account = self.accounts.resolve(account_ref)?;
+         self.accounts
+             .app
+@@ -10435,6 +10518,39 @@ fn newest_user_profile(
      }
  }
- 
+
 +enum ProfilePublication {
 +    Replace(UserProfileMetadata),
 +    Edit(std::collections::HashMap<String, String>),
@@ -577,13 +712,13 @@ index 3797bad..8f280e7 100644
                  )),
                  out,
 diff --git a/crates/marmot-uniffi/src/commands/account.rs b/crates/marmot-uniffi/src/commands/account.rs
-index 2a2d2d4..222020d 100644
+index 2a2d2d4..38b238b 100644
 --- a/crates/marmot-uniffi/src/commands/account.rs
 +++ b/crates/marmot-uniffi/src/commands/account.rs
-@@ -634,6 +634,53 @@ impl Marmot {
+@@ -634,6 +634,76 @@ impl Marmot {
              .await?)
      }
- 
+
 +    /// Sign an unsigned Nostr event with the active account's signer.
 +    pub async fn sign_nostr_event(
 +        &self,
@@ -605,6 +740,29 @@ index 2a2d2d4..222020d 100644
 +            .await
 +            .map(|event| event.sig.to_string())
 +            .map_err(|_| invalid())
++    }
++
++    /// Apply a Social identity edit through this account's authoritative
++    /// writer. A missing result means the current relay state was unavailable.
++    pub async fn publish_social_identity_event(
++        &self,
++        account_ref: String,
++        expected_id: Option<String>,
++        unsigned_json: String,
++    ) -> Result<Option<bool>, MarmotKitError> {
++        let invalid = || MarmotKitError::InvalidIdentity {
++            details: "invalid Social identity proposal".into(),
++        };
++        if unsigned_json.len() > 32 * 1024 {
++            return Err(invalid());
++        }
++        let event = serde_json::from_str(&unsigned_json).map_err(|_| invalid())?;
++        Ok(self.runtime.publish_social_identity_event(
++            &account_ref,
++            expected_id.as_deref(),
++            event,
++            self.app.discovery_indexer_relays(),
++        ).await?)
 +    }
 +
 +    /// Encrypt or decrypt a Nostr payload without exposing the credential.
@@ -634,10 +792,10 @@ index 2a2d2d4..222020d 100644
      /// Export the active account's raw private key in canonical `nsec1...`
      /// bech32 form for an in-app key-backup display (mdk#543).
      ///
-@@ -730,6 +777,17 @@ impl Marmot {
+@@ -730,6 +800,17 @@ impl Marmot {
          Ok(pushed.into())
      }
- 
+
 +    /// Publish sparse edits against the latest profile on the account's relays.
 +    pub async fn update_user_profile_using_account_relays(
 +        &self,
@@ -960,13 +1118,13 @@ index c7d4221..c208c37 100644
  pub use store::hydrate_directory_record;
  pub use sync::{DirectorySyncHandle, DirectorySyncRunSummary};
 diff --git a/crates/nostr-directory/src/methods.rs b/crates/nostr-directory/src/methods.rs
-index d21b5cf..dad84c3 100644
+index d21b5cf..3d31dd2 100644
 --- a/crates/nostr-directory/src/methods.rs
 +++ b/crates/nostr-directory/src/methods.rs
-@@ -445,6 +445,31 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
+@@ -445,6 +445,44 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
          result
      }
- 
+
 +    /// Read the current signed kind-0 document for a sparse local edit.
 +    /// The directory ignores out-of-window events and verifies relay input
 +    /// through the standard profile fetch. Unprojectable content fails closed.
@@ -974,13 +1132,26 @@ index d21b5cf..dad84c3 100644
 +        &self,
 +        account_id_hex: &str,
 +        bootstrap_relays: Vec<TransportEndpoint>,
-+    ) -> Result<Option<(u64, serde_json::Map<String, serde_json::Value>)>, DirectoryError> {
++    ) -> Result<Option<(u64, Vec<Vec<String>>, serde_json::Map<String, serde_json::Value>)>, DirectoryError> {
 +        let key = parse_account_id_hex(account_id_hex)?;
 +        let source_relays = self.directory_source_relays(&bootstrap_relays);
 +        let freshness = self.directory_freshness();
-+        let mut records = self.fetch_events_for_account_ids(
-+            std::slice::from_ref(&key), KIND_NOSTR_METADATA, &source_relays,
-+        ).await?;
++        let outcome = self
++            .relay_plane
++            .fetch_directory_events_with_completion(
++                source_relays,
++                vec![DirectoryEventQuery::new(KIND_NOSTR_METADATA, vec![key.clone()], 8)],
++            )
++            .await
++            .map_err(|error| DirectoryError::RelayDirectory(error.to_string()))?;
++        if !outcome.complete {
++            return Err(DirectoryError::DirectoryLookupIncomplete(key));
++        }
++        let mut records = outcome.records;
++        if records.iter().any(|record| record.event.kind == KIND_NOSTR_METADATA
++            && record.event.pubkey == key && !freshness.accepts(record)) {
++            return Err(DirectoryError::DirectoryLookupIncomplete(key));
++        }
 +        records.retain(|record| record.event.kind == KIND_NOSTR_METADATA
 +            && record.event.pubkey == key && freshness.accepts(record));
 +        crate::published_records::sort_directory_records(&mut records);
@@ -989,17 +1160,25 @@ index d21b5cf..dad84c3 100644
 +            return Err(DirectoryError::RelayDirectory("current profile exceeds 16 KiB".into()));
 +        }
 +        let fields = serde_json::from_str(&record.event.content)?;
-+        Ok(Some((record.event.created_at, fields)))
++        Ok(Some((record.event.created_at, record.event.tags, fields)))
 +    }
 +
      async fn fetch_current_user_profile_for_account_id_unobserved(
          &self,
          account_id_hex: &str,
 diff --git a/crates/nostr-directory/src/records.rs b/crates/nostr-directory/src/records.rs
-index fa2e16e..194673d 100644
+index fa2e16e..273ced6 100644
 --- a/crates/nostr-directory/src/records.rs
 +++ b/crates/nostr-directory/src/records.rs
-@@ -361,23 +361,27 @@ pub(crate) fn profile_from_record(
+@@ -203,6 +203,7 @@ pub struct CurrentFollowList {
+     pub follow_list: FetchedFollowList,
+     pub tags: Vec<Vec<String>>,
+     pub content: String,
++    pub created_at: u64,
+ }
+
+ impl CurrentFollowList {
+@@ -361,23 +362,27 @@ pub(crate) fn profile_from_record(
      record: RelayEventRecord,
  ) -> Option<(String, UserProfileMetadata)> {
      let content = serde_json::from_str::<serde_json::Value>(&record.event.content).ok()?;
@@ -1041,8 +1220,16 @@ index fa2e16e..194673d 100644
 +        ..UserProfileMetadata::default()
 +    })
  }
- 
+
  /// Inclusive maximum number of unknown kind:0 fields retained on ingest.
+@@ -728,6 +733,7 @@ pub(crate) fn latest_current_follow_list_from_records(
+             },
+             tags: record.event.tags,
+             content: record.event.content,
++            created_at: record.event.created_at,
+         }),
+         rejected_future: selection.rejected_future,
+     }
 diff --git a/crates/storage-sqlite/src/app/timeline.rs b/crates/storage-sqlite/src/app/timeline.rs
 index 63d562a..0106a18 100644
 --- a/crates/storage-sqlite/src/app/timeline.rs
@@ -1505,3 +1692,428 @@ index f725088..8e0fe2e 100644
          ("direct-admin", REMOTE, admin, None, true, false, 0),
      ]);
      for (id, sender, system_type, subject, direct, signals, unread) in cases {
+diff --git a/crates/marmot-app/src/lib.rs b/crates/marmot-app/src/lib.rs
+index 2c75f46..b5ca9b0 100644
+--- a/crates/marmot-app/src/lib.rs
++++ b/crates/marmot-app/src/lib.rs
+@@ -3266,10 +3266,40 @@ impl MarmotApp {
+                 .with_indexer_relays(indexer_relays),
+             &[NostrAccountRelayListKind::Nip65],
+             Some(&relay_set),
++            None,
+         )
+         .await
+     }
+
++    pub(crate) async fn publish_social_nip65_event(
++        &self,
++        label: &str,
++        event: NostrTransportEvent,
++        bootstrap_relays: Vec<TransportEndpoint>,
++        indexer_relays: Vec<TransportEndpoint>,
++    ) -> Result<(), AppError> {
++        let relay_set = transport_nostr_adapter::parse_nip65_relay_set(&event);
++        let safe_new_outbox = self.retain_safe_discovered_endpoints(
++            relay_set.write_relays.clone(),
++            "social public relay declaration",
++        );
++        let preferred = if safe_new_outbox.is_empty() {
++            bootstrap_relays.clone()
++        } else {
++            safe_new_outbox
++        };
++        self.publish_selected_account_relay_lists_with_nip65(
++            label,
++            AccountRelayListBootstrap::new(preferred, bootstrap_relays)
++                .with_indexer_relays(indexer_relays),
++            &[NostrAccountRelayListKind::Nip65],
++            Some(&relay_set),
++            Some(event),
++        )
++        .await?;
++        Ok(())
++    }
++
+     pub async fn set_account_inbox_relays(
+         &self,
+         label: &str,
+@@ -3320,7 +3350,7 @@ impl MarmotApp {
+         bootstrap: AccountRelayListBootstrap,
+         list_kinds: &[NostrAccountRelayListKind],
+     ) -> Result<AccountRelayListStatus, AppError> {
+-        self.publish_selected_account_relay_lists_with_nip65(label, bootstrap, list_kinds, None)
++        self.publish_selected_account_relay_lists_with_nip65(label, bootstrap, list_kinds, None, None)
+             .await
+     }
+
+@@ -3330,14 +3360,19 @@ impl MarmotApp {
+         bootstrap: AccountRelayListBootstrap,
+         list_kinds: &[NostrAccountRelayListKind],
+         nip65_relay_set: Option<&NostrNip65RelaySet>,
++        mut preserved_nip65: Option<NostrTransportEvent>,
+     ) -> Result<AccountRelayListStatus, AppError> {
++        let inline_replication = preserved_nip65.is_some();
+         let has_directional_nip65_relays = nip65_relay_set.is_some_and(|relays| {
+             !relays.read_relays.is_empty() || !relays.write_relays.is_empty()
+         });
+         if bootstrap.default_relays.is_empty() && !has_directional_nip65_relays {
+             return Err(AppError::MissingDefaultRelays);
+         }
+-        self.validate_account_relay_list_declarations(&bootstrap, nip65_relay_set)?;
++        self.validate_account_relay_list_declarations(
++            &bootstrap,
++            if inline_replication { None } else { nip65_relay_set },
++        )?;
+         let account = self.account_home().account(label)?;
+         let signer = self.account_signer_for_summary(&account)?;
+         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
+@@ -3386,6 +3421,10 @@ impl MarmotApp {
+         let mut requests = Vec::with_capacity(list_kinds.len());
+         for list_kind in list_kinds {
+             let event = if *list_kind == NostrAccountRelayListKind::Nip65
++                && let Some(event) = preserved_nip65.take()
++            {
++                event
++            } else if *list_kind == NostrAccountRelayListKind::Nip65
+                 && let Some(relays) = nip65_relay_set
+             {
+                 NostrNip65RelayListPublication {
+@@ -3443,7 +3482,7 @@ impl MarmotApp {
+                 }
+             }
+         }
+-        self.spawn_quorum_cancelled_delivery(completion);
++        self.complete_identity_publication(completion, inline_replication).await;
+         if let Some(failure) = failure {
+             return Err(failure);
+         }
+@@ -3519,7 +3558,11 @@ impl MarmotApp {
+         if let Some(copy) =
+             PublicIndexerCopy::new(relay_client, account_id, indexer_events, indexer_endpoints)
+         {
+-            self.spawn_public_indexer_copy(copy);
++            if inline_replication {
++                copy.run().await;
++            } else {
++                self.spawn_public_indexer_copy(copy);
++            }
+         }
+         Ok(status)
+     }
+@@ -3709,6 +3752,20 @@ impl MarmotApp {
+         self.spawn_account_publication_copy(account_id_hex, delivery.run());
+     }
+
++    async fn complete_identity_publication(
++        &self,
++        delivery: QuorumCancelledDelivery,
++        inline_replication: bool,
++    ) {
++        if inline_replication {
++            if !delivery.requests.is_empty() {
++                delivery.run().await;
++            }
++        } else {
++            self.spawn_quorum_cancelled_delivery(delivery);
++        }
++    }
++
+     /// Track a best-effort copy of already-acknowledged public records so
+     /// account removal and shutdown abort it with the indexer copies.
+     fn spawn_account_publication_copy(
+diff --git a/crates/marmot-app/src/runtime/social_identity.rs b/crates/marmot-app/src/runtime/social_identity.rs
+new file mode 100644
+index 0000000..b4c815c
+--- /dev/null
++++ b/crates/marmot-app/src/runtime/social_identity.rs
+@@ -0,0 +1,159 @@
++use cgka_traits::TransportEndpoint;
++use transport_nostr::DirectoryEventQuery;
++use transport_nostr_peeler::NostrTransportEvent;
++
++use super::{AccountRelayListBootstrap, AppError, MarmotAppRuntime, unix_now_seconds};
++use crate::{KIND_NIP65_RELAY_LIST, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA};
++
++impl MarmotAppRuntime {
++    /// Compare the proposal with an independent read on the account's public
++    /// route under the same lock as the native writer for its kind.
++    pub async fn publish_social_identity_event(
++        &self,
++        account_ref: &str,
++        expected_id: Option<&str>,
++        event: NostrTransportEvent,
++        indexer_relays: Vec<TransportEndpoint>,
++    ) -> Result<Option<bool>, AppError> {
++        self.shared.lifecycle().ensure_running()?;
++        let account = self.accounts.resolve(account_ref)?;
++        let now = unix_now_seconds();
++        if account.signed_out
++            || event.pubkey != account.account_id_hex
++            || event.sig.is_some()
++            || event.created_at > now.saturating_add(300)
++            || event.id != event.computed_id()
++        {
++            return Err(AppError::RelayDirectory(
++                "invalid Social identity proposal".into(),
++            ));
++        }
++        let kind = event.kind;
++        let _update = match kind {
++            KIND_NOSTR_METADATA => {
++                let lock = self
++                    .profile_updates
++                    .lock()
++                    .await
++                    .entry(account.account_id_hex.clone())
++                    .or_default()
++                    .clone();
++                lock.lock_owned().await
++            }
++            KIND_NOSTR_CONTACT_LIST => {
++                self.follow_list_update_lock(&account.account_id_hex)
++                    .await
++                    .lock_owned()
++                    .await
++            }
++            KIND_NIP65_RELAY_LIST => self.social_relay_updates.clone().lock_owned().await,
++            _ => {
++                return Err(AppError::RelayDirectory(
++                    "unsupported Social identity kind".into(),
++                ));
++            }
++        };
++
++        let app = &self.accounts.app;
++        let directory = app.directory();
++        let relay_lists =
++            directory.account_relay_list_status_for_account_id(&account.account_id_hex)?;
++        let outbox = app.account_profile_publish_endpoints(&relay_lists)?;
++        let source = directory.directory_source_relays(&outbox);
++        if source.is_empty() {
++            return Ok(None);
++        }
++        let outcome = match app
++            .relay_plane
++            .fetch_directory_events_with_completion(
++                source,
++                vec![DirectoryEventQuery::new(
++                    kind,
++                    vec![account.account_id_hex.clone()],
++                    8,
++                )],
++            )
++            .await
++        {
++            Ok(outcome) if outcome.complete => outcome,
++            _ => return Ok(None),
++        };
++        let mut latest: Option<NostrTransportEvent> = None;
++        for record in outcome.records {
++            let received = record.event;
++            if received.pubkey != account.account_id_hex || received.kind != kind {
++                continue;
++            }
++            if received.created_at > now.saturating_add(300)
++                || received.to_verified_nostr_event().is_err()
++            {
++                return Ok(None);
++            }
++            if latest.as_ref().is_none_or(|current| {
++                received.created_at > current.created_at
++                    || (received.created_at == current.created_at && received.id < current.id)
++            }) {
++                latest = Some(received);
++            }
++        }
++        let cached_profile = (kind == KIND_NOSTR_METADATA)
++            .then(|| directory.directory_entry_for_account_id(&account.account_id_hex))
++            .transpose()?
++            .flatten()
++            .and_then(|entry| entry.profile);
++        let cached_timestamp = match kind {
++            KIND_NOSTR_METADATA => cached_profile.map_or(0, |profile| profile.created_at),
++            KIND_NIP65_RELAY_LIST => relay_lists.nip65.created_at,
++            _ => 0,
++        };
++        let latest_timestamp = latest.as_ref().map_or(0, |current| current.created_at);
++        if cached_timestamp > latest_timestamp {
++            return Ok(None);
++        }
++        if expected_id != latest.as_ref().map(|current| current.id.as_str())
++            || event.created_at <= latest_timestamp
++        {
++            return Ok(Some(false));
++        }
++
++        match kind {
++            KIND_NOSTR_METADATA => {
++                let document = serde_json::from_str(&event.content)?;
++                let mut profile = nostr_directory::project_profile_document(&document)
++                    .ok_or_else(|| AppError::RelayDirectory("invalid profile document".into()))?;
++                profile.created_at = app
++                    .publish_user_profile_to_endpoints_and_indexers(
++                        &account.label,
++                        event.tags,
++                        event.content,
++                        event.created_at,
++                        outbox.clone(),
++                        indexer_relays,
++                        outbox,
++                        true,
++                    )
++                    .await?;
++                directory.remember_directory_profile(&account.account_id_hex, &profile)?;
++            }
++            KIND_NOSTR_CONTACT_LIST => {
++                let follows = nostr_directory::follows_from_tags(&event.tags);
++                app.publish_account_follow_list_event(
++                    &account.label,
++                    event.tags,
++                    event.content,
++                    event.created_at,
++                    follows,
++                    AccountRelayListBootstrap::new(outbox.clone(), outbox),
++                    true,
++                )
++                .await?;
++            }
++            KIND_NIP65_RELAY_LIST => {
++                app.publish_social_nip65_event(&account.label, event, outbox, indexer_relays)
++                    .await?;
++            }
++            _ => unreachable!(),
++        }
++        Ok(Some(true))
++    }
++}
+diff --git a/crates/marmot-app/src/runtime/user_blocks.rs b/crates/marmot-app/src/runtime/user_blocks.rs
+index bdeb529..ea7af63 100644
+--- a/crates/marmot-app/src/runtime/user_blocks.rs
++++ b/crates/marmot-app/src/runtime/user_blocks.rs
+@@ -56,6 +56,19 @@ impl MarmotAppRuntime {
+             .set_user_blocked(&account.label, user_account_id_hex, false)
+             .await
+     }
++    pub async fn set_social_mute(
++        &self,
++        account_ref: &str,
++        target: &str,
++        muted: bool,
++        expected_id: Option<&str>,
++    ) -> Result<Option<bool>, AppError> {
++        self.shared.lifecycle().ensure_running()?;
++        let account = self.accounts.resolve(account_ref)?;
++        self.accounts.app
++            .set_user_blocked_if_current(&account.label, target, muted, Some(expected_id))
++            .await
++    }
+     pub fn get_blocked_users(&self, account_ref: &str) -> Result<Vec<BlockedUser>, AppError> {
+         self.shared.lifecycle().ensure_running()?;
+         let account = self.accounts.resolve(account_ref)?;
+diff --git a/crates/marmot-app/src/tests/follow_list_edits.rs b/crates/marmot-app/src/tests/follow_list_edits.rs
+index 4faa90c..5567ad0 100644
+--- a/crates/marmot-app/src/tests/follow_list_edits.rs
++++ b/crates/marmot-app/src/tests/follow_list_edits.rs
+@@ -53,8 +53,10 @@ impl Fixture {
+                 &self.label,
+                 tags,
+                 content.to_owned(),
++                0,
+                 follows,
+                 self.bootstrap(),
++                false,
+             )
+             .await
+             .expect("seed follow list");
+diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_blocks.rs
+index f3d3dab..ba75952 100644
+--- a/crates/marmot-app/src/user_blocks.rs
++++ b/crates/marmot-app/src/user_blocks.rs
+@@ -235,21 +235,42 @@ impl MarmotApp {
+         target: &str,
+         blocked: bool,
+     ) -> Result<(), AppError> {
++        self.set_user_blocked_if_current(label, target, blocked, None).await?;
++        Ok(())
++    }
++
++    pub(crate) async fn set_user_blocked_if_current(
++        &self,
++        label: &str,
++        target: &str,
++        blocked: bool,
++        expected: Option<Option<&str>>,
++    ) -> Result<Option<bool>, AppError> {
+         let target = crate::parse_account_id_hex(target)?;
+         let account = self.account_home.account(label)?;
+         if target == account.account_id_hex {
+-            return Ok(());
++            return Ok(Some(true));
+         }
+         let lock = self.block_update_lock(label).await;
+         let _guard = lock.lock().await;
+         let storage = self.account_storage(label)?.app_storage();
+-        if storage.pending_block_publication()?.is_none()
++        if expected.is_none() && storage.pending_block_publication()?.is_none()
+             && storage.is_user_blocked(&target)? == blocked
+         {
+-            return Ok(());
++            return Ok(Some(true));
++        }
++        match self.fetch_block_list(label).await {
++            Ok(()) => {}
++            Err(AppError::BlockListUnavailable) if expected.is_some() => return Ok(None),
++            Err(error) => return Err(error),
+         }
+-        self.fetch_block_list(label).await?;
+         let list = storage.stored_block_list()?;
++        if let Some(expected) = expected {
++            let actual = (!list.event_id.is_empty()).then_some(list.event_id.as_str());
++            if expected != actual {
++                return Ok(Some(false));
++            }
++        }
+         let pending = storage.pending_block_publication()?;
+         let retrying_uncertain = pending.is_some();
+         let event = if let Some(pending) = pending {
+@@ -260,7 +281,7 @@ impl MarmotApp {
+                 .map_err(|_| AppError::BlockListUnavailable)?
+         } else {
+             if storage.is_user_blocked(&target)? == blocked {
+-                return Ok(());
++                return Ok(Some(true));
+             }
+             let mut public = list.public_tags;
+             let mut private = list.private_tags;
+@@ -329,7 +350,7 @@ impl MarmotApp {
+                 storage
+                     .clear_block_publication()
+                     .map_err(|_| AppError::BlockPublicationUncertain)?;
+-                Ok(())
++                Ok(Some(true))
+             }
+             other => {
+                 let failures = match &other {
+diff --git a/crates/marmot-uniffi/src/commands/user_blocks.rs b/crates/marmot-uniffi/src/commands/user_blocks.rs
+index 51e1a37..002f06d 100644
+--- a/crates/marmot-uniffi/src/commands/user_blocks.rs
++++ b/crates/marmot-uniffi/src/commands/user_blocks.rs
+@@ -50,6 +50,18 @@ impl BlockListSubscription {
+ #[marmot_uniffi_macros::on_tokio_runtime]
+ #[uniffi::export]
+ impl Marmot {
++    pub async fn set_social_mute(
++        &self,
++        account_ref: String,
++        target: String,
++        muted: bool,
++        expected_id: Option<String>,
++    ) -> Result<Option<bool>, MarmotKitError> {
++        Ok(self.runtime
++            .set_social_mute(&account_ref, &target, muted, expected_id.as_deref())
++            .await?)
++    }
++
+     pub async fn block_user(
+         &self,
+         account_ref: String,

@@ -1,6 +1,6 @@
 # Development
 
-Use Bun and a native Expo development build. Android requires API 34 or later. Build with JDK 17, the Android SDK and NDK, rustup, `cargo-ndk` 4.1.2, and Rust targets for the selected ABIs.
+Use Bun and a native Expo development build. Android requires API 34 or later. Build with JDK 17, the Android SDK and NDK, rustup, `cargo-ndk` 4.1.2, and Rust targets for the selected ABIs. The standalone Social SDK requires Rust 1.89 or later.
 
 ```sh
 bun install --frozen-lockfile

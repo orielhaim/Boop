@@ -20,13 +20,18 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 async-wsocket = { version = "=0.17.0", default-features = false }
 async-trait = "0.1.89"
-fs2 = "0.4.3"
+faster-hex = { version = "0.10", default-features = false, features = ["std"] }
 futures = "0.3.31"
-nostr = { version = "=0.45.7", features = ["os-rng"] }
-nostr-sdk = "=0.45.6"
-nostrdb = { version = "=0.9.0", git = "https://github.com/orielhaim/nostrdb-rs.git", rev = "ebc991ec01fa7e24121d03a38b7ab795daf1b82d" }
+nostr = { version = "=0.45.8", features = ["os-rng"] }
+nostr-sdk = "=0.45.7"
+nostr-gossip = "=0.45.1"
+nostr-gossip-memory = "=0.45.1"
+negentropy = "=0.5.3"
+serde_json = "1"
+nostrdb = { version = "=0.10.0", git = "https://github.com/orielhaim/nostrdb-rs.git", rev = "edb2835eb6f2ab3a609000007b730f4cbfee7983" }
 rusqlite = { version = "=0.43.0", default-features = false, features = [
   "bundled-sqlcipher-vendored-openssl",
+  "cache",
 ] }
 thiserror = "2.0"
 tokio = { version = "1.48", features = [
@@ -49,7 +54,7 @@ url = "2.5"
 zeroize = "1.8"
 
 [dev-dependencies]
-nostr-sdk = { version = "=0.45.6", features = ["local-relay"] }
+nostr-sdk = { version = "=0.45.7", features = ["local-relay"] }
 tempfile = "3"
 
 [lints.rust]

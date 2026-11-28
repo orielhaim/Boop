@@ -89,8 +89,15 @@ impl SocialEngine {
                 runtime: self.handle.clone(),
                 options: self.options.clone(),
                 authorization: Mutex::default(),
-                permit: Arc::new(Semaphore::new(1)),
+                permit: Arc::new(Semaphore::new(16)),
                 dns: self.dns.clone(),
+                tasks: Default::default(),
+                ingestion: Default::default(),
+                identity_changes: Default::default(),
+                signing: Default::default(),
+                worker: Default::default(),
+                wake: Default::default(),
+                active_send: Default::default(),
             });
             state.active = Some(session.clone());
             Ok(session)

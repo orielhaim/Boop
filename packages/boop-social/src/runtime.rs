@@ -48,7 +48,7 @@ pub(crate) struct Operation {
     policy: CancellationToken,
     caller: CancellationToken,
     dropped: CancellationToken,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 
 impl Operation {
@@ -56,24 +56,49 @@ impl Operation {
         policy: CancellationToken,
         caller: Arc<SocialCancellation>,
         dropped: CancellationToken,
-        duration: Duration,
+        duration: Option<Duration>,
     ) -> Self {
         Self {
             policy,
             caller: caller.0.clone(),
             dropped,
-            deadline: Instant::now() + duration,
+            deadline: duration.map(|duration| Instant::now() + duration),
         }
     }
 
-    pub(crate) fn check(&self) -> Result<(), SocialError> {
+    pub(crate) fn check_cancelled(&self) -> Result<(), SocialError> {
         if self.policy.is_cancelled() || self.caller.is_cancelled() || self.dropped.is_cancelled() {
             return Err(SocialError::Cancelled);
         }
-        if Instant::now() >= self.deadline {
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<(), SocialError> {
+        self.check_cancelled()?;
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(SocialError::Deadline);
         }
         Ok(())
+    }
+
+    pub(crate) fn limited_to(&self, duration: Duration) -> Self {
+        let limit = Instant::now() + duration;
+        Self {
+            deadline: Some(self.deadline.map_or(limit, |deadline| deadline.min(limit))),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn reserve(&self, duration: Duration) -> Self {
+        Self {
+            deadline: self
+                .deadline
+                .map(|deadline| deadline.checked_sub(duration).unwrap_or_else(Instant::now)),
+            ..self.clone()
+        }
     }
 
     pub(crate) async fn wait<T>(
@@ -85,7 +110,13 @@ impl Operation {
             () = self.policy.cancelled() => Err(SocialError::Cancelled),
             () = self.caller.cancelled() => Err(SocialError::Cancelled),
             () = self.dropped.cancelled() => Err(SocialError::Cancelled),
-            () = tokio::time::sleep_until(self.deadline) => Err(SocialError::Deadline),
+            () = async {
+                if let Some(deadline) = self.deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending().await
+                }
+            } => Err(SocialError::Deadline),
             result = future => {
                 self.check()?;
                 result

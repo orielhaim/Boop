@@ -8,6 +8,10 @@ pub enum HostError {
     Cancelled,
     #[error("Host signing failed")]
     SigningFailed,
+    #[error("Host identity state has changed")]
+    IdentityConflict,
+    #[error("Host authoritative identity state is unavailable")]
+    IdentityUnavailable,
 }
 
 impl From<uniffi::UnexpectedUniFFICallbackError> for HostError {
@@ -42,6 +46,16 @@ pub enum SocialError {
     InvalidEvent,
     #[error("Invalid event signature")]
     InvalidSignature,
+    #[error("An operation token already identifies a different publication")]
+    PublicationConflict,
+    #[error("Publication does not exist")]
+    PublicationNotFound,
+    #[error("Identity state has changed")]
+    IdentityConflict,
+    #[error("Authoritative identity state is unavailable")]
+    IdentityUnavailable,
+    #[error("The host identity mutation outcome is uncertain")]
+    HostIdentityMutation,
     #[error("Relay address is not admitted")]
     UnsafeRelay,
     #[error("Relay operation failed")]
@@ -69,6 +83,8 @@ impl From<HostError> for SocialError {
             HostError::IdentityMismatch => Self::IdentityMismatch,
             HostError::Cancelled => Self::Cancelled,
             HostError::SigningFailed => Self::HostSigning,
+            HostError::IdentityConflict => Self::IdentityConflict,
+            HostError::IdentityUnavailable => Self::IdentityUnavailable,
         }
     }
 }

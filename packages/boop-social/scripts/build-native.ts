@@ -84,7 +84,7 @@ async function fingerprint(configuration: unknown) {
   for (const file of ["build.rs", "rust-toolchain", "rust-toolchain.toml"]) {
     if (await Bun.file(join(root, file)).exists()) paths.push(file);
   }
-  for (const directory of ["src", "scripts", "patches", ".cargo", "vendor"]) {
+  for (const directory of ["src", "scripts", "patches", ".cargo"]) {
     const glob = new Bun.Glob(`${directory}/**/*`);
     for await (const path of glob.scan({
       cwd: root,

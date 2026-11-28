@@ -1,59 +1,69 @@
 # Boop Social SDK
 
-Boop Social is a GPL-3.0 Rust library. It builds without Boop or MDK, owns its Tokio runtime and databases, and exports generated Kotlin and Swift interfaces. The Boop native host composes it with MarmotKit through the asynchronous `HostSigner` interface. [Architecture](arch.md)
+Boop Social is a standalone GPL-3.0 Rust library. It owns its Tokio runtime, relay pool and databases. The Boop host composes it with MarmotKit through generated Kotlin and Swift bindings. The Cargo graph contains no MDK crates. [Architecture](arch.md)
 
-## Phase 1 contract
+## Start an account session
 
-- Create a `SocialEngine` with an app-private storage root. The engine takes an exclusive lock on that root. Activate an account using its canonical lowercase public key, a native signer and a random 32-byte device storage key.
-- Activation retires the previous generation and returns an inactive `SocialSession`. Bind the native signer to that session's account and generation. Set its enabled, foreground and unlocked policy before admitting work. Each session admits one operation at a time, with a deadline on each operation. Policy changes cancel the previous admission immediately. Terminal invalidation is irreversible.
-- `sign_note` prepares a kind-1 text note without tags and verifies the returned Schnorr signature against the exact event ID and active account. The v1 request contains the author, generation, signing purpose and unsigned event JSON. The host returns only the signature. Boop checks native MDK account eligibility around each signing call.
-- `publish_note` adds a single bounded relay exchange. It records the exact verified event in encrypted storage, reauthorizes and sends it, requires a relay acknowledgement, fetches it by ID, verifies it again and waits for a fresh NostrDB transaction to observe the commit. Cancellation stops further work. A relay may have received bytes before cancellation took effect.
-- `retire`, account replacement and shutdown drain admitted work and close the native database handles. A protected host that detects sign-out or unlink can call `invalidate` immediately. A private account's files can be removed independently. Reset a corrupt closed-account cache without opening its NostrDB or removing encrypted records.
+1. Create a `SocialEngine` with an application-private storage root. It locks the root with `File::try_lock()`. A competing engine returns `Busy` and other filesystem failures return `Filesystem`.
+2. Activate the canonical lowercase public key with an asynchronous host signer and a random 32-byte device storage key. Bind the signer to the returned generation.
+3. Set the session policy to enabled, foreground and unlocked, then configure the account's read, write and discovery relays. The engine keeps public Social traffic separate from private messaging routes.
+4. Use the session while the policy remains active. Policy revocation stops subscriptions, publication and transport. Retirement, account replacement and shutdown drain admitted work before closing the account's databases.
 
-The Boop host keeps Social off until a native feature owner opts in. The owner supplies App Lock authorization for the exact session handle returned by activation. Platform foreground transitions also update the session policy. Phase 1 exposes native entry points. Navigation and account settings belong to Phase 5.
+The host signs a verified, purpose-specific unsigned Nostr event and returns its Schnorr signature. Social checks the returned signature against the exact NIP-01 event ID. Android wraps its storage key with Android Keystore. iOS uses an unlocked device-only Keychain item. The identity secret stays in the host.
 
-## Dependency choices
+## Find and synchronize events
 
-The lockfile pins direct and transitive versions. Selected libraries and the behavior used in Phase 1 are listed below.
+`configure_relays` replaces the account's explicit roles in encrypted storage. Discovery batches author keys on up to three configured discovery relays and uses bounded refresh and failure cooldowns. NIP-65 write relays route author reads. The SDK's Gossip store selects relay roles from the latest committed declaration for each author. Validated hints and configured read relays supply fallback routes. Publication uses the author's write relays and can include read relays for directed public recipients. Follow and mute entries are excluded from recipient routing.
 
-| Dependency                                       | Version                        | Use                                                                                                                                                                                                                                                                                                            |
-| ------------------------------------------------ | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `nostr` and `nostr-sdk`                          | 0.45.7 and 0.45.6              | NIP-01 hashing and verification, `AsyncSignEvent`, relay acknowledgements and bounded event requests. The same SDK supplies the in-process test relay. [SDK source](https://docs.rs/crate/nostr-sdk/0.45.6/source/)                                                                                            |
-| `async-wsocket`, `tokio-tungstenite`, `url`      | 0.17.0, 0.28.0, 2.5.9          | SDK transport types, bounded WebSocket frames, and URL parsing. Connect directly to a checked IP while retaining the original TLS server name and Host header. [Transport source](https://docs.rs/crate/nostr-sdk/0.45.6/source/src/transport/websocket.rs)                                                    |
-| `nostrdb`, `libsodium-sys-stable`                | 0.9.0, 1.24.6                  | Native LMDB indexes, public event ingestion, and transaction-scoped reads. The pinned 0.9.0 fork backports native cross-compilation and initialization cleanup fixes. Its Git submodule pins the C fix. [Pinned source](https://github.com/orielhaim/nostrdb-rs/tree/ebc991ec01fa7e24121d03a38b7ab795daf1b82d) |
-| `rusqlite`, `libsqlite3-sys`, SQLCipher, OpenSSL | 0.43.0, 0.40.0, 4.20.0, 3.6.3  | Encrypted replayable state with a raw device key, transactional schema initialization and a page limit. The private database uses the bundled SQLCipher and statically linked OpenSSL. [SQLCipher API](https://www.zetetic.net/sqlcipher/sqlcipher-api/)                                                       |
-| `uniffi`                                         | 0.33.0                         | Foreign-implemented asynchronous traits and metadata-generated Kotlin and Swift bindings. [UniFFI async guide](https://mozilla.github.io/uniffi-rs/latest/futures.html)                                                                                                                                        |
-| `tokio`, `tokio-util`, `futures`, `async-trait`  | 1.54.1, 0.7.20, 0.3.34, 0.1.92 | Two runtime workers, two blocking threads, explicit cancellation and async trait support.                                                                                                                                                                                                                      |
-| `fs2`, `zeroize`, `thiserror`, `tracing`         | 0.4.3, 1.9.2, 2.0.21, 0.1.44   | Cross-platform file locking, Rust storage-key buffer cleanup, typed errors and local diagnostics.                                                                                                                                                                                                              |
+The pool supports twelve peer connections, six concurrent finite requests and four live subscriptions. Interactive work has reserved capacity. Each filter contains up to 32 authors. The checked transport accepts public TLS endpoints and rejects credentials, fragments, special-use domains and non-public addresses. Each connection or reconnect dials a vetted address with the original TLS server name and Host header. The transport follows no redirects. Literal loopback WebSockets require explicit development configuration. Reads are anonymous and no NIP-42 authenticator is installed.
 
-The 0.45 SDK line is actively released and has a native relay fixture and a custom transport hook. The stable `nostr-ndb` release targets 0.44 and returns from ingestion after queue admission. The direct NostrDB integration avoids a second SDK graph and confirms commits using fresh transactions. It allows one outstanding ingestion per account and refuses more until that write is observed or the cache is reset. Use the transaction API for bounded lookups and recent notes. Gossip and Negentropy appear transitively in the SDK. Graph, discovery and Blossom APIs enter the SDK when their product phases need them.
+`synchronize` reconciles bounded historical windows per relay and normalized filter scope. It uses NIP-77 download-only with the Negentropy crate and requests missing event IDs in batches. It checks that each requested event matches the original scope. For relays without NIP-77, bounded REQs use overlapping checkpoints. A response that reaches the REQ limit splits into smaller windows. A saturated single second remains truncated. `subscribe_live` ingests stored and live events and reconnects with backoff while its caller and session remain active. Historical synchronization establishes coverage after any live gap.
 
-Nostr, the relay stack, rusqlite and the Rust support crates use permissive licenses. NostrDB's published crate declares GPL-3.0-or-later. The vendored C build includes LMDB under the OpenLDAP Public License, FlatCC under Apache-2.0 and secp256k1 under MIT. Libsodium uses ISC and SQLCipher Community uses BSD-3-Clause. OpenSSL 3 uses Apache-2.0 and UniFFI uses MPL-2.0. These are compatible with distribution under Boop's GPL-3.0 terms when the corresponding source and dependency notices are included.
+Coverage distinguishes complete, partial, limit-truncated, unavailable, interrupted and uncommitted results. It reports new commits, previously observed events and invalid inputs. EOSE applies to a specific relay response. It says nothing about history elsewhere. The engine advances a checkpoint only after the relevant events are visible in committed storage and the cache epoch still matches. Reset clears coverage before rebuilding the cache.
 
-## Storage and relay limits
+## Store and validate events
 
-The engine uses a directory per canonical public key and holds a root lock until database handles close. The NostrDB map is configurable from 16 to 512 MiB, with two ingestion workers. Map size is an address space limit and differs from physical disk and RAM use. Public events have a 32 KiB envelope limit, a supported-kind allowlist, a ten-minute future skew limit and independently verified IDs and signatures. Recent note reads return at most 100 entries. SQLCipher stores signed records under schema version 1 with a 16,384-page limit. Android wraps its independent storage key with Android Keystore and keeps the ciphertext in no-backup storage. iOS holds the key in the device-only, unlocked Keychain.
+NostrDB owns public event bytes and indexes. SQLCipher schema version 2 preserves the version 1 signed-event table and adds account-scoped relay, coverage and publication state. Its 16,384-page limit bounds durable state. Cache reset closes NostrDB and preserves encrypted jobs and acknowledgements. The public LMDB map is configurable from 16 to 512 MiB.
 
-The relay path accepts explicit secure public endpoints. It rejects credentials, fragments and non-public addresses. Plaintext WebSockets work only for literal loopback addresses with explicit fixture configuration. The SDK pins resolution to the vetted socket address, keeps certificate validation on, caps the WebSocket frame and receive sizes and closes its dedicated client after each operation. Phase 1 has no relay discovery, background worker, retry scheduler, or NIP-42 authenticator.
+Public events must be in the supported kind set and pass envelope, tag, timestamp, ID and signature checks. Original Nostr events remain queryable by ID. Replacement selects the newest timestamp and then the lowest event ID for a tie. Addressable kinds are scoped by author, kind and identifier. The SDK validates typed references before exposing them. Expiration and authorized deletion requests produce local visibility flags. The underlying event remains in the cache. The SDK does not publish deletion requests.
 
-NostrDB commits are checked by event ID. A timed-out write can still commit. At capacity, the cache requires a reset if the writer cannot commit. A reset preserves the private database. Revocation cannot retract a packet already sent to a relay.
+The ingestion gate permits one unconfirmed NostrDB write. It subscribes by exact event ID before admitting the write. A stream notification prompts a fresh read transaction, which is the commit proof. Duplicates use the committed record. The code checks the database after attaching the stream and once at the deadline to cover a missed wake or a late duplicate. Dropping the stream releases the native subscription. If the writer fails to commit, the engine keeps the pending marker and prevents further admissions until it observes that commit or the cache is reset.
 
-## Verification
+## Publish and mutate identity
 
-From this directory, run the independent checks.
+Pass a caller-generated operation token to `enqueue_note` or `enqueue_public_event`. The encrypted queue binds the token to its intent and a fixed set of targets. A repeat with the same intent returns the current receipt. A different intent with the same token fails. The worker signs once, persists the signed event before sending, and records per-relay acknowledgements and retry state. A retry sends the same bytes with the same event ID. Backoff and relay cooldown survive a restart.
+
+A lost acknowledgement leaves a possibly published result. A later verified acknowledgement can resolve that uncertainty. If the enqueue committed before a caller was cancelled, use `cancel_publication` with the same token to prevent future dispatch. Cancellation cannot retract a frame already sent to a relay. Acknowledgement describes the relay's response and does not guarantee permanent access or remote removal.
+
+For profile, follow, relay and mute changes, supply the expected event ID or explicitly request first-time initialization. Standalone writes require complete reads of the selected authority set, preserve unrecognized tags and profile fields, and serialize local replacements. A cached head absent from those responses prevents a write. Boop delegates protected identity changes to MDK. MDK checks the current native head independently before writing profile, follow and relay declarations. It also owns the encrypted mute/block list. Concurrent writers on other devices can still publish replacements.
+
+## Dependencies
+
+Rust 1.89 is the minimum supported toolchain. Social uses the published Nostr crates and shares their `faster-hex` 0.10 dependency. Cargo pins the [Boop NostrDB fork](https://github.com/orielhaim/nostrdb-rs/tree/edb2835eb6f2ab3a609000007b730f4cbfee7983), which includes the upstream stream and empty-filter fixes, target-aware native builds, and a C submodule with fixes for subscription setup and initialization cleanup.
+
+| Dependency                                  | Version                | Use                                                                                                                            |
+| ------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `nostr`, `nostr-sdk`, `nostr-gossip-memory` | 0.45.8, 0.45.7, 0.45.1 | Nostr protocol types and signatures, relay connection lifecycle, subscription requests, Gossip role selection and test relays. |
+| `negentropy`, `faster-hex`                  | 0.5.3, 0.10.1          | NIP-77 set reconciliation and its hexadecimal wire encoding.                                                                   |
+| `nostrdb`, `libsodium-sys-stable`           | 0.10.0, 1.24.6         | Indexed public event cache, native commit notifications and transaction-scoped reads.                                          |
+| `rusqlite`, SQLCipher, OpenSSL              | 0.43.0, 4.20.0, 3.6.3  | Encrypted durable state and local account transactions.                                                                        |
+| `uniffi`                                    | 0.33.0                 | Generated asynchronous Kotlin and Swift interfaces.                                                                            |
+
+Social uses NostrDB directly because `nostr-ndb` 0.45.2 reports success at queue admission and uses its general query path for reconciliation. Social requires a confirmed transaction read and detects when a reconciliation query would exceed its local bound. [Adapter source](https://docs.rs/crate/nostr-ndb/0.45.2/source/src/lib.rs)
+
+## Verify and build
+
+From this directory, run the standalone checks.
 
 ```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo +1.89.0 fmt --check
+cargo +1.89.0 clippy --locked --all-targets -- -D warnings
+cargo +1.89.0 test --locked
 cargo tree --locked -e normal,build,dev
+cargo tree --locked -i faster-hex
 ```
 
-The Rust suite covers a controlled relay round trip, invalid and substituted signatures, account mismatch, cancellation before publication, deadlines, account switching, encrypted reopen, cache recovery and account removal. The Boop Android instrumentation test in `MarmotRelayTest.kt` couples the generated Kotlin bindings to a generated MDK test account and the existing native sign API. See [Boop development instructions](../../DEVELOPMENT.md) for the controlled relay fixture.
-
-## Native build and bindings
-
-Run these from the SDK directory. Android builds one shared object per requested ABI and writes Kotlin bindings from the resulting library's UniFFI metadata. The `bindings` command generates both languages on a development host. The iOS command prepares arm64 device and arm64 simulator slices of the separate `BoopSocialFFI` dynamic XCFramework.
+The Rust fixtures use local loopback relays to verify invalid signatures, commit notification and cleanup, capacity failures, replacement, duplicate history, download-only reconciliation, reconnects and the loss of an acknowledgement across restart. The Android instrumentation fixture loads generated bindings and signs with a generated MDK identity. It also exercises delivery when supplied a controlled relay. [Boop development instructions](../../DEVELOPMENT.md)
 
 ```sh
 bun scripts/build-native.ts android armeabi-v7a,arm64-v8a,x86,x86_64
@@ -61,6 +71,6 @@ bun scripts/build-native.ts bindings
 bun scripts/build-native.ts ios
 ```
 
-The scripts use a locked Cargo build and verify native artifact hashes against their build inputs. Android uses the configured NDK and Rust cross targets. Windows cross-compilation uses native Perl for host OpenSSL and MSYS2 make, Perl, pkgconf and diffutils for Android native dependencies. Set `BOOP_SOCIAL_TARGET_DIR` to a short, dedicated build path if Windows path limits apply. Set `BOOP_MSYS2_BIN` if the MSYS2 tools live outside the normal installation path.
+The native scripts use locked Cargo builds and verify artifact hashes. Android produces a separate `libboop_social.so` beside `libmarmot_uniffi.so`. CocoaPods compiles the wrappers into separate `BoopSocial` and `BoopMarmot` modules. The Apple build produces a dynamic `BoopSocialFFI` framework. Keep the generated bindings paired with their binary.
 
-Boop's Gradle build generates `app.boop.social.ffi` and packages `libboop_social.so` beside `libmarmot_uniffi.so`. It supplies JNA through the Android module. The iOS Podspecs compile the wrappers into separate `BoopSocial` and `BoopMarmot` modules. The C module and framework name for Social is `BoopSocialFFI`. The native packaging scripts audit defined exports so the Social binary exposes only its own UniFFI symbols. Keep each native binary paired with the bindings generated from it.
+On Windows, use native Perl for host OpenSSL and MSYS2 make, Perl, pkgconf and diffutils for Android C builds. Set `BOOP_SOCIAL_TARGET_DIR` to a short build path if needed. Set `BOOP_MSYS2_BIN` when the tools live outside the default path.

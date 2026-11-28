@@ -5,7 +5,9 @@ use crate::SocialError;
 pub(crate) const MAX_EVENT_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_NOTE_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_QUERY_RESULTS: u32 = 100;
-pub(crate) const PUBLIC_KINDS: [u16; 10] = [0, 1, 3, 6, 7, 16, 20, 1111, 10002, 30023];
+pub(crate) const PUBLIC_KINDS: &[u16] = &[
+    0, 1, 3, 5, 6, 7, 16, 20, 1018, 1068, 1111, 10000, 10002, 30000, 30003, 30023,
+];
 
 #[derive(Clone, uniffi::Record)]
 pub struct SocialOptions {

@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use boop_social::{
-    HostError, HostSigner, SessionPolicy, SignEventRequest, SigningPurpose, SocialCancellation,
-    SocialEngine, SocialError, SocialOptions, SocialSession,
+    HostError, HostSigner, PublicationState, RelayConfig, SessionPolicy, SignEventRequest,
+    SigningPurpose, SocialCancellation, SocialEngine, SocialError, SocialOptions, SocialSession,
 };
 use nostr::event::SignEvent;
 use nostr::prelude::{Event, Keys, Kind, Timestamp, UnsignedEvent};
@@ -52,6 +52,19 @@ impl TestSigner {
 
 #[async_trait::async_trait]
 impl HostSigner for TestSigner {
+    async fn identity_owned(
+        &self,
+        _: String,
+        _: u64,
+        _: boop_social::IdentityKind,
+    ) -> Result<bool, HostError> {
+        Ok(false)
+    }
+
+    async fn mutate_identity(&self, _: boop_social::HostIdentityRequest) -> Result<(), HostError> {
+        Err(HostError::Unauthorized)
+    }
+
     async fn authorize(&self, account: String, generation: u64) -> Result<(), HostError> {
         assert!(generation > 0);
         if account != self.account {
@@ -122,7 +135,7 @@ async fn enable(engine: &Arc<SocialEngine>, signer: &Arc<TestSigner>) -> Arc<Soc
         .activate(signer.account.clone(), signer.clone(), vec![0x5a; 32])
         .await
         .unwrap();
-    session.set_policy(ENABLED).unwrap();
+    session.clone().set_policy(ENABLED).unwrap();
     session
 }
 
@@ -143,15 +156,43 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens()
     relay.run().await.unwrap();
     let relay_url = relay.url().await;
 
-    let returned = session
+    session
         .clone()
-        .publish_note(
-            relay_url.to_string(),
+        .configure_relays(vec![write_relay(relay_url.to_string())])
+        .await
+        .unwrap();
+    session
+        .clone()
+        .enqueue_note(
+            "round-trip".into(),
             "local relay round trip".into(),
             SocialCancellation::new(),
         )
         .await
         .unwrap();
+    let returned = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let job = session
+                .clone()
+                .publication_status("round-trip".into())
+                .await
+                .unwrap()
+                .unwrap();
+            if job.state == PublicationState::Replicated
+                || job.state == PublicationState::Acknowledged
+            {
+                break session
+                    .clone()
+                    .retained_signed_event(job.event_id.unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let event = Event::from_json(&returned).unwrap();
     event.verify().unwrap();
     assert_eq!(event.pubkey, signer.keys.public_key());
@@ -246,7 +287,7 @@ async fn refuses_invalid_signatures_and_mismatched_identity() {
         sign(&session).await,
         Err(SocialError::Unauthorized)
     ));
-    session.set_policy(ENABLED).unwrap();
+    session.clone().set_policy(ENABLED).unwrap();
     assert!(matches!(
         sign(&session).await,
         Err(SocialError::IdentityMismatch)
@@ -275,12 +316,13 @@ async fn cancellation_lock_and_switch_revoke_in_flight_signing() {
             .sign_note("lock".into(), SocialCancellation::new()),
     );
     old_signer.entered.notified().await;
-    old.set_policy(SessionPolicy {
-        unlocked: false,
-        ..ENABLED
-    })
-    .unwrap();
-    old.set_policy(ENABLED).unwrap();
+    old.clone()
+        .set_policy(SessionPolicy {
+            unlocked: false,
+            ..ENABLED
+        })
+        .unwrap();
+    old.clone().set_policy(ENABLED).unwrap();
     assert!(matches!(
         operation.await.unwrap(),
         Err(SocialError::Cancelled)
@@ -297,7 +339,10 @@ async fn cancellation_lock_and_switch_revoke_in_flight_signing() {
         operation.await.unwrap(),
         Err(SocialError::Cancelled)
     ));
-    assert!(matches!(old.set_policy(ENABLED), Err(SocialError::Retired)));
+    assert!(matches!(
+        old.clone().set_policy(ENABLED),
+        Err(SocialError::Retired)
+    ));
     engine.clone().retire(old.generation()).await.unwrap();
     assert_eq!(
         Event::from_json(sign(&active).await.unwrap())
@@ -359,11 +404,7 @@ async fn rejects_private_events_and_requires_opt_in_for_loopback() {
     assert!(matches!(
         session
             .clone()
-            .publish_note(
-                "ws://127.0.0.1:80".into(),
-                "rejected".into(),
-                SocialCancellation::new()
-            )
+            .configure_relays(vec![write_relay("ws://127.0.0.1:80".into())])
             .await,
         Err(SocialError::UnsafeRelay)
     ));
@@ -423,18 +464,28 @@ async fn invalidating_the_session_before_publication_sends_no_event() {
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
 
-    let publication = tokio::spawn(session.clone().publish_note(
-        url.clone(),
-        "revoked before publication".into(),
-        SocialCancellation::new(),
-    ));
+    session
+        .clone()
+        .configure_relays(vec![write_relay(url.clone())])
+        .await
+        .unwrap();
+    session
+        .clone()
+        .enqueue_note(
+            "revoked".into(),
+            "revoked before publication".into(),
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), signer.entered.notified())
         .await
         .unwrap();
     session.invalidate();
+    engine.clone().retire(session.generation()).await.unwrap();
     assert!(matches!(
-        publication.await.unwrap(),
-        Err(SocialError::Cancelled)
+        session.clone().publication_status("revoked".into()).await,
+        Err(SocialError::Retired)
     ));
 
     let reader = Client::new();
@@ -453,4 +504,13 @@ async fn invalidating_the_session_before_publication_sends_no_event() {
     reader.shutdown().await;
     engine.shutdown().await.unwrap();
     relay.shutdown();
+}
+
+fn write_relay(url: String) -> RelayConfig {
+    RelayConfig {
+        url,
+        read: true,
+        write: true,
+        discovery: false,
+    }
 }

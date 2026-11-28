@@ -1,41 +1,18 @@
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nostr::prelude::{Event, EventId, Timestamp};
-use nostrdb::{Config, Filter, Ndb, Transaction};
+use nostr::prelude::{Coordinate, Event, EventId, Filter as NostrFilter, Timestamp};
+use nostrdb::{Config, Filter, Ndb, SubscriptionStream, Transaction};
 use rusqlite::{Connection, OptionalExtension};
 use zeroize::Zeroizing;
 
 use crate::SocialError;
-use crate::config::{MAX_EVENT_BYTES, MAX_QUERY_RESULTS, PUBLIC_KINDS};
+use crate::config::{MAX_EVENT_BYTES, MAX_QUERY_RESULTS};
+pub(crate) use crate::protocol::admit as admit_event;
 
 pub(crate) struct PublicStore {
     db: Ndb,
-}
-
-pub(crate) fn admit_event(raw: &str) -> Result<Event, SocialError> {
-    if raw.len() > MAX_EVENT_BYTES {
-        return Err(SocialError::InvalidEvent);
-    }
-    let event = Event::from_json(raw).map_err(|_| SocialError::InvalidEvent)?;
-    let kind = event.kind.as_u16();
-    if !PUBLIC_KINDS.contains(&kind)
-        || event.created_at.as_secs() > Timestamp::now().as_secs().saturating_add(600)
-        || event.tags.len() > 128
-        || event.tags.iter().any(|tag| {
-            let fields = tag.as_slice();
-            fields.len() > 16
-                || fields
-                    .iter()
-                    .any(|field| field.len() > 4096 || field.contains('\0'))
-        })
-        || event.content.contains('\0')
-        || event.as_json().len() > MAX_EVENT_BYTES
-    {
-        return Err(SocialError::InvalidEvent);
-    }
-    event.verify().map_err(|_| SocialError::InvalidSignature)?;
-    Ok(event)
 }
 
 impl PublicStore {
@@ -85,6 +62,130 @@ impl PublicStore {
         let message = format!("[\"EVENT\",{}]", event.as_json());
         self.db.process_client_event(&message).map_err(public_error)
     }
+
+    pub(crate) fn subscribe_event(&self, id: EventId) -> Result<SubscriptionStream, SocialError> {
+        let filter = Filter::new().ids([id.as_bytes()]).build();
+        let subscription = self.db.subscribe(&[filter]).map_err(public_error)?;
+        Ok(subscription.stream(&self.db).notes_per_await(1))
+    }
+
+    pub(crate) fn reconcile_items(
+        &self,
+        filter: &NostrFilter,
+        max: i32,
+    ) -> Result<Option<Vec<(EventId, Timestamp)>>, SocialError> {
+        let filter = ndb_filter(filter);
+        let transaction = Transaction::new(&self.db).map_err(public_error)?;
+        let rows = self
+            .db
+            .query(&transaction, &[filter], max + 1)
+            .map_err(public_error)?;
+        if rows.len() > max as usize {
+            return Ok(None);
+        }
+        Ok(Some(
+            rows.into_iter()
+                .map(|row| {
+                    (
+                        EventId::from_byte_array(*row.note.id()),
+                        Timestamp::from_secs(row.note.created_at()),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn latest(&self, coordinate: &Coordinate) -> Result<Option<Event>, SocialError> {
+        let filter = crate::protocol::replacement_filter(coordinate);
+        let transaction = Transaction::new(&self.db).map_err(public_error)?;
+        let mut latest: Option<Event> = None;
+        let ndb = ndb_filter(&filter);
+        let rows = self
+            .db
+            .query(&transaction, &[ndb], 4097)
+            .map_err(public_error)?;
+        if rows.len() == 4097 {
+            return Err(SocialError::PublicStorage);
+        }
+        for row in rows {
+            let json = row
+                .note
+                .json_with_bufsize(MAX_EVENT_BYTES * 2)
+                .map_err(public_error)?;
+            let event = admit_event(&json)?;
+            if event.coordinate().as_ref() == Some(coordinate)
+                && latest
+                    .as_ref()
+                    .is_none_or(|current| crate::protocol::wins(&event, current))
+            {
+                latest = Some(event);
+            }
+        }
+        Ok(latest)
+    }
+
+    pub(crate) fn withdrawn(&self, event: &Event) -> Result<bool, SocialError> {
+        let transaction = Transaction::new(&self.db).map_err(public_error)?;
+        let mut filters = vec![
+            Filter::new()
+                .kinds([5])
+                .authors([event.pubkey.as_bytes()])
+                .since(event.created_at.as_secs())
+                .events([event.id.as_bytes()])
+                .build(),
+        ];
+        let coordinate = event
+            .coordinate()
+            .filter(|_| event.kind.is_addressable())
+            .map(|coordinate| coordinate.to_string());
+        if let Some(value) = &coordinate {
+            filters.push(
+                Filter::new()
+                    .kinds([5])
+                    .authors([event.pubkey.as_bytes()])
+                    .since(event.created_at.as_secs())
+                    .tags([value.as_str()], 'a')
+                    .build(),
+            );
+        }
+        for row in self
+            .db
+            .query(&transaction, &filters, 4097)
+            .map_err(public_error)?
+        {
+            let request = admit_event(
+                &row.note
+                    .json_with_bufsize(MAX_EVENT_BYTES * 2)
+                    .map_err(public_error)?,
+            )?;
+            if crate::protocol::withdraws(&request, event) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn ndb_filter(filter: &NostrFilter) -> Filter {
+    let mut out = Filter::new();
+    if let Some(authors) = &filter.authors {
+        out = out.authors(authors.iter().map(|key| key.as_bytes()));
+    }
+    if let Some(kinds) = &filter.kinds {
+        out = out.kinds(kinds.iter().map(|kind| u64::from(kind.as_u16())));
+    }
+    if let Some(since) = filter.since {
+        out = out.since(since.as_secs());
+    }
+    if let Some(until) = filter.until {
+        out = out.until(until.as_secs());
+    }
+    for (name, tags) in &filter.generic_tags {
+        if name.as_char() == 'd' {
+            out = out.tags(tags.iter().map(String::as_str), 'd');
+        }
+    }
+    out.build()
 }
 
 fn public_error(error: nostrdb::Error) -> SocialError {
@@ -92,7 +193,7 @@ fn public_error(error: nostrdb::Error) -> SocialError {
     SocialError::PublicStorage
 }
 
-fn private_error(error: rusqlite::Error) -> SocialError {
+pub(crate) fn private_error(error: rusqlite::Error) -> SocialError {
     tracing::warn!(code = ?error.sqlite_error_code(), "private state operation failed");
     SocialError::PrivateStorage
 }
@@ -102,6 +203,7 @@ pub(crate) struct AccountStore {
     pub(crate) unconfirmed: Option<EventId>,
     pub(crate) private: Connection,
     pub(crate) directory: PathBuf,
+    pub(crate) cache_epoch: u64,
 }
 
 impl AccountStore {
@@ -137,15 +239,21 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        if version > 1 {
+        if version > 2 {
             return Err(SocialError::UnsupportedSchema);
         }
-        if version == 0 {
+        if version < 2 {
             let transaction = private.transaction().map_err(private_error)?;
             transaction.execute_batch(
-                "CREATE TABLE signed_events (id TEXT PRIMARY KEY, event TEXT NOT NULL) WITHOUT ROWID;
-                 PRAGMA user_version=1;",
+                "CREATE TABLE IF NOT EXISTS signed_events (id TEXT PRIMARY KEY, event TEXT NOT NULL) WITHOUT ROWID;",
             ).map_err(private_error)?;
+            crate::routing::migrate(&transaction)?;
+            crate::publication::migrate(&transaction)?;
+            crate::identity::migrate(&transaction)?;
+            crate::sync::migrate(&transaction)?;
+            transaction
+                .pragma_update(None, "user_version", 2)
+                .map_err(private_error)?;
             transaction.commit().map_err(private_error)?;
         }
         // Bound retained signed test events independently of the rebuildable cache.
@@ -155,12 +263,18 @@ impl AccountStore {
         if pages != 16_384 {
             return Err(SocialError::PrivateStorage);
         }
-        let public = PublicStore::open(&directory.join("public"), cache_mib)?;
+        crate::publication::recover(&mut private)?;
+        let public_dir = directory.join("public");
+        if !public_dir.join("data.mdb").is_file() {
+            crate::sync::clear_coverage(&private)?;
+        }
+        let public = PublicStore::open(&public_dir, cache_mib)?;
         Ok(Self {
             public: Some(public),
             unconfirmed: None,
             private,
             directory,
+            cache_epoch: 0,
         })
     }
 
@@ -168,19 +282,12 @@ impl AccountStore {
         self.public.as_ref().ok_or(SocialError::PublicStorage)
     }
 
-    pub(crate) fn persist_signed(&self, event: &Event) -> Result<Event, SocialError> {
-        self.private
-            .execute(
-                "INSERT INTO signed_events (id, event) VALUES (?1, ?2) ON CONFLICT(id) DO NOTHING",
-                (event.id.to_hex(), event.as_json()),
-            )
-            .map_err(private_error)?;
-        let stored = self.signed(event.id)?.ok_or(SocialError::PrivateStorage)?;
-        let stored = admit_event(&stored).map_err(|_| SocialError::PrivateStorage)?;
-        if stored.id != event.id {
-            return Err(SocialError::PrivateStorage);
+    pub(crate) fn confirm_commit(&mut self, id: EventId) -> Result<Option<String>, SocialError> {
+        let committed = self.public()?.event(id)?;
+        if committed.is_some() && self.unconfirmed == Some(id) {
+            self.unconfirmed = None;
         }
-        Ok(stored)
+        Ok(committed)
     }
 
     pub(crate) fn signed(&self, id: EventId) -> Result<Option<String>, SocialError> {
@@ -195,6 +302,11 @@ impl AccountStore {
     }
 
     pub(crate) fn reset_cache(&mut self, cache_mib: u32) -> Result<(), SocialError> {
+        self.cache_epoch = self
+            .cache_epoch
+            .checked_add(1)
+            .ok_or(SocialError::Runtime)?;
+        crate::sync::clear_coverage(&self.private)?;
         drop(self.public.take());
         let path = self.directory.join("public");
         remove_directory(&path)?;
@@ -233,7 +345,10 @@ pub(crate) fn lock_root(root: &Path) -> Result<std::fs::File, SocialError> {
         .truncate(false)
         .open(path)
         .map_err(|_| SocialError::Filesystem)?;
-    fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| SocialError::Busy)?;
+    lock.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => SocialError::Busy,
+        TryLockError::Error(_) => SocialError::Filesystem,
+    })?;
     Ok(lock)
 }
 
@@ -244,5 +359,47 @@ pub(crate) fn remove_directory(path: &Path) -> Result<(), SocialError> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         _ => Err(SocialError::Filesystem),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn subscriptions_observe_commits_and_release_native_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let public = PublicStore::open(dir.path(), 16).unwrap();
+        let keys = Keys::generate();
+        for sequence in 0..32 {
+            let event = EventBuilder::new(Kind::TextNote, sequence.to_string())
+                .finalize(&keys)
+                .unwrap();
+            let mut stream = public.subscribe_event(event.id).unwrap();
+            assert_eq!(public.db.subscription_count(), 1);
+            public.enqueue(&event).unwrap();
+            let notified = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap();
+            assert_eq!(notified.unwrap().len(), 1);
+            assert_eq!(
+                admit_event(&public.event(event.id).unwrap().unwrap()).unwrap(),
+                event
+            );
+            drop(stream);
+            assert_eq!(public.db.subscription_count(), 0);
+        }
+        let unwanted = EventId::from_byte_array([0xff; 32]);
+        let mut stream = public.subscribe_event(unwanted).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stream.next())
+                .await
+                .is_err()
+        );
+        drop(stream);
+        assert_eq!(public.db.subscription_count(), 0);
     }
 }

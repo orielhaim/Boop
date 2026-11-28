@@ -3,6 +3,7 @@ package app.boop.marmot
 import app.boop.social.ffi.SocialEngine
 import app.boop.social.ffi.SocialOptions
 import app.boop.social.ffi.SocialSession
+import app.boop.social.ffi.HostIdentityRequest
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -13,6 +14,7 @@ internal class SocialNativeOwner(
   private val accountEligible: suspend (String) -> Boolean,
   private val signWithMdk: suspend (String, String) -> String,
   allowLoopbackRelay: Boolean = false,
+  private val writeIdentity: (suspend (HostIdentityRequest) -> Unit)? = null,
 ) {
   private val lifecycle = Mutex()
   private val policyMonitor = Any()
@@ -51,6 +53,7 @@ internal class SocialNativeOwner(
       currentPolicy = policy::get,
       eligible = accountEligible,
       signWithMdk = signWithMdk,
+      writeIdentity = writeIdentity,
     )
     val opened = engine.activate(account, hostSigner, storageKey)
     synchronized(policyMonitor) {

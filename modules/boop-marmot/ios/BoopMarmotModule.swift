@@ -1983,20 +1983,54 @@ actor Runtime {
   func socialSignEvent(
     account: String, unsignedJson: String, foreground: @Sendable () -> Bool
   ) async throws -> String {
+    try await withSocialMdk(account, foreground: foreground) { kit in
+      try await kit.signNostrEvent(accountRef: account, unsignedJson: unsignedJson)
+    }
+  }
+
+  func socialMutateIdentity(
+    _ request: HostIdentityRequest, foreground: @Sendable () -> Bool
+  ) async throws {
+    let expected: String?
+    switch request.base {
+    case .current(let eventId): expected = eventId
+    case .initialize: expected = nil
+    }
+    try await withSocialMdk(request.account, foreground: foreground) { kit in
+      func publish(_ kind: Int) async throws -> Bool? {
+        guard let unsignedJson = request.unsignedJson, let data = unsignedJson.data(using: .utf8),
+          let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          event["kind"] as? Int == kind else {
+          throw HostError.Unauthorized
+        }
+        return try await kit.publishSocialIdentityEvent(
+          accountRef: request.account, expectedId: expected, unsignedJson: unsignedJson
+        )
+      }
+      let result: Bool?
+      switch request.change {
+      case .setProfileField: result = try await publish(0)
+      case .setFollow: result = try await publish(3)
+      case .setRelay: result = try await publish(10002)
+      case .setMutedAccount(let key, let muted):
+        result = try await kit.setSocialMute(
+          accountRef: request.account, target: key, muted: muted, expectedId: expected
+        )
+      }
+      guard let result else { throw HostError.IdentityUnavailable }
+      guard result else { throw HostError.IdentityConflict }
+    }
+  }
+
+  private func withSocialMdk<T: Sendable>(
+    _ account: String, foreground: @Sendable () -> Bool, action: @Sendable (Marmot) async throws -> T
+  ) async throws -> T {
     guard foreground() else { throw problem("AccountClosed") }
     let kit = try beginSignerCall(account)
-    do {
-      let signature = try await kit.signNostrEvent(accountRef: account, unsignedJson: unsignedJson)
-      let stillEligible: Bool
-      if foreground() { stillEligible = try socialEligible(account) }
-      else { stillEligible = false }
-      guard stillEligible else { throw problem("AccountClosed") }
-      endCall()
-      return signature
-    } catch {
-      endCall()
-      throw error
-    }
+    defer { endCall() }
+    let result = try await action(kit)
+    guard foreground(), try socialEligible(account) else { throw problem("AccountClosed") }
+    return result
   }
 
   func beginSecurityAccountCall(_ key: String) throws -> Marmot {

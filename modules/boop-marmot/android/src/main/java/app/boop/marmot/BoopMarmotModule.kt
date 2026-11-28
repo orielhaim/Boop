@@ -15,6 +15,10 @@ import android.media.ThumbnailUtils
 import android.util.Size
 import android.os.SystemClock
 import android.util.Log
+import app.boop.social.ffi.HostException
+import app.boop.social.ffi.HostIdentityRequest
+import app.boop.social.ffi.IdentityBase
+import app.boop.social.ffi.IdentityChange
 import app.boop.social.ffi.SocialSession
 import dev.ipf.marmotkit.*
 import expo.modules.kotlin.exception.CodedException
@@ -25,6 +29,7 @@ import expo.modules.kotlin.modules.ModuleDefinitionBuilder
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -1760,8 +1765,9 @@ class BoopMarmotModule : Module() {
           }
         },
         signWithMdk = { key, event ->
-          signSocialEventWithMdk(key, event)
+          withSocialMdk(key) { kit -> kit.signNostrEvent(key, event) }
         },
+        writeIdentity = ::mutateSocialIdentityWithMdk,
       ).also { socialOwner = it }
     }
   }
@@ -1788,7 +1794,7 @@ class BoopMarmotModule : Module() {
 
   private data class SocialSignerLease(val kit: Marmot, val generation: Long)
 
-  private suspend fun signSocialEventWithMdk(account: String, event: String): String = protocol {
+  private suspend fun <T> withSocialMdk(account: String, action: suspend (Marmot) -> T): T = withContext(Dispatchers.IO) {
     val lease = lifecycle.withLock {
       if (closingAccount || !downloadsForeground || signerAccount != account) throw problem("AccountClosed")
       val kit = marmotRuntime ?: throw problem("AccountClosed")
@@ -1797,7 +1803,7 @@ class BoopMarmotModule : Module() {
       SocialSignerLease(kit, signerGeneration)
     }
     try {
-      val signature = lease.kit.signNostrEvent(account, event)
+      val result = action(lease.kit)
       val stillAuthorized = lifecycle.withLock {
         if (closingAccount || !downloadsForeground || signerAccount != account || signerGeneration != lease.generation) {
           false
@@ -1806,13 +1812,39 @@ class BoopMarmotModule : Module() {
         }
       }
       if (!stillAuthorized) throw problem("AccountClosed")
-      signature
+      result
     } finally {
       withContext(NonCancellable) {
         lifecycle.withLock {
           socialSignerCalls--
           if (socialSignerCalls == 0) socialSignerCallsDrained.complete(Unit)
         }
+      }
+    }
+  }
+
+  private suspend fun mutateSocialIdentityWithMdk(request: HostIdentityRequest) {
+    val expected = when (val base = request.base) {
+      is IdentityBase.Current -> base.eventId
+      IdentityBase.Initialize -> null
+    }
+    withSocialMdk(request.account) { kit ->
+      suspend fun publish(kind: Int): Boolean? {
+        val event = request.unsignedJson ?: throw HostException.Unauthorized()
+        if (JSONObject(event).optInt("kind", -1) != kind) throw HostException.Unauthorized()
+        return kit.publishSocialIdentityEvent(request.account, expected, event)
+      }
+      val outcome = when (val change = request.change) {
+        is IdentityChange.SetProfileField -> publish(0)
+        is IdentityChange.SetFollow -> publish(3)
+        is IdentityChange.SetRelay -> publish(10002)
+        is IdentityChange.SetMutedAccount ->
+          kit.setSocialMute(request.account, change.pubkey, change.muted, expected)
+      }
+      when (outcome) {
+        true -> Unit
+        false -> throw HostException.IdentityConflict()
+        null -> throw HostException.IdentityUnavailable()
       }
     }
   }
