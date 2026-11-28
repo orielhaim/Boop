@@ -135,6 +135,163 @@ fn note(keys: &Keys, time: u64, content: &str) -> Event {
 
 #[rstest]
 #[tokio::test]
+async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::{ContentTarget, DraftContent, PostComposition, ProfileLookup};
+
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        _root,
+    } = account;
+    let relay = LocalRelay::builder().build();
+    relay.run().await.unwrap();
+    session
+        .clone()
+        .configure_relays(vec![write_relay(relay.url().await.to_string())])
+        .await
+        .unwrap();
+    let now = Timestamp::now().as_secs();
+    let writer = Keys::generate();
+    let stale = note(&writer, now - 30 * 86400, "evictable post");
+    let parent = note(&writer, now, "reply target");
+    for event in [&stale, &parent] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let draft = session
+        .clone()
+        .create_draft(DraftContent::Reply {
+            post: PostComposition {
+                text: "draft sentinel מחכה לפרסום".into(),
+                hashtags: vec!["נוסטר".into()],
+                mentioned_authors: Vec::new(),
+                sensitive: false,
+            },
+            parent: ContentTarget::Event {
+                id: parent.id.to_hex(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(
+        !std::fs::read(
+            _root
+                .path()
+                .join(signer.0.public_key().to_hex())
+                .join("private.sqlite3")
+        )
+        .unwrap()
+        .windows("draft sentinel".len())
+        .any(|bytes| bytes == b"draft sentinel")
+    );
+    session
+        .clone()
+        .compact_public_cache(SocialCancellation::new())
+        .await
+        .unwrap();
+    assert!(
+        session
+            .clone()
+            .cached_event(stale.id.to_hex())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        session
+            .clone()
+            .cached_event(parent.id.to_hex())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        session.clone().read_draft(draft.id.clone()).await.unwrap(),
+        Some(draft.clone())
+    );
+    assert!(matches!(
+        session
+            .clone()
+            .publish_draft(
+                "typed-reply".into(),
+                draft.id.clone(),
+                draft.revision + 1,
+                SocialCancellation::new()
+            )
+            .await,
+        Err(SocialError::DraftConflict)
+    ));
+    session
+        .clone()
+        .publish_draft(
+            "typed-reply".into(),
+            draft.id.clone(),
+            draft.revision,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let published = await_publication(&session, "typed-reply", Duration::from_secs(8), |state| {
+        state.state == PublicationState::Acknowledged
+    })
+    .await;
+    session
+        .clone()
+        .discard_draft(draft.id.clone(), draft.revision)
+        .await
+        .unwrap();
+    let id = published.event_id.unwrap();
+    let event = Event::from_json(
+        session
+            .clone()
+            .cached_event(id.clone())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(event.kind, Kind::TextNote);
+    assert!(event.tags.event_ids().any(|target| target == parent.id));
+    assert!(
+        event
+            .tags
+            .public_keys()
+            .any(|key| key == writer.public_key())
+    );
+    let resolved = session
+        .clone()
+        .profile(
+            writer.public_key().to_hex(),
+            ProfileLookup::CacheOnly,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.profile.public_key, writer.public_key().to_hex());
+    assert_eq!(resolved.relationship.follows, None);
+    assert!(resolved.relay_coverage.is_empty());
+    let repeated = session
+        .clone()
+        .publish_draft(
+            "typed-reply".into(),
+            draft.id,
+            draft.revision,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeated.event_id.as_deref(), Some(id.as_str()));
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
     #[future(awt)] account: TestAccount,
 ) {
@@ -252,16 +409,57 @@ async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
     window.close_window();
     session.clone().reset_cache().await.unwrap();
     let retained = session
+        .clone()
         .read_list(
             signer.0.public_key().to_hex(),
-            address,
+            address.clone(),
             true,
             SocialCancellation::new(),
         )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(retained.private_entries.unwrap(), [entry]);
+    assert_eq!(
+        retained.private_entries.unwrap(),
+        std::slice::from_ref(&entry)
+    );
+    let empty_relay = LocalRelay::builder().build();
+    empty_relay.run().await.unwrap();
+    session
+        .clone()
+        .configure_relays(vec![write_relay(empty_relay.url().await.to_string())])
+        .await
+        .unwrap();
+    let inventory = session
+        .clone()
+        .list_inventory(
+            signer.0.public_key().to_hex(),
+            ListKind::Bookmarks,
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inventory.lists.len(), 1);
+    assert_eq!(inventory.lists[0].address, address);
+
+    assert!(matches!(
+        session
+            .clone()
+            .edit_list(
+                "private-bookmark-stale-head".into(),
+                inventory.lists[0].address.clone(),
+                IdentityBase::Initialize,
+                ListChange::SetEntry {
+                    privacy: ListPrivacy::Private,
+                    entry,
+                    present: false,
+                },
+                SocialCancellation::new(),
+            )
+            .await,
+        Err(SocialError::IdentityUnavailable)
+    ));
     engine.shutdown().await.unwrap();
 }
 
@@ -271,7 +469,24 @@ async fn wait_window(
 ) -> boop_social::WindowSnapshot {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let snapshot = window.snapshot().unwrap();
+            let snapshot = match window.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(SocialError::ModerationUnavailable) => match window
+                    .observe(
+                        boop_social::WindowRevision {
+                            generation: 0,
+                            sequence: 0,
+                        },
+                        SocialCancellation::new(),
+                    )
+                    .await
+                    .unwrap()
+                {
+                    WindowUpdate::Snapshot { snapshot } => snapshot,
+                    WindowUpdate::Delta { .. } => unreachable!("new observer needs a snapshot"),
+                },
+                Err(error) => panic!("snapshot failed: {error}"),
+            };
             if predicate(&snapshot) {
                 return snapshot;
             }
@@ -337,6 +552,176 @@ async fn notification_relay_is_explicit_and_receives_addressed_activity(
     .await
     .unwrap();
     assert_eq!(page.notifications[0].event_id, mention.id.to_hex());
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn notification_history_covers_an_offline_burst_beyond_one_relay_page(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let viewer = signer.0.public_key();
+    let author = Keys::generate();
+    let earliest = Timestamp::now().as_secs() - 14 * 86400;
+    let target = note(&signer.0, earliest - 1, "The target was also uncached");
+    let mut events = (0..140)
+        .map(|index| {
+            author
+                .sign_event(UnsignedEvent::new(
+                    author.public_key(),
+                    Timestamp::from(earliest + index * 680),
+                    Kind::TextNote,
+                    [Tag::public_key(viewer), Tag::event(target.id)],
+                    format!("Offline reply {index}"),
+                ))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let expected = events
+        .iter()
+        .map(|event| event.id.to_hex())
+        .collect::<std::collections::BTreeSet<_>>();
+    events.push(target);
+    let relay = TestRelay::run(History::Eose, events, false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    session
+        .clone()
+        .configure_notification_relays(vec![relay.url.clone()])
+        .await
+        .unwrap();
+    let page = tokio::time::timeout(Duration::from_secs(18), async {
+        loop {
+            let page = session.clone().notifications(100, None).await.unwrap();
+            if page
+                .coverage
+                .iter()
+                .any(|relay| relay.state == CoverageState::Complete)
+            {
+                break page;
+            }
+            session
+                .clone()
+                .observe_notifications(page.revision, SocialCancellation::new())
+                .await
+                .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!page.retention_limited);
+    assert_eq!(page.notifications.len(), 100);
+    let older = session
+        .clone()
+        .notifications(100, page.next_cursor)
+        .await
+        .unwrap();
+    let actual = page
+        .notifications
+        .into_iter()
+        .chain(older.notifications)
+        .map(|item| {
+            assert_eq!(item.kind, boop_social::NotificationKind::Reply);
+            item.event_id
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(actual, expected);
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn active_windows_skip_unrelated_commits_and_observe_related_profiles(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let outsider = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    for index in 0..30 {
+        let event = note(&author, now - index, &format!("Window item {index}"));
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let mut windows = Vec::new();
+    let mut cached_reads = Vec::new();
+    for _ in 0..8 {
+        let start = std::time::Instant::now();
+        let window = session
+            .clone()
+            .open_feed(
+                FeedSource::Profile {
+                    public_key: author.public_key().to_hex(),
+                },
+                30,
+                SocialCancellation::new(),
+            )
+            .await
+            .unwrap();
+        cached_reads.push(start.elapsed().as_millis());
+        let snapshot = wait_window(&window, |snapshot| {
+            snapshot.info.sync == WindowSync::Offline
+        })
+        .await;
+        assert_eq!(snapshot.posts.len(), 30);
+        windows.push((window, snapshot.revision));
+    }
+    let start = std::time::Instant::now();
+    for index in 0..150 {
+        let event = note(&outsider, now, &format!("Unrelated item {index}"));
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let burst = start.elapsed();
+    let profile = author
+        .sign_event(UnsignedEvent::new(
+            author.public_key(),
+            Timestamp::from(now),
+            Kind::Metadata,
+            [],
+            r#"{"name":"Updated author"}"#,
+        ))
+        .unwrap();
+    let start = std::time::Instant::now();
+    session
+        .clone()
+        .ingest_event(profile.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    for (window, revision) in windows {
+        let snapshot = wait_window(&window, |snapshot| {
+            snapshot
+                .posts
+                .iter()
+                .all(|post| post.author.name.as_deref() == Some("Updated author"))
+        })
+        .await;
+        assert_eq!(snapshot.revision.sequence, revision.sequence + 1);
+        window.close_window();
+    }
+    cached_reads.sort_unstable();
+    println!(
+        "Eight 30-post windows: cold/warm cached reads {cached_reads:?} ms, 150 unrelated commits {} ms, related metadata visible in every window {} ms",
+        burst.as_millis(),
+        start.elapsed().as_millis()
+    );
     engine.shutdown().await.unwrap();
 }
 
@@ -572,6 +957,120 @@ async fn following_window_requeries_the_verified_follow_scope(#[future(awt)] acc
 
 #[rstest]
 #[tokio::test]
+async fn follow_list_edges_beyond_128_are_used_and_budget_is_reported(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let mut follows: Vec<_> = (0..1024).map(|_| Keys::generate()).collect();
+    follows.sort_unstable_by_key(Keys::public_key);
+    let timestamp = Timestamp::now().as_secs() - 10;
+    let follow = signer
+        .0
+        .sign_event(UnsignedEvent::new(
+            signer.0.public_key(),
+            Timestamp::from(timestamp),
+            Kind::ContactList,
+            follows.iter().map(|key| Tag::public_key(key.public_key())),
+            "",
+        ))
+        .unwrap();
+    assert!(follow.as_json().len() > 64 * 1024);
+    let tail_note = note(follows.last().unwrap(), timestamp, "Beyond the old cap");
+    let relay = TestRelay::run(History::Eose, vec![follow, tail_note.clone()], false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let report = session
+        .clone()
+        .synchronize(
+            SyncQuery {
+                kinds: vec![Kind::ContactList.as_u16()],
+                ..query(&signer.0, timestamp, timestamp)
+            },
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        report
+            .iter()
+            .any(|coverage| coverage.state == CoverageState::Complete && coverage.received == 1)
+    );
+
+    let graph = session
+        .clone()
+        .graph_connections(
+            signer.public_key().await.unwrap(),
+            boop_social::GraphDirection::Following,
+            128,
+            None,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(graph.public_keys.len(), 128);
+    assert!(graph.limited);
+    let next = session
+        .clone()
+        .graph_connections(
+            signer.public_key().await.unwrap(),
+            boop_social::GraphDirection::Following,
+            128,
+            graph.next_cursor,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.public_keys.len(), 128);
+    assert!(next.public_keys[0] > graph.public_keys[127]);
+    let discovery = session
+        .clone()
+        .discover_candidates(SocialCancellation::new())
+        .await
+        .unwrap();
+    assert!(discovery.frontier_truncated);
+    let relationship = session
+        .clone()
+        .graph_relationship(
+            follows.last().unwrap().public_key().to_hex(),
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(relationship.follows, Some(true));
+    assert!(relationship.frontier_truncated);
+
+    let window = session
+        .clone()
+        .open_feed(FeedSource::Following, 10, SocialCancellation::new())
+        .await
+        .unwrap();
+    let snapshot = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .any(|post| post.id == tail_note.id.to_hex())
+    })
+    .await;
+    assert!(
+        snapshot
+            .posts
+            .iter()
+            .any(|post| post.id == tail_note.id.to_hex())
+    );
+    window.close_window();
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
     #[future(awt)] account: TestAccount,
 ) {
@@ -619,8 +1118,10 @@ async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
         .discover_candidates(SocialCancellation::new())
         .await
         .unwrap();
+    assert!(!candidates.frontier_truncated);
     assert_eq!(
         candidates
+            .candidates
             .iter()
             .map(|candidate| (
                 candidate.public_key.clone(),
@@ -667,6 +1168,7 @@ async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
             .discover_candidates(SocialCancellation::new())
             .await
             .unwrap()
+            .candidates
             .is_empty()
     );
     wait_window(&window, |snapshot| snapshot.posts.is_empty()).await;
@@ -676,6 +1178,7 @@ async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
             recent.public_key().to_hex(),
             boop_social::GraphDirection::Followers,
             10,
+            None,
             SocialCancellation::new(),
         )
         .await
@@ -690,6 +1193,7 @@ async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
             .discover_candidates(SocialCancellation::new())
             .await
             .unwrap()
+            .candidates
             .is_empty()
     );
     let alice_key = alice.public_key().to_hex();
@@ -719,6 +1223,7 @@ async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
             alice_key.clone(),
             boop_social::GraphDirection::Following,
             10,
+            None,
             SocialCancellation::new(),
         )
         .await
@@ -1579,7 +2084,7 @@ async fn negentropy_download_does_not_republish_cache_only_events(
 
     let author = Keys::generate();
     let now = Timestamp::now().as_secs();
-    let cached = note(&author, now - 20, "cache only");
+    let cached = note(&author, now - 10, "cache only");
     let remote = note(&author, now - 10, "relay only");
     session
         .clone()

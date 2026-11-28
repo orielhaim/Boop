@@ -22,7 +22,7 @@ use crate::{
 const MAX_HISTORY_ROUTES: usize = 24;
 const MAX_LIVE_ROUTES: usize = 2;
 const MAX_LIVE_FILTERS: usize = 16;
-const MAX_RELATED_SCOPES: usize = 24;
+const MAX_RELATED_BATCHES: usize = 6;
 const RELATED_BATCH: usize = 4;
 const CATCH_UP: Duration = Duration::from_secs(30);
 const COVER_OVERLAP: SignedDuration = SignedDuration::from_mins(3);
@@ -84,7 +84,10 @@ pub(crate) async fn run(
             () = wake.notified() => {},
             () = async {
                 if plan.network == FeedNetwork::Local { std::future::pending().await }
-                else { tokio::time::sleep(CATCH_UP).await }
+                else {
+                    let interval = if state.more_unattempted { Duration::from_millis(100) } else { CATCH_UP };
+                    tokio::time::sleep(interval).await
+                }
             } => {}
         }
     }
@@ -97,8 +100,11 @@ struct SyncState {
     history_complete: bool,
     latest_through: Option<Timestamp>,
     history_attempts: Attempts,
+    catch_up: Option<(History, Attempts)>,
     related_attempts: Attempts,
     live: Option<(Routes, DropGuard, Instant)>,
+    live_offset: usize,
+    more_unattempted: bool,
 }
 
 async fn update(
@@ -112,16 +118,25 @@ async fn update(
 ) -> Result<(bool, WindowSync), SocialError> {
     let (request, history) = requested;
     let routes = route(session, network, operation, plan).await?;
+    state.more_unattempted = false;
     if routes.feed.is_empty() && routes.related.is_empty() {
         state.live = None;
         return Ok((false, WindowSync::Offline));
     }
+    let rotate_live = state
+        .live
+        .as_ref()
+        .is_some_and(|(_, _, since)| since.elapsed() >= CATCH_UP);
+    if rotate_live {
+        state.live_offset = state.live_offset.wrapping_add(1);
+    }
+    let live_routes = live_batch(&routes.live, state.live_offset);
     if state.live.as_ref().is_none_or(|(existing, _, since)| {
-        *existing != routes.live && since.elapsed() >= Duration::from_secs(2)
+        *existing != live_routes && since.elapsed() >= Duration::from_secs(2)
     }) {
         state.live = None;
         let live_stop = stop.child_token();
-        for (url, filters) in &routes.live {
+        for (url, filters) in &live_routes {
             session.tasks.spawn_on(
                 follow(
                     session.clone(),
@@ -133,41 +148,55 @@ async fn update(
                 &session.runtime,
             );
         }
-        state.live = Some((routes.live, live_stop.drop_guard(), Instant::now()));
+        state.live = Some((live_routes, live_stop.drop_guard(), Instant::now()));
+    } else if rotate_live && let Some((_, _, since)) = &mut state.live {
+        *since = Instant::now();
     }
     let new_history = state.request != Some((request, history)) || state.feed != routes.feed;
     if new_history {
         state.history_attempts.clear();
         state.history_complete = false;
+        state.catch_up = None;
+        state.latest_through = None;
     }
     let historical = !state.history_complete;
     let now = time::now();
     let mut incomplete = false;
     if historical
+        || state.catch_up.is_some()
         || state
             .latest_through
             .is_none_or(|time| now - time >= COVER_OVERLAP / 2)
     {
-        let fetch = if historical {
-            history
+        let (fetch, attempts) = if historical {
+            (history, &mut state.history_attempts)
         } else {
-            let through = state.latest_through.unwrap_or(now);
-            History {
-                since: time::shift(through, -COVER_OVERLAP),
-                until: now,
-            }
+            let (fetch, attempts) = state.catch_up.get_or_insert_with(|| {
+                let through = state.latest_through.unwrap_or(history.until);
+                (
+                    History {
+                        since: time::shift(through, -COVER_OVERLAP),
+                        until: now,
+                    },
+                    Attempts::new(),
+                )
+            });
+            (*fetch, attempts)
         };
         let work = operation.reserve(Duration::from_millis(300));
-        let attempts = historical.then_some(&mut state.history_attempts);
         let range_complete =
             sync_history(session, network, &work, &routes.feed, plan, fetch, attempts).await;
+        state.more_unattempted = attempts.len() < routes.feed.values().map(Vec::len).sum();
         if historical {
             state.feed = routes.feed;
             state.request = Some((request, history));
             state.history_complete = range_complete;
         }
-        if range_complete && now - fetch.until <= COVER_OVERLAP {
+        if range_complete {
             state.latest_through = Some(fetch.until);
+            if !historical {
+                state.catch_up = None;
+            }
         }
         incomplete |= !range_complete;
     }
@@ -188,6 +217,35 @@ async fn update(
             WindowSync::Current
         },
     ))
+}
+
+fn live_batch(routes: &Routes, offset: usize) -> Routes {
+    let batches = routes
+        .iter()
+        .flat_map(|(url, filters)| {
+            filters
+                .chunks(MAX_LIVE_FILTERS)
+                .map(move |filters| (url, filters))
+        })
+        .collect::<Vec<_>>();
+    let mut selected = BTreeMap::new();
+    if batches.is_empty() {
+        return selected;
+    }
+    for &(url, filters) in batches
+        .iter()
+        .cycle()
+        .skip(offset % batches.len())
+        .take(batches.len())
+    {
+        selected
+            .entry(url.clone())
+            .or_insert_with(|| filters.to_vec());
+        if selected.len() >= MAX_LIVE_ROUTES {
+            break;
+        }
+    }
+    selected
 }
 
 async fn route(
@@ -213,8 +271,7 @@ async fn route(
                 .iter()
                 .filter_map(|filter| filter.authors.as_ref())
                 .flatten()
-                .copied()
-                .take(128),
+                .copied(),
         )
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -278,7 +335,6 @@ async fn route(
             &[]
         })
         .chain(&plan.related)
-        .take(MAX_RELATED_SCOPES)
     {
         if filter.authors.is_some() && !matches!(plan.network, FeedNetwork::Selected(_)) {
             route_filter(&mut related, filter, &fallback, &read);
@@ -295,9 +351,6 @@ async fn route(
     }
     let mut live = Routes::new();
     for (url, filters) in feed.iter().chain(&related) {
-        if live.len() == MAX_LIVE_ROUTES && !live.contains_key(url) {
-            continue;
-        }
         for filter in filters.iter().filter(|filter| filter.ids.is_none()) {
             let is_feed = feed
                 .get(url)
@@ -308,7 +361,7 @@ async fn route(
                 filter.clone().limit(16)
             };
             let items = live.entry(url.clone()).or_default();
-            if items.len() < MAX_LIVE_FILTERS && !items.contains(&filter) {
+            if !items.contains(&filter) {
                 items.push(filter);
             }
         }
@@ -360,7 +413,7 @@ async fn sync_history(
     routes: &Routes,
     plan: &Plan,
     history: History,
-    mut attempts: Option<&mut Attempts>,
+    attempts: &mut Attempts,
 ) -> bool {
     let selected = matches!(plan.network, FeedNetwork::Selected(_));
     let mut scopes: Vec<_> = routes
@@ -372,10 +425,8 @@ async fn sync_history(
         })
         .collect();
     let total = scopes.len();
-    if let Some(attempts) = attempts.as_ref() {
-        scopes.retain(|(key, _)| !attempts.get(key).is_some_and(|(_, complete)| *complete));
-        scopes.sort_by_key(|(key, _)| attempts.get(key).map(|(last, _)| *last));
-    }
+    scopes.retain(|(key, _)| !attempts.get(key).is_some_and(|(_, complete)| *complete));
+    scopes.sort_by_key(|(key, _)| attempts.get(key).map(|(last, _)| *last));
     let reports = join_all(scopes.into_iter().take(MAX_HISTORY_ROUTES).map(
         |(key, filter)| async move {
             let mut scope = Scope::new(filter, history);
@@ -395,17 +446,13 @@ async fn sync_history(
         },
     ))
     .await;
-    if let Some(attempts) = attempts.as_mut() {
-        let now = Instant::now();
-        attempts.extend(
-            reports
-                .into_iter()
-                .map(|(key, complete)| (key, (now, complete))),
-        );
-        attempts.values().filter(|(_, complete)| *complete).count() == total
-    } else {
-        reports.len() == total && reports.into_iter().all(|(_, complete)| complete)
-    }
+    let now = Instant::now();
+    attempts.extend(
+        reports
+            .into_iter()
+            .map(|(key, complete)| (key, (now, complete))),
+    );
+    attempts.values().filter(|(_, complete)| *complete).count() == total
 }
 
 async fn sync_related(
@@ -416,46 +463,52 @@ async fn sync_related(
     attempted: &mut Attempts,
 ) -> bool {
     let now = Instant::now();
-    attempted.retain(|_, (at, _)| now.duration_since(*at) < CATCH_UP);
     let expected = routes.values().map(Vec::len).sum::<usize>();
+    let keys: std::collections::HashSet<_> = routes
+        .iter()
+        .flat_map(|(url, filters)| {
+            filters
+                .iter()
+                .map(move |filter| (url.clone(), filter.as_json()))
+        })
+        .collect();
+    attempted.retain(|key, _| keys.contains(key));
     let mut batches = Vec::new();
     for (url, filters) in &routes {
-        let available: Vec<_> = filters
+        let mut available: Vec<_> = filters
             .iter()
             .filter_map(|filter| {
                 let key = (url.clone(), filter.as_json());
-                (!attempted.contains_key(&key)).then_some((key, filter.clone()))
+                attempted
+                    .get(&key)
+                    .is_none_or(|(at, _)| now.duration_since(*at) >= CATCH_UP)
+                    .then_some((key, filter.clone()))
             })
             .collect();
+        available.sort_by_key(|(key, _)| attempted.get(key).map(|(at, _)| *at));
         batches.extend(
             available
                 .chunks(RELATED_BATCH)
                 .map(|batch| (url.clone(), batch.to_vec())),
         );
     }
-    let reports = join_all(
-        batches
-            .into_iter()
-            .take(MAX_RELATED_SCOPES / RELATED_BATCH)
-            .map(|(url, batch)| async move {
-                let (keys, filters): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-                let url = url.as_str();
-                let result = with_peer(network, url, operation, |peer| {
-                    Box::pin(async move {
-                        sync::related(session, &peer, url, &filters, operation).await
-                    })
-                })
-                .await;
-                (keys, matches!(result, Ok(CoverageState::Complete)))
-            }),
-    )
+    batches.sort_by_key(|(_, batch)| attempted.get(&batch[0].0).map(|(at, _)| *at));
+    let reports = join_all(batches.into_iter().take(MAX_RELATED_BATCHES).map(
+        |(url, batch)| async move {
+            let (keys, filters): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            let url = url.as_str();
+            let result = with_peer(network, url, operation, |peer| {
+                Box::pin(
+                    async move { sync::related(session, &peer, url, &filters, operation).await },
+                )
+            })
+            .await;
+            (keys, matches!(result, Ok(CoverageState::Complete)))
+        },
+    ))
     .await;
     for (keys, complete) in reports {
-        attempted.extend(
-            keys.into_iter()
-                .map(|key| (key, (now, complete)))
-                .take(256usize.saturating_sub(attempted.len())),
-        );
+        attempted.extend(keys.into_iter().map(|key| (key, (now, complete))));
     }
     routes
         .into_iter()

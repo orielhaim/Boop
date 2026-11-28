@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import app.boop.social.ffi.HostException
 import java.util.Locale
 
 private const val SOCIAL_CHANNEL_ID = "boop-social"
@@ -14,17 +15,22 @@ private const val SOCIAL_NOTIFICATION_ID = 7314
 
 /** Posts a generic notification; event content and author identity stay private. */
 internal fun postSocialNotification(context: Context, id: String) {
-  if (id.isBlank() || id.length > 128) return
+  if (id.isBlank() || id.length > 128) throw HostException.NotificationDeliveryFailed()
   if (Build.VERSION.SDK_INT >= 33 &&
     context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-    return
+    throw HostException.NotificationPermissionUnavailable()
   }
-  val manager = context.getSystemService(NotificationManager::class.java) ?: return
+  val manager = context.getSystemService(NotificationManager::class.java)
+    ?: throw HostException.NotificationDeliveryFailed()
   val hebrew = Locale.getDefault().language in setOf("he", "iw")
   if (Build.VERSION.SDK_INT >= 26) {
     manager.createNotificationChannel(
       NotificationChannel(SOCIAL_CHANNEL_ID, if (hebrew) "חברתי" else "Social", NotificationManager.IMPORTANCE_DEFAULT),
     )
+  }
+  if (!manager.areNotificationsEnabled() ||
+    (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(SOCIAL_CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE)) {
+    throw HostException.NotificationPermissionUnavailable()
   }
   val icon = context.applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_dialog_info
   val notification = if (Build.VERSION.SDK_INT >= 26) {
@@ -40,5 +46,11 @@ internal fun postSocialNotification(context: Context, id: String) {
     .setAutoCancel(true)
     .setOnlyAlertOnce(true)
     .build()
-  runCatching { manager.notify(id, SOCIAL_NOTIFICATION_ID, notification) }
+  try {
+    manager.notify(id, SOCIAL_NOTIFICATION_ID, notification)
+  } catch (_: SecurityException) {
+    throw HostException.NotificationPermissionUnavailable()
+  } catch (_: Throwable) {
+    throw HostException.NotificationDeliveryFailed()
+  }
 }

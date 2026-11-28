@@ -9,9 +9,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::SocialError;
 use crate::relay::canonical_url;
+use crate::storage::private_error as private_storage_error;
 use crate::time;
 
 const MAX_CONFIGURED_RELAYS: usize = 64;
+const MAX_NIP65_DECLARATIONS: i64 = 20_000;
+const MAX_DISCOVERY_ATTEMPTS: i64 = 50_000;
+const MAX_DISCOVERY_AUTHORS_PER_RELAY: usize = 96;
 
 /// A relay selected by the account for public social traffic.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -40,7 +44,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), SocialError> {
          CREATE TABLE discovery_attempts (
              relay TEXT NOT NULL, author TEXT NOT NULL, expires INTEGER NOT NULL,
              PRIMARY KEY(relay, author)
-         ) WITHOUT ROWID;",
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS nip65_declarations_created_at
+             ON nip65_declarations(created_at, author);",
     )
     .map_err(private_storage_error)
 }
@@ -116,6 +122,16 @@ pub(crate) fn record_declaration(conn: &Connection, event: &Event) -> Result<(),
          WHERE excluded.created_at > created_at OR (excluded.created_at = created_at AND excluded.event_id < event_id)",
         params![event.pubkey.to_hex(), event.created_at.as_secs() as i64, event.id.to_hex(), event.as_json()],
     ).map_err(private_storage_error)?;
+    conn.execute(
+        "DELETE FROM nip65_declarations
+         WHERE author IN (
+             SELECT author FROM nip65_declarations
+             ORDER BY created_at ASC, author ASC
+             LIMIT max((SELECT count(*) FROM nip65_declarations) - ?1, 0)
+         )",
+        [MAX_NIP65_DECLARATIONS],
+    )
+    .map_err(private_storage_error)?;
     Ok(())
 }
 
@@ -292,18 +308,33 @@ pub(crate) fn discovery_targets(
             "SELECT 1 FROM discovery_attempts WHERE relay=?1 AND author=?2 AND expires>?3",
         )
         .map_err(private_storage_error)?;
-    for relay in relays(conn)?
+    let relays: Vec<_> = relays(conn)?
         .into_iter()
         .filter(|relay| relay.discovery)
-        .take(3)
+        .collect();
+    let rotation = now.max(0) as usize / 30;
+    let relay_start = rotation * 3 % relays.len().max(1);
+    for relay in relays
+        .iter()
+        .cycle()
+        .skip(relay_start)
+        .take(relays.len().min(3))
     {
         let mut unknown = Vec::new();
-        for author in authors {
+        let start = if authors.is_empty() {
+            0
+        } else {
+            rotation.wrapping_mul(MAX_DISCOVERY_AUTHORS_PER_RELAY) % authors.len()
+        };
+        for author in authors.iter().cycle().skip(start).take(authors.len()) {
             if !statement
                 .exists((&relay.url, author.to_hex(), now))
                 .map_err(private_storage_error)?
             {
                 unknown.push(*author);
+                if unknown.len() == MAX_DISCOVERY_AUTHORS_PER_RELAY {
+                    break;
+                }
             }
         }
         for authors in unknown.chunks(crate::sync::AUTHORS_PER_FILTER) {
@@ -344,10 +375,16 @@ pub(crate) fn mark_discovered(
             )
             .map_err(private_storage_error)?;
     }
+    transaction
+        .execute(
+            "DELETE FROM discovery_attempts
+             WHERE (relay, author) IN (
+                 SELECT relay, author FROM discovery_attempts
+                 ORDER BY expires ASC, relay ASC, author ASC
+                 LIMIT max((SELECT count(*) FROM discovery_attempts) - ?1, 0)
+             )",
+            [MAX_DISCOVERY_ATTEMPTS],
+        )
+        .map_err(private_storage_error)?;
     transaction.commit().map_err(private_storage_error)
-}
-
-fn private_storage_error(error: rusqlite::Error) -> SocialError {
-    tracing::warn!(code = ?error.sqlite_error_code(), "private routing state operation failed");
-    SocialError::PrivateStorage
 }

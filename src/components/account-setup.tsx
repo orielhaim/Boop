@@ -123,10 +123,23 @@ export function AccountSetup({
   function removeUnlinkedAccount() {
     void perform(async () => {
       await releaseDevicePairing();
-      const outcome =
+      let outcome =
         unlinkedOutcome?.localAccountRemoved === true
           ? unlinkedOutcome
           : await marmotAccounts.signOutAndWipe(account.key);
+      if (outcome.localAccountRemoved && !outcome.socialCleanup.completed) {
+        try {
+          await marmotAccounts.retrySocialCleanup(account.key);
+          outcome = {
+            ...outcome,
+            socialCleanup: { completed: true, reason: null },
+          };
+        } catch {
+          setUnlinkedOutcome(outcome);
+          setUnlinkedCleanupFailed(true);
+          return;
+        }
+      }
       setUnlinkedOutcome(outcome);
       if (!outcome.localAccountRemoved) {
         setUnlinkedCleanupFailed(true);
@@ -457,7 +470,7 @@ export function AccountSetup({
               )}
             </>
           ) : null}
-          {unlinkedDataPurged ? (
+          {unlinkedDataPurged && unlinkedOutcome?.socialCleanup.completed ? (
             <Action
               disabled={busy}
               onPress={() =>

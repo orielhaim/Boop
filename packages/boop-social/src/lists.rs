@@ -84,25 +84,89 @@ pub(crate) fn retained_head(
     address: &Coordinate,
     cached: Option<Event>,
 ) -> Result<Option<Event>, SocialError> {
-    let retained: Option<(String, bool)> = db
+    Ok(select_retained_head(db, address, cached)?
+        .and_then(|(event, withdrawn)| (!withdrawn).then_some(event)))
+}
+
+pub(crate) fn authoritative_head(
+    db: &Connection,
+    address: &Coordinate,
+    cached: Option<Event>,
+) -> Result<Option<Event>, SocialError> {
+    let head = select_retained_head(db, address, cached)?.map(|(event, _)| event);
+    if head.is_none() {
+        let count: u32 = db
+            .query_row("SELECT count(*) FROM private_list_heads", [], |row| {
+                row.get(0)
+            })
+            .map_err(crate::storage::private_error)?;
+        if count >= 256 {
+            return Err(SocialError::IdentityUnavailable);
+        }
+    }
+    Ok(head)
+}
+
+fn select_retained_head(
+    db: &Connection,
+    address: &Coordinate,
+    cached: Option<Event>,
+) -> Result<Option<(Event, bool)>, SocialError> {
+    let retained: Option<(String, String, i64, bool)> = db
         .query_row(
-            "SELECT event,withdrawn FROM private_list_heads WHERE coordinate=?1",
+            "SELECT event,id,created_at,withdrawn FROM private_list_heads WHERE coordinate=?1",
             [address.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(|_| SocialError::PrivateStorage)?;
-    let Some((raw, withdrawn)) = retained else {
-        return Ok(cached);
+    let Some((raw, id, created_at, withdrawn)) = retained else {
+        return Ok(cached.map(|event| (event, false)));
     };
     let stored = crate::protocol::admit(&raw)?;
+    if stored.coordinate().as_ref() != Some(address)
+        || stored.id.to_hex() != id
+        || stored.created_at.as_secs() as i64 != created_at
+    {
+        return Err(SocialError::PrivateStorage);
+    }
     if cached
         .as_ref()
         .is_some_and(|event| crate::protocol::wins(event, &stored))
     {
-        return Ok(cached);
+        return Ok(cached.map(|event| (event, false)));
     }
-    Ok((!withdrawn).then_some(stored))
+    Ok(Some((stored, withdrawn)))
+}
+
+fn retained_heads(
+    db: &Connection,
+    owner: PublicKey,
+    kind: Kind,
+) -> Result<Vec<Event>, SocialError> {
+    let mut statement = db
+        .prepare("SELECT coordinate FROM private_list_heads ORDER BY coordinate")
+        .map_err(|_| SocialError::PrivateStorage)?;
+    let coordinates = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| SocialError::PrivateStorage)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| SocialError::PrivateStorage)?;
+    coordinates
+        .into_iter()
+        .filter_map(|raw| match Coordinate::parse(&raw) {
+            Ok(coordinate) if coordinate.public_key == owner && coordinate.kind == kind => {
+                Some(retained_head(db, &coordinate, None))
+            }
+            Ok(_) => None,
+            Err(_) => Some(Err(SocialError::PrivateStorage)),
+        })
+        .filter_map(|head| match head {
+            Ok(Some(event)) => Some(Ok(event)),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
 }
 
 pub(crate) fn committed(
@@ -456,6 +520,45 @@ impl SocialSession {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::prelude::{Keys, Timestamp};
+
+    #[test]
+    fn retained_head_rejects_database_metadata_that_disagrees_with_event() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        let keys = Keys::generate();
+        let address = Coordinate::new(Kind::MuteList, keys.public_key());
+        let mut unsigned = UnsignedEvent::new(
+            keys.public_key(),
+            Timestamp::from_secs(1),
+            Kind::MuteList,
+            Vec::new(),
+            STANDARD.encode([2u8; 99]),
+        );
+        unsigned.ensure_id();
+        let id = unsigned.id();
+        let event = unsigned.add_signature(keys.sign_schnorr(id)).unwrap();
+        db.execute(
+            "INSERT INTO private_list_heads(coordinate,id,created_at,event,withdrawn) VALUES(?1,?2,?3,?4,0)",
+            (
+                address.to_string(),
+                EventId::from_byte_array([0; 32]).to_hex(),
+                event.created_at.as_secs() as i64,
+                event.as_json(),
+            ),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            retained_head(&db, &address, None),
+            Err(SocialError::PrivateStorage)
+        ));
+    }
+}
+
 #[uniffi::export]
 impl SocialSession {
     pub async fn list_inventory(
@@ -486,6 +589,20 @@ impl SocialSession {
                             .is_none_or(|current| crate::protocol::wins(&event, current))
                     {
                         heads.insert(coordinate, event);
+                    }
+                }
+                if owner == viewer {
+                    for event in retained_heads(&store.private, owner, kind.kind())? {
+                        op.check()?;
+                        let Some(coordinate) = event.coordinate() else {
+                            return Err(SocialError::PrivateStorage);
+                        };
+                        if heads
+                            .get(&coordinate)
+                            .is_none_or(|current| crate::protocol::wins(&event, current))
+                        {
+                            heads.insert(coordinate, event);
+                        }
                     }
                 }
                 let withdrawals = read.withdrawals(&heads.values().collect::<Vec<_>>())?;
@@ -646,7 +763,7 @@ impl SocialSession {
                     };
                     let entry = ListEntry::from_tag(&entry.tag(address.kind)?, address.kind)
                         .ok_or(SocialError::InvalidEvent)?;
-                    if matches!(entry, ListEntry::Author { .. }) && privacy == ListPrivacy::Public {
+                    if matches!(entry, ListEntry::Author { .. }) {
                         return Err(SocialError::Unauthorized);
                     }
                     let request = format!(

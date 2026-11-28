@@ -24,9 +24,9 @@ const REPLACEMENT_LIMIT: i32 = 4097;
 const RELATED_LIMIT: usize = 512;
 const MAX_REFERENCE_LOOKUPS: usize = 192;
 const MAX_HINTS: usize = 8;
-const MAX_TAG_INDEX_BYTES: usize = 246;
+pub(crate) const MAX_TAG_INDEX_BYTES: usize = 246;
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Enum)]
 pub enum ContentTarget {
     Event { id: String },
     Address { coordinate: String },
@@ -59,6 +59,7 @@ pub enum PostVisibility {
     Blocked,
     Hidden,
     Filtered,
+    ModerationUnavailable,
 }
 
 impl PostVisibility {
@@ -1194,54 +1195,87 @@ impl<'a> ReadView<'a> {
     }
 
     pub(crate) fn withdrawals(&self, targets: &[&Event]) -> Result<HashSet<EventId>, SocialError> {
-        let mut index: HashMap<Target, Vec<&Event>> = HashMap::new();
-        for event in targets {
+        withdrawals(self.db, &self.transaction, targets)
+    }
+}
+
+pub(crate) fn withdrawals(
+    db: &Ndb,
+    transaction: &Transaction,
+    targets: &[&Event],
+) -> Result<HashSet<EventId>, SocialError> {
+    let mut authors: HashMap<PublicKey, Vec<&Event>> = HashMap::new();
+    for &event in targets {
+        if event.kind != Kind::EventDeletion {
+            authors.entry(event.pubkey).or_default().push(event);
+        }
+    }
+    let mut withdrawn = HashSet::new();
+    for (author, events) in authors {
+        let since = events
+            .iter()
+            .map(|event| event.created_at)
+            .min()
+            .expect("nonempty author group");
+        let mut indexed: HashMap<Target, Vec<&Event>> = HashMap::new();
+        let mut unindexed: HashMap<Target, Vec<&Event>> = HashMap::new();
+        for &event in &events {
             for alias in Target::aliases(event).filter(|target| {
                 !matches!(target, Target::Address(address) if !address.kind.is_addressable())
             }) {
-                index.entry(alias).or_default().push(event);
+                if matches!(&alias, Target::Address(address) if address.to_string().len() > MAX_TAG_INDEX_BYTES) {
+                    unindexed.entry(alias).or_default().push(event);
+                } else {
+                    indexed.entry(alias).or_default().push(event);
+                }
             }
         }
-        let mut withdrawn = HashSet::new();
-        let mut apply = |request: Event| {
+        let base = Filter::new()
+            .author(author)
+            .kind(Kind::EventDeletion)
+            .since(since);
+        let mut filters = reference_filters(indexed.keys(), &[('e', &[5]), ('a', &[5])])
+            .into_iter()
+            .map(|filter| filter.author(author).since(since))
+            .collect::<Vec<_>>();
+        if !unindexed.is_empty() {
+            filters.push(base);
+            indexed.extend(unindexed);
+        }
+        let filters = filters
+            .iter()
+            .map(native_filter)
+            .collect::<Result<Vec<_>, _>>()?;
+        if filters.is_empty() {
+            continue;
+        }
+        db.try_fold(transaction, &filters, Ok(()), |_, note| {
+            let request = match event_from_note(&note) {
+                Ok(request) => request,
+                Err(error) => return ControlFlow::Break(Err(error)),
+            };
+            if request.verify().is_err() {
+                return ControlFlow::Continue(Ok(()));
+            }
             for target in request.tags.iter().filter_map(tagged_target) {
-                if let Some(events) = index.get(&target) {
+                if let Some(matches) = indexed.get(&target) {
                     withdrawn.extend(
-                        events
+                        matches
                             .iter()
                             .filter(|event| protocol::withdraws(&request, event))
                             .map(|event| event.id),
                     );
                 }
             }
-        };
-        for filter in reference_filters(index.keys(), &[('e', &[5]), ('a', &[5])]) {
-            if is_unindexed(&filter) {
-                for request in self.scan_unindexed(&filter, REPLACEMENT_LIMIT as usize)? {
-                    apply(request);
-                }
-                continue;
+            if events.iter().all(|event| withdrawn.contains(&event.id)) {
+                ControlFlow::Break(Ok(()))
+            } else {
+                ControlFlow::Continue(Ok(()))
             }
-            let native = native_filter(&filter.limit(REPLACEMENT_LIMIT as usize))?;
-            let outcome = self
-                .db
-                .try_fold(&self.transaction, &[native], Ok(0), |count, note| {
-                    let count = count.unwrap_or_default() + 1;
-                    if count >= REPLACEMENT_LIMIT {
-                        return ControlFlow::Break(Err(SocialError::PublicStorage));
-                    }
-                    let request = match event_from_note(&note) {
-                        Ok(event) => event,
-                        Err(error) => return ControlFlow::Break(Err(error)),
-                    };
-                    apply(request);
-                    ControlFlow::Continue(Ok(count))
-                })
-                .map_err(|_| SocialError::PublicStorage)?;
-            outcome?;
-        }
-        Ok(withdrawn)
+        })
+        .map_err(crate::storage::public_error)??;
     }
+    Ok(withdrawn)
 }
 
 fn is_unindexed(filter: &Filter) -> bool {

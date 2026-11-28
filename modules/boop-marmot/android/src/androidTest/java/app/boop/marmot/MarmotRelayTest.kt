@@ -3,6 +3,8 @@ package app.boop.marmot
 import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.ipf.marmotkit.*
+import app.boop.social.ffi.DraftContent
+import app.boop.social.ffi.PostComposition
 import app.boop.social.ffi.SocialCancellation
 import app.boop.social.ffi.PublicationState
 import app.boop.social.ffi.RelayConfig
@@ -98,9 +100,13 @@ class MarmotRelayTest {
       if (relay != null) {
         session.configureRelays(listOf(RelayConfig(url = relay, read = true, write = true, discovery = false)))
         val token = UUID.randomUUID().toString()
-        SocialCancellation().use {
-          session.enqueueNote(token, "Published through the controlled local relay", it)
-        }
+        val draft = session.createDraft(DraftContent.Post(PostComposition(
+          text = "Published through the controlled local relay",
+          hashtags = emptyList(),
+          mentionedAuthors = emptyList(),
+          sensitive = false,
+        )))
+        SocialCancellation().use { session.publishDraft(token, draft.id, draft.revision, it) }
         var publishedId: String? = null
         withTimeout(10_000) {
           while (publishedId == null) {
@@ -116,6 +122,8 @@ class MarmotRelayTest {
         assertEquals(publishedId, JSONObject(cached).getString("id"))
         assertEquals(createdAccount, JSONObject(cached).getString("pubkey"))
         assertTrue(session.recentNotes(10u).any { JSONObject(it).getString("id") == publishedId })
+        session.discardDraft(draft.id, draft.revision)
+        assertNull(session.readDraft(draft.id))
       }
 
       owner.retire(createdAccount)
@@ -127,6 +135,12 @@ class MarmotRelayTest {
       val replacement = owner.activate(createdAccount, key, foreground = true)
       owner.setAuthorization(session, enabled = true, unlocked = true)
       assertTrue(runCatching { SocialCancellation().use { replacement.signNote("Stale authorization", it) } }.isFailure)
+      owner.retire(createdAccount)
+      kit.removeAccount(createdAccount)
+      assertFalse(kit.listAccounts().any { it.accountIdHex == createdAccount })
+      owner.removeAccount(createdAccount)
+      owner.removeAccount(createdAccount)
+      assertFalse(File(root, "social/$createdAccount").exists())
     } finally {
       try { social?.shutdown() } finally {
         storageKey?.fill(0)

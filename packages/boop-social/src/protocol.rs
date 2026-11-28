@@ -3,7 +3,7 @@ use nostr::prelude::{
 };
 
 use crate::SocialError;
-use crate::config::{MAX_EVENT_BYTES, PUBLIC_KINDS};
+use crate::config::{MAX_CONTACT_LIST_BYTES, MAX_EVENT_BYTES, PUBLIC_KINDS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PublicEventClass {
@@ -49,7 +49,7 @@ pub(crate) fn publishable_post(kind: Kind) -> bool {
 }
 
 pub(crate) fn admit(raw: &str) -> Result<Event, SocialError> {
-    if raw.len() > MAX_EVENT_BYTES {
+    if raw.len() > MAX_CONTACT_LIST_BYTES {
         return Err(SocialError::InvalidEvent);
     }
     let event = Event::from_json(raw).map_err(|_| SocialError::InvalidEvent)?;
@@ -59,7 +59,7 @@ pub(crate) fn admit(raw: &str) -> Result<Event, SocialError> {
 
 pub(crate) fn validate(event: &Event) -> Result<PublicEventClass, SocialError> {
     let class = validate_cached_payload(event)?;
-    if event.as_json().len() > MAX_EVENT_BYTES {
+    if event.as_json().len() > event_byte_limit(event.kind) {
         return Err(SocialError::InvalidEvent);
     }
     event.verify().map_err(|_| SocialError::InvalidSignature)?;
@@ -86,10 +86,27 @@ pub(crate) fn validate_cached_payload(event: &Event) -> Result<PublicEventClass,
 
 pub(crate) fn validate_unsigned(event: &UnsignedEvent) -> Result<(), SocialError> {
     validate_payload(event.kind, event.created_at, &event.tags, &event.content)?;
-    if event.as_json().len() > MAX_EVENT_BYTES - 256 {
+    if crate::content::contains_secret_identifier(&event.content)
+        || event.tags.iter().any(|tag| {
+            tag.as_slice()
+                .iter()
+                .any(|value| crate::content::contains_secret_identifier(value))
+        })
+    {
+        return Err(SocialError::InvalidEvent);
+    }
+    if event.as_json().len() > event_byte_limit(event.kind) - 256 {
         return Err(SocialError::InvalidEvent);
     }
     event.verify_id().map_err(|_| SocialError::InvalidEvent)
+}
+
+pub(crate) fn event_byte_limit(kind: Kind) -> usize {
+    if kind == Kind::ContactList {
+        MAX_CONTACT_LIST_BYTES
+    } else {
+        MAX_EVENT_BYTES
+    }
 }
 
 fn validate_payload(
@@ -102,7 +119,9 @@ fn validate_payload(
     let latest = crate::time::shift(crate::time::now(), jiff::SignedDuration::from_mins(10));
     if created_at > crate::time::to_nostr(latest)
         || tags.len()
-            > if kind == Kind::ContactList || crate::lists::is_list(kind) {
+            > if kind == Kind::ContactList {
+                8192
+            } else if crate::lists::is_list(kind) {
                 512
             } else {
                 128

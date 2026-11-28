@@ -12,6 +12,10 @@ pub enum HostError {
     IdentityConflict,
     #[error("Host authoritative identity state is unavailable")]
     IdentityUnavailable,
+    #[error("Platform notification permission is unavailable")]
+    NotificationPermissionUnavailable,
+    #[error("Platform notification delivery temporarily failed")]
+    NotificationDeliveryFailed,
 }
 
 impl From<uniffi::UnexpectedUniFFICallbackError> for HostError {
@@ -80,6 +84,20 @@ pub enum SocialError {
     CommitUnconfirmed,
     #[error("Encrypted private state could not be opened or updated")]
     PrivateStorage,
+    #[error("Encrypted storage is full")]
+    PrivateStorageFull,
+    #[error("Local draft does not exist")]
+    DraftNotFound,
+    #[error("Local draft was changed by another operation")]
+    DraftConflict,
+    #[error("The referenced public content is unavailable")]
+    ContentUnavailable,
+    #[error("Current moderation state is unavailable")]
+    ModerationUnavailable,
+    #[error("Platform notification permission is unavailable")]
+    NotificationPermissionUnavailable,
+    #[error("Platform notification delivery temporarily failed")]
+    NotificationDeliveryFailed,
     #[error("Storage key must contain 32 bytes")]
     InvalidStorageKey,
     #[error("Unsupported private state schema")]
@@ -97,6 +115,8 @@ impl From<HostError> for SocialError {
             HostError::SigningFailed => Self::HostSigning,
             HostError::IdentityConflict => Self::IdentityConflict,
             HostError::IdentityUnavailable => Self::IdentityUnavailable,
+            HostError::NotificationPermissionUnavailable => Self::NotificationPermissionUnavailable,
+            HostError::NotificationDeliveryFailed => Self::NotificationDeliveryFailed,
         }
     }
 }

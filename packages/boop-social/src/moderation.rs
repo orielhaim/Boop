@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use aho_corasick::AhoCorasick;
 use nostr::nips::nip56::Report;
 use nostr::prelude::{Coordinate, Event, EventId, Kind, PublicKey, Tag, Timestamp, UnsignedEvent};
 use rusqlite::{Connection, OptionalExtension};
@@ -57,6 +59,7 @@ pub(crate) struct Moderation {
     local: Mutes,
     published: Mutes,
     mute_head: Option<EventId>,
+    mutes_ready: bool,
     pub(crate) host_mute_list: Option<crate::HostMuteList>,
     host_revision: Option<u64>,
 }
@@ -67,9 +70,16 @@ struct Mutes {
     events: HashSet<EventId>,
     hashtags: HashSet<String>,
     words: HashSet<String>,
+    words_matcher: Option<AhoCorasick>,
 }
 
 impl Mutes {
+    fn refresh_word_matcher(&mut self) {
+        self.words_matcher = (!self.words.is_empty())
+            .then(|| AhoCorasick::new(self.words.iter()).ok())
+            .flatten();
+    }
+
     fn add(&mut self, tags: impl IntoIterator<Item = impl AsRef<[String]>>) {
         for tag in tags {
             let [name, value, ..] = tag.as_ref() else {
@@ -89,6 +99,7 @@ impl Mutes {
                 _ => {}
             }
         }
+        self.refresh_word_matcher();
     }
 
     fn matches(&self, event: &Event) -> bool {
@@ -115,22 +126,31 @@ impl Mutes {
                 .map(|(index, _)| index)
                 .chain([content.len()])
                 .collect();
-            self.words.iter().any(|word| {
-                content.match_indices(word).any(|(index, value)| {
-                    boundaries_set.contains(&index)
-                        && boundaries_set.contains(&(index + value.len()))
+            let word_match = if let Some(matcher) = &self.words_matcher {
+                matcher.find_overlapping_iter(&content).any(|matched| {
+                    boundaries_set.contains(&matched.start())
+                        && boundaries_set.contains(&matched.end())
                 })
-            }) || content.split('#').skip(1).any(|tail| {
-                let end = tail
-                    .find(|ch: char| {
-                        ch.is_whitespace()
-                            || (!ch.is_alphanumeric()
-                                && ch != '_'
-                                && !unicode_normalization::char::is_combining_mark(ch))
+            } else {
+                self.words.iter().any(|word| {
+                    content.match_indices(word).any(|(index, value)| {
+                        boundaries_set.contains(&index)
+                            && boundaries_set.contains(&(index + value.len()))
                     })
-                    .unwrap_or(tail.len());
-                self.hashtags.contains(&tail[..end])
-            })
+                })
+            };
+            word_match
+                || content.split('#').skip(1).any(|tail| {
+                    let end = tail
+                        .find(|ch: char| {
+                            ch.is_whitespace()
+                                || (!ch.is_alphanumeric()
+                                    && ch != '_'
+                                    && !unicode_normalization::char::is_combining_mark(ch))
+                        })
+                        .unwrap_or(tail.len());
+                    self.hashtags.contains(&tail[..end])
+                })
         }
     }
 }
@@ -219,17 +239,30 @@ impl Moderation {
             events,
             hashtags: settings.muted_hashtags.iter().cloned().collect(),
             words: settings.muted_words.iter().cloned().collect(),
+            words_matcher: None,
         };
+        self.local.refresh_word_matcher();
         self.settings = settings;
         Ok(())
     }
 
-    pub(crate) fn set_mutes(&mut self, event: Option<&Event>, private: &[Tag]) {
+    pub(crate) fn set_mutes(&mut self, event: Option<&Event>, private: &[Tag], ready: bool) {
         self.mute_head = event.map(|event| event.id);
         self.published = Mutes::default();
         if let Some(event) = event {
             self.published
                 .add(event.tags.iter().chain(private).map(Tag::as_slice));
+        }
+        self.mutes_ready = ready;
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.blocks.is_some() && self.mutes_ready
+    }
+
+    pub(crate) fn invalidate_mutes(&mut self) {
+        if self.host_mute_list.is_none() {
+            self.mutes_ready = false;
         }
     }
 
@@ -237,7 +270,7 @@ impl Moderation {
         self.blocks = None;
         self.host_mute_list = None;
         self.host_revision = None;
-        self.set_mutes(None, &[]);
+        self.set_mutes(None, &[], false);
     }
 
     fn update_host(
@@ -252,6 +285,7 @@ impl Moderation {
             return Ok(false);
         }
         let blocks = parse_blocks(&snapshot.blocked)?;
+        let mut published = Mutes::default();
         if let Some(list) = &snapshot.mute_list {
             if list
                 .event_id
@@ -268,10 +302,10 @@ impl Moderation {
             {
                 return Err(SocialError::InvalidEvent);
             }
-            self.published = Mutes::default();
-            self.published
-                .add(list.public_tags.iter().chain(&list.private_tags));
+            published.add(list.public_tags.iter().chain(&list.private_tags));
         }
+        self.published = published;
+        self.mutes_ready = snapshot.mute_list.is_some();
         self.host_mute_list = snapshot.mute_list;
         self.host_revision = Some(snapshot.revision);
         self.blocks = Some(blocks);
@@ -287,6 +321,9 @@ impl Moderation {
         event: &Event,
         distances: Option<&BTreeMap<PublicKey, u8>>,
     ) -> PostVisibility {
+        if !self.ready() {
+            return PostVisibility::ModerationUnavailable;
+        }
         if self
             .blocks
             .as_ref()
@@ -364,25 +401,34 @@ pub(crate) fn operation(stop: &CancellationToken, budget: Option<Duration>) -> O
 
 impl SocialSession {
     pub(crate) async fn ensure_blocks(&self, op: &Operation) -> Result<(), SocialError> {
-        if self.with_store(op, |store| Ok(store.moderation.blocks.is_some()))? {
+        if self.with_store(op, |store| Ok(store.moderation.ready()))? {
             return Ok(());
         }
-        let signer = self.account_signer()?;
-        let snapshot = op
-            .wait(async {
-                Ok(signer
-                    .host
-                    .block_list(self.account.clone(), self.generation)
-                    .await?)
-            })
-            .await?;
-        self.with_store(op, |store| {
-            if store.moderation.update_host(snapshot)? {
-                store.notify_views();
-                store.notify_notifications();
-            }
-            Ok(())
-        })
+        if !self.with_store(op, |store| Ok(store.moderation.blocks.is_some()))? {
+            let signer = self.account_signer()?;
+            let snapshot = op
+                .wait(async {
+                    Ok(signer
+                        .host
+                        .block_list(self.account.clone(), self.generation)
+                        .await?)
+                })
+                .await?;
+            let fallback = snapshot.mute_list.is_none();
+            self.with_store(op, |store| {
+                if store.moderation.update_host(snapshot)? {
+                    if fallback {
+                        store
+                            .lists
+                            .0
+                            .remove(&Coordinate::new(Kind::MuteList, signer.account));
+                    }
+                    store.notify_moderation();
+                }
+                Ok(())
+            })?;
+        }
+        refresh_mutes(self, op).await
     }
 }
 
@@ -420,29 +466,48 @@ pub(crate) async fn observe_blocks(session: &SocialSession, stop: CancellationTo
                 })
                 .await
         };
-        match result.and_then(|snapshot| {
-            let revision = snapshot.revision;
-            if previous.is_some_and(|previous| previous >= revision) {
-                return Err(SocialError::IdentityUnavailable);
-            }
-            session.with_store(&op, |store| {
-                if store.moderation.update_host(snapshot)? {
-                    store.notify_views();
-                    store.notify_notifications();
+        let result = match result {
+            Ok(snapshot) => {
+                let revision = snapshot.revision;
+                if previous.is_some_and(|previous| previous >= revision) {
+                    Err(SocialError::IdentityUnavailable)
+                } else {
+                    session
+                        .with_store(&op, |store| {
+                            if store.moderation.update_host(snapshot)? {
+                                if store.moderation.host_mute_list.is_none() {
+                                    store
+                                        .lists
+                                        .0
+                                        .remove(&Coordinate::new(Kind::MuteList, signer.account));
+                                }
+                                store.notify_moderation();
+                            }
+                            Ok(())
+                        })
+                        .map(|()| revision)
                 }
-                Ok(())
-            })?;
-            Ok(revision)
-        }) {
+            }
+            Err(error) => Err(error),
+        };
+        let result = match result {
+            Ok(revision) => refresh_mutes(session, &op).await.map(|()| revision),
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(revision) => previous = Some(revision),
             Err(SocialError::Cancelled | SocialError::Retired) => break,
             Err(_) => {
                 previous = None;
                 let _ = session.with_store(&op, |store| {
-                    if store.moderation.blocks.is_some() {
+                    let was_ready = store.moderation.ready();
+                    if store.moderation.blocks.is_some()
+                        || store.moderation.host_mute_list.is_some()
+                    {
                         store.moderation.deactivate();
-                        store.notify_views();
-                        store.notify_notifications();
+                    }
+                    if was_ready {
+                        store.notify_moderation();
                     }
                     Ok(())
                 });
@@ -466,25 +531,49 @@ pub(crate) async fn refresh_mutes(
         return Ok(());
     }
     let coordinate = Coordinate::new(Kind::MuteList, signer.account);
-    let (head, changed) = session.with_store(operation, |store| {
+    let (head, needs_private, revision) = session.with_store(operation, |store| {
+        if let Some(id) = store.moderation_unconfirmed {
+            let event = store
+                .confirm_commit(id)?
+                .ok_or(SocialError::ModerationUnavailable)?;
+            if event.id != id || event.pubkey != signer.account || event.verify().is_err() {
+                return Err(SocialError::ModerationUnavailable);
+            }
+            crate::lists::committed(&store.private, signer.account, &event)?;
+            store.moderation_unconfirmed = None;
+        }
         let public = store.public()?;
-        let head = match public.latest(&coordinate)? {
+        let head = match crate::lists::retained_head(
+            &store.private,
+            &coordinate,
+            public.latest(&coordinate)?,
+        )? {
             Some(event) if !event.is_expired() && !public.withdrawn(&event)? => Some(event),
             _ => None,
         };
-        let changed = store.moderation.mute_head != head.as_ref().map(|event| event.id);
+        let changed = store.moderation.mute_head != head.as_ref().map(|event| event.id)
+            || !store.moderation.mutes_ready;
         if changed {
-            store.moderation.set_mutes(head.as_ref(), &[]);
-            store.lists.0.remove(&coordinate);
-            store.notify_views();
-            store.notify_notifications();
+            if head.as_ref().is_none_or(|head| head.content.is_empty()) {
+                store.moderation.set_mutes(head.as_ref(), &[], true);
+                store.lists.0.remove(&coordinate);
+                store.notify_moderation();
+            } else if store.moderation.mute_head != head.as_ref().map(|head| head.id) {
+                store.moderation.mute_head = head.as_ref().map(|head| head.id);
+                store.moderation.mutes_ready = false;
+                store.lists.0.remove(&coordinate);
+                store.notify_moderation();
+            }
         }
-        let needs_private = head.as_ref().is_some_and(|head| {
-            !head.content.is_empty() && !store.lists.0.contains_key(&coordinate)
-        });
-        Ok((head, needs_private))
+        let needs_private = !store.moderation.mutes_ready
+            && head.as_ref().is_some_and(|head| !head.content.is_empty());
+        Ok((
+            head,
+            needs_private,
+            store.moderation_revision.load(Ordering::Acquire),
+        ))
     })?;
-    if !changed {
+    if !needs_private {
         return Ok(());
     }
     let Some(head) = head else { return Ok(()) };
@@ -492,15 +581,149 @@ pub(crate) async fn refresh_mutes(
         .wait(crate::lists::decrypt(&signer, &head))
         .await?;
     session.with_store(operation, |store| {
-        if store.moderation.host_mute_list.is_none() && store.moderation.mute_head == Some(head.id)
-        {
-            store.moderation.set_mutes(Some(&head), &tags);
-            store.lists.insert(coordinate, head.id, tags);
-            store.notify_views();
-            store.notify_notifications();
+        if store.moderation.ready() {
+            return Ok(());
         }
-        Ok(())
+        if store.moderation.host_mute_list.is_none()
+            && store.moderation_unconfirmed.is_none()
+            && store.moderation.mute_head == Some(head.id)
+            && store.moderation_revision.load(Ordering::Acquire) == revision
+        {
+            store.moderation.set_mutes(Some(&head), &tags, true);
+            store.lists.insert(coordinate, head.id, tags);
+            store.notify_moderation();
+            return Ok(());
+        }
+        Err(SocialError::ModerationUnavailable)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::prelude::{EventId, Keys, Signature};
+
+    fn host_snapshot(
+        revision: u64,
+        mute_list: Option<crate::HostMuteList>,
+    ) -> crate::HostModerationSnapshot {
+        crate::HostModerationSnapshot {
+            revision,
+            blocked: Vec::new(),
+            mute_list,
+        }
+    }
+
+    #[test]
+    fn host_snapshot_without_mute_list_clears_the_previous_host_mutes() {
+        let mut moderation = Moderation::default();
+        moderation
+            .update_host(host_snapshot(
+                1,
+                Some(crate::HostMuteList {
+                    event_id: None,
+                    public_tags: Vec::new(),
+                    private_tags: vec![vec!["word".into(), "spam".into()]],
+                }),
+            ))
+            .unwrap();
+        assert!(moderation.published.words.contains("spam"));
+
+        moderation.update_host(host_snapshot(2, None)).unwrap();
+
+        assert!(moderation.published.words.is_empty());
+        assert!(moderation.host_mute_list.is_none());
+    }
+
+    #[test]
+    fn invalid_host_snapshot_does_not_partially_replace_moderation_state() {
+        let mut moderation = Moderation::default();
+        moderation
+            .update_host(host_snapshot(
+                1,
+                Some(crate::HostMuteList {
+                    event_id: None,
+                    public_tags: Vec::new(),
+                    private_tags: vec![vec!["word".into(), "spam".into()]],
+                }),
+            ))
+            .unwrap();
+        let previous = moderation.published.words.clone();
+
+        assert!(
+            moderation
+                .update_host(host_snapshot(
+                    2,
+                    Some(crate::HostMuteList {
+                        event_id: Some("bad-id".into()),
+                        public_tags: Vec::new(),
+                        private_tags: vec![vec!["word".into(), "scam".into()]],
+                    }),
+                ))
+                .is_err()
+        );
+
+        assert_eq!(moderation.host_revision, Some(1));
+        assert_eq!(moderation.published.words, previous);
+        assert!(moderation.host_mute_list.as_ref().is_some_and(|list| {
+            list.private_tags == vec![vec!["word".to_owned(), "spam".to_owned()]]
+        }));
+    }
+
+    #[test]
+    fn unavailable_fallback_mutes_are_not_applied_while_reload_is_pending() {
+        let mut moderation = Moderation {
+            blocks: Some(HashSet::new()),
+            published: Mutes {
+                words: HashSet::from(["spam".to_owned()]),
+                ..Mutes::default()
+            },
+            mutes_ready: true,
+            ..Moderation::default()
+        };
+        moderation.invalidate_mutes();
+        let event = Event::new(
+            EventId::from_byte_array([0; 32]),
+            Keys::generate().public_key(),
+            Timestamp::from_secs(1),
+            Kind::TextNote,
+            Vec::new(),
+            "spam",
+            Signature::from_byte_array([0; 64]),
+        );
+
+        assert!(!moderation.ready());
+        assert!(moderation.published.words.contains("spam"));
+        assert_eq!(
+            moderation.decision(&event, None),
+            PostVisibility::ModerationUnavailable
+        );
+    }
+
+    #[test]
+    fn muted_words_keep_unicode_word_boundaries() {
+        let moderation = Moderation {
+            local: Mutes {
+                words: HashSet::from(["שלום עולם".to_owned()]),
+                ..Mutes::default()
+            },
+            ..Moderation::default()
+        };
+        let make_event = |content: &str| {
+            Event::new(
+                EventId::from_byte_array([0; 32]),
+                Keys::generate().public_key(),
+                Timestamp::from_secs(1),
+                Kind::TextNote,
+                Vec::new(),
+                content,
+                Signature::from_byte_array([0; 64]),
+            )
+        };
+
+        assert!(moderation.local.matches(&make_event("שלום עולם!")));
+        assert!(!moderation.local.matches(&make_event("השלום עולם!")));
+    }
 }
 
 #[derive(Clone, Copy, uniffi::Enum)]
@@ -571,8 +794,7 @@ impl SocialSession {
                         .map_err(|_| SocialError::PrivateStorage)?;
                     store.moderation.settings = next.settings;
                     store.moderation.local = next.local;
-                    store.notify_views();
-                    store.notify_notifications();
+                    store.notify_moderation();
                     Ok(())
                 })
             },

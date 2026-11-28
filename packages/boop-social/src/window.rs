@@ -1,8 +1,9 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use nostr::prelude::{Filter, PublicKey};
+use nostr::prelude::{Filter, Kind, MatchEventOptions, PublicKey};
 use tokio::sync::{Notify, OwnedSemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -10,6 +11,7 @@ use crate::feed::{FeedNetwork, FeedQuery, Key, Source};
 use crate::host::parse_account;
 use crate::presentation::ReadView;
 use crate::runtime::Operation;
+use crate::storage::ViewRevision;
 use crate::sync::{HISTORY_STEP, History};
 use crate::time;
 use crate::{
@@ -99,6 +101,52 @@ impl Default for Plan {
     }
 }
 
+impl Plan {
+    fn observes(&self, note: &nostrdb::Note<'_>, viewer: PublicKey) -> bool {
+        let Ok(kind) = u16::try_from(note.kind()).map(Kind::from) else {
+            return true;
+        };
+        if matches!(
+            kind,
+            Kind::ContactList | Kind::MuteList | Kind::EventDeletion
+        ) || (note.pubkey() == viewer.as_bytes() && crate::lists::is_list(kind))
+        {
+            return true;
+        }
+        let possible = self
+            .filters
+            .iter()
+            .chain(&self.authority)
+            .chain(&self.missing)
+            .chain(&self.related)
+            .filter(|filter| {
+                filter
+                    .kinds
+                    .as_ref()
+                    .is_none_or(|kinds| kinds.contains(&kind))
+                    && filter.authors.as_ref().is_none_or(|authors| {
+                        authors
+                            .iter()
+                            .any(|author| author.as_bytes() == note.pubkey())
+                    })
+            });
+        let mut event = None;
+        for filter in possible {
+            if filter.search.is_some() {
+                return true;
+            }
+            let event = event.get_or_insert_with(|| crate::presentation::event_from_note(note));
+            if !event
+                .as_ref()
+                .is_ok_and(|event| !filter.match_event(event, MatchEventOptions::default()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Layout {
     ceiling: Option<Key>,
@@ -120,6 +168,8 @@ struct State {
     next_expiration: Option<Timestamp>,
     sync: WindowSync,
     cache_epoch: u64,
+    moderation_revision: u64,
+    view_revision: ViewRevision,
 }
 
 #[derive(uniffi::Object)]
@@ -131,6 +181,7 @@ pub struct SocialWindow {
     stop: CancellationToken,
     permit: Mutex<Option<OwnedSemaphorePermit>>,
     state: Mutex<Option<State>>,
+    moderation_revision: Arc<AtomicU64>,
     changed: watch::Sender<u64>,
     pub(crate) network_wake: Arc<Notify>,
 }
@@ -179,7 +230,10 @@ impl SocialWindow {
         self.check()?;
         let state = self.state.lock().unwrap();
         self.check()?;
-        Ok(state.as_ref().ok_or(SocialError::Closed)?.snapshot.clone())
+        let state = state.as_ref().ok_or(SocialError::Closed)?;
+        let snapshot = state.snapshot.clone();
+        self.check_moderation(state)?;
+        Ok(snapshot)
     }
 
     /// The revision belongs to the caller. Cancelling a read leaves it available for replay.
@@ -197,8 +251,9 @@ impl SocialWindow {
                     {
                         let state = self.state.lock().unwrap();
                         let state = state.as_ref().ok_or(SocialError::Closed)?;
-                        if after != state.snapshot.revision {
-                            return Ok(match &state.delta {
+                        if after != state.snapshot.revision && self.check_moderation(state).is_ok()
+                        {
+                            let update = match &state.delta {
                                 Some(delta)
                                     if after.generation == delta.revision.generation
                                         && after.sequence == delta.previous_sequence =>
@@ -210,7 +265,10 @@ impl SocialWindow {
                                 _ => WindowUpdate::Snapshot {
                                     snapshot: state.snapshot.clone(),
                                 },
-                            });
+                            };
+                            if self.check_moderation(state).is_ok() {
+                                return Ok(update);
+                            }
                         }
                     }
                     changed.changed().await.map_err(|_| SocialError::Closed)?;
@@ -312,6 +370,10 @@ impl SocialWindow {
                     }
                     let stop = policy.child_token();
                     let mut state = State::new(page)?;
+                    let (changes, moderation_revision) = session
+                        .with_store(&operation, |store| {
+                            Ok((store.changes.subscribe(), store.moderation_revision.clone()))
+                        })?;
                     let window = Arc::new(Self {
                         session: session.clone(),
                         source,
@@ -320,11 +382,10 @@ impl SocialWindow {
                         stop,
                         permit: Mutex::new(Some(permit)),
                         state: Mutex::new(None),
+                        moderation_revision,
                         changed: watch::channel(0).0,
                         network_wake: Arc::new(Notify::new()),
                     });
-                    let changes =
-                        session.with_store(&operation, |store| Ok(store.changes.subscribe()))?;
                     window.project(&mut state, &operation, None)?;
                     if state.plan.network == FeedNetwork::Local {
                         state.snapshot.info.sync = WindowSync::Local;
@@ -417,8 +478,11 @@ impl SocialWindow {
             sync = WindowSync::Syncing;
         }
         let mut cache_epoch = state.cache_epoch;
+        let mut moderation_revision = state.moderation_revision;
         let (posts, keys, mut info, plan, expiration) =
             self.session.with_store(operation, |store| {
+                state.view_revision = store.collect_view_commits();
+                moderation_revision = self.moderation_revision.load(Ordering::Acquire);
                 if store.cache_epoch != cache_epoch {
                     cache_epoch = store.cache_epoch;
                     layout = Layout {
@@ -643,12 +707,23 @@ impl SocialWindow {
         state.next_expiration = expiration;
         state.sync = info.sync;
         state.cache_epoch = cache_epoch;
+        if state.moderation_revision != moderation_revision {
+            state.moderation_revision = moderation_revision;
+            self.changed.send_modify(|_| {});
+        }
         if state.request != request || old_plan != plan {
             state.request = request;
             self.network_wake.notify_one();
         }
         state.plan = plan;
         self.publish(state, posts, info);
+        Ok(())
+    }
+
+    fn check_moderation(&self, state: &State) -> Result<(), SocialError> {
+        if state.moderation_revision != self.moderation_revision.load(Ordering::Acquire) {
+            return Err(SocialError::ModerationUnavailable);
+        }
         Ok(())
     }
 
@@ -785,6 +860,8 @@ impl State {
             next_expiration: None,
             sync: WindowSync::Syncing,
             cache_epoch: 0,
+            moderation_revision: 0,
+            view_revision: ViewRevision::default(),
         })
     }
 }
@@ -799,7 +876,7 @@ async fn observe_store(
     };
     loop {
         let expires_at = window.upgrade().and_then(|window| window.expires_at());
-        tokio::select! {
+        let force = tokio::select! {
             biased;
             () = stop.cancelled() => break,
             result = revision.changed() => {
@@ -813,6 +890,7 @@ async fn observe_store(
                     () = tokio::time::sleep(COALESCE) => {},
                 }
                 changes.borrow_and_update();
+                false
             }
             () = async {
                 if let Some(at) = expires_at {
@@ -821,21 +899,42 @@ async fn observe_store(
                 } else {
                     std::future::pending().await
                 }
-            } => {}
-        }
+            } => true
+        };
         let Some(window) = window.upgrade() else {
             break;
         };
+        if !force {
+            let mut guard = window.state.lock().unwrap();
+            let Some(state) = guard.as_mut() else { break };
+            let result = window.session.with_store(&window.operation(), |store| {
+                store.view_changed(&mut state.view_revision, |note| {
+                    state.plan.observes(note, window.viewer)
+                })
+            });
+            if matches!(result, Ok(false)) {
+                continue;
+            }
+        }
         if let WindowSource::Feed(Source::PrivateBookmarks(coordinate)) = &window.source {
             let _ = window
                 .session
                 .load_private_list(coordinate, &window.operation())
                 .await;
         }
-        let mut guard = window.state.lock().unwrap();
-        let Some(state) = guard.as_mut() else { break };
-        if window.project(state, &window.operation(), None).is_err() {
-            state.next_expiration = None;
+        let projected = tokio::task::spawn_blocking(move || {
+            let mut guard = window.state.lock().unwrap();
+            let Some(state) = guard.as_mut() else {
+                return false;
+            };
+            if window.project(state, &window.operation(), None).is_err() {
+                state.next_expiration = None;
+            }
+            true
+        })
+        .await;
+        if !matches!(projected, Ok(true)) {
+            break;
         }
     }
 }

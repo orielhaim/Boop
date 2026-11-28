@@ -305,6 +305,7 @@ const wipeOutcome = z.object({
   localAccountRemoved: z.boolean(),
   groupsLeftToSiblings: z.number().int().nonnegative(),
   siblingsNotReached: z.boolean(),
+  socialCleanup: accountCleanup,
 });
 const onboardingStep = z.enum([
   "profile",
@@ -602,6 +603,7 @@ type Bridge = {
   searchDirectory(owner: string, id: string, query: string): Promise<void>;
   cancelObservation(id: string): void;
   removeAccount(key: string): Promise<void>;
+  retrySocialCleanup(key: string): Promise<void>;
   signInAccount(key: string): Promise<void>;
   signOutAccount(key: string, deleteKeyPackages: boolean): Promise<unknown>;
   signOutAndWipeAccount(key: string): Promise<unknown>;
@@ -1170,6 +1172,7 @@ export const marmotAccounts = {
   releaseSigner: (key: string) => native().releaseSignerAccount(key),
   networkReady: (key: string) => native().accountNetworkReady(key),
   remove: (key: string) => native().removeAccount(key),
+  retrySocialCleanup: (key: string) => native().retrySocialCleanup(key),
   signIn: (key: string) => native().signInAccount(key),
   async signOut(key: string, deleteKeyPackages = false) {
     return signOutOutcome.parse(

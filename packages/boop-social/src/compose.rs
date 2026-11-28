@@ -1,0 +1,673 @@
+use std::sync::Arc;
+
+use futures::StreamExt;
+use nostr::nips::nip10::TextNoteReplyBuilder;
+use nostr::nips::nip18::{Nip18Tag, RepostBuilder};
+use nostr::nips::nip22::CommentBuilder;
+use nostr::nips::nip25::ReactionBuilder;
+use nostr::nips::nip30::Nip30Tag;
+use nostr::prelude::{
+    Coordinate, Event, EventBuilder, Filter, FinalizeUnsignedEvent, IntoEventBuilder, Kind,
+    PublicKey, Tag,
+};
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::presentation::{ReadView, Target, post_kind, reply_references};
+use crate::runtime::Operation;
+use crate::storage::{AccountStore, private_error};
+use crate::{
+    ContentTarget, CoverageState, GraphRelationship, ProfileSummary, Publication, RequestPriority,
+    SocialCancellation, SocialError, SocialSession, content, graph, publication,
+};
+
+const MAX_DRAFTS: u32 = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct PostComposition {
+    pub text: String,
+    pub hashtags: Vec<String>,
+    pub mentioned_authors: Vec<String>,
+    pub sensitive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum DraftContent {
+    Post {
+        post: PostComposition,
+    },
+    Reply {
+        post: PostComposition,
+        parent: ContentTarget,
+    },
+    Quote {
+        post: PostComposition,
+        target: ContentTarget,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LocalDraft {
+    pub id: String,
+    pub revision: u64,
+    pub updated_at: i64,
+    pub content: DraftContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DraftSummary {
+    pub id: String,
+    pub revision: u64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, uniffi::Enum)]
+pub enum SocialReaction {
+    Like,
+    Dislike,
+    Emoji {
+        text: String,
+    },
+    CustomEmoji {
+        shortcode: String,
+        image_url: String,
+    },
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ProfileView {
+    pub profile: ProfileSummary,
+    pub relationship: GraphRelationship,
+    pub relay_coverage: Vec<ProfileRelayCoverage>,
+}
+
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+pub enum ProfileLookup {
+    CacheOnly,
+    Refresh,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ProfileRelayCoverage {
+    pub relay_url: String,
+    pub state: CoverageState,
+}
+
+enum Action {
+    Compose(DraftContent),
+    Repost(ContentTarget),
+    React(ContentTarget, SocialReaction),
+}
+
+pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "CREATE TABLE social_drafts (
+            id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
+            revision INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL,
+            content TEXT NOT NULL
+        ) WITHOUT ROWID;",
+    )
+    .map_err(private_error)
+}
+
+fn read_draft(db: &Connection, id: &str) -> Result<Option<LocalDraft>, SocialError> {
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(SocialError::InvalidConfiguration);
+    }
+    let row = db
+        .query_row(
+            "SELECT revision,updated_at,content FROM social_drafts WHERE id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(private_error)?;
+    row.map(|(revision, updated_at, content)| {
+        Ok(LocalDraft {
+            id: id.to_owned(),
+            revision: revision
+                .try_into()
+                .map_err(|_| SocialError::PrivateStorage)?,
+            updated_at,
+            content: serde_json::from_str(&content).map_err(|_| SocialError::PrivateStorage)?,
+        })
+    })
+    .transpose()
+}
+
+fn text_and_tags(post: &PostComposition) -> Result<Vec<Tag>, SocialError> {
+    if post.text.len() > crate::config::MAX_NOTE_BYTES
+        || post.text.contains('\0')
+        || content::contains_secret_identifier(&post.text)
+        || post.hashtags.len() > 32
+        || post.mentioned_authors.len() > 32
+    {
+        return Err(SocialError::InvalidEvent);
+    }
+    let mut tags = Vec::new();
+    for hashtag in &post.hashtags {
+        if !crate::lists::safe_text(hashtag, 128) || hashtag.chars().any(char::is_whitespace) {
+            return Err(SocialError::InvalidEvent);
+        }
+        tags.push(Tag::hashtag(hashtag));
+    }
+    for mention in &post.mentioned_authors {
+        tags.push(Tag::public_key(crate::host::parse_account(mention)?));
+    }
+    if post.sensitive {
+        tags.push(Tag::parse(["content-warning"]).map_err(|_| SocialError::InvalidEvent)?);
+    }
+    Ok(tags)
+}
+
+impl DraftContent {
+    fn encode(&self) -> Result<String, SocialError> {
+        match self {
+            Self::Post { post } => text_and_tags(post)?,
+            Self::Reply { post, parent }
+            | Self::Quote {
+                post,
+                target: parent,
+            } => {
+                Target::parse(parent)?;
+                text_and_tags(post)?
+            }
+        };
+        serde_json::to_string(self).map_err(|_| SocialError::InvalidEvent)
+    }
+}
+
+fn read_target(read: &ReadView<'_>, target: &Target) -> Result<Event, SocialError> {
+    let event = read
+        .resolve(target)?
+        .ok_or(SocialError::ContentUnavailable)?;
+    if !post_kind(event.kind)
+        || event.is_expired()
+        || !read.permits_post(&event)
+        || read.withdrawals(&[&event])?.contains(&event.id)
+    {
+        return Err(SocialError::ContentUnavailable);
+    }
+    Ok(event)
+}
+
+fn reply_builder(
+    read: &ReadView<'_>,
+    parent: ContentTarget,
+    text: String,
+) -> Result<EventBuilder, SocialError> {
+    let parent = read_target(read, &Target::parse(&parent)?)?;
+    let ancestry = reply_references(&parent);
+    let root = match ancestry.root.or(ancestry.parent) {
+        Some(reference) if !reference.target.matches(&parent) => {
+            read_target(read, &reference.target)?
+        }
+        _ => parent.clone(),
+    };
+    if parent.kind == Kind::TextNote && root.kind == Kind::TextNote {
+        return Ok(TextNoteReplyBuilder::new(text, &parent)
+            .root(&root)
+            .into_event_builder());
+    }
+    Ok(CommentBuilder::new(text, &parent)
+        .root(&root)
+        .into_event_builder())
+}
+
+fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, SocialError> {
+    let post = match &content {
+        DraftContent::Post { post }
+        | DraftContent::Reply { post, .. }
+        | DraftContent::Quote { post, .. } => post,
+    };
+    let tags = text_and_tags(post)?;
+    let builder = match content {
+        DraftContent::Post { post } => {
+            if post.text.trim().is_empty() {
+                return Err(SocialError::InvalidEvent);
+            }
+            EventBuilder::new(Kind::TextNote, post.text)
+        }
+        DraftContent::Reply { post, parent } => {
+            if post.text.trim().is_empty() {
+                return Err(SocialError::InvalidEvent);
+            }
+            reply_builder(read, parent, post.text)?
+        }
+        DraftContent::Quote { post, target } => {
+            let event = read_target(read, &Target::parse(&target)?)?;
+            let quote = match event.coordinate().filter(|_| event.kind.is_addressable()) {
+                Some(coordinate) => Nip18Tag::QuoteAddress {
+                    coordinate,
+                    relay_hint: None,
+                },
+                None => Nip18Tag::Quote {
+                    id: event.id,
+                    relay_hint: None,
+                    public_key: Some(event.pubkey),
+                },
+            };
+            EventBuilder::new(Kind::TextNote, post.text)
+                .tag(quote)
+                .tag(Tag::public_key(event.pubkey))
+        }
+    };
+    Ok(builder.tags(tags))
+}
+
+fn build(read: &ReadView<'_>, action: Action) -> Result<EventBuilder, SocialError> {
+    match action {
+        Action::Compose(draft) => compose(read, draft),
+        Action::Repost(target) => {
+            let event = read_target(read, &Target::parse(&target)?)?;
+            Ok(RepostBuilder::new(&event).into_event_builder())
+        }
+        Action::React(target, reaction) => {
+            use unicode_segmentation::UnicodeSegmentation;
+            let event = read_target(read, &Target::parse(&target)?)?;
+            let (text, emoji) = match reaction {
+                SocialReaction::Like => ("+".to_owned(), None),
+                SocialReaction::Dislike => ("-".to_owned(), None),
+                SocialReaction::Emoji { text }
+                    if crate::lists::safe_text(&text, 64)
+                        && text.graphemes(true).count() == 1
+                        && !text.chars().any(char::is_whitespace) =>
+                {
+                    (text, None)
+                }
+                SocialReaction::CustomEmoji {
+                    shortcode,
+                    image_url,
+                } if (1..=32).contains(&shortcode.len())
+                    && shortcode.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                    }) =>
+                {
+                    let url = crate::media::safe_public_url(&image_url)
+                        .ok_or(SocialError::InvalidMedia)?;
+                    (
+                        format!(":{shortcode}:"),
+                        Some(Tag::from(Nip30Tag::Emoji {
+                            shortcode,
+                            image_url: url,
+                            emoji_set: None,
+                        })),
+                    )
+                }
+                _ => return Err(SocialError::InvalidEvent),
+            };
+            Ok(ReactionBuilder::new(&event, text)
+                .into_event_builder()
+                .tag_maybe(emoji))
+        }
+    }
+}
+
+fn read_action(
+    store: &mut AccountStore,
+    account: PublicKey,
+    operation: &Operation,
+    action: Action,
+) -> Result<EventBuilder, SocialError> {
+    crate::moderation::refresh_distance(store, account, operation)?;
+    let view = ReadView::new(&store.public()?.db, &store.private, account, false)?
+        .with_state(&store.moderation, &store.lists)
+        .with_distances(store.graph.distances());
+    build(&view, action)
+}
+
+impl SocialSession {
+    async fn publish_action(
+        self: Arc<Self>,
+        token: String,
+        request: String,
+        action: impl FnOnce(&Connection) -> Result<Action, SocialError> + Send + 'static,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Publication, SocialError> {
+        self.run(
+            cancellation,
+            move |session, operation, network| async move {
+                if let Some(existing) = session.with_store(&operation, |store| {
+                    publication::status_for_request(&store.private, &token, &request)
+                })? {
+                    return Ok(existing);
+                }
+                session.ensure_blocks(&operation).await?;
+                let account = session.account_signer()?.account;
+                let unsigned = session.with_store(&operation, |store| {
+                    let action = action(&store.private)?;
+                    let unsigned =
+                        read_action(store, account, &operation, action)?.finalize_unsigned(account);
+                    crate::protocol::validate_unsigned(&unsigned)?;
+                    Ok(unsigned)
+                })?;
+                session.discover(&network, &[account], &operation).await?;
+                session
+                    .enqueue(&operation, &token, &request, &unsigned)
+                    .await
+            },
+        )
+        .await
+    }
+}
+
+#[uniffi::export]
+impl SocialSession {
+    pub async fn profile(
+        self: Arc<Self>,
+        public_key: String,
+        lookup: ProfileLookup,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<ProfileView, SocialError> {
+        let author = crate::host::parse_account(&public_key)?;
+        self.run(
+            cancellation,
+            move |session, operation, network| async move {
+                session.ensure_blocks(&operation).await?;
+                let account = session.account_signer()?.account;
+                let check_visibility = |store: &AccountStore| {
+                    if !store.moderation.ready() {
+                        return Err(SocialError::ModerationUnavailable);
+                    }
+                    if store
+                        .moderation
+                        .blocks
+                        .as_ref()
+                        .is_some_and(|keys| keys.contains(&author))
+                        || store.moderation.author_muted(author)
+                    {
+                        return Err(SocialError::ContentUnavailable);
+                    }
+                    Ok(())
+                };
+                session.with_store(&operation, |store| check_visibility(store))?;
+                let mut relay_coverage = Vec::new();
+                if matches!(lookup, ProfileLookup::Refresh) {
+                    let routes = session.with_store(&operation, |store| {
+                        crate::routing::Routing::load(&store.private, &[author])
+                    })?;
+                    let targets = operation
+                        .wait(routes.read_routes(
+                            &[author],
+                            &[],
+                            session.options.allow_loopback_relay,
+                        ))
+                        .await?;
+                    let filters = [Filter::new()
+                        .author(author)
+                        .kinds([Kind::Metadata, Kind::ContactList])];
+                    relay_coverage = futures::stream::iter(targets.into_keys().take(4))
+                        .map(|url| {
+                            let (session, network, operation, filters) =
+                                (&session, &network, &operation, &filters);
+                            async move {
+                                let state = async {
+                                    let _slot = network
+                                        .slot(RequestPriority::Interactive, operation)
+                                        .await?;
+                                    let peer = network.peer(&url, operation).await?;
+                                    peer.connect(operation).await?;
+                                    crate::sync::related(session, &peer, &url, filters, operation)
+                                        .await
+                                }
+                                .await
+                                .unwrap_or_else(
+                                    |error| match error {
+                                        SocialError::Relay | SocialError::UnsafeRelay => {
+                                            CoverageState::Unavailable
+                                        }
+                                        error => CoverageState::from_error(&error),
+                                    },
+                                );
+                                ProfileRelayCoverage {
+                                    relay_url: url,
+                                    state,
+                                }
+                            }
+                        })
+                        .buffer_unordered(3)
+                        .collect()
+                        .await;
+                    relay_coverage
+                        .sort_unstable_by(|left, right| left.relay_url.cmp(&right.relay_url));
+                }
+                session.with_store(&operation, |store| {
+                    check_visibility(store)?;
+                    let (read, graph) = graph::read_graph(
+                        store,
+                        account,
+                        session.options.allow_loopback_relay,
+                        &operation,
+                    )?;
+                    let metadata = read
+                        .latest(&Coordinate::new(Kind::Metadata, author))?
+                        .filter(|event| !event.is_expired());
+                    let metadata = match metadata {
+                        Some(event) if read.withdrawals(&[&event])?.is_empty() => Some(event),
+                        _ => None,
+                    };
+                    Ok(ProfileView {
+                        profile: crate::presentation::profile(author, metadata.as_ref()),
+                        relationship: graph.relationship(&read, author, account)?,
+                        relay_coverage,
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn publish_post(
+        self: Arc<Self>,
+        token: String,
+        post: DraftContent,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Publication, SocialError> {
+        let request = post.encode()?;
+        self.publish_action(
+            token,
+            request,
+            move |_| Ok(Action::Compose(post)),
+            cancellation,
+        )
+        .await
+    }
+
+    pub async fn publish_repost(
+        self: Arc<Self>,
+        token: String,
+        target: ContentTarget,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Publication, SocialError> {
+        let request =
+            serde_json::to_string(&("repost", &target)).map_err(|_| SocialError::InvalidEvent)?;
+        self.publish_action(
+            token,
+            request,
+            move |_| Ok(Action::Repost(target)),
+            cancellation,
+        )
+        .await
+    }
+
+    pub async fn publish_reaction(
+        self: Arc<Self>,
+        token: String,
+        target: ContentTarget,
+        reaction: SocialReaction,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Publication, SocialError> {
+        let request = serde_json::to_string(&("reaction", &target, &reaction))
+            .map_err(|_| SocialError::InvalidEvent)?;
+        self.publish_action(
+            token,
+            request,
+            move |_| Ok(Action::React(target, reaction)),
+            cancellation,
+        )
+        .await
+    }
+
+    pub async fn create_draft(
+        self: Arc<Self>,
+        content: DraftContent,
+    ) -> Result<LocalDraft, SocialError> {
+        let encoded = content.encode()?;
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session.with_store(&operation, |store| {
+                    let updated_at = crate::time::now().as_second();
+                    let id = store
+                        .private
+                        .query_row(
+                            "INSERT INTO social_drafts(updated_at,content) SELECT ?1,?2
+                     WHERE (SELECT count(*) FROM social_drafts) < ?3 RETURNING id",
+                            (updated_at, encoded, MAX_DRAFTS),
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(private_error)?
+                        .ok_or(SocialError::PrivateStorageFull)?;
+                    Ok(LocalDraft {
+                        id,
+                        revision: 1,
+                        updated_at,
+                        content,
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn read_draft(
+        self: Arc<Self>,
+        id: String,
+    ) -> Result<Option<LocalDraft>, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session.with_store(&operation, |store| read_draft(&store.private, &id))
+            },
+        )
+        .await
+    }
+
+    pub async fn list_drafts(self: Arc<Self>) -> Result<Vec<DraftSummary>, SocialError> {
+        self.run(SocialCancellation::new(), move |session, operation, _| async move {
+            session.with_store(&operation, |store| {
+                let mut query = store.private.prepare_cached(
+                    "SELECT id, revision, updated_at FROM social_drafts ORDER BY updated_at DESC, id",
+                ).map_err(private_error)?;
+                query.query_map([], |row| {
+                    let revision: i64 = row.get(1)?;
+                    Ok(DraftSummary {
+                        id: row.get(0)?,
+                        revision: revision.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        updated_at: row.get(2)?,
+                    })
+                }).map_err(private_error)?.collect::<Result<Vec<_>, _>>().map_err(private_error)
+            })
+        }).await
+    }
+
+    pub async fn update_draft(
+        self: Arc<Self>,
+        id: String,
+        expected_revision: u64,
+        content: DraftContent,
+    ) -> Result<LocalDraft, SocialError> {
+        let encoded = content.encode()?;
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session.with_store(&operation, |store| {
+                    let previous =
+                        read_draft(&store.private, &id)?.ok_or(SocialError::DraftNotFound)?;
+                    if previous.revision != expected_revision {
+                        return Err(SocialError::DraftConflict);
+                    }
+                    let revision = previous
+                        .revision
+                        .checked_add(1)
+                        .ok_or(SocialError::DraftConflict)?;
+                    let sql_revision =
+                        i64::try_from(revision).map_err(|_| SocialError::DraftConflict)?;
+                    let updated_at = crate::time::now().as_second();
+                    store.private.execute(
+                    "UPDATE social_drafts SET updated_at=?2,content=?3,revision=?4 WHERE id=?1",
+                    (&id, updated_at, encoded, sql_revision),
+                ).map_err(private_error)?;
+                    Ok(LocalDraft {
+                        id,
+                        revision,
+                        updated_at,
+                        content,
+                    })
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn discard_draft(
+        self: Arc<Self>,
+        id: String,
+        expected_revision: u64,
+    ) -> Result<(), SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session.with_store(&operation, |store| {
+                    if let Some(previous) = read_draft(&store.private, &id)? {
+                        if previous.revision != expected_revision {
+                            return Err(SocialError::DraftConflict);
+                        }
+                        store
+                            .private
+                            .execute("DELETE FROM social_drafts WHERE id=?1", [&id])
+                            .map_err(private_error)?;
+                    }
+                    Ok(())
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn publish_draft(
+        self: Arc<Self>,
+        token: String,
+        id: String,
+        revision: u64,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Publication, SocialError> {
+        let request = serde_json::to_string(&("draft", &id, revision))
+            .map_err(|_| SocialError::InvalidEvent)?;
+        self.publish_action(
+            token,
+            request,
+            move |db| {
+                let draft = read_draft(db, &id)?.ok_or(SocialError::DraftNotFound)?;
+                if draft.revision != revision {
+                    return Err(SocialError::DraftConflict);
+                }
+                Ok(Action::Compose(draft.content))
+            },
+            cancellation,
+        )
+        .await
+    }
+}

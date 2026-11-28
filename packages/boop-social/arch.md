@@ -1174,6 +1174,20 @@ The Phase 4 SDK projects the graph from verified NostrDB heads and expands Disco
 
 ---
 
+## SDK hardening before application integration
+
+Contact-list admission has a larger kind-specific byte and tag budget. Following enumerates the complete verified list in bounded author batches. The public graph API pages observed contacts and returns absent values for unknown direct relationships. The Discover expansion limit applies only to its rotating second-degree projection.
+
+Feed history and catch-up, live rotation, and related-event resolution have independent budgets. A historical pass persists the next time slice with its committed coverage. Checkpoint keys use the relay and a hash of the normalized scope. The notification inbox uses the same reconciler. Durable inbox coverage never implies relay-wide delivery, and the public inbox reports its local retention limit.
+
+NostrDB commit proof remains an exact-ID read in a fresh transaction. Windows use a bounded history of committed note keys to evaluate feed and related dependencies, and restart their read on a gap or cache replacement. Compaction keeps the viewer's authored events and fourteen days of recent cache data. It closes native handles before replacing the active cache, retains a rollback directory during the switch, and clears coverage before losing provenance. SQLCipher keeps application state across public cache replacement.
+
+The SDK stores drafts, publication fingerprints and per-relay receipts in encrypted account storage. It signs the selected draft revision only after admission to the durable publication lifecycle. The worker sleeps until enqueue, a retry deadline or cancellation. Removing a terminal receipt requires explicit caller intent and cannot remove an unresolved operation.
+
+Private list reads include retained signed heads. Standalone mutations require a complete relay response that agrees with the newest known head, including locally retained state. Moderation installs the complete block and mute policy before presenting content or delivering alerts. The host obtains long-lived MDK moderation subscriptions without holding a signer lease while waiting. Boop preserves author mutes as Social-local state, with shared blocks handled separately by MDK.
+
+The typed SDK composes public posts, replies, quotes, reposts and reactions, projects individual profiles, and exposes encrypted draft lifecycle operations. It has no application UI. The [SDK README](README.md) describes storage exhaustion, receipt release, protocol choices and verification boundaries.
+
 # Phase 5: Boop integration, optimization, and production readiness
 
 ## Objective

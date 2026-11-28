@@ -106,6 +106,8 @@ actor SocialHostSigner: HostSigner {
       transformed = try await cipherWithMdk(account, request.payload, request.encrypt)
     } catch is CancellationError {
       throw HostError.Cancelled
+    } catch let error as HostError {
+      throw error
     } catch {
       throw HostError.IdentityUnavailable
     }
@@ -145,8 +147,10 @@ actor SocialHostSigner: HostSigner {
       try await postNotification(request)
     } catch is CancellationError {
       throw HostError.Cancelled
+    } catch let error as HostError {
+      throw error
     } catch {
-      throw HostError.IdentityUnavailable
+      throw HostError.NotificationDeliveryFailed
     }
     try await authorize(account: request.account, generation: request.generation)
   }

@@ -127,7 +127,9 @@ pub(crate) fn host_receipt(
         .optional()
         .map_err(private_error)?;
     match existing {
-        Some((old, _)) if old != request => Err(SocialError::PublicationConflict),
+        Some((old, _)) if old != publication::fingerprint(request) => {
+            Err(SocialError::PublicationConflict)
+        }
         Some((_, true)) => Ok(true),
         Some((_, false)) => Err(SocialError::HostIdentityMutation),
         None => {
@@ -156,9 +158,17 @@ pub(crate) fn claim_host_receipt(
     if host_receipt(db, token, request)? {
         return Err(SocialError::PublicationConflict);
     }
+    let count: u32 = db
+        .query_row("SELECT count(*) FROM host_identity_receipts", [], |row| {
+            row.get(0)
+        })
+        .map_err(private_error)?;
+    if count >= 4096 {
+        return Err(SocialError::PrivateStorageFull);
+    }
     db.execute(
         "INSERT INTO host_identity_receipts(token, request) VALUES (?1, ?2)",
-        (token, request),
+        (token, publication::fingerprint(request)),
     )
     .map_err(private_error)?;
     Ok(())
@@ -184,8 +194,7 @@ pub(crate) fn finish_host_receipt(
 }
 
 fn private_error(error: rusqlite::Error) -> SocialError {
-    tracing::warn!(code = ?error.sqlite_error_code(), "host identity receipt operation failed");
-    SocialError::PrivateStorage
+    crate::storage::private_error(error)
 }
 
 impl IdentityChange {

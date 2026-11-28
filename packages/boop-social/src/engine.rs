@@ -89,6 +89,7 @@ impl SocialEngine {
                 runtime: self.handle.clone(),
                 options: self.options.clone(),
                 authorization: Mutex::default(),
+                purge_policy_state: Default::default(),
                 permit: Arc::new(Semaphore::new(16)),
                 dns: self.dns.clone(),
                 tasks: Default::default(),
@@ -187,7 +188,7 @@ impl SocialEngine {
                     {
                         return Err(SocialError::Filesystem);
                     }
-                    remove_directory(&directory.join("public"))
+                    crate::storage::clear_public_files(&directory)
                 } else {
                     remove_directory(&directory)
                 }

@@ -3,6 +3,8 @@ use std::time::Duration;
 use crate::SocialError;
 
 pub(crate) const MAX_EVENT_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_CONTACT_LIST_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_RELAY_MESSAGE_BYTES: usize = MAX_CONTACT_LIST_BYTES + 1024;
 pub(crate) const MAX_NOTE_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_QUERY_RESULTS: u32 = 100;
 pub(crate) const PUBLIC_KINDS: &[u16] = &[

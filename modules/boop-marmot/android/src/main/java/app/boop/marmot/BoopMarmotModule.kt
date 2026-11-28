@@ -328,9 +328,15 @@ class BoopMarmotModule : Module() {
       lifecycle.withLock {
         protocol {
           if (closingAccount || signerAccount == key || session?.account == key) throw problem("AccountBusy")
-          (marmotRuntime ?: throw problem("AccountClosed")).removeAccount(key)
+          val kit = marmotRuntime ?: throw problem("AccountClosed")
+          if (kit.listAccounts().any { it.accountIdHex == key && it.localSigning }) {
+            kit.removeAccount(key)
+          }
         }
       }
+      cleanupSocialAccount(key)
+    }
+    AsyncFunction("retrySocialCleanup") Coroutine { key: String ->
       cleanupSocialAccount(key)
     }
     AsyncFunction("signOutAccount") Coroutine { key: String, deleteKeyPackages: Boolean ->
@@ -1836,11 +1842,24 @@ class BoopMarmotModule : Module() {
   }
 
   private suspend fun readSocialModeration(key: String, revision: ULong?): HostModerationSnapshot =
-    withSocialMdk(key) { kit ->
-      kit.subscribeBlockedUsers(key).use { stream ->
+    withContext(Dispatchers.IO) {
+      val (lease, stream) = lifecycle.withLock {
+        if (closingAccount || !downloadsForeground || signerAccount != key) throw problem("AccountClosed")
+        val kit = marmotRuntime ?: throw problem("AccountClosed")
+        requireEligibleAccount(kit, key)
+        SocialSignerLease(kit, signerGeneration) to kit.subscribeBlockedUsers(key)
+      }
+      stream.use {
         var snapshot = stream.snapshot() ?: throw HostException.IdentityUnavailable()
         while (snapshot.revision == revision) {
           snapshot = stream.next() ?: throw HostException.IdentityUnavailable()
+        }
+        lifecycle.withLock {
+          if (closingAccount || !downloadsForeground || signerAccount != key ||
+              signerGeneration != lease.generation || marmotRuntime !== lease.kit) {
+            throw problem("AccountClosed")
+          }
+          requireEligibleAccount(lease.kit, key)
         }
         HostModerationSnapshot(
           revision = snapshot.revision,
@@ -1866,13 +1885,12 @@ class BoopMarmotModule : Module() {
         is IdentityChange.SetFollow -> publish(3)
         is IdentityChange.SetRelay -> publish(10002)
         is IdentityChange.SetMutedAccount ->
-          kit.setSocialMute(request.account, change.pubkey, change.muted, expected)
+          throw HostException.Unauthorized()
         is IdentityChange.SetMuteListEntry -> {
           val isPrivate = change.privacy == ListPrivacy.PRIVATE
           when (val entry = change.entry) {
             is ListEntry.Author -> {
-              if (!isPrivate) throw HostException.Unauthorized()
-              kit.setSocialMute(request.account, entry.publicKey, change.present, expected)
+              throw HostException.Unauthorized()
             }
             is ListEntry.Event -> kit.setSocialMuteEntry(
               request.account, "e", entry.eventId, isPrivate, change.present, expected,

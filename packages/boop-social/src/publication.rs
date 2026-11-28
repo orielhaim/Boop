@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
+use bitcoin_hashes::sha256;
 use jiff::SignedDuration;
 use nostr::prelude::{Coordinate, Event, EventId, UnsignedEvent};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -7,11 +9,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::SocialError;
 use crate::config::MAX_EVENT_BYTES;
 use crate::storage::admit_event;
+use crate::storage::private_error;
 use crate::time;
 
 const MAX_RELAYS: usize = 16;
 const MAX_TOKEN_BYTES: usize = 128;
 const MAX_PENDING_PUBLICATIONS: u32 = 256;
+const MAX_RECEIPTS: u32 = 4096;
+const SIGNED_RETENTION: SignedDuration = SignedDuration::from_hours(24 * 30);
 const INITIAL_RETRY: SignedDuration = SignedDuration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -109,6 +114,141 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
             WHERE state='publishing';",
     )
     .map_err(private_error)
+}
+
+pub(crate) fn fingerprint(request: &str) -> String {
+    sha256::Hash::hash(request.as_bytes()).to_string()
+}
+
+pub(crate) fn migrate_receipts(db: &Connection) -> Result<(), SocialError> {
+    for table in ["publications", "host_identity_receipts"] {
+        let mut next = String::new();
+        loop {
+            let rows = db
+                .prepare(&format!(
+                    "SELECT token, request FROM {table} WHERE token>?1 ORDER BY token LIMIT 32"
+                ))
+                .map_err(private_error)?
+                .query_map([&next], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(private_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(private_error)?;
+            if rows.is_empty() {
+                break;
+            }
+            let mut update = db
+                .prepare(&format!("UPDATE {table} SET request=?2 WHERE token=?1"))
+                .map_err(private_error)?;
+            for (token, request) in rows {
+                update
+                    .execute((&token, fingerprint(&request)))
+                    .map_err(private_error)?;
+                next = token;
+            }
+        }
+    }
+    db.execute(
+        "UPDATE publications SET unsigned_event='' WHERE cancelled=1 OR signing_rejected=1",
+        [],
+    )
+    .map_err(private_error)?;
+    Ok(())
+}
+
+pub(crate) fn maintain(db: &Connection) -> Result<(), SocialError> {
+    let cutoff = time::shift(time::now(), -SIGNED_RETENTION).as_second();
+    db.execute(
+        "DELETE FROM signed_events AS s WHERE NOT EXISTS (
+            SELECT 1 FROM publications p WHERE p.event_id=s.id AND (
+                EXISTS (SELECT 1 FROM publication_relays r WHERE r.token=p.token AND
+                    (r.due_at IS NOT NULL OR r.state='publishing'))
+                OR (p.created_at>=?1 AND (p.cancelled=0 OR EXISTS (
+                    SELECT 1 FROM publication_relays r WHERE r.token=p.token
+                    AND (r.uncertain=1 OR r.state='acknowledged')
+                )))
+            )
+         )",
+        [cutoff],
+    )
+    .map_err(private_error)?;
+    db.execute(
+        "DELETE FROM publication_relay_backoff WHERE retry_at<=?1",
+        [time::now().as_second()],
+    )
+    .map_err(private_error)?;
+    Ok(())
+}
+
+pub(crate) fn retry_wait(db: &Connection) -> Result<Option<Duration>, SocialError> {
+    let next: Option<i64> = db
+        .query_row(
+            "SELECT min(due) FROM (
+            SELECT min(signing_due_at) AS due FROM publications
+            WHERE signing=0 AND event_id IS NULL AND cancelled=0 AND signing_rejected=0
+            UNION ALL
+            SELECT min(max(r.due_at,coalesce(b.retry_at,0))) FROM publication_relays r
+            JOIN publications p USING(token)
+            LEFT JOIN publication_relay_backoff b ON b.url=r.url
+            WHERE p.event_id IS NOT NULL AND p.cancelled=0 AND r.due_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM publication_relays held
+                WHERE held.url=r.url AND held.state='publishing')
+         )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(private_error)?;
+    Ok(next.map(|next| {
+        let now = time::now();
+        let due = jiff::Timestamp::from_second(next).unwrap_or(jiff::Timestamp::MAX);
+        Duration::try_from(due.duration_since(now)).unwrap_or_default()
+    }))
+}
+
+pub(crate) fn release_receipts(db: &mut Connection, tokens: &[String]) -> Result<(), SocialError> {
+    let tx = db.transaction().map_err(private_error)?;
+    for token in tokens {
+        validate_token(token)?;
+        let publication = status(&tx, token)?;
+        if publication.as_ref().is_some_and(|entry| {
+            !matches!(
+                entry.state,
+                PublicationState::Acknowledged
+                    | PublicationState::Replicated
+                    | PublicationState::Rejected
+                    | PublicationState::Cancelled
+                    | PublicationState::PartiallyReplicated
+            ) || entry.relays.iter().any(|relay| {
+                relay.uncertain
+                    || relay.next_attempt_at.is_some()
+                    || relay.state == RelayPublicationState::Publishing
+            })
+        }) {
+            return Err(SocialError::Busy);
+        }
+        let unresolved: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM host_identity_receipts WHERE token=?1 AND complete=0)",
+                [token],
+                |row| row.get(0),
+            )
+            .map_err(private_error)?;
+        if unresolved {
+            return Err(SocialError::HostIdentityMutation);
+        }
+        tx.execute(
+            "DELETE FROM host_identity_receipts WHERE token=?1 AND complete=1",
+            [token],
+        )
+        .map_err(private_error)?;
+        tx.execute("DELETE FROM publication_relays WHERE token=?1", [token])
+            .map_err(private_error)?;
+        tx.execute("DELETE FROM publications WHERE token=?1", [token])
+            .map_err(private_error)?;
+    }
+    maintain(&tx)?;
+    tx.commit().map_err(private_error)
 }
 
 pub(crate) fn recover(db: &mut Connection) -> Result<(), SocialError> {
@@ -240,7 +380,7 @@ pub(crate) fn status_for_request(
         .optional()
         .map_err(private_error)?;
     match old_request {
-        Some(old) if old == request => status(db, token),
+        Some(old) if old == fingerprint(request) => status(db, token),
         Some(_) => Err(SocialError::PublicationConflict),
         None => Ok(None),
     }
@@ -262,11 +402,18 @@ pub(crate) fn enqueue(
     if request.len() > MAX_EVENT_BYTES * 2 || !(1..=MAX_RELAYS).contains(&relay_urls.len()) {
         return Err(SocialError::InvalidConfiguration);
     }
+    let receipts: u32 = tx
+        .query_row("SELECT count(*) FROM publications", [], |row| row.get(0))
+        .map_err(private_error)?;
+    if receipts >= MAX_RECEIPTS {
+        return Err(SocialError::PrivateStorageFull);
+    }
+    maintain(&tx)?;
     unsigned
         .verify_id()
         .map_err(|_| SocialError::InvalidEvent)?;
     let unsigned_json = unsigned.as_json();
-    if unsigned_json.len() > MAX_EVENT_BYTES {
+    if unsigned_json.len() > crate::protocol::event_byte_limit(unsigned.kind) - 256 {
         return Err(SocialError::InvalidEvent);
     }
     let pending: u32 = tx
@@ -302,7 +449,13 @@ pub(crate) fn enqueue(
     tx.execute(
         "INSERT INTO publications(token,request,unsigned_event,coordinate,created_at)
          VALUES (?1,?2,?3,?4,?5)",
-        (token, request, unsigned_json, coordinate, created_at),
+        (
+            token,
+            fingerprint(request),
+            unsigned_json,
+            coordinate,
+            created_at,
+        ),
     )
     .map_err(private_error)?;
     let queued_at = time::now().as_second();
@@ -367,7 +520,8 @@ pub(crate) fn reject_signing(db: &mut Connection, token: &str) -> Result<Publica
     let tx = db.transaction().map_err(private_error)?;
     let found = tx
         .execute(
-            "UPDATE publications SET signing=0, signing_rejected=1 WHERE token=?1 AND signing=1",
+            "UPDATE publications SET signing=0, signing_rejected=1, unsigned_event=''
+             WHERE token=?1 AND signing=1",
             [token],
         )
         .map_err(private_error)?;
@@ -379,6 +533,7 @@ pub(crate) fn reject_signing(db: &mut Connection, token: &str) -> Result<Publica
         .map_err(private_error)?;
     }
     let publication = required_status(&tx, token)?;
+    maintain(&tx)?;
     tx.commit().map_err(private_error)?;
     Ok(publication)
 }
@@ -512,6 +667,7 @@ pub(crate) fn cancel(db: &mut Connection, token: &str) -> Result<Publication, So
     )
     .map_err(private_error)?;
     let publication = required_status(&tx, token)?;
+    maintain(&tx)?;
     tx.commit().map_err(private_error)?;
     Ok(publication)
 }
@@ -727,11 +883,6 @@ fn validate_token(token: &str) -> Result<(), SocialError> {
     }
 }
 
-fn private_error(error: rusqlite::Error) -> SocialError {
-    tracing::warn!(code=?error.sqlite_error_code(), "publication ledger operation failed");
-    SocialError::PrivateStorage
-}
-
 #[cfg(test)]
 mod tests {
     use nostr::event::SignEvent;
@@ -747,6 +898,7 @@ mod tests {
         )
         .unwrap();
         migrate(db).unwrap();
+        crate::identity::migrate(db).unwrap();
     }
 
     #[fixture]
@@ -778,6 +930,141 @@ mod tests {
             PublicationState::Signed
         );
         event
+    }
+
+    #[rstest]
+    fn receipt_exhaustion_can_be_recovered_without_discarding_pending_work(mut db: Connection) {
+        let keys = Keys::generate();
+        let unsigned = note(&keys);
+        let relays = ["wss://one.example".to_owned()];
+        enqueue(&mut db, "pending", "private request", &unsigned, &relays).unwrap();
+        db.execute(
+            "WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x+1<?1)
+             INSERT INTO publications(token,request,unsigned_event,created_at,cancelled)
+             SELECT 'old-'||x,'fingerprint','',0,1 FROM seq",
+            [MAX_RECEIPTS],
+        )
+        .unwrap();
+        assert!(matches!(
+            enqueue(&mut db, "replacement", "replacement", &unsigned, &relays),
+            Err(SocialError::PrivateStorageFull)
+        ));
+        assert!(matches!(
+            release_receipts(&mut db, &["pending".into()]),
+            Err(SocialError::Busy)
+        ));
+        release_receipts(&mut db, &["old-1".into()]).unwrap();
+        assert!(enqueue(&mut db, "replacement", "replacement", &unsigned, &relays).is_ok());
+        let request: String = db
+            .query_row(
+                "SELECT request FROM publications WHERE token='pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(request, fingerprint("private request"));
+        assert_eq!(
+            status_for_request(&db, "pending", "private request")
+                .unwrap()
+                .unwrap()
+                .state,
+            PublicationState::Queued
+        );
+    }
+
+    #[rstest]
+    fn cancellation_scrubs_signed_payload_for_an_unexposed_event(mut db: Connection) {
+        let keys = Keys::generate();
+        enqueue(
+            &mut db,
+            "cancel",
+            "cancel",
+            &note(&keys),
+            &["wss://one.example".into()],
+        )
+        .unwrap();
+        let signed = sign(&mut db, "cancel", &keys);
+        cancel(&mut db, "cancel").unwrap();
+        let saved: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM signed_events WHERE id=?1)",
+                [signed.id.to_hex()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!saved);
+        assert_eq!(
+            status_for_request(&db, "cancel", "cancel")
+                .unwrap()
+                .unwrap()
+                .state,
+            PublicationState::Cancelled
+        );
+    }
+
+    #[rstest]
+    fn migrating_legacy_requests_preserves_conflicts_and_uncertain_host_claims(mut db: Connection) {
+        let keys = Keys::generate();
+        enqueue(
+            &mut db,
+            "post",
+            "same intent",
+            &note(&keys),
+            &["wss://one.example".into()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE publications SET request='same intent' WHERE token='post'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO host_identity_receipts(token,request) VALUES ('host','pending intent')",
+            [],
+        )
+        .unwrap();
+        migrate_receipts(&db).unwrap();
+        assert!(
+            status_for_request(&db, "post", "same intent")
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            status_for_request(&db, "post", "other"),
+            Err(SocialError::PublicationConflict)
+        ));
+        assert!(matches!(
+            crate::identity::host_receipt(&db, "host", "pending intent"),
+            Err(SocialError::HostIdentityMutation)
+        ));
+    }
+
+    #[rstest]
+    fn sqlite_page_exhaustion_preserves_durable_pending_operations(mut db: Connection) {
+        let keys = Keys::generate();
+        let relays = ["wss://one.example".to_owned()];
+        enqueue(&mut db, "pending", "pending", &note(&keys), &relays).unwrap();
+        let pages: u32 = db
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap();
+        db.pragma_update(None, "max_page_count", pages).unwrap();
+        let mut oversized_for_remaining_pages = note(&keys);
+        oversized_for_remaining_pages.content = "x".repeat(24 * 1024);
+        assert!(matches!(
+            enqueue(
+                &mut db,
+                "no-space",
+                "no-space",
+                &oversized_for_remaining_pages,
+                &relays
+            ),
+            Err(SocialError::PrivateStorageFull)
+        ));
+        assert!(status(&db, "no-space").unwrap().is_none());
+        assert_eq!(
+            required_status(&db, "pending").unwrap().state,
+            PublicationState::Queued
+        );
     }
 
     #[test]
@@ -895,7 +1182,9 @@ mod tests {
     }
 
     #[rstest]
-    fn invalid_signer_result_is_terminal_and_retains_the_unsigned_intent(mut db: Connection) {
+    fn invalid_signer_result_is_terminal_and_retains_only_the_request_fingerprint(
+        mut db: Connection,
+    ) {
         let account = Keys::generate();
         let unrelated = Keys::generate();
         let unsigned = note(&account);
@@ -926,6 +1215,13 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(UnsignedEvent::from_json(draft).unwrap(), unsigned);
+        assert!(draft.is_empty());
+        assert_eq!(
+            status_for_request(&db, "token", "test")
+                .unwrap()
+                .unwrap()
+                .state,
+            PublicationState::Rejected
+        );
     }
 }

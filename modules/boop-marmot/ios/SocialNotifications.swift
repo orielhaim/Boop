@@ -14,12 +14,16 @@ private final class SocialNotificationPresenter: NSObject, UNUserNotificationCen
 
 @MainActor
 func postSocialNotification(_ request: HostNotification) async throws {
-  guard !request.id.isEmpty, request.id.utf8.count <= 128 else { return }
+  guard !request.id.isEmpty, request.id.utf8.count <= 128 else {
+    throw HostError.NotificationDeliveryFailed
+  }
   let center = UNUserNotificationCenter.current()
   let settings = await center.notificationSettings()
   guard settings.authorizationStatus == .authorized
     || settings.authorizationStatus == .provisional
-    || settings.authorizationStatus == .ephemeral else { return }
+    || settings.authorizationStatus == .ephemeral else {
+    throw HostError.NotificationPermissionUnavailable
+  }
 
   let content = UNMutableNotificationContent()
   content.title = "Boop"

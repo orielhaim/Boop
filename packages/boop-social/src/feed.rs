@@ -13,7 +13,7 @@ use crate::{SocialError, relay};
 
 const POST_KINDS: &[u16] = &[1, 6, 16, 20, 21, 22, 1068, 1111, 30023, 34235, 34236];
 const LOCAL_AUTHORS: usize = 12;
-const MAX_LIST_ENTRIES: usize = 128;
+const BOOKMARK_BATCH: usize = 48;
 const NDB_SEARCH_LIMIT: usize = 128;
 
 #[derive(Clone, Debug, uniffi::Enum)]
@@ -174,13 +174,7 @@ impl Source {
                     authors.insert(viewer);
                 }
                 if let Some(event) = list(address, false)? {
-                    authors.extend(
-                        event
-                            .tags
-                            .public_keys()
-                            .filter(|key| key.xonly().is_ok())
-                            .take(MAX_LIST_ENTRIES),
-                    );
+                    authors.extend(event.tags.public_keys().filter(|key| key.xonly().is_ok()));
                 }
                 authority = Some(filter);
                 let authors: Vec<_> = authors.into_iter().collect();
@@ -245,7 +239,7 @@ fn bookmark_filters<'a>(
 ) -> Result<Vec<Filter>, SocialError> {
     let mut ids = BTreeSet::new();
     let mut addresses = BTreeSet::new();
-    for tag in tags.take(MAX_LIST_ENTRIES) {
+    for tag in tags {
         let [name, value, ..] = tag.as_slice() else {
             continue;
         };
@@ -281,7 +275,7 @@ fn bookmark_filters<'a>(
     filters.extend(
         ids.into_iter()
             .collect::<Vec<_>>()
-            .chunks(MAX_LIST_ENTRIES)
+            .chunks(BOOKMARK_BATCH)
             .map(|ids| base().ids(ids.iter().copied())),
     );
     Ok(filters)

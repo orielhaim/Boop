@@ -95,6 +95,8 @@ internal class SocialHostSigner(
       cipherWithMdk(account, request.payload, request.encrypt)
     } catch (_: CancellationException) {
       throw HostException.Cancelled()
+    } catch (error: HostException) {
+      throw error
     } catch (_: Throwable) {
       throw HostException.IdentityUnavailable()
     }
@@ -132,8 +134,10 @@ internal class SocialHostSigner(
       postNotification(request)
     } catch (_: CancellationException) {
       throw HostException.Cancelled()
+    } catch (error: HostException) {
+      throw error
     } catch (_: Throwable) {
-      throw HostException.IdentityUnavailable()
+      throw HostException.NotificationDeliveryFailed()
     }
     authorize(request.account, request.generation)
   }

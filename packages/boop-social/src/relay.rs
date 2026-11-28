@@ -17,7 +17,7 @@ use nostr_sdk::error::Error;
 use async_wsocket::Message;
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio_tungstenite::tungstenite::Message as NativeMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{
@@ -26,7 +26,7 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 use crate::SocialError;
-use crate::config::MAX_EVENT_BYTES;
+use crate::config::{MAX_CONTACT_LIST_BYTES, MAX_EVENT_BYTES, MAX_RELAY_MESSAGE_BYTES};
 use crate::host::AccountSigner;
 use crate::runtime::Operation;
 
@@ -105,6 +105,7 @@ struct CheckedTransport {
     allow_loopback: bool,
     policy: CancellationToken,
     dns: Arc<Semaphore>,
+    frame_bytes: Arc<Semaphore>,
     streams: Arc<Mutex<BTreeMap<String, Arc<RelayChannel>>>>,
 }
 
@@ -143,9 +144,9 @@ impl WebSocketTransport for CheckedTransport {
                 .await
                 .map_err(Error::transport)?;
             let config = WebSocketConfig::default()
-                .max_message_size(Some(MAX_EVENT_BYTES * 2))
-                .max_frame_size(Some(MAX_EVENT_BYTES * 2))
-                .max_write_buffer_size(MAX_EVENT_BYTES * 8);
+                .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
             let (socket, _) = Box::pin(client_async_tls_with_config(
                 url.as_str(),
                 tcp,
@@ -156,7 +157,7 @@ impl WebSocketTransport for CheckedTransport {
             .map_err(Error::transport)?;
             operation.check().map_err(Error::transport)?;
             let (sink, stream) = socket.split();
-            let incoming = Incoming(channel.clone());
+            let incoming = Incoming(channel.clone(), self.frame_bytes.clone());
             Ok((
                 Box::pin(CheckedSink {
                     sink,
@@ -167,8 +168,11 @@ impl WebSocketTransport for CheckedTransport {
                     stream
                         .take_until(self.policy.clone().cancelled_owned())
                         .map(move |frame| {
-                            incoming.observe(&frame);
-                            native_message(frame)
+                            let message = native_message(frame);
+                            if let Ok(Message::Text(raw)) = &message {
+                                incoming.observe(raw);
+                            }
+                            message
                         }),
                 ) as WebSocketStream,
             ))
@@ -199,6 +203,11 @@ impl Sink<Message> for CheckedSink {
         if let Message::Text(text) = &frame {
             match ClientMessage::from_json(text) {
                 Ok(ClientMessage::Event(event)) => {
+                    if event.as_json().len() > crate::protocol::event_byte_limit(event.kind)
+                        || text.len() > MAX_RELAY_MESSAGE_BYTES
+                    {
+                        return Err(Error::transport(SocialError::InvalidEvent));
+                    }
                     let channel = self.channel.clone();
                     let sends = channel.sends.lock().unwrap();
                     if sends
@@ -213,6 +222,9 @@ impl Sink<Message> for CheckedSink {
                         .map_err(Error::transport);
                 }
                 Ok(ClientMessage::Auth(_)) => return Ok(()),
+                _ if text.len() > MAX_EVENT_BYTES * 2 => {
+                    return Err(Error::transport(SocialError::InvalidEvent));
+                }
                 _ => {}
             }
         }
@@ -240,8 +252,27 @@ fn native_message(
     frame: Result<NativeMessage, tokio_tungstenite::tungstenite::Error>,
 ) -> Result<Message, Error> {
     Ok(match frame.map_err(Error::transport)? {
-        NativeMessage::Text(text) => Message::Text(text.to_string()),
-        NativeMessage::Binary(bytes) => Message::Binary(bytes.to_vec()),
+        NativeMessage::Text(text) => {
+            let raw = text.as_str();
+            if raw.len() > MAX_EVENT_BYTES * 2
+                && (raw.len() > MAX_RELAY_MESSAGE_BYTES
+                    || !matches!(
+                        RelayMessage::from_json(raw.as_bytes()),
+                        Ok(RelayMessage::Event { event, .. })
+                            if event.kind == nostr::prelude::Kind::ContactList
+                                && event.as_json().len() <= MAX_CONTACT_LIST_BYTES
+                    ))
+            {
+                return Err(Error::transport(SocialError::InvalidEvent));
+            }
+            Message::Text(raw.to_owned())
+        }
+        NativeMessage::Binary(bytes) => {
+            if bytes.len() > MAX_EVENT_BYTES * 2 {
+                return Err(Error::transport(SocialError::InvalidEvent));
+            }
+            Message::Binary(bytes.to_vec())
+        }
         NativeMessage::Ping(bytes) => Message::Ping(bytes.to_vec()),
         NativeMessage::Pong(bytes) => Message::Pong(bytes.to_vec()),
         NativeMessage::Close(frame) => Message::Close(frame.map(Into::into)),
@@ -310,8 +341,14 @@ impl RelayEndpoint {
 
 #[derive(Clone)]
 pub(crate) enum Frame {
-    Text(Arc<str>),
+    Text(Arc<RelayText>),
+    Overflow,
     Disconnected,
+}
+
+pub(crate) struct RelayText {
+    pub(crate) text: Arc<str>,
+    _permit: OwnedSemaphorePermit,
 }
 
 #[derive(Debug)]
@@ -320,13 +357,22 @@ struct RelayChannel {
     sends: Mutex<BTreeMap<EventId, Operation>>,
 }
 
-struct Incoming(Arc<RelayChannel>);
+struct Incoming(Arc<RelayChannel>, Arc<Semaphore>);
 
 impl Incoming {
-    fn observe(&self, frame: &Result<NativeMessage, tokio_tungstenite::tungstenite::Error>) {
-        if let Ok(NativeMessage::Text(text)) = frame {
-            let _ = self.0.frames.send(Frame::Text(Arc::from(text.as_str())));
+    fn observe(&self, raw: &str) {
+        if self.0.frames.receiver_count() == 0 {
+            return;
         }
+        let Ok(permit) = self.1.clone().try_acquire_many_owned(raw.len() as u32) else {
+            let _ = self.0.frames.send(Frame::Overflow);
+            return;
+        };
+        let text = Arc::new(RelayText {
+            text: Arc::from(raw),
+            _permit: permit,
+        });
+        let _ = self.0.frames.send(Frame::Text(text));
     }
 }
 
@@ -341,6 +387,7 @@ pub(crate) fn canonical_url(input: &str, allow_loopback: bool) -> Result<String,
 }
 
 const MAX_CONNECTIONS: usize = 12;
+const MAX_FRAME_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum RequestPriority {
@@ -366,6 +413,7 @@ impl Network {
         allow_loopback: bool,
     ) -> Self {
         let streams = Arc::new(Mutex::new(BTreeMap::new()));
+        let frame_bytes = Arc::new(Semaphore::new(MAX_FRAME_QUEUE_BYTES));
         let client = Client::builder()
             .max_relays(NonZeroUsize::new(MAX_CONNECTIONS))
             .connect_timeout(Duration::from_secs(5))
@@ -374,6 +422,7 @@ impl Network {
                 policy,
                 dns,
                 allow_loopback,
+                frame_bytes,
                 streams: streams.clone(),
             })
             .build();
@@ -563,12 +612,13 @@ impl Peer {
                                 event_id,
                                 status,
                                 message,
-                            }) = RelayMessage::from_json(raw.as_bytes())
+                            }) = RelayMessage::from_json(raw.text.as_bytes())
                                 && event_id == event.id
                             {
                                 return Ok((status, message.into_owned()));
                             }
                         }
+                        Frame::Overflow => return Err(SocialError::Relay),
                         Frame::Disconnected => return Err(SocialError::Relay),
                     }
                 }
@@ -608,5 +658,45 @@ struct Sending<'a> {
 impl Drop for Sending<'_> {
     fn drop(&mut self) {
         self.channel.sends.lock().unwrap().remove(&self.event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incoming_observer_preserves_acknowledgement_reason() {
+        let frames = broadcast::channel(4).0;
+        let mut received = frames.subscribe();
+        let incoming = Incoming(
+            Arc::new(RelayChannel {
+                frames,
+                sends: Mutex::default(),
+            }),
+            Arc::new(Semaphore::new(MAX_FRAME_QUEUE_BYTES)),
+        );
+        incoming.observe(r#"["NOTICE","hello"]"#);
+        assert!(matches!(received.try_recv(), Ok(Frame::Text(raw)) if raw.text.contains("NOTICE")));
+
+        let event_id = EventId::from_hex(&"00".repeat(32)).unwrap();
+        let acknowledgement = format!(r#"["OK","{event_id}",false,"blocked: reason"]"#);
+        incoming.observe(&acknowledgement);
+        match received.try_recv().unwrap() {
+            Frame::Text(raw) => match RelayMessage::from_json(raw.text.as_bytes()).unwrap() {
+                RelayMessage::Ok {
+                    event_id: actual_id,
+                    status,
+                    message,
+                } => {
+                    assert_eq!(actual_id, event_id);
+                    assert!(!status);
+                    assert_eq!(message, "blocked: reason");
+                }
+                _ => panic!("expected acknowledgement"),
+            },
+            Frame::Overflow => panic!("unexpected overflow"),
+            Frame::Disconnected => panic!("unexpected disconnect"),
+        }
     }
 }

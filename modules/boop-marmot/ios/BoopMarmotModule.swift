@@ -220,6 +220,9 @@ public final class BoopMarmotModule: Module {
         try await self.cleanupSocialAccount(key)
       }
     }
+    AsyncFunction("retrySocialCleanup") { (key: String) async throws in
+      try await self.cleanupSocialAccount(key)
+    }
     AsyncFunction("signOutAccount") { (key: String, deleteKeyPackages: Bool) async throws -> Document in
       try await protocolCall {
         await self.existingSocialHost()?.retire(account: key)
@@ -2007,19 +2010,23 @@ actor Runtime {
   func socialWaitForBlockListChange(
     account: String, previous: UInt64?, foreground: @Sendable () -> Bool
   ) async throws -> HostModerationSnapshot {
-    try await withSocialMdk(account, foreground: foreground) { kit in
-      let stream = try kit.subscribeBlockedUsers(accountRef: account)
-      guard var snapshot = stream.snapshot() else { throw HostError.IdentityUnavailable }
-      while snapshot.revision == previous {
-        guard let next = try await stream.nextCancellable() else { throw HostError.IdentityUnavailable }
-        snapshot = next
-      }
-      return HostModerationSnapshot(
-        revision: snapshot.revision, blocked: snapshot.users.map(\.publicKey),
-        muteList: HostMuteList(eventId: snapshot.muteListEventId, publicTags: snapshot.publicMutes,
-                               privateTags: snapshot.privateMutes)
-      )
+    guard foreground(), try socialEligible(account) else { throw HostError.Unauthorized }
+    let kit = try existingRuntime()
+    let stream = try kit.subscribeBlockedUsers(accountRef: account)
+    guard var snapshot = stream.snapshot() else { throw HostError.IdentityUnavailable }
+    while snapshot.revision == previous {
+      guard let next = try await stream.nextCancellable() else { throw HostError.IdentityUnavailable }
+      snapshot = next
     }
+    try Task.checkCancellation()
+    guard foreground(), try socialEligible(account), try existingRuntime() === kit else {
+      throw HostError.Unauthorized
+    }
+    return HostModerationSnapshot(
+      revision: snapshot.revision, blocked: snapshot.users.map(\.publicKey),
+      muteList: HostMuteList(eventId: snapshot.muteListEventId, publicTags: snapshot.publicMutes,
+                             privateTags: snapshot.privateMutes)
+    )
   }
 
   func socialMutateIdentity(
@@ -2046,18 +2053,13 @@ actor Runtime {
       case .setProfileField: result = try await publish(0)
       case .setFollow: result = try await publish(3)
       case .setRelay: result = try await publish(10002)
-      case .setMutedAccount(let key, let muted):
-        result = try await kit.setSocialMute(
-          accountRef: request.account, target: key, muted: muted, expectedId: expected
-        )
+      case .setMutedAccount:
+        throw HostError.Unauthorized
       case .setMuteListEntry(let entry, let privacy, let present):
         let isPrivate = privacy == .private
         switch entry {
-        case .author(let key):
-          guard isPrivate else { throw HostError.Unauthorized }
-          result = try await kit.setSocialMute(
-            accountRef: request.account, target: key, muted: present, expectedId: expected
-          )
+        case .author:
+          throw HostError.Unauthorized
         case .event(let eventId):
           result = try await kit.setSocialMuteEntry(
             accountRef: request.account, name: "e", value: eventId,
@@ -2289,6 +2291,9 @@ actor Runtime {
   func remove(_ key: String) async throws {
     let kit = try existingRuntime()
     guard active?.key != key && signerAccount != key else { throw problem("AccountBusy") }
+    guard try kit.listAccounts().contains(where: { $0.accountIdHex == key && $0.localSigning }) else {
+      return
+    }
     changingAccount = true
     defer { endTransition() }
     if activeCalls > 0 { await withCheckedContinuation { drained = $0 } }

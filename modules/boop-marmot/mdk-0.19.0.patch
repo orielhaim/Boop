@@ -2168,14 +2168,14 @@ diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_b
 +            } else {
 +                &mut public
 +            };
-+            let existed = entries.iter().any(|tag| tag == &entry);
++            let existed = entries.iter().any(|tag| tag.starts_with(&entry));
 +            if existed == present {
 +                return Ok(Some(true));
 +            }
 +            if present {
 +                entries.push(entry);
 +            } else {
-+                entries.retain(|tag| tag != &entry);
++                entries.retain(|tag| !tag.starts_with(&entry));
 +            }
 +            let signer = self.account_signer_for_summary(&account)?.as_nostr_signer();
 +            let own = PublicKey::from_hex(&account.account_id_hex)

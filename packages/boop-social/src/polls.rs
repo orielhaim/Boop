@@ -216,10 +216,7 @@ impl SocialSession {
             }
             let event = session.with_store(&op, |store| {
                 let public = store.public()?;
-                let event = public
-                    .event(id)?
-                    .ok_or(SocialError::InvalidEvent)
-                    .and_then(|raw| crate::protocol::admit(&raw))?;
+                let event = public.typed_event(id)?.ok_or(SocialError::InvalidEvent)?;
                 if event.is_expired() || public.withdrawn(&event)? {
                     return Err(SocialError::InvalidEvent);
                 }

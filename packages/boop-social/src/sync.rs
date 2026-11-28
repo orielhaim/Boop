@@ -23,6 +23,8 @@ pub(crate) const HISTORY_STEP: SignedDuration = SignedDuration::from_hours(7 * 2
 const OVERLAP: SignedDuration = SignedDuration::from_mins(2);
 const LIMIT: usize = 128;
 const MAX_NEG_ITEMS: usize = 2048;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RELAY_COVERAGE_SCOPES: i64 = 20_000;
 const NEG_FRAME_LIMIT: u64 = 16_384;
 
 #[derive(Clone, uniffi::Record)]
@@ -82,11 +84,12 @@ pub enum CoverageState {
 }
 
 impl CoverageState {
-    fn from_error(error: &SocialError) -> Self {
+    pub(crate) fn from_error(error: &SocialError) -> Self {
         match error {
             SocialError::PublicStorage
             | SocialError::CommitUnconfirmed
-            | SocialError::PrivateStorage => Self::Uncommitted,
+            | SocialError::PrivateStorage
+            | SocialError::PrivateStorageFull => Self::Uncommitted,
             SocialError::Cancelled
             | SocialError::Deadline
             | SocialError::Unauthorized
@@ -126,7 +129,46 @@ pub(crate) fn clear_coverage(db: &Connection) -> Result<(), SocialError> {
     Ok(())
 }
 
-fn checkpoint(db: &Connection, relay: &str, scope: &str) -> Result<Option<u64>, SocialError> {
+pub(crate) fn migrate_progress(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "ALTER TABLE relay_coverage ADD COLUMN next_since INTEGER;
+         ALTER TABLE relay_coverage ADD COLUMN slice_seconds INTEGER;",
+    )
+    .map_err(private_error)?;
+    let mut next = (String::new(), String::new());
+    loop {
+        let rows = db
+            .prepare(
+                "SELECT relay, scope FROM relay_coverage WHERE (relay, scope)>(?1,?2)
+             AND (scope LIKE '{%' OR scope LIKE 'relay:{%') ORDER BY relay,scope LIMIT 64",
+            )
+            .map_err(private_error)?
+            .query_map((&next.0, &next.1), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(private_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(private_error)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (relay, scope) in rows {
+            db.execute(
+                "UPDATE relay_coverage SET scope=?3 WHERE relay=?1 AND scope=?2",
+                (&relay, &scope, crate::publication::fingerprint(&scope)),
+            )
+            .map_err(private_error)?;
+            next = (relay, scope);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn checkpoint(
+    db: &Connection,
+    relay: &str,
+    scope: &str,
+) -> Result<Option<u64>, SocialError> {
     db.query_row(
         "SELECT through FROM relay_coverage WHERE relay=?1 AND scope=?2",
         (relay, scope),
@@ -134,25 +176,105 @@ fn checkpoint(db: &Connection, relay: &str, scope: &str) -> Result<Option<u64>, 
     )
     .optional()
     .map_err(private_error)
-    .map(|time| time.map(|time| time as u64))
+    .map(|time| time.and_then(|time| u64::try_from(time).ok()))
 }
 
-fn advance(db: &Connection, relay: &str, scope: &str, until: u64) -> Result<u64, SocialError> {
+#[derive(Clone, Copy)]
+struct Continuation {
+    since: UtcTimestamp,
+    width: SignedDuration,
+}
+
+fn read_progress(
+    db: &Connection,
+    relay: &str,
+    scope: &str,
+) -> Result<(Option<u64>, Option<Continuation>), SocialError> {
+    let row: Option<(i64, Option<i64>, Option<i64>)> = db.query_row(
+        "SELECT through,next_since,slice_seconds FROM relay_coverage WHERE relay=?1 AND scope=?2",
+        (relay, scope), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional().map_err(private_error)?;
+    Ok(row.map_or((None, None), |(through, since, width)| {
+        let resume = since
+            .and_then(|value| u64::try_from(value).ok())
+            .and_then(time::from_seconds)
+            .zip(width)
+            .map(|(since, width)| Continuation {
+                since,
+                width: SignedDuration::from_secs(width),
+            });
+        (u64::try_from(through).ok(), resume)
+    }))
+}
+
+fn save_progress(
+    db: &Connection,
+    relay: &str,
+    scope: &str,
+    through: Option<u64>,
+    resume: Option<Continuation>,
+    max_scopes: i64,
+) -> Result<Option<i64>, SocialError> {
     db.query_row(
-        "INSERT INTO relay_coverage(relay, scope, through) VALUES (?1,?2,?3)
-         ON CONFLICT(relay,scope) DO UPDATE SET through=max(through,excluded.through)
+        "INSERT INTO relay_coverage(relay,scope,through,next_since,slice_seconds)
+         SELECT ?1,?2,?3,?4,?5
+         WHERE EXISTS (SELECT 1 FROM relay_coverage WHERE relay=?1 AND scope=?2)
+            OR (SELECT count(*) FROM relay_coverage) < ?6
+         ON CONFLICT(relay,scope) DO UPDATE SET through=max(through,excluded.through),
+            next_since=excluded.next_since, slice_seconds=excluded.slice_seconds
          RETURNING through",
-        (relay, scope, until as i64),
+        (
+            relay,
+            scope,
+            through.map_or(-1, |through| through as i64),
+            resume.map(|next| next.since.as_second()),
+            resume.map(|next| next.width.as_secs()),
+            max_scopes,
+        ),
         |row| row.get::<_, i64>(0),
     )
+    .optional()
     .map_err(private_error)
-    .map(|time| time as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_budget_preserves_existing_coverage_and_rejects_new_scopes() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        migrate_progress(&db).unwrap();
+
+        assert_eq!(
+            save_progress(&db, "wss://relay.example", "first", Some(10), None, 1).unwrap(),
+            Some(10)
+        );
+        assert_eq!(
+            save_progress(&db, "wss://relay.example", "second", Some(20), None, 1).unwrap(),
+            None
+        );
+        assert_eq!(
+            save_progress(&db, "wss://relay.example", "first", Some(30), None, 1).unwrap(),
+            Some(30)
+        );
+        assert_eq!(
+            checkpoint(&db, "wss://relay.example", "first").unwrap(),
+            Some(30)
+        );
+        assert_eq!(
+            checkpoint(&db, "wss://relay.example", "second").unwrap(),
+            None
+        );
+    }
 }
 
 pub(crate) struct Response {
     pub(crate) events: Vec<Event>,
     pub(crate) state: CoverageState,
     pub(crate) invalid: u32,
+    wire_bytes: usize,
 }
 
 impl Default for Response {
@@ -161,6 +283,7 @@ impl Default for Response {
             events: Vec::new(),
             state: CoverageState::Partial,
             invalid: 0,
+            wire_bytes: 0,
         }
     }
 }
@@ -208,7 +331,7 @@ pub(crate) async fn req_matching(
             let mut total = 0;
             loop {
                 match receiver.recv().await {
-                    Ok(Frame::Text(raw)) => match RelayMessage::from_json(raw.as_bytes()) {
+                    Ok(Frame::Text(raw)) => match RelayMessage::from_json(raw.text.as_bytes()) {
                         Ok(RelayMessage::Event {
                             subscription_id,
                             event,
@@ -221,6 +344,10 @@ pub(crate) async fn req_matching(
                             {
                                 response.invalid += 1;
                             } else if seen.insert(event.id) {
+                                if response.wire_bytes + raw.text.len() > MAX_RESPONSE_BYTES {
+                                    return Ok(CoverageState::LimitTruncated);
+                                }
+                                response.wire_bytes += raw.text.len();
                                 response.events.push(event.into_owned());
                             }
                             if total >= max {
@@ -242,6 +369,7 @@ pub(crate) async fn req_matching(
                         Err(_) => response.invalid = response.invalid.saturating_add(1),
                         _ => {}
                     },
+                    Ok(Frame::Overflow) => return Ok(CoverageState::Interrupted),
                     Ok(Frame::Disconnected) => return Ok(CoverageState::Interrupted),
                     Err(_) => return Ok(CoverageState::Partial),
                 }
@@ -288,16 +416,19 @@ async fn negotiate(
                 let raw = tokio::time::timeout(Duration::from_millis(timeout), async {
                     loop {
                         match stream.recv().await.map_err(|_| SocialError::Relay)? {
-                            Frame::Text(raw) => match RelayMessage::from_json(raw.as_bytes()) {
-                                Ok(RelayMessage::NegMsg {
-                                    subscription_id,
-                                    message,
-                                }) if *subscription_id == id => break Ok(message.into_owned()),
-                                Ok(RelayMessage::NegErr {
-                                    subscription_id, ..
-                                }) if *subscription_id == id => break Err(SocialError::Relay),
-                                _ => {}
-                            },
+                            Frame::Text(raw) => {
+                                match RelayMessage::from_json(raw.text.as_bytes()) {
+                                    Ok(RelayMessage::NegMsg {
+                                        subscription_id,
+                                        message,
+                                    }) if *subscription_id == id => break Ok(message.into_owned()),
+                                    Ok(RelayMessage::NegErr {
+                                        subscription_id, ..
+                                    }) if *subscription_id == id => break Err(SocialError::Relay),
+                                    _ => {}
+                                }
+                            }
+                            Frame::Overflow => break Err(SocialError::Relay),
                             Frame::Disconnected => break Err(SocialError::Relay),
                         }
                     }
@@ -369,6 +500,11 @@ async fn download(
         )
         .await;
         response.invalid += result.invalid;
+        if response.wire_bytes + result.wire_bytes > MAX_RESPONSE_BYTES {
+            response.state = CoverageState::LimitTruncated;
+            break;
+        }
+        response.wire_bytes += result.wire_bytes;
         let state = if result.state == CoverageState::Complete && result.events.len() != batch.len()
         {
             CoverageState::Partial
@@ -406,6 +542,7 @@ pub(crate) struct Scope {
     pub(crate) filter: Filter,
     pub(crate) range: History,
     pub(crate) relay_specific: bool,
+    name: Option<&'static str>,
 }
 
 impl Scope {
@@ -414,18 +551,27 @@ impl Scope {
             filter,
             range,
             relay_specific: false,
+            name: None,
         }
     }
+    pub(crate) fn named(mut self, name: &'static str) -> Self {
+        self.name = Some(name);
+        self
+    }
+
     fn key(&self) -> String {
+        if let Some(name) = self.name {
+            return name.to_owned();
+        }
         let filter = self
             .filter
             .clone()
             .since(time::to_nostr(self.range.since))
             .as_json();
         if self.relay_specific {
-            format!("relay:{filter}")
+            crate::publication::fingerprint(&format!("relay:{filter}"))
         } else {
-            filter
+            crate::publication::fingerprint(&filter)
         }
     }
 }
@@ -438,18 +584,22 @@ pub(crate) async fn history(
     operation: &Operation,
 ) -> Result<Vec<Coverage>, SocialError> {
     let key = scope.key();
-    let (previous, cache_epoch) = session.with_store(operation, |store| {
+    let ((previous, resume), cache_epoch) = session.with_store(operation, |store| {
         Ok((
-            checkpoint(&store.private, relay_url, &key)?,
+            read_progress(&store.private, relay_url, &key)?,
             store.cache_epoch,
         ))
     })?;
-    let mut since = previous
-        .and_then(time::from_seconds)
-        .map_or(scope.range.since, |through| {
-            time::shift(through.min(scope.range.until), -OVERLAP).max(scope.range.since)
-        });
-    let mut width = HISTORY_STEP;
+    let resume = resume.filter(|resume| resume.since <= scope.range.until);
+    let mut since = resume
+        .map(|resume| resume.since.max(scope.range.since))
+        .or_else(|| {
+            previous.and_then(time::from_seconds).map(|through| {
+                time::shift(through.min(scope.range.until), -OVERLAP).max(scope.range.since)
+            })
+        })
+        .unwrap_or(scope.range.since);
+    let mut width = resume.map_or(HISTORY_STEP, |resume| resume.width);
     let mut complete_through = previous;
     let mut reports = Vec::new();
     for _ in 0..8 {
@@ -501,15 +651,44 @@ pub(crate) async fn history(
                 }
             }
         }
-        if report.state == CoverageState::Complete {
+        let resume = match report.state {
+            CoverageState::Complete if until < scope.range.until => Some(Continuation {
+                since: time::shift(until, time::SECOND),
+                width: if width.is_zero() {
+                    time::SECOND
+                } else {
+                    (width * 2).min(HISTORY_STEP)
+                },
+            }),
+            CoverageState::LimitTruncated => Some(Continuation {
+                since,
+                width: SignedDuration::from_secs((until - since).as_secs() / 2),
+            }),
+            _ => None,
+        };
+        let complete = report.state == CoverageState::Complete;
+        if complete || report.state == CoverageState::LimitTruncated {
             match session.with_store(operation, |store| {
                 if store.cache_epoch != cache_epoch {
                     return Err(SocialError::CommitUnconfirmed);
                 }
-                advance(&store.private, relay_url, &key, report.until)
+                save_progress(
+                    &store.private,
+                    relay_url,
+                    &key,
+                    complete.then_some(report.until),
+                    resume,
+                    MAX_RELAY_COVERAGE_SCOPES,
+                )
             }) {
-                Ok(through) => {
-                    complete_through = Some(through);
+                Ok(Some(through)) => {
+                    complete_through = u64::try_from(through).ok();
+                    report.complete_through = complete_through;
+                }
+                Ok(None) => {
+                    // Keep existing checkpoints intact; report incomplete coverage when the
+                    // account has reached its bounded checkpoint budget.
+                    report.state = CoverageState::Partial;
                     report.complete_through = complete_through;
                 }
                 Err(error) => {
@@ -520,16 +699,16 @@ pub(crate) async fn history(
         }
         let state = report.state;
         reports.push(report);
-        match state {
-            CoverageState::Complete if until < scope.range.until => {
-                since = time::shift(until, time::SECOND);
-                width = HISTORY_STEP;
-            }
-            CoverageState::LimitTruncated if !width.is_zero() => {
-                width = SignedDuration::from_secs((until - since).as_secs() / 2);
-            }
-            _ => break,
+        if !matches!(
+            state,
+            CoverageState::Complete | CoverageState::LimitTruncated
+        ) || (state == CoverageState::LimitTruncated && since == until)
+        {
+            break;
         }
+        let Some(next) = resume else { break };
+        since = next.since;
+        width = next.width;
     }
     Ok(reports)
 }
@@ -616,7 +795,7 @@ pub(crate) async fn live_filters(
                 .map_err(|_| SocialError::Relay)?;
             loop {
                 match receiver.recv().await.map_err(|_| SocialError::Relay)? {
-                    Frame::Text(raw) => match RelayMessage::from_json(raw.as_bytes()) {
+                    Frame::Text(raw) => match RelayMessage::from_json(raw.text.as_bytes()) {
                         Ok(RelayMessage::Event {
                             subscription_id,
                             event,
@@ -643,6 +822,7 @@ pub(crate) async fn live_filters(
                         }) if *subscription_id == id => return Err(SocialError::Relay),
                         _ => {}
                     },
+                    Frame::Overflow => return Err(SocialError::Relay),
                     Frame::Disconnected => return Err(SocialError::Relay),
                 }
             }

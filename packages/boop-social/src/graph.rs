@@ -12,7 +12,8 @@ use crate::storage::AccountStore;
 use crate::{SocialCancellation, SocialError, SocialSession, time};
 
 const MAX_FRONTIER: usize = 48;
-const MAX_FOLLOW_KEYS: usize = 128;
+const MAX_EXPANSION_EDGES: usize = 1024;
+const FRONTIER_WINDOW_SECONDS: i64 = 600;
 const MAX_DISCOVER: usize = 96;
 const MAX_REVERSE_EVENTS: usize = 256;
 const MAX_LIST_REVISIONS: usize = 64;
@@ -23,9 +24,11 @@ pub struct GraphRelationship {
     pub public_key: String,
     pub follows: Option<bool>,
     pub followed_by: Option<bool>,
-    pub publicly_muted: bool,
+    pub publicly_muted: Option<bool>,
     pub distance: Option<u8>,
     pub mutual_connections: u32,
+    /// True when the local second-degree traversal exceeded its configured frontier budget.
+    pub frontier_truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -33,6 +36,13 @@ pub struct DiscoveryCandidate {
     pub public_key: String,
     pub distance: u8,
     pub followed_by_connections: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DiscoveryCandidates {
+    pub candidates: Vec<DiscoveryCandidate>,
+    /// True when second-degree traversal exceeded the local frontier budget.
+    pub frontier_truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -46,6 +56,7 @@ pub enum GraphDirection {
 pub struct GraphConnections {
     pub public_keys: Vec<String>,
     pub limited: bool,
+    pub next_cursor: Option<String>,
 }
 
 pub(crate) struct Discover {
@@ -54,6 +65,7 @@ pub(crate) struct Discover {
     pub(crate) distances: BTreeMap<PublicKey, u8>,
     pub(crate) inputs: Vec<Filter>,
     pub(crate) next_expiration: Option<jiff::Timestamp>,
+    frontier_truncated: bool,
 }
 
 pub(crate) struct GraphCache {
@@ -81,7 +93,6 @@ fn public_keys(event: &Event) -> BTreeSet<PublicKey> {
         .tags
         .public_keys()
         .filter(|key| *key != event.pubkey && key.xonly().is_ok())
-        .take(MAX_FOLLOW_KEYS)
         .collect()
 }
 
@@ -122,6 +133,7 @@ impl GraphCache {
                 distances: BTreeMap::new(),
                 inputs: Vec::new(),
                 next_expiration: None,
+                frontier_truncated: false,
             },
         }
     }
@@ -148,11 +160,19 @@ impl GraphCache {
         let mute = Coordinate::new(Kind::MuteList, viewer);
         let mut lists = active_lists(read, &[follow.clone(), mute.clone()], now)?;
         let mutes = lists.get(&mute).map(public_keys).unwrap_or_default();
-        let frontier: Vec<_> = lists
+        let all_frontier: Vec<_> = lists
             .get(&follow)
             .into_iter()
             .flat_map(public_keys)
             .filter(|key| !mutes.contains(key))
+            .collect();
+        let slices = all_frontier.len().div_ceil(MAX_FRONTIER);
+        let rotation = wall_clock.as_second() / FRONTIER_WINDOW_SECONDS;
+        let offset = (rotation as usize % slices.max(1)) * MAX_FRONTIER;
+        self.discover.frontier_truncated = slices > 1;
+        let frontier: Vec<_> = all_frontier
+            .into_iter()
+            .skip(offset)
             .take(MAX_FRONTIER)
             .collect();
         for batch in frontier.chunks(GRAPH_BATCH) {
@@ -167,6 +187,15 @@ impl GraphCache {
             .iter()
             .map(|(address, event)| (address.clone(), event.id))
             .collect();
+        self.discover.frontier_truncated |= lists.values().any(|event| {
+            event.pubkey != viewer
+                && event
+                    .tags
+                    .public_keys()
+                    .take(MAX_EXPANSION_EDGES + 1)
+                    .count()
+                    > MAX_EXPANSION_EDGES
+        });
         let changed: Vec<_> = lists
             .iter()
             .filter_map(|(address, event)| {
@@ -188,7 +217,16 @@ impl GraphCache {
                 .values()
                 .filter(|event| event.kind == Kind::ContactList)
             {
-                add_list(&mut self.graph, event, public_keys(event));
+                let limit = if event.pubkey == viewer {
+                    usize::MAX
+                } else {
+                    MAX_EXPANSION_EDGES
+                };
+                add_list(
+                    &mut self.graph,
+                    event,
+                    public_keys(event).into_iter().take(limit),
+                );
             }
             if let Some(event) = lists.get(&mute) {
                 add_list(&mut self.graph, event, public_keys(event));
@@ -196,7 +234,16 @@ impl GraphCache {
             self.changes_since_rebuild = 0;
         } else {
             for event in &changed {
-                add_list(&mut self.graph, event, public_keys(event));
+                let limit = if event.pubkey == viewer {
+                    usize::MAX
+                } else {
+                    MAX_EXPANSION_EDGES
+                };
+                add_list(
+                    &mut self.graph,
+                    event,
+                    public_keys(event).into_iter().take(limit),
+                );
             }
             self.changes_since_rebuild += changed.len();
         }
@@ -231,9 +278,13 @@ impl GraphCache {
                     .authors(keys.iter().copied())
             }));
         // A replacement or NIP-09 withdrawal can invalidate any projected edge.
+        let next_rotation = (slices > 1)
+            .then(|| jiff::Timestamp::from_second((rotation + 1) * FRONTIER_WINDOW_SECONDS).ok())
+            .flatten();
         self.discover.next_expiration = lists
             .values()
             .filter_map(|event| time::expiration_cutoff(event.tags.expiration(), now))
+            .chain(next_rotation)
             .min();
         self.heads = heads;
         self.revision = Some(revision);
@@ -274,7 +325,7 @@ impl GraphCache {
         Ok(&self.discover)
     }
 
-    fn relationship(
+    pub(crate) fn relationship(
         &self,
         read: &ReadView<'_>,
         key: PublicKey,
@@ -282,15 +333,11 @@ impl GraphCache {
     ) -> Result<GraphRelationship, SocialError> {
         let target = key.to_hex();
         let root = self.graph.get_root();
-        let followed_by = if self.graph.get_list_revision(&target, 3).is_some() {
-            Some(self.graph.is_following(&target, root))
-        } else {
-            let now = time::to_nostr(time::now());
-            active_lists(read, &[Coordinate::new(Kind::ContactList, key)], now)?
-                .values()
-                .next()
-                .map(|event| public_keys(event).contains(&viewer))
-        };
+        let now = time::to_nostr(time::now());
+        let followed_by = active_lists(read, &[Coordinate::new(Kind::ContactList, key)], now)?
+            .values()
+            .next()
+            .map(|event| event.tags.public_keys().any(|key| key == viewer));
         let mutual_connections = self
             .graph
             .get_followers_by_user(&target)
@@ -303,9 +350,13 @@ impl GraphCache {
                 .get_list_revision(root, 3)
                 .map(|_| self.graph.is_following(root, &target)),
             followed_by,
-            publicly_muted: self.graph.get_muted_by_user(root).contains(&target),
+            publicly_muted: self
+                .graph
+                .get_list_revision(root, 10000)
+                .map(|_| self.graph.get_muted_by_user(root).contains(&target)),
             distance: self.discover.distances.get(&key).copied(),
             mutual_connections,
+            frontier_truncated: self.discover.frontier_truncated,
             public_key: target,
         })
     }
@@ -316,32 +367,29 @@ impl GraphCache {
         target: PublicKey,
         direction: GraphDirection,
         limit: usize,
+        after: Option<&str>,
         operation: &Operation,
     ) -> Result<GraphConnections, SocialError> {
         let target_hex = target.to_hex();
         let now = time::to_nostr(time::now());
-        let following = || -> Result<BTreeSet<String>, SocialError> {
-            if self.graph.get_list_revision(&target_hex, 3).is_some() {
-                return Ok(self
-                    .graph
-                    .get_followed_by_user(&target_hex)
-                    .into_iter()
-                    .collect());
-            }
-            let mut graph = SocialGraph::new(&target_hex);
-            for event in
-                active_lists(read, &[Coordinate::new(Kind::ContactList, target)], now)?.values()
-            {
-                add_list(&mut graph, event, public_keys(event));
-            }
-            Ok(graph
-                .get_followed_by_user(&target_hex)
-                .into_iter()
-                .collect())
+        let following = || -> Result<Option<BTreeSet<String>>, SocialError> {
+            Ok(
+                active_lists(read, &[Coordinate::new(Kind::ContactList, target)], now)?
+                    .values()
+                    .next()
+                    .map(|event| {
+                        public_keys(event)
+                            .into_iter()
+                            .map(|key| key.to_hex())
+                            .collect()
+                    }),
+            )
         };
-        let mut limited = false;
+        let mut limited;
         let mut result = if direction == GraphDirection::Following {
-            following()?
+            let following = following()?;
+            limited = following.is_none();
+            following.unwrap_or_default()
         } else {
             let filter = native_filter(&Filter::new().kind(Kind::ContactList).pubkey(target))?;
             let candidates = read
@@ -388,17 +436,33 @@ impl GraphCache {
         };
         if direction == GraphDirection::Mutuals {
             let outgoing = following()?;
-            result.retain(|key| outgoing.contains(key));
+            limited |= outgoing.is_none();
+            result.retain(|key| {
+                outgoing
+                    .as_ref()
+                    .is_some_and(|outgoing| outgoing.contains(key))
+            });
         }
-        limited |= result.len() > limit;
+        let mut public_keys = result
+            .into_iter()
+            .filter(|key| after.is_none_or(|after| key.as_str() > after))
+            .take(limit + 1)
+            .collect::<Vec<_>>();
+        let next_cursor = if public_keys.len() > limit {
+            public_keys.pop();
+            public_keys.last().cloned()
+        } else {
+            None
+        };
         Ok(GraphConnections {
-            public_keys: result.into_iter().take(limit).collect(),
-            limited,
+            public_keys,
+            limited: limited || next_cursor.is_some(),
+            next_cursor,
         })
     }
 }
 
-fn read_graph<'a>(
+pub(crate) fn read_graph<'a>(
     store: &'a mut AccountStore,
     viewer: PublicKey,
     allow_loopback: bool,
@@ -442,11 +506,15 @@ impl SocialSession {
         public_key: String,
         direction: GraphDirection,
         limit: u32,
+        after: Option<String>,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<GraphConnections, SocialError> {
         let target = parse_account(&public_key)?;
         if !(1..=128).contains(&limit) {
             return Err(SocialError::InvalidConfiguration);
+        }
+        if let Some(after) = &after {
+            parse_account(after)?;
         }
         self.run(cancellation, move |session, operation, _| async move {
             let viewer = parse_account(&session.account)?;
@@ -457,7 +525,14 @@ impl SocialSession {
                     session.options.allow_loopback_relay,
                     &operation,
                 )?;
-                graph.connections(&read, target, direction, limit as usize, &operation)
+                graph.connections(
+                    &read,
+                    target,
+                    direction,
+                    limit as usize,
+                    after.as_deref(),
+                    &operation,
+                )
             })
         })
         .await
@@ -467,7 +542,7 @@ impl SocialSession {
     pub async fn discover_candidates(
         self: Arc<Self>,
         cancellation: Arc<SocialCancellation>,
-    ) -> Result<Vec<DiscoveryCandidate>, SocialError> {
+    ) -> Result<DiscoveryCandidates, SocialError> {
         self.run(cancellation, |session, operation, _| async move {
             let viewer = parse_account(&session.account)?;
             session.with_store(&operation, |store| {
@@ -477,7 +552,10 @@ impl SocialSession {
                     session.options.allow_loopback_relay,
                     &operation,
                 )?;
-                Ok(graph.discover.candidates.clone())
+                Ok(DiscoveryCandidates {
+                    candidates: graph.discover.candidates.clone(),
+                    frontier_truncated: graph.discover.frontier_truncated,
+                })
             })
         })
         .await

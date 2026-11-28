@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
@@ -31,6 +32,7 @@ pub struct SocialSession {
     pub(crate) runtime: Handle,
     pub(crate) options: SocialOptions,
     pub(crate) authorization: Mutex<Authorization>,
+    pub(crate) purge_policy_state: AtomicBool,
     pub(crate) permit: Arc<Semaphore>,
     pub(crate) dns: Arc<Semaphore>,
     pub(crate) tasks: TaskTracker,
@@ -96,10 +98,19 @@ impl SocialSession {
             }
         } else if let Some(active) = authorization.active.take() {
             active.token.cancel();
-            if let Some(store) = self.store.lock().unwrap().as_mut() {
-                store.lists.0.clear();
-                store.moderation.deactivate();
-            }
+            self.purge_policy_state.store(true, Ordering::Release);
+            let session = self.clone();
+            self.tasks.spawn_on(
+                async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(store) = session.store.lock().unwrap().as_mut() {
+                            session.clear_policy_state(store);
+                        }
+                    })
+                    .await;
+                },
+                &self.runtime,
+            );
         }
         Ok(())
     }
@@ -134,7 +145,7 @@ impl SocialSession {
             session
                 .commit_event(admit_event(&event_json)?, &operation)
                 .await
-                .map(|(json, _)| json)
+                .map(|(event, _)| event.as_json())
         })
         .await
     }
@@ -186,6 +197,26 @@ impl SocialSession {
                 })
             },
         )
+        .await
+    }
+
+    pub async fn compact_public_cache(
+        self: Arc<Self>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<(), SocialError> {
+        self.run(cancellation, move |session, operation, _| async move {
+            let _ingest = operation
+                .wait(async { Ok(session.ingestion.lock().await) })
+                .await?;
+            let cache_mib = session.options.cache_mib;
+            let viewer = session.account_signer()?.account;
+            let maintenance = session.clone();
+            tokio::task::spawn_blocking(move || {
+                maintenance.with_store(&operation, |store| store.compact_cache(cache_mib, viewer))
+            })
+            .await
+            .map_err(|_| SocialError::Runtime)?
+        })
         .await
     }
 }
@@ -280,9 +311,19 @@ impl SocialSession {
         operation: &Operation,
         action: impl FnOnce(&mut AccountStore) -> Result<T, SocialError>,
     ) -> Result<T, SocialError> {
-        let mut store = self.store.lock().unwrap();
+        let mut guard = self.store.lock().unwrap();
+        let store = guard.as_mut().ok_or(SocialError::Retired)?;
+        self.clear_policy_state(store);
         operation.check()?;
-        action(store.as_mut().ok_or(SocialError::Retired)?)
+        action(store)
+    }
+
+    fn clear_policy_state(&self, store: &mut AccountStore) {
+        if self.purge_policy_state.swap(false, Ordering::AcqRel) {
+            store.lists.0.clear();
+            store.moderation.deactivate();
+            store.notify_moderation();
+        }
     }
 
     async fn sign(
@@ -309,7 +350,7 @@ impl SocialSession {
         &self,
         event: Event,
         operation: &Operation,
-    ) -> Result<(String, bool), SocialError> {
+    ) -> Result<(Event, bool), SocialError> {
         self.commit_from(event, None, operation).await
     }
 
@@ -318,11 +359,12 @@ impl SocialSession {
         event: Event,
         relay: Option<&str>,
         operation: &Operation,
-    ) -> Result<(String, bool), SocialError> {
+    ) -> Result<(Event, bool), SocialError> {
         let _ingest = operation
             .wait(async { Ok(self.ingestion.lock().await) })
             .await?;
         let id = event.id;
+        let viewer = self.account_signer()?.account;
         let observed = self.with_store(operation, |store| store.confirm_commit(id))?;
         let previously_observed = observed.is_some();
         let committed = if let Some(json) = observed {
@@ -336,8 +378,18 @@ impl SocialSession {
                 }
                 let stream = store.public()?.subscribe_event(id)?;
                 if store.unconfirmed != Some(id) {
+                    store.collect_view_commits();
+                    let affects_moderation = event.pubkey == viewer
+                        && matches!(event.kind, Kind::MuteList | Kind::EventDeletion);
+                    if affects_moderation {
+                        store.moderation.invalidate_mutes();
+                        store.notify_moderation();
+                    }
                     store.public()?.enqueue_from(&event, relay)?;
                     store.unconfirmed = Some(id);
+                    if affects_moderation {
+                        store.moderation_unconfirmed = Some(id);
+                    }
                 }
                 Ok(stream)
             })?;
@@ -362,14 +414,11 @@ impl SocialSession {
                 }
             }
         };
-        if admit_event(&committed)
-            .map_err(|_| SocialError::PublicStorage)?
-            .id
-            != id
-        {
+        if committed.id != id {
             return Err(SocialError::PublicStorage);
         }
-        let viewer = self.account_signer()?.account;
+        protocol::validate_cached_payload(&committed).map_err(|_| SocialError::PublicStorage)?;
+        committed.verify().map_err(|_| SocialError::PublicStorage)?;
         self.with_store(operation, |store| {
             if !previously_observed {
                 store.observe_graph_commit(event.kind);
@@ -378,6 +427,10 @@ impl SocialSession {
                 && (crate::lists::is_list(event.kind) || event.kind == Kind::EventDeletion)
             {
                 crate::lists::committed(&store.private, viewer, &event)?;
+            }
+            if store.moderation_unconfirmed == Some(id) {
+                store.moderation_unconfirmed = None;
+                store.notify_moderation();
             }
             crate::notifications::committed(store, viewer, &event)
         })?;
@@ -718,6 +771,29 @@ impl SocialSession {
         .await
     }
 
+    /// Release receipts the caller has permanently retired. Pending and uncertain work is protected.
+    pub async fn release_publication_receipts(
+        self: Arc<Self>,
+        tokens: Vec<String>,
+    ) -> Result<(), SocialError> {
+        if !(1..=128).contains(&tokens.len()) {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session.with_store(&operation, |store| {
+                    publication::release_receipts(&mut store.private, &tokens)?;
+                    store.notify_views();
+                    Ok(())
+                })?;
+                session.wake.notify_one();
+                Ok(())
+            },
+        )
+        .await
+    }
+
     pub async fn cancel_publication(
         self: Arc<Self>,
         token: String,
@@ -884,7 +960,14 @@ impl SocialSession {
                 }
             }
         }
-        let cached = self.with_store(operation, |store| store.public()?.latest(coordinate))?;
+        let cached = self.with_store(operation, |store| {
+            let cached = store.public()?.latest(coordinate)?;
+            if crate::lists::is_list(coordinate.kind) {
+                crate::lists::authoritative_head(&store.private, coordinate, cached)
+            } else {
+                Ok(cached)
+            }
+        })?;
         if cached.as_ref().map(|event| event.id) != latest.as_ref().map(|event| event.id) {
             return Err(SocialError::IdentityUnavailable);
         }
@@ -929,14 +1012,15 @@ impl SocialSession {
         operation: &Operation,
     ) -> Result<(), SocialError> {
         let targets = self.with_store(operation, |store| {
-            let targets = routing::discovery_targets(&store.private, authors)?;
-            for (url, authors) in &targets {
-                routing::mark_discovered(&store.private, url, authors, false)?;
-            }
-            Ok(targets)
+            routing::discovery_targets(&store.private, authors)
         })?;
         for (url, authors) in targets {
             let _slot = network.slot(RequestPriority::Discovery, operation).await?;
+            // Reserve only the batch we are about to attempt. Marking all returned batches
+            // before taking a slot could cool down work skipped by a deadline or cancellation.
+            self.with_store(operation, |store| {
+                routing::mark_discovered(&store.private, &url, &authors, false)
+            })?;
             let result = async {
                 let peer = network.peer(&url, operation).await?;
                 peer.connect(operation).await?;
@@ -1084,6 +1168,7 @@ impl SocialSession {
     async fn supervise(&self, token: CancellationToken, network: Arc<Network>) {
         {
             let _worker = self.worker.lock().await;
+            let mut recover = true;
             loop {
                 if token.is_cancelled() {
                     break;
@@ -1094,17 +1179,43 @@ impl SocialSession {
                     CancellationToken::new(),
                     Some(self.options.deadline()),
                 );
-                match self.worker_step(&token, &network, &operation).await {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(category = ?std::mem::discriminant(&error), "publication worker could not complete a step");
+                let recovery = if recover {
+                    self.with_store(&operation, |store| publication::recover(&mut store.private))
+                } else {
+                    Ok(())
+                };
+                let step = match recovery {
+                    Ok(()) => {
+                        recover = false;
+                        self.worker_step(&token, &network, &operation).await
                     }
-                }
+                    Err(error) => Err(error),
+                };
+                let delay = match step {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        self.with_store(&operation, |store| publication::retry_wait(&store.private))
+                    }
+                    Err(error) => Err(error),
+                };
+                let delay = match delay {
+                    Ok(delay) => delay,
+                    Err(error) => {
+                        recover = true;
+                        tracing::warn!(category = ?std::mem::discriminant(&error), "publication worker could not complete a step");
+                        Some(std::time::Duration::from_secs(5))
+                    }
+                };
                 tokio::select! {
                     () = token.cancelled() => break,
                     () = self.wake.notified() => {},
-                    () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                    () = async {
+                        if let Some(delay) = delay {
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {},
                 }
             }
         }
@@ -1158,6 +1269,10 @@ impl SocialSession {
                     }
                 }
             }
+        }
+        let due = self.with_store(operation, |store| publication::retry_wait(&store.private))?;
+        if due.is_none_or(|delay| !delay.is_zero()) {
+            return Ok(signed);
         }
         let _slot = network
             .slot(RequestPriority::Interactive, operation)

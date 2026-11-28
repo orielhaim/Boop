@@ -1,3 +1,4 @@
+mod compose;
 mod config;
 mod content;
 mod engine;
@@ -26,12 +27,18 @@ mod time;
 mod window;
 mod window_sync;
 
+pub use compose::{
+    DraftContent, DraftSummary, LocalDraft, PostComposition, ProfileLookup, ProfileRelayCoverage,
+    ProfileView, SocialReaction,
+};
 pub use config::{SessionPolicy, SocialOptions};
 pub use content::{ContentDocument, ContentFormat, ContentMark, ContentNode};
 pub use engine::SocialEngine;
 pub use error::{HostError, SocialError};
 pub use feed::FeedSource;
-pub use graph::{DiscoveryCandidate, GraphConnections, GraphDirection, GraphRelationship};
+pub use graph::{
+    DiscoveryCandidate, DiscoveryCandidates, GraphConnections, GraphDirection, GraphRelationship,
+};
 pub use host::{
     HostModerationSnapshot, HostMuteList, HostSigner, PrivateListCipher, SignEventRequest,
     SigningPurpose,
@@ -43,7 +50,10 @@ pub use lists::{
 };
 pub use media::{MediaAttachment, PublicMediaDownload, PublicMediaUpload};
 pub use moderation::{ModerationSettings, ReportReason, ReportRequest, SensitiveMediaPolicy};
-pub use notifications::{HostNotification, NotificationKind, NotificationPage, SocialNotification};
+pub use notifications::{
+    HostNotification, NotificationCoverage, NotificationDelivery, NotificationKind,
+    NotificationPage, SocialNotification,
+};
 pub use polls::{PollChoice, PollDraft, PollResult, PollView};
 pub use presentation::{
     AuthorRelationship, ContentReference, ContentTarget, EngagementSummary, PostKind, PostPreview,
