@@ -401,10 +401,16 @@ pub(crate) fn operation(stop: &CancellationToken, budget: Option<Duration>) -> O
 
 impl SocialSession {
     pub(crate) async fn ensure_blocks(&self, op: &Operation) -> Result<(), SocialError> {
-        if self.with_store(op, |store| Ok(store.moderation.ready()))? {
+        if self
+            .with_store(op, |store| Ok(store.moderation.ready()))
+            .await?
+        {
             return Ok(());
         }
-        if !self.with_store(op, |store| Ok(store.moderation.blocks.is_some()))? {
+        if !self
+            .with_store(op, |store| Ok(store.moderation.blocks.is_some()))
+            .await?
+        {
             let signer = self.account_signer()?;
             let snapshot = op
                 .wait(async {
@@ -426,7 +432,8 @@ impl SocialSession {
                     store.notify_moderation();
                 }
                 Ok(())
-            })?;
+            })
+            .await?;
         }
         refresh_mutes(self, op).await
     }
@@ -485,6 +492,7 @@ pub(crate) async fn observe_blocks(session: &SocialSession, stop: CancellationTo
                             }
                             Ok(())
                         })
+                        .await
                         .map(|()| revision)
                 }
             }
@@ -499,18 +507,20 @@ pub(crate) async fn observe_blocks(session: &SocialSession, stop: CancellationTo
             Err(SocialError::Cancelled | SocialError::Retired) => break,
             Err(_) => {
                 previous = None;
-                let _ = session.with_store(&op, |store| {
-                    let was_ready = store.moderation.ready();
-                    if store.moderation.blocks.is_some()
-                        || store.moderation.host_mute_list.is_some()
-                    {
-                        store.moderation.deactivate();
-                    }
-                    if was_ready {
-                        store.notify_moderation();
-                    }
-                    Ok(())
-                });
+                let _ = session
+                    .with_store(&op, |store| {
+                        let was_ready = store.moderation.ready();
+                        if store.moderation.blocks.is_some()
+                            || store.moderation.host_mute_list.is_some()
+                        {
+                            store.moderation.deactivate();
+                        }
+                        if was_ready {
+                            store.notify_moderation();
+                        }
+                        Ok(())
+                    })
+                    .await;
                 tokio::select! {
                     () = stop.cancelled() => break,
                     () = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -525,54 +535,49 @@ pub(crate) async fn refresh_mutes(
     operation: &Operation,
 ) -> Result<(), SocialError> {
     let signer = session.account_signer()?;
-    if session.with_store(operation, |store| {
-        Ok(store.moderation.host_mute_list.is_some())
-    })? {
+    if session
+        .with_store(operation, |store| {
+            Ok(store.moderation.host_mute_list.is_some())
+        })
+        .await?
+    {
         return Ok(());
     }
     let coordinate = Coordinate::new(Kind::MuteList, signer.account);
-    let (head, needs_private, revision) = session.with_store(operation, |store| {
-        if let Some(id) = store.moderation_unconfirmed {
-            let event = store
-                .confirm_commit(id)?
-                .ok_or(SocialError::ModerationUnavailable)?;
-            if event.id != id || event.pubkey != signer.account || event.verify().is_err() {
-                return Err(SocialError::ModerationUnavailable);
+    let (head, needs_private, revision) = session
+        .with_store(operation, |store| {
+            let public = store.public()?;
+            let head = match crate::lists::retained_head(
+                &store.private,
+                &coordinate,
+                public.latest(&coordinate)?,
+            )? {
+                Some(event) if !event.is_expired() && !store.withdrawn(&event)? => Some(event),
+                _ => None,
+            };
+            let changed = store.moderation.mute_head != head.as_ref().map(|event| event.id)
+                || !store.moderation.mutes_ready;
+            if changed {
+                if head.as_ref().is_none_or(|head| head.content.is_empty()) {
+                    store.moderation.set_mutes(head.as_ref(), &[], true);
+                    store.lists.0.remove(&coordinate);
+                    store.notify_moderation();
+                } else if store.moderation.mute_head != head.as_ref().map(|head| head.id) {
+                    store.moderation.mute_head = head.as_ref().map(|head| head.id);
+                    store.moderation.mutes_ready = false;
+                    store.lists.0.remove(&coordinate);
+                    store.notify_moderation();
+                }
             }
-            crate::lists::committed(&store.private, signer.account, &event)?;
-            store.moderation_unconfirmed = None;
-        }
-        let public = store.public()?;
-        let head = match crate::lists::retained_head(
-            &store.private,
-            &coordinate,
-            public.latest(&coordinate)?,
-        )? {
-            Some(event) if !event.is_expired() && !public.withdrawn(&event)? => Some(event),
-            _ => None,
-        };
-        let changed = store.moderation.mute_head != head.as_ref().map(|event| event.id)
-            || !store.moderation.mutes_ready;
-        if changed {
-            if head.as_ref().is_none_or(|head| head.content.is_empty()) {
-                store.moderation.set_mutes(head.as_ref(), &[], true);
-                store.lists.0.remove(&coordinate);
-                store.notify_moderation();
-            } else if store.moderation.mute_head != head.as_ref().map(|head| head.id) {
-                store.moderation.mute_head = head.as_ref().map(|head| head.id);
-                store.moderation.mutes_ready = false;
-                store.lists.0.remove(&coordinate);
-                store.notify_moderation();
-            }
-        }
-        let needs_private = !store.moderation.mutes_ready
-            && head.as_ref().is_some_and(|head| !head.content.is_empty());
-        Ok((
-            head,
-            needs_private,
-            store.moderation_revision.load(Ordering::Acquire),
-        ))
-    })?;
+            let needs_private = !store.moderation.mutes_ready
+                && head.as_ref().is_some_and(|head| !head.content.is_empty());
+            Ok((
+                head,
+                needs_private,
+                store.moderation_revision.load(Ordering::Acquire),
+            ))
+        })
+        .await?;
     if !needs_private {
         return Ok(());
     }
@@ -580,22 +585,23 @@ pub(crate) async fn refresh_mutes(
     let tags = operation
         .wait(crate::lists::decrypt(&signer, &head))
         .await?;
-    session.with_store(operation, |store| {
-        if store.moderation.ready() {
-            return Ok(());
-        }
-        if store.moderation.host_mute_list.is_none()
-            && store.moderation_unconfirmed.is_none()
-            && store.moderation.mute_head == Some(head.id)
-            && store.moderation_revision.load(Ordering::Acquire) == revision
-        {
-            store.moderation.set_mutes(Some(&head), &tags, true);
-            store.lists.insert(coordinate, head.id, tags);
-            store.notify_moderation();
-            return Ok(());
-        }
-        Err(SocialError::ModerationUnavailable)
-    })
+    session
+        .with_store(operation, |store| {
+            if store.moderation.ready() {
+                return Ok(());
+            }
+            if store.moderation.host_mute_list.is_none()
+                && store.moderation.mute_head == Some(head.id)
+                && store.moderation_revision.load(Ordering::Acquire) == revision
+            {
+                store.moderation.set_mutes(Some(&head), &tags, true);
+                store.lists.insert(coordinate, head.id, tags);
+                store.notify_moderation();
+                return Ok(());
+            }
+            Err(SocialError::ModerationUnavailable)
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -766,7 +772,9 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _| async move {
-                session.with_store(&operation, |store| Ok(store.moderation.settings.clone()))
+                session
+                    .with_store(&operation, |store| Ok(store.moderation.settings.clone()))
+                    .await
             },
         )
         .await
@@ -783,20 +791,22 @@ impl SocialSession {
                 next.apply(settings)?;
                 let document = serde_json::to_string(&next.settings)
                     .map_err(|_| SocialError::PrivateStorage)?;
-                session.with_store(&operation, |store| {
-                    store
-                        .private
-                        .execute(
-                            "INSERT INTO moderation_settings VALUES(0,?1)
+                session
+                    .with_store(&operation, |store| {
+                        store
+                            .private
+                            .execute(
+                                "INSERT INTO moderation_settings VALUES(0,?1)
                     ON CONFLICT(id) DO UPDATE SET document=excluded.document",
-                            [document],
-                        )
-                        .map_err(|_| SocialError::PrivateStorage)?;
-                    store.moderation.settings = next.settings;
-                    store.moderation.local = next.local;
-                    store.notify_moderation();
-                    Ok(())
-                })
+                                [document],
+                            )
+                            .map_err(|_| SocialError::PrivateStorage)?;
+                        store.moderation.settings = next.settings;
+                        store.moderation.local = next.local;
+                        store.notify_moderation();
+                        Ok(())
+                    })
+                    .await
             },
         )
         .await
@@ -826,9 +836,12 @@ impl SocialSession {
         self.run(cancellation, move |session, operation, _| async move {
             let request = serde_json::to_string(&(1984u16, author, id, &reason, &report.details))
                 .map_err(|_| SocialError::InvalidEvent)?;
-            if let Some(existing) = session.with_store(&operation, |store| {
-                crate::publication::status_for_request(&store.private, &token, &request)
-            })? {
+            if let Some(existing) = session
+                .with_store(&operation, |store| {
+                    crate::publication::status_for_request(&store.private, &token, &request)
+                })
+                .await?
+            {
                 return Ok(existing);
             }
             let signer = session.account_signer()?;
@@ -839,7 +852,8 @@ impl SocialSession {
             let mut tags = vec![Tag::parse(authors).map_err(|_| SocialError::InvalidEvent)?];
             if let Some(id) = id {
                 let event = session
-                    .with_store(&operation, |store| store.public()?.event(id))?
+                    .with_store(&operation, |store| store.public()?.event(id))
+                    .await?
                     .ok_or(SocialError::InvalidEvent)
                     .and_then(|raw| crate::protocol::admit(&raw))?;
                 if event.pubkey != author {

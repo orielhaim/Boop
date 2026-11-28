@@ -13,6 +13,8 @@ use crate::{
     IdentityBase, IdentityKind, Publication, SocialCancellation, SocialError, SocialSession,
 };
 
+const MAX_WITHDRAWAL_BYTES: i64 = 2 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum ListKind {
     Mutes,
@@ -79,6 +81,55 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
     .map_err(|_| SocialError::PrivateStorage)
 }
 
+pub(crate) fn migrate_withdrawals(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "CREATE TABLE own_withdrawals (
+            target TEXT PRIMARY KEY, through INTEGER NOT NULL
+        ) WITHOUT ROWID;",
+    )
+    .map_err(crate::storage::private_error)
+}
+
+fn withdrawal_keys(event: &Event) -> impl Iterator<Item = String> {
+    std::iter::once(event.id.to_hex()).chain(
+        event
+            .coordinate()
+            .filter(|coordinate| coordinate.kind.is_addressable())
+            .map(|coordinate| coordinate.to_string()),
+    )
+}
+
+pub(crate) fn own_withdrawals(
+    db: &Connection,
+    viewer: PublicKey,
+    targets: &[&Event],
+) -> Result<std::collections::HashSet<EventId>, SocialError> {
+    let mut withdrawn = std::collections::HashSet::new();
+    let mut own_targets = targets
+        .iter()
+        .filter(|event| event.pubkey == viewer && event.kind != Kind::EventDeletion)
+        .peekable();
+    if own_targets.peek().is_none() {
+        return Ok(withdrawn);
+    }
+    let mut statement = db
+        .prepare_cached("SELECT through FROM own_withdrawals WHERE target=?1")
+        .map_err(crate::storage::private_error)?;
+    for event in own_targets {
+        for key in withdrawal_keys(event) {
+            let through: Option<i64> = statement
+                .query_row([key], |row| row.get(0))
+                .optional()
+                .map_err(crate::storage::private_error)?;
+            if through.is_some_and(|through| through >= event.created_at.as_secs() as i64) {
+                withdrawn.insert(event.id);
+                break;
+            }
+        }
+    }
+    Ok(withdrawn)
+}
+
 pub(crate) fn retained_head(
     db: &Connection,
     address: &Coordinate,
@@ -94,11 +145,13 @@ pub(crate) fn authoritative_head(
     cached: Option<Event>,
 ) -> Result<Option<Event>, SocialError> {
     let head = select_retained_head(db, address, cached)?.map(|(event, _)| event);
-    if head.is_none() {
+    if head.is_none() && address.kind.is_addressable() {
         let count: u32 = db
-            .query_row("SELECT count(*) FROM private_list_heads", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM private_list_heads WHERE coordinate GLOB '3????:*'",
+                [],
+                |row| row.get(0),
+            )
             .map_err(crate::storage::private_error)?;
         if count >= 256 {
             return Err(SocialError::IdentityUnavailable);
@@ -120,23 +173,27 @@ fn select_retained_head(
         )
         .optional()
         .map_err(|_| SocialError::PrivateStorage)?;
-    let Some((raw, id, created_at, withdrawn)) = retained else {
-        return Ok(cached.map(|event| (event, false)));
+    let head = if let Some((raw, id, created_at, withdrawn)) = retained {
+        let stored = crate::protocol::admit(&raw)?;
+        if stored.coordinate().as_ref() != Some(address)
+            || stored.id.to_hex() != id
+            || stored.created_at.as_secs() as i64 != created_at
+        {
+            return Err(SocialError::PrivateStorage);
+        }
+        match cached {
+            Some(event) if crate::protocol::wins(&event, &stored) => Some((event, false)),
+            _ => Some((stored, withdrawn)),
+        }
+    } else {
+        cached.map(|event| (event, false))
     };
-    let stored = crate::protocol::admit(&raw)?;
-    if stored.coordinate().as_ref() != Some(address)
-        || stored.id.to_hex() != id
-        || stored.created_at.as_secs() as i64 != created_at
-    {
-        return Err(SocialError::PrivateStorage);
-    }
-    if cached
-        .as_ref()
-        .is_some_and(|event| crate::protocol::wins(event, &stored))
-    {
-        return Ok(cached.map(|event| (event, false)));
-    }
-    Ok(Some((stored, withdrawn)))
+    head.map(|(event, withdrawn)| {
+        let withdrawn =
+            withdrawn || own_withdrawals(db, address.public_key, &[&event])?.contains(&event.id);
+        Ok((event, withdrawn))
+    })
+    .transpose()
 }
 
 fn retained_heads(
@@ -169,65 +226,70 @@ fn retained_heads(
         .collect()
 }
 
-pub(crate) fn committed(
+pub(crate) fn retain_identity_event(
     db: &Connection,
     viewer: PublicKey,
     event: &Event,
-) -> Result<(), SocialError> {
+) -> Result<bool, SocialError> {
     if event.pubkey != viewer {
-        return Ok(());
+        return Ok(false);
     }
     if is_list(event.kind)
         && let Some(address) = event.coordinate()
     {
-        db.execute(
+        let changed = db.execute(
             "INSERT INTO private_list_heads(coordinate,id,created_at,event)
              SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM private_list_heads WHERE coordinate=?1)
-                OR (?5 AND (SELECT COUNT(*) FROM private_list_heads) < 256)
+                OR (?5 AND (SELECT COUNT(*) FROM private_list_heads WHERE coordinate GLOB '3????:*') < 256)
+                OR ?6
              ON CONFLICT(coordinate) DO UPDATE SET id=excluded.id, created_at=excluded.created_at,
                event=excluded.event, withdrawn=0
              WHERE excluded.created_at>private_list_heads.created_at
                 OR (excluded.created_at=private_list_heads.created_at AND excluded.id<private_list_heads.id)",
             (address.to_string(), event.id.to_hex(), event.created_at.as_secs() as i64,
-                event.as_json(), !event.content.is_empty()),
-        ).map_err(|_| SocialError::PrivateStorage)?;
+                event.as_json(), !event.content.is_empty(), !event.kind.is_addressable()),
+        ).map_err(crate::storage::private_error)?;
+        return Ok(changed != 0);
     } else if event.kind == Kind::EventDeletion {
-        let ids = serde_json::json!(
-            event
-                .tags
-                .event_ids()
-                .map(|id| id.to_hex())
-                .collect::<Vec<_>>()
-        )
-        .to_string();
-        let coordinates = serde_json::json!(
-            event
-                .tags
-                .iter()
-                .filter_map(|tag| {
-                    let [name, value, ..] = tag.as_slice() else {
-                        return None;
-                    };
-                    (name == "a")
-                        .then(|| Coordinate::parse(value).ok())
-                        .flatten()
-                        .filter(|address| {
-                            address.kind.is_addressable() && address.public_key == viewer
-                        })
-                        .map(|address| address.to_string())
-                })
-                .collect::<Vec<_>>()
-        )
-        .to_string();
-        db.execute(
-            "UPDATE private_list_heads SET withdrawn=1 WHERE created_at<=?1
-              AND (id IN (SELECT value FROM json_each(?2))
-                OR coordinate IN (SELECT value FROM json_each(?3)))",
-            (event.created_at.as_secs() as i64, ids, coordinates),
-        )
-        .map_err(|_| SocialError::PrivateStorage)?;
+        let mut statement = db.prepare_cached(
+            "INSERT INTO own_withdrawals(target,through) VALUES(?1,?2)
+             ON CONFLICT(target) DO UPDATE SET through=excluded.through WHERE excluded.through>through",
+        ).map_err(crate::storage::private_error)?;
+        let mut changed = false;
+        for tag in event.tags.iter() {
+            let [name, value, ..] = tag.as_slice() else {
+                continue;
+            };
+            let target = match name.as_str() {
+                "e" => EventId::from_hex(value).ok().map(|id| id.to_hex()),
+                "a" => Coordinate::parse(value)
+                    .ok()
+                    .filter(|address| address.kind.is_addressable() && address.public_key == viewer)
+                    .map(|address| address.to_string()),
+                _ => None,
+            };
+            if let Some(target) = target {
+                changed |= statement
+                    .execute((target, event.created_at.as_secs() as i64))
+                    .map_err(crate::storage::private_error)?
+                    != 0;
+            }
+        }
+        if changed {
+            let bytes: i64 = db
+                .query_row(
+                    "SELECT coalesce(sum(length(CAST(target AS BLOB))+24),0) FROM own_withdrawals",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(crate::storage::private_error)?;
+            if bytes > MAX_WITHDRAWAL_BYTES {
+                return Err(SocialError::PrivateStorageFull);
+            }
+        }
+        return Ok(changed);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -485,23 +547,25 @@ impl SocialSession {
         if coordinate.public_key != signer.account {
             return Err(SocialError::Unauthorized);
         }
-        let head = self.with_store(op, |store| {
-            let public = store.public()?;
-            match retained_head(&store.private, coordinate, public.latest(coordinate)?)? {
-                Some(head)
-                    if !head.is_expired()
-                        && !public.withdrawn(&head)?
-                        && store
-                            .lists
-                            .0
-                            .get(coordinate)
-                            .is_none_or(|(id, _)| *id != head.id) =>
-                {
-                    Ok(Some(head))
+        let head = self
+            .with_store(op, |store| {
+                let public = store.public()?;
+                match retained_head(&store.private, coordinate, public.latest(coordinate)?)? {
+                    Some(head)
+                        if !head.is_expired()
+                            && !store.withdrawn(&head)?
+                            && store
+                                .lists
+                                .0
+                                .get(coordinate)
+                                .is_none_or(|(id, _)| *id != head.id) =>
+                    {
+                        Ok(Some(head))
+                    }
+                    _ => Ok(None),
                 }
-                _ => Ok(None),
-            }
-        })?;
+            })
+            .await?;
         let Some(head) = head else { return Ok(()) };
         let tags = op.wait(decrypt(&signer, &head)).await?;
         self.with_store(op, |store| {
@@ -517,6 +581,7 @@ impl SocialSession {
             }
             Ok(())
         })
+        .await
     }
 }
 
@@ -573,69 +638,75 @@ impl SocialSession {
             return Err(SocialError::InvalidConfiguration);
         }
         self.run(cancellation, move |session, op, _| async move {
-            session.with_store(&op, |store| {
-                let viewer = session.account_signer()?.account;
-                let public = store.public()?;
-                let read =
-                    crate::presentation::ReadView::new(&public.db, &store.private, viewer, false)?;
-                let filter = Filter::new().kind(kind.kind()).author(owner);
-                let (events, mut scan_limited) = read.read_related(&[filter], 512)?;
-                let mut heads = BTreeMap::<Coordinate, Event>::new();
-                for event in events {
-                    op.check()?;
-                    if let Some(coordinate) = event.coordinate()
-                        && heads
-                            .get(&coordinate)
-                            .is_none_or(|current| crate::protocol::wins(&event, current))
-                    {
-                        heads.insert(coordinate, event);
-                    }
-                }
-                if owner == viewer {
-                    for event in retained_heads(&store.private, owner, kind.kind())? {
+            session
+                .with_store(&op, |store| {
+                    let viewer = session.account_signer()?.account;
+                    let public = store.public()?;
+                    let read = crate::presentation::ReadView::new(
+                        &public.db,
+                        &store.private,
+                        viewer,
+                        false,
+                    )?;
+                    let filter = Filter::new().kind(kind.kind()).author(owner);
+                    let (events, mut scan_limited) = read.read_related(&[filter], 512)?;
+                    let mut heads = BTreeMap::<Coordinate, Event>::new();
+                    for event in events {
                         op.check()?;
-                        let Some(coordinate) = event.coordinate() else {
-                            return Err(SocialError::PrivateStorage);
-                        };
-                        if heads
-                            .get(&coordinate)
-                            .is_none_or(|current| crate::protocol::wins(&event, current))
+                        if let Some(coordinate) = event.coordinate()
+                            && heads
+                                .get(&coordinate)
+                                .is_none_or(|current| crate::protocol::wins(&event, current))
                         {
                             heads.insert(coordinate, event);
                         }
                     }
-                }
-                let withdrawals = read.withdrawals(&heads.values().collect::<Vec<_>>())?;
-                let mut lists = Vec::new();
-                for (coordinate, event) in heads {
-                    if event.is_expired() || withdrawals.contains(&event.id) {
-                        continue;
+                    if owner == viewer {
+                        for event in retained_heads(&store.private, owner, kind.kind())? {
+                            op.check()?;
+                            let Some(coordinate) = event.coordinate() else {
+                                return Err(SocialError::PrivateStorage);
+                            };
+                            if heads
+                                .get(&coordinate)
+                                .is_none_or(|current| crate::protocol::wins(&event, current))
+                            {
+                                heads.insert(coordinate, event);
+                            }
+                        }
                     }
-                    let address = ListAddress {
-                        kind,
-                        identifier: coordinate
-                            .kind
-                            .is_addressable()
-                            .then_some(coordinate.identifier),
-                    };
-                    if address.coordinate(owner).is_err() {
-                        continue;
+                    let withdrawals = read.withdrawals(&heads.values().collect::<Vec<_>>())?;
+                    let mut lists = Vec::new();
+                    for (coordinate, event) in heads {
+                        if event.is_expired() || withdrawals.contains(&event.id) {
+                            continue;
+                        }
+                        let address = ListAddress {
+                            kind,
+                            identifier: coordinate
+                                .kind
+                                .is_addressable()
+                                .then_some(coordinate.identifier),
+                        };
+                        if address.coordinate(owner).is_err() {
+                            continue;
+                        }
+                        if lists.len() == limit as usize {
+                            scan_limited = true;
+                            break;
+                        }
+                        lists.push(SocialListSummary {
+                            event_id: event.id.to_hex(),
+                            address,
+                            title: title(&event),
+                        });
                     }
-                    if lists.len() == limit as usize {
-                        scan_limited = true;
-                        break;
-                    }
-                    lists.push(SocialListSummary {
-                        event_id: event.id.to_hex(),
-                        address,
-                        title: title(&event),
-                    });
-                }
-                Ok(SocialListInventory {
-                    lists,
-                    scan_limited,
+                    Ok(SocialListInventory {
+                        lists,
+                        scan_limited,
+                    })
                 })
-            })
+                .await
         })
         .await
     }
@@ -656,9 +727,11 @@ impl SocialSession {
             }
             if address.kind == ListKind::Mutes && owner == signer.account {
                 session.ensure_blocks(&operation).await?;
-                let owned = session.with_store(&operation, |store| {
-                    Ok(store.moderation.host_mute_list.clone())
-                })?;
+                let owned = session
+                    .with_store(&operation, |store| {
+                        Ok(store.moderation.host_mute_list.clone())
+                    })
+                    .await?;
                 if let Some(list) = owned {
                     let entries = |tags: Vec<Vec<String>>| {
                         tags.into_iter()
@@ -677,19 +750,21 @@ impl SocialSession {
                     }));
                 }
             }
-            let Some(event) = session.with_store(&operation, |store| {
-                let public = store.public()?;
-                let mut event = public.latest(&coordinate)?;
-                if include_private {
-                    event = retained_head(&store.private, &coordinate, event)?;
-                }
-                match event {
-                    Some(event) if !event.is_expired() && !public.withdrawn(&event)? => {
-                        Ok(Some(event))
+            let Some(event) = session
+                .with_store(&operation, |store| {
+                    let public = store.public()?;
+                    let mut event = public.latest(&coordinate)?;
+                    if include_private {
+                        event = retained_head(&store.private, &coordinate, event)?;
                     }
-                    _ => Ok(None),
-                }
-            })?
+                    match event {
+                        Some(event) if !event.is_expired() && !store.withdrawn(&event)? => {
+                            Ok(Some(event))
+                        }
+                        _ => Ok(None),
+                    }
+                })
+                .await?
             else {
                 return Ok(None);
             };
@@ -699,19 +774,21 @@ impl SocialSession {
                     .iter()
                     .filter_map(|tag| ListEntry::from_tag(tag, address.kind))
                     .collect();
-                session.with_store(&operation, |store| {
-                    if retained_head(
-                        &store.private,
-                        &coordinate,
-                        store.public()?.latest(&coordinate)?,
-                    )?
-                    .is_some_and(|head| head.id == event.id)
-                    {
-                        store.lists.insert(coordinate, event.id, tags);
-                        store.notify_views();
-                    }
-                    Ok(())
-                })?;
+                session
+                    .with_store(&operation, |store| {
+                        if retained_head(
+                            &store.private,
+                            &coordinate,
+                            store.public()?.latest(&coordinate)?,
+                        )?
+                        .is_some_and(|head| head.id == event.id)
+                        {
+                            store.lists.insert(coordinate, event.id, tags);
+                            store.notify_views();
+                        }
+                        Ok(())
+                    })
+                    .await?;
                 Some(items)
             } else {
                 None
@@ -772,9 +849,12 @@ impl SocialSession {
                             format!("{base:?}:{entry:?}:{privacy:?}:{present}").as_bytes()
                         )
                     );
-                    if session.with_store(&operation, |store| {
-                        crate::identity::host_receipt(&store.private, &token, &request)
-                    })? {
+                    if session
+                        .with_store(&operation, |store| {
+                            crate::identity::host_receipt(&store.private, &token, &request)
+                        })
+                        .await?
+                    {
                         return Ok(None);
                     }
                     return session
@@ -800,9 +880,12 @@ impl SocialSession {
                     "list:{}",
                     sha256::Hash::hash(format!("{coordinate}:{base:?}:{change:?}").as_bytes())
                 );
-                if let Some(existing) = session.with_store(&operation, |store| {
-                    crate::publication::status_for_request(&store.private, &token, &request)
-                })? {
+                if let Some(existing) = session
+                    .with_store(&operation, |store| {
+                        crate::publication::status_for_request(&store.private, &token, &request)
+                    })
+                    .await?
+                {
                     return Ok(Some(existing));
                 }
                 let latest = session

@@ -236,7 +236,7 @@ fn external_identifier(value: &str) -> Option<Target> {
     Some(Target::External(value.to_owned()))
 }
 
-fn valid_coordinate(value: &str) -> Option<Coordinate> {
+pub(crate) fn valid_coordinate(value: &str) -> Option<Coordinate> {
     if value.len() > crate::config::MAX_EVENT_BYTES {
         return None;
     }
@@ -1195,7 +1195,17 @@ impl<'a> ReadView<'a> {
     }
 
     pub(crate) fn withdrawals(&self, targets: &[&Event]) -> Result<HashSet<EventId>, SocialError> {
-        withdrawals(self.db, &self.transaction, targets)
+        let mut withdrawn = crate::lists::own_withdrawals(self.private, self.viewer, targets)?;
+        if withdrawn.is_empty() {
+            return withdrawals(self.db, &self.transaction, targets);
+        }
+        let remaining = targets
+            .iter()
+            .copied()
+            .filter(|event| !withdrawn.contains(&event.id))
+            .collect::<Vec<_>>();
+        withdrawn.extend(withdrawals(self.db, &self.transaction, &remaining)?);
+        Ok(withdrawn)
     }
 }
 

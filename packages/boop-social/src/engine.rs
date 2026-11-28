@@ -85,7 +85,7 @@ impl SocialEngine {
                     generation: state.generation,
                     host: signer,
                 }))),
-                store: Mutex::new(Some(store)),
+                store: Arc::new(AsyncMutex::new(Some(store))),
                 runtime: self.handle.clone(),
                 options: self.options.clone(),
                 authorization: Mutex::default(),

@@ -487,15 +487,17 @@ impl SocialSession {
         let target = parse_account(&public_key)?;
         self.run(cancellation, move |session, operation, _| async move {
             let viewer = parse_account(&session.account)?;
-            session.with_store(&operation, |store| {
-                let (read, graph) = read_graph(
-                    store,
-                    viewer,
-                    session.options.allow_loopback_relay,
-                    &operation,
-                )?;
-                graph.relationship(&read, target, viewer)
-            })
+            session
+                .with_store(&operation, |store| {
+                    let (read, graph) = read_graph(
+                        store,
+                        viewer,
+                        session.options.allow_loopback_relay,
+                        &operation,
+                    )?;
+                    graph.relationship(&read, target, viewer)
+                })
+                .await
         })
         .await
     }
@@ -518,22 +520,24 @@ impl SocialSession {
         }
         self.run(cancellation, move |session, operation, _| async move {
             let viewer = parse_account(&session.account)?;
-            session.with_store(&operation, |store| {
-                let (read, graph) = read_graph(
-                    store,
-                    viewer,
-                    session.options.allow_loopback_relay,
-                    &operation,
-                )?;
-                graph.connections(
-                    &read,
-                    target,
-                    direction,
-                    limit as usize,
-                    after.as_deref(),
-                    &operation,
-                )
-            })
+            session
+                .with_store(&operation, |store| {
+                    let (read, graph) = read_graph(
+                        store,
+                        viewer,
+                        session.options.allow_loopback_relay,
+                        &operation,
+                    )?;
+                    graph.connections(
+                        &read,
+                        target,
+                        direction,
+                        limit as usize,
+                        after.as_deref(),
+                        &operation,
+                    )
+                })
+                .await
         })
         .await
     }
@@ -545,18 +549,20 @@ impl SocialSession {
     ) -> Result<DiscoveryCandidates, SocialError> {
         self.run(cancellation, |session, operation, _| async move {
             let viewer = parse_account(&session.account)?;
-            session.with_store(&operation, |store| {
-                let (_, graph) = read_graph(
-                    store,
-                    viewer,
-                    session.options.allow_loopback_relay,
-                    &operation,
-                )?;
-                Ok(DiscoveryCandidates {
-                    candidates: graph.discover.candidates.clone(),
-                    frontier_truncated: graph.discover.frontier_truncated,
+            session
+                .with_store(&operation, |store| {
+                    let (_, graph) = read_graph(
+                        store,
+                        viewer,
+                        session.options.allow_loopback_relay,
+                        &operation,
+                    )?;
+                    Ok(DiscoveryCandidates {
+                        candidates: graph.discover.candidates.clone(),
+                        frontier_truncated: graph.discover.frontier_truncated,
+                    })
                 })
-            })
+                .await
         })
         .await
     }

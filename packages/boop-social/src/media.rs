@@ -704,32 +704,35 @@ impl SocialSession {
                         candidates.push(url);
                     }
                 }
-                let directory = session.with_store(&operation, |store| {
-                    if let Some((author, hash)) = attachment.blossom_author.as_deref().zip(expected)
-                        && let Ok(author) = PublicKey::from_hex(author)
-                        && let Ok(public) = store.public()
-                        && let Ok(Some(event)) =
-                            public.latest(&Coordinate::new(Kind::BlossomServerList, author))
-                        && !event.is_expired()
-                        && public.withdrawn(&event).is_ok_and(|withdrawn| !withdrawn)
-                    {
-                        for tag in event.tags.iter() {
-                            if candidates.len() >= MAX_ORIGINS {
-                                break;
-                            }
-                            let Ok(NipB7Tag::Server(url)) = NipB7Tag::try_from(tag) else {
-                                continue;
-                            };
-                            if let Some(mut url) = canonical_server(url.as_str()) {
-                                url.set_path(&hash.to_string());
-                                if !candidates.contains(&url) {
-                                    candidates.push(url);
+                let directory = session
+                    .with_store(&operation, |store| {
+                        if let Some((author, hash)) =
+                            attachment.blossom_author.as_deref().zip(expected)
+                            && let Ok(author) = PublicKey::from_hex(author)
+                            && let Ok(public) = store.public()
+                            && let Ok(Some(event)) =
+                                public.latest(&Coordinate::new(Kind::BlossomServerList, author))
+                            && !event.is_expired()
+                            && store.withdrawn(&event).is_ok_and(|withdrawn| !withdrawn)
+                        {
+                            for tag in event.tags.iter() {
+                                if candidates.len() >= MAX_ORIGINS {
+                                    break;
+                                }
+                                let Ok(NipB7Tag::Server(url)) = NipB7Tag::try_from(tag) else {
+                                    continue;
+                                };
+                                if let Some(mut url) = canonical_server(url.as_str()) {
+                                    url.set_path(&hash.to_string());
+                                    if !candidates.contains(&url) {
+                                        candidates.push(url);
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(store.directory.join(DOWNLOADS_DIRECTORY))
-                })?;
+                        Ok(store.directory.join(DOWNLOADS_DIRECTORY))
+                    })
+                    .await?;
                 let mut last_error = SocialError::MediaTransfer;
                 for url in candidates {
                     operation.check()?;

@@ -175,9 +175,12 @@ impl SocialSession {
             let mut unsigned = poll.finalize_unsigned(signer.account);
             let request = serde_json::to_string(&(1068u16, &unsigned.content, &unsigned.tags))
                 .map_err(|_| SocialError::InvalidEvent)?;
-            if let Some(existing) = session.with_store(&op, |store| {
-                crate::publication::status_for_request(&store.private, &token, &request)
-            })? {
+            if let Some(existing) = session
+                .with_store(&op, |store| {
+                    crate::publication::status_for_request(&store.private, &token, &request)
+                })
+                .await?
+            {
                 return Ok(existing);
             }
             if ends_at.is_some_and(|ends| ends <= Timestamp::now()) {
@@ -209,19 +212,24 @@ impl SocialSession {
         let request = serde_json::to_string(&(1018u16, id, &choices))
             .map_err(|_| SocialError::InvalidEvent)?;
         self.run(cancellation, move |session, op, _| async move {
-            if let Some(existing) = session.with_store(&op, |store| {
-                crate::publication::status_for_request(&store.private, &token, &request)
-            })? {
+            if let Some(existing) = session
+                .with_store(&op, |store| {
+                    crate::publication::status_for_request(&store.private, &token, &request)
+                })
+                .await?
+            {
                 return Ok(existing);
             }
-            let event = session.with_store(&op, |store| {
-                let public = store.public()?;
-                let event = public.typed_event(id)?.ok_or(SocialError::InvalidEvent)?;
-                if event.is_expired() || public.withdrawn(&event)? {
-                    return Err(SocialError::InvalidEvent);
-                }
-                Ok(event)
-            })?;
+            let event = session
+                .with_store(&op, |store| {
+                    let public = store.public()?;
+                    let event = public.typed_event(id)?.ok_or(SocialError::InvalidEvent)?;
+                    if event.is_expired() || store.withdrawn(&event)? {
+                        return Err(SocialError::InvalidEvent);
+                    }
+                    Ok(event)
+                })
+                .await?;
             let poll = parse(&event).ok_or(SocialError::InvalidEvent)?;
             if poll.ends_at.is_some_and(|ends| ends < Timestamp::now())
                 || choices

@@ -528,6 +528,7 @@ mod tests {
         let public = PublicStore::open(directory.path(), 16, None).unwrap();
         let private = Connection::open_in_memory().unwrap();
         crate::publication::migrate(&private).unwrap();
+        crate::lists::migrate_withdrawals(&private).unwrap();
         let author = Keys::generate();
         let viewer = Keys::generate();
         let root = EventBuilder::new(Kind::TextNote, "root")
@@ -594,6 +595,7 @@ mod tests {
         let public = PublicStore::open(directory.path(), 16, None).unwrap();
         let private = Connection::open_in_memory().unwrap();
         crate::publication::migrate(&private).unwrap();
+        crate::lists::migrate_withdrawals(&private).unwrap();
         let author = Keys::generate();
         let viewer = Keys::generate();
         let article = EventBuilder::new(Kind::LongFormTextNote, "**original**")

@@ -27,7 +27,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::SocialError;
 use crate::config::{MAX_CONTACT_LIST_BYTES, MAX_EVENT_BYTES, MAX_RELAY_MESSAGE_BYTES};
-use crate::host::AccountSigner;
 use crate::runtime::Operation;
 
 fn admitted_ip(ip: IpAddr) -> bool {
@@ -580,16 +579,14 @@ impl Peer {
     pub(crate) async fn send(
         &self,
         event: &Event,
-        signer: &AccountSigner,
         operation: &Operation,
-        before_send: impl FnOnce() -> Result<(), SocialError>,
+        before_send: impl std::future::Future<Output = Result<(), SocialError>>,
     ) -> Result<(bool, String), SocialError> {
         let _sending = operation
             .wait(async { Ok(self.sending.lock().await) })
             .await?;
         let mut incoming = self.frames();
-        operation.wait(signer.authorize()).await?;
-        before_send()?;
+        operation.wait(before_send).await?;
         let guard = Sending {
             channel: &self.channel,
             event: event.id,

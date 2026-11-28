@@ -30,6 +30,16 @@ const COVER_OVERLAP: SignedDuration = SignedDuration::from_mins(3);
 type Routes = BTreeMap<String, Vec<Filter>>;
 type Attempts = HashMap<(String, String), (Instant, bool)>;
 
+struct HistorySync<'a> {
+    session: &'a SocialSession,
+    network: &'a Network,
+    operation: &'a Operation,
+    routes: &'a Routes,
+    plan: &'a Plan,
+    history: History,
+    lane: sync::WindowHistoryLane,
+}
+
 struct RoutesForWindow {
     feed: Routes,
     related: Routes,
@@ -72,9 +82,15 @@ pub(crate) async fn run(
             if let Some(window) = window.upgrade() {
                 match result {
                     Ok((complete, status)) => {
-                        window.network_result(request, &plan, complete, status)
+                        window
+                            .network_result(request, &plan, complete, status)
+                            .await
                     }
-                    Err(_) => window.network_result(request, &plan, false, WindowSync::Partial),
+                    Err(_) => {
+                        window
+                            .network_result(request, &plan, false, WindowSync::Partial)
+                            .await
+                    }
                 }
             }
         }
@@ -105,6 +121,7 @@ struct SyncState {
     live: Option<(Routes, DropGuard, Instant)>,
     live_offset: usize,
     more_unattempted: bool,
+    older_page: bool,
 }
 
 async fn update(
@@ -152,12 +169,23 @@ async fn update(
     } else if rotate_live && let Some((_, _, since)) = &mut state.live {
         *since = Instant::now();
     }
+    let same_request = state
+        .request
+        .is_some_and(|(previous_request, _)| request == previous_request);
+    let requested_older_page = state
+        .request
+        .is_some_and(|(previous_request, previous_history)| {
+            request != previous_request && history.until <= previous_history.since
+        });
     let new_history = state.request != Some((request, history)) || state.feed != routes.feed;
     if new_history {
         state.history_attempts.clear();
         state.history_complete = false;
         state.catch_up = None;
         state.latest_through = None;
+        if !same_request {
+            state.older_page = requested_older_page;
+        }
     }
     let historical = !state.history_complete;
     let now = time::now();
@@ -184,8 +212,26 @@ async fn update(
             (*fetch, attempts)
         };
         let work = operation.reserve(Duration::from_millis(300));
-        let range_complete =
-            sync_history(session, network, &work, &routes.feed, plan, fetch, attempts).await;
+        let lane = if !historical {
+            sync::WindowHistoryLane::CatchUp
+        } else if state.older_page {
+            sync::WindowHistoryLane::Older
+        } else {
+            sync::WindowHistoryLane::Latest
+        };
+        let range_complete = sync_history(
+            HistorySync {
+                session,
+                network,
+                operation: &work,
+                routes: &routes.feed,
+                plan,
+                history: fetch,
+                lane,
+            },
+            attempts,
+        )
+        .await;
         state.more_unattempted = attempts.len() < routes.feed.values().map(Vec::len).sum();
         if historical {
             state.feed = routes.feed;
@@ -280,12 +326,14 @@ async fn route(
         let discover = operation.limited_to(Duration::from_millis(750));
         let _ = session.discover(network, &authors, &discover).await;
     }
-    let (routing, configured) = session.with_store(operation, |store| {
-        Ok((
-            Routing::load(&store.private, &authors)?,
-            routing::relays(&store.private)?,
-        ))
-    })?;
+    let (routing, configured) = session
+        .with_store(operation, |store| {
+            Ok((
+                Routing::load(&store.private, &authors)?,
+                routing::relays(&store.private)?,
+            ))
+        })
+        .await?;
     let mut fallback: Vec<_> = configured
         .iter()
         .filter(|relay| relay.read)
@@ -406,15 +454,16 @@ fn add(routes: &mut Routes, url: &str, filter: Filter) {
     }
 }
 
-async fn sync_history(
-    session: &SocialSession,
-    network: &Network,
-    operation: &Operation,
-    routes: &Routes,
-    plan: &Plan,
-    history: History,
-    attempts: &mut Attempts,
-) -> bool {
+async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> bool {
+    let HistorySync {
+        session,
+        network,
+        operation,
+        routes,
+        plan,
+        history,
+        lane,
+    } = work;
     let selected = matches!(plan.network, FeedNetwork::Selected(_));
     let mut scopes: Vec<_> = routes
         .iter()
@@ -431,6 +480,7 @@ async fn sync_history(
         |(key, filter)| async move {
             let mut scope = Scope::new(filter, history);
             scope.relay_specific = selected;
+            scope = scope.stable_window(lane);
             let url = &key.0;
             let result = with_peer(network, url, operation, |peer| {
                 Box::pin(async move {

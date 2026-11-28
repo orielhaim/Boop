@@ -26,7 +26,7 @@ use crate::{identity, protocol, publication, routing};
 #[derive(uniffi::Object)]
 pub struct SocialSession {
     pub(crate) signer: Mutex<Option<Arc<AccountSigner>>>,
-    pub(crate) store: Mutex<Option<AccountStore>>,
+    pub(crate) store: Arc<AsyncMutex<Option<AccountStore>>>,
     pub(crate) account: String,
     pub(crate) generation: u64,
     pub(crate) runtime: Handle,
@@ -36,7 +36,7 @@ pub struct SocialSession {
     pub(crate) permit: Arc<Semaphore>,
     pub(crate) dns: Arc<Semaphore>,
     pub(crate) tasks: TaskTracker,
-    pub(crate) ingestion: AsyncMutex<()>,
+    pub(crate) ingestion: Arc<AsyncMutex<()>>,
     pub(crate) identity_changes: AsyncMutex<()>,
     pub(crate) signing: AsyncMutex<()>,
     pub(crate) worker: AsyncMutex<()>,
@@ -102,12 +102,12 @@ impl SocialSession {
             let session = self.clone();
             self.tasks.spawn_on(
                 async move {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Some(store) = session.store.lock().unwrap().as_mut() {
+                    let _ = session
+                        .with_store_unchecked(|store| {
                             session.clear_policy_state(store);
-                        }
-                    })
-                    .await;
+                            Ok(())
+                        })
+                        .await;
                 },
                 &self.runtime,
             );
@@ -155,7 +155,9 @@ impl SocialSession {
             SocialCancellation::new(),
             move |session, operation, _network| async move {
                 let id = parse_id(&id)?;
-                session.with_store(&operation, |store| store.public()?.event(id))
+                session
+                    .with_store(&operation, |store| store.public()?.event(id))
+                    .await
             },
         )
         .await
@@ -165,7 +167,9 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _network| async move {
-                session.with_store(&operation, |store| store.public()?.recent(limit))
+                session
+                    .with_store(&operation, |store| store.public()?.recent(limit))
+                    .await
             },
         )
         .await
@@ -179,7 +183,9 @@ impl SocialSession {
             SocialCancellation::new(),
             move |session, operation, _network| async move {
                 let id = parse_id(&id)?;
-                session.with_store(&operation, |store| store.signed(id))
+                session
+                    .with_store(&operation, |store| store.signed(id))
+                    .await
             },
         )
         .await
@@ -189,12 +195,10 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _network| async move {
-                let _ingest = operation
-                    .wait(async { Ok(session.ingestion.lock().await) })
-                    .await?;
-                session.with_store(&operation, |store| {
-                    store.reset_cache(session.options.cache_mib)
-                })
+                let cache_mib = session.options.cache_mib;
+                session
+                    .maintain_cache(&operation, move |store, _| store.reset_cache(cache_mib))
+                    .await
             },
         )
         .await
@@ -205,23 +209,42 @@ impl SocialSession {
         cancellation: Arc<SocialCancellation>,
     ) -> Result<(), SocialError> {
         self.run(cancellation, move |session, operation, _| async move {
-            let _ingest = operation
-                .wait(async { Ok(session.ingestion.lock().await) })
-                .await?;
             let cache_mib = session.options.cache_mib;
-            let viewer = session.account_signer()?.account;
-            let maintenance = session.clone();
-            tokio::task::spawn_blocking(move || {
-                maintenance.with_store(&operation, |store| store.compact_cache(cache_mib, viewer))
-            })
-            .await
-            .map_err(|_| SocialError::Runtime)?
+            session
+                .maintain_cache(&operation, move |store, operation| {
+                    store.compact_cache(cache_mib, operation)
+                })
+                .await
         })
         .await
     }
 }
 
 impl SocialSession {
+    async fn maintain_cache(
+        self: Arc<Self>,
+        operation: &Operation,
+        action: impl FnOnce(&mut AccountStore, &Operation) -> Result<(), SocialError> + Send + 'static,
+    ) -> Result<(), SocialError> {
+        let ingestion = operation
+            .wait(async { Ok(self.ingestion.clone().lock_owned().await) })
+            .await?;
+        let mut guard = operation
+            .wait(async { Ok(self.store.clone().lock_owned().await) })
+            .await?;
+        let work = operation.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _ingestion = ingestion;
+            work.check()?;
+            let store = guard.as_mut().ok_or(SocialError::Retired)?;
+            self.clear_policy_state(store);
+            action(store, &work)
+        });
+        operation
+            .wait(async { task.await.map_err(|_| SocialError::Runtime)? })
+            .await
+    }
+
     pub(crate) fn view_access(&self) -> Result<(CancellationToken, Arc<Network>), SocialError> {
         let authorization = self.authorization.lock().unwrap();
         if authorization.retired {
@@ -244,7 +267,7 @@ impl SocialSession {
             .await
             .expect("session semaphore is never closed");
         drop(self.signer.lock().unwrap().take());
-        let store = self.store.lock().unwrap().take();
+        let store = self.store.lock().await.take();
         if store.is_some() {
             let _ = tokio::task::spawn_blocking(move || drop(store)).await;
         }
@@ -306,16 +329,29 @@ impl SocialSession {
         .await
     }
 
-    pub(crate) fn with_store<T>(
+    pub(crate) async fn with_store<T>(
         &self,
         operation: &Operation,
         action: impl FnOnce(&mut AccountStore) -> Result<T, SocialError>,
     ) -> Result<T, SocialError> {
-        let mut guard = self.store.lock().unwrap();
-        let store = guard.as_mut().ok_or(SocialError::Retired)?;
-        self.clear_policy_state(store);
-        operation.check()?;
-        action(store)
+        let mut guard = operation
+            .wait(async { Ok(self.store.lock().await) })
+            .await?;
+        // Database calls are synchronous. Only the lock holder leaves the Tokio scheduler.
+        tokio::task::block_in_place(|| {
+            let store = guard.as_mut().ok_or(SocialError::Retired)?;
+            operation.check()?;
+            self.clear_policy_state(store);
+            action(store)
+        })
+    }
+
+    async fn with_store_unchecked<T>(
+        &self,
+        action: impl FnOnce(&mut AccountStore) -> Result<T, SocialError>,
+    ) -> Result<T, SocialError> {
+        let mut guard = self.store.lock().await;
+        tokio::task::block_in_place(|| action(guard.as_mut().ok_or(SocialError::Retired)?))
     }
 
     fn clear_policy_state(&self, store: &mut AccountStore) {
@@ -365,52 +401,71 @@ impl SocialSession {
             .await?;
         let id = event.id;
         let viewer = self.account_signer()?.account;
-        let observed = self.with_store(operation, |store| store.confirm_commit(id))?;
+        let observed = self
+            .with_store(operation, |store| {
+                // The signed identity event is authoritative independently of the public cache.
+                // Persist it before enqueueing across the asynchronous NostrDB writer boundary.
+                if store.retain_identity_event(&event)? {
+                    if matches!(event.kind, Kind::MuteList | Kind::EventDeletion) {
+                        store.moderation.invalidate_mutes();
+                        store.notify_moderation();
+                    } else {
+                        store.notify_views();
+                    }
+                }
+                store.confirm_commit(id)
+            })
+            .await?;
         let previously_observed = observed.is_some();
         let committed = if let Some(json) = observed {
             json
         } else {
-            let mut stream = self.with_store(operation, |store| {
-                if let Some(previous) = store.unconfirmed.filter(|previous| *previous != id)
-                    && store.confirm_commit(previous)?.is_none()
-                {
-                    return Err(SocialError::CommitUnconfirmed);
-                }
-                let stream = store.public()?.subscribe_event(id)?;
-                if store.unconfirmed != Some(id) {
-                    store.collect_view_commits();
-                    let affects_moderation = event.pubkey == viewer
-                        && matches!(event.kind, Kind::MuteList | Kind::EventDeletion);
-                    if affects_moderation {
-                        store.moderation.invalidate_mutes();
-                        store.notify_moderation();
+            let mut stream = self
+                .with_store(operation, |store| {
+                    if let Some(previous) = store.unconfirmed.filter(|previous| *previous != id)
+                        && store.confirm_commit(previous)?.is_none()
+                    {
+                        return Err(SocialError::CommitUnconfirmed);
                     }
-                    store.public()?.enqueue_from(&event, relay)?;
-                    store.unconfirmed = Some(id);
-                    if affects_moderation {
-                        store.moderation_unconfirmed = Some(id);
+                    let stream = store.public()?.subscribe_event(id)?;
+                    if store.unconfirmed != Some(id) {
+                        store.collect_view_commits();
+                        store.public()?.enqueue_from(&event, relay)?;
+                        store.unconfirmed = Some(id);
                     }
-                }
-                Ok(stream)
-            })?;
+                    Ok(stream)
+                })
+                .await?;
             // A retry can race a commit from a cancelled operation. Check once after subscribing
             // to cover that gap, then use the native stream to wait for the writer.
-            match self.with_store(operation, |store| store.confirm_commit(id))? {
+            match self
+                .with_store(operation, |store| store.confirm_commit(id))
+                .await?
+            {
                 Some(json) => json,
                 None => {
                     let notification = operation.wait(async { Ok(stream.next().await) }).await;
-                    if let Err(error) = notification
-                        && !matches!(error, SocialError::Deadline)
-                    {
-                        return Err(error);
-                    }
-                    let mut store = self.store.lock().unwrap();
-                    operation.check_cancelled()?;
-                    store
-                        .as_mut()
-                        .ok_or(SocialError::Retired)?
-                        .confirm_commit(id)?
-                        .ok_or(SocialError::CommitUnconfirmed)?
+                    let observed = match notification {
+                        Ok(_) => {
+                            self.with_store(operation, |store| store.confirm_commit(id))
+                                .await?
+                        }
+                        Err(SocialError::Deadline) => {
+                            let mut guard = self
+                                .store
+                                .try_lock()
+                                .map_err(|_| SocialError::CommitUnconfirmed)?;
+                            operation.check_cancelled()?;
+                            tokio::task::block_in_place(|| {
+                                guard
+                                    .as_mut()
+                                    .ok_or(SocialError::Retired)?
+                                    .confirm_commit(id)
+                            })?
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    observed.ok_or(SocialError::CommitUnconfirmed)?
                 }
             }
         };
@@ -423,26 +478,20 @@ impl SocialSession {
             if !previously_observed {
                 store.observe_graph_commit(event.kind);
             }
-            if event.pubkey == viewer
-                && (crate::lists::is_list(event.kind) || event.kind == Kind::EventDeletion)
-            {
-                crate::lists::committed(&store.private, viewer, &event)?;
-            }
-            if store.moderation_unconfirmed == Some(id) {
-                store.moderation_unconfirmed = None;
-                store.notify_moderation();
-            }
             crate::notifications::committed(store, viewer, &event)
-        })?;
+        })
+        .await?;
         if let Some(relay) = relay.filter(|relay| relay.len() <= 232) {
-            let added = self.with_store(operation, |store| {
-                let public = store.public()?;
-                if public.seen_on_relay(id, relay)? {
-                    return Ok(false);
-                }
-                public.enqueue_from(&event, Some(relay))?;
-                Ok(true)
-            })?;
+            let added = self
+                .with_store(operation, |store| {
+                    let public = store.public()?;
+                    if public.seen_on_relay(id, relay)? {
+                        return Ok(false);
+                    }
+                    public.enqueue_from(&event, Some(relay))?;
+                    Ok(true)
+                })
+                .await?;
             if added {
                 // NostrDB does not notify subscriptions for metadata-only commits.
                 let mut seen = false;
@@ -453,13 +502,15 @@ impl SocialSession {
                             Ok(())
                         })
                         .await?;
-                    seen = self.with_store(operation, |store| {
-                        if store.public()?.seen_on_relay(id, relay)? {
-                            store.notify_views();
-                            return Ok(true);
-                        }
-                        Ok(false)
-                    })?;
+                    seen = self
+                        .with_store(operation, |store| {
+                            if store.public()?.seen_on_relay(id, relay)? {
+                                store.notify_views();
+                                return Ok(true);
+                            }
+                            Ok(false)
+                        })
+                        .await?;
                     if seen {
                         break;
                     }
@@ -472,7 +523,8 @@ impl SocialSession {
         if event.kind == Kind::RelayList {
             self.with_store(operation, |store| {
                 routing::record_declaration(&store.private, &event)
-            })?;
+            })
+            .await?;
         }
         Ok((committed, previously_observed))
     }
@@ -489,6 +541,99 @@ fn validate_note(content: &str) -> Result<(), SocialError> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cache_maintenance_does_not_block_cancellation_or_runtime_workers() {
+        use nostr::prelude::Keys;
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+        use zeroize::Zeroizing;
+
+        let runtime = crate::runtime::runtime().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let account = Keys::generate().public_key().to_hex();
+        let store =
+            AccountStore::open(root.path(), &account, Zeroizing::new(vec![7; 32]), 16).unwrap();
+        let session = Arc::new(SocialSession {
+            account,
+            generation: 1,
+            signer: Mutex::new(None),
+            store: Arc::new(AsyncMutex::new(Some(store))),
+            runtime: runtime.handle().clone(),
+            options: SocialOptions {
+                storage_root: root.path().to_str().unwrap().to_owned(),
+                operation_timeout_ms: 2_500,
+                cache_mib: 16,
+                allow_loopback_relay: false,
+            },
+            authorization: Default::default(),
+            purge_policy_state: Default::default(),
+            permit: Arc::new(Semaphore::new(16)),
+            dns: Arc::new(Semaphore::new(1)),
+            tasks: Default::default(),
+            ingestion: Default::default(),
+            identity_changes: Default::default(),
+            signing: Default::default(),
+            worker: Default::default(),
+            wake: Default::default(),
+            active_send: Default::default(),
+            active_search: Default::default(),
+            windows: Arc::new(Semaphore::new(1)),
+        });
+        let operation = |cancel| {
+            Operation::new(
+                CancellationToken::new(),
+                cancel,
+                CancellationToken::new(),
+                None,
+            )
+        };
+        let (started, running) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let maintenance = session.clone();
+        let maintenance_cancel = SocialCancellation::new();
+        let work = operation(maintenance_cancel.clone());
+        let worker = runtime.spawn(async move {
+            maintenance
+                .maintain_cache(&work, move |_, operation| {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                    operation.check()
+                })
+                .await
+        });
+        running.await.unwrap();
+        let cancellation = SocialCancellation::new();
+        let readers = (0..2)
+            .map(|_| {
+                let reader = session.clone();
+                let work = operation(cancellation.clone());
+                runtime.spawn(async move { reader.with_store(&work, |_| Ok(())).await })
+            })
+            .collect::<Vec<_>>();
+        runtime.spawn(async move {
+            tokio::task::yield_now().await;
+            cancellation.cancel();
+        });
+        let results =
+            tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(readers)).await;
+        maintenance_cancel.cancel();
+        release.send(()).unwrap();
+        assert!(
+            results
+                .unwrap()
+                .into_iter()
+                .all(|result| matches!(result.unwrap(), Err(SocialError::Cancelled)))
+        );
+        assert!(matches!(worker.await.unwrap(), Err(SocialError::Cancelled)));
+        session.close().await;
+        runtime.shutdown_background();
+    }
+}
+
 #[uniffi::export]
 impl SocialSession {
     pub async fn configure_relays(
@@ -498,15 +643,17 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             |session, operation, _| async move {
-                session.with_store(&operation, |store| {
-                    routing::configure(
-                        &store.private,
-                        &relays,
-                        session.options.allow_loopback_relay,
-                    )?;
-                    store.notify_views();
-                    Ok(())
-                })
+                session
+                    .with_store(&operation, |store| {
+                        routing::configure(
+                            &store.private,
+                            &relays,
+                            session.options.allow_loopback_relay,
+                        )?;
+                        store.notify_views();
+                        Ok(())
+                    })
+                    .await
             },
         )
         .await
@@ -516,7 +663,9 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             |session, operation, _| async move {
-                session.with_store(&operation, |store| routing::relays(&store.private))
+                session
+                    .with_store(&operation, |store| routing::relays(&store.private))
+                    .await
             },
         )
         .await
@@ -529,21 +678,23 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             |session, operation, _| async move {
-                session.with_store(&operation, |store| {
-                    let public = store.public()?;
-                    public
-                        .event(parse_id(&id)?)?
-                        .map(|json| {
-                            let event = admit_event(&json)?;
-                            let mut info = PublicEventInfo::from_verified(
-                                &event,
-                                session.options.allow_loopback_relay,
-                            )?;
-                            info.withdrawn = public.withdrawn(&event)?;
-                            Ok(info)
-                        })
-                        .transpose()
-                })
+                session
+                    .with_store(&operation, |store| {
+                        let public = store.public()?;
+                        public
+                            .event(parse_id(&id)?)?
+                            .map(|json| {
+                                let event = admit_event(&json)?;
+                                let mut info = PublicEventInfo::from_verified(
+                                    &event,
+                                    session.options.allow_loopback_relay,
+                                )?;
+                                info.withdrawn = store.withdrawn(&event)?;
+                                Ok(info)
+                            })
+                            .transpose()
+                    })
+                    .await
             },
         )
         .await
@@ -577,12 +728,14 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             |session, operation, _| async move {
-                session.with_store(&operation, |store| {
-                    Ok(store
-                        .public()?
-                        .latest(&coordinate)?
-                        .map(|event| event.as_json()))
-                })
+                session
+                    .with_store(&operation, |store| {
+                        Ok(store
+                            .public()?
+                            .latest(&coordinate)?
+                            .map(|event| event.as_json()))
+                    })
+                    .await
             },
         )
         .await
@@ -740,9 +893,12 @@ impl SocialSession {
                 protocol::validate_unsigned(&unsigned)?;
                 let request = serde_json::to_string(&(kind, &unsigned.content, &unsigned.tags))
                     .map_err(|_| SocialError::InvalidEvent)?;
-                if let Some(existing) = session.with_store(&operation, |store| {
-                    publication::status_for_request(&store.private, &token, &request)
-                })? {
+                if let Some(existing) = session
+                    .with_store(&operation, |store| {
+                        publication::status_for_request(&store.private, &token, &request)
+                    })
+                    .await?
+                {
                     return Ok(existing);
                 }
                 session
@@ -763,9 +919,11 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             |session, operation, _| async move {
-                session.with_store(&operation, |store| {
-                    publication::status(&store.private, &token)
-                })
+                session
+                    .with_store(&operation, |store| {
+                        publication::status(&store.private, &token)
+                    })
+                    .await
             },
         )
         .await
@@ -782,11 +940,13 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _| async move {
-                session.with_store(&operation, |store| {
-                    publication::release_receipts(&mut store.private, &tokens)?;
-                    store.notify_views();
-                    Ok(())
-                })?;
+                session
+                    .with_store(&operation, |store| {
+                        publication::release_receipts(&mut store.private, &tokens)?;
+                        store.notify_views();
+                        Ok(())
+                    })
+                    .await?;
                 session.wake.notify_one();
                 Ok(())
             },
@@ -801,11 +961,13 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             |session, operation, _| async move {
-                let publication = session.with_store(&operation, |store| {
-                    let publication = publication::cancel(&mut store.private, &token)?;
-                    store.notify_views();
-                    Ok(publication)
-                })?;
+                let publication = session
+                    .with_store(&operation, |store| {
+                        let publication = publication::cancel(&mut store.private, &token)?;
+                        store.notify_views();
+                        Ok(publication)
+                    })
+                    .await?;
                 if let Some((active_token, cancellation)) =
                     session.active_send.lock().unwrap().as_ref()
                     && active_token == &token
@@ -835,9 +997,11 @@ impl SocialSession {
             let owned = operation.wait(signer.identity_owned(kind)).await?;
             let request = format!("identity:{base:?}:{change:?}");
             if owned
-                && session.with_store(&operation, |store| {
-                    identity::host_receipt(&store.private, &token, &request)
-                })?
+                && session
+                    .with_store(&operation, |store| {
+                        identity::host_receipt(&store.private, &token, &request)
+                    })
+                    .await?
             {
                 return Ok(None);
             }
@@ -853,9 +1017,11 @@ impl SocialSession {
                 return Ok(None);
             }
             if !owned
-                && let Some(existing) = session.with_store(&operation, |store| {
-                    publication::status_for_request(&store.private, &token, &request)
-                })?
+                && let Some(existing) = session
+                    .with_store(&operation, |store| {
+                        publication::status_for_request(&store.private, &token, &request)
+                    })
+                    .await?
             {
                 return Ok(Some(existing));
             }
@@ -907,10 +1073,14 @@ impl SocialSession {
         let filter = protocol::replacement_filter(coordinate);
         self.discover(network, &[coordinate.public_key], operation)
             .await?;
-        let routes = self.with_store(operation, |store| {
-            routing::Routing::load(&store.private, &[coordinate.public_key])
-        })?;
-        let configured = self.with_store(operation, |store| routing::relays(&store.private))?;
+        let routes = self
+            .with_store(operation, |store| {
+                routing::Routing::load(&store.private, &[coordinate.public_key])
+            })
+            .await?;
+        let configured = self
+            .with_store(operation, |store| routing::relays(&store.private))
+            .await?;
         let mut targets: Vec<_> = configured
             .into_iter()
             .filter(|relay| relay.read || relay.write)
@@ -960,14 +1130,16 @@ impl SocialSession {
                 }
             }
         }
-        let cached = self.with_store(operation, |store| {
-            let cached = store.public()?.latest(coordinate)?;
-            if crate::lists::is_list(coordinate.kind) {
-                crate::lists::authoritative_head(&store.private, coordinate, cached)
-            } else {
-                Ok(cached)
-            }
-        })?;
+        let cached = self
+            .with_store(operation, |store| {
+                let cached = store.public()?.latest(coordinate)?;
+                if crate::lists::is_list(coordinate.kind) {
+                    crate::lists::authoritative_head(&store.private, coordinate, cached)
+                } else {
+                    Ok(cached)
+                }
+            })
+            .await?;
         if cached.as_ref().map(|event| event.id) != latest.as_ref().map(|event| event.id) {
             return Err(SocialError::IdentityUnavailable);
         }
@@ -983,12 +1155,14 @@ impl SocialSession {
     ) -> Result<(), SocialError> {
         self.with_store(operation, |store| {
             identity::claim_host_receipt(&store.private, token, request)
-        })?;
+        })
+        .await?;
         let result = operation.wait(action).await;
-        let store = self.store.lock().unwrap();
-        let db = &store.as_ref().ok_or(SocialError::Retired)?.private;
-        identity::finish_host_receipt(db, token, &result)
-            .map_err(|_| SocialError::HostIdentityMutation)?;
+        self.with_store_unchecked(|store| {
+            identity::finish_host_receipt(&store.private, token, &result)
+        })
+        .await
+        .map_err(|_| SocialError::HostIdentityMutation)?;
         match result {
             Err(SocialError::IdentityUnavailable | SocialError::IdentityConflict) | Ok(()) => {
                 result
@@ -1011,16 +1185,19 @@ impl SocialSession {
         authors: &[PublicKey],
         operation: &Operation,
     ) -> Result<(), SocialError> {
-        let targets = self.with_store(operation, |store| {
-            routing::discovery_targets(&store.private, authors)
-        })?;
+        let targets = self
+            .with_store(operation, |store| {
+                routing::discovery_targets(&store.private, authors)
+            })
+            .await?;
         for (url, authors) in targets {
             let _slot = network.slot(RequestPriority::Discovery, operation).await?;
             // Reserve only the batch we are about to attempt. Marking all returned batches
             // before taking a slot could cool down work skipped by a deadline or cancellation.
             self.with_store(operation, |store| {
                 routing::mark_discovered(&store.private, &url, &authors, false)
-            })?;
+            })
+            .await?;
             let result = async {
                 let peer = network.peer(&url, operation).await?;
                 peer.connect(operation).await?;
@@ -1030,7 +1207,8 @@ impl SocialSession {
             if matches!(result, Ok(())) {
                 self.with_store(operation, |store| {
                     routing::mark_discovered(&store.private, &url, &authors, true)
-                })?;
+                })
+                .await?;
             }
             operation.check()?;
         }
@@ -1045,9 +1223,11 @@ impl SocialSession {
     ) -> Result<Vec<(String, Scope)>, SocialError> {
         let (authors, kinds, range) = query.parse()?;
         self.discover(network, &authors, operation).await?;
-        let routing = self.with_store(operation, |store| {
-            routing::Routing::load(&store.private, &authors)
-        })?;
+        let routing = self
+            .with_store(operation, |store| {
+                routing::Routing::load(&store.private, &authors)
+            })
+            .await?;
         let routes = routing
             .read_routes(
                 &authors,
@@ -1121,9 +1301,11 @@ impl SocialSession {
         };
         let mut authors = vec![unsigned.pubkey];
         authors.extend(&recipients);
-        let routing = self.with_store(operation, |store| {
-            routing::Routing::load(&store.private, &authors)
-        })?;
+        let routing = self
+            .with_store(operation, |store| {
+                routing::Routing::load(&store.private, &authors)
+            })
+            .await?;
         let mut urls: Vec<_> = destinations.into_iter().collect();
         let routed = routing
             .write_routes(
@@ -1155,12 +1337,14 @@ impl SocialSession {
                 }
             }
         }
-        let publication = self.with_store(operation, |store| {
-            if identity::has_host_receipt(&store.private, token)? {
-                return Err(SocialError::PublicationConflict);
-            }
-            publication::enqueue(&mut store.private, token, request, unsigned, &urls)
-        })?;
+        let publication = self
+            .with_store(operation, |store| {
+                if identity::has_host_receipt(&store.private, token)? {
+                    return Err(SocialError::PublicationConflict);
+                }
+                publication::enqueue(&mut store.private, token, request, unsigned, &urls)
+            })
+            .await?;
         self.wake.notify_one();
         Ok(publication)
     }
@@ -1181,6 +1365,7 @@ impl SocialSession {
                 );
                 let recovery = if recover {
                     self.with_store(&operation, |store| publication::recover(&mut store.private))
+                        .await
                 } else {
                     Ok(())
                 };
@@ -1195,6 +1380,7 @@ impl SocialSession {
                     Ok(true) => continue,
                     Ok(false) => {
                         self.with_store(&operation, |store| publication::retry_wait(&store.private))
+                            .await
                     }
                     Err(error) => Err(error),
                 };
@@ -1230,60 +1416,75 @@ impl SocialSession {
     ) -> Result<bool, SocialError> {
         let signer = self.account_signer()?;
         let mut signed = false;
-        let pending = self.with_store(operation, |store| {
-            publication::pending_signatures(&store.private)
-        })?;
+        let pending = self
+            .with_store(operation, |store| {
+                publication::pending_signatures(&store.private)
+            })
+            .await?;
         if let Some(token) = pending.first() {
             let _signing = operation
                 .wait(async { Ok(self.signing.lock().await) })
                 .await?;
-            let unsigned = self.with_store(operation, |store| {
-                publication::claim_signing(&store.private, token)
-            })?;
+            let unsigned = self
+                .with_store(operation, |store| {
+                    publication::claim_signing(&store.private, token)
+                })
+                .await?;
             if let Some(unsigned) = unsigned {
                 let result = operation
                     .wait(signer.sign_event_async(unsigned))
                     .await
                     .and_then(|event| protocol::validate(&event).map(|_| event));
-                let mut store = self.store.lock().unwrap();
-                let db = &mut store.as_mut().ok_or(SocialError::Retired)?.private;
-                match result {
-                    Ok(event) => {
-                        if let Err(error) = publication::finish_signing(db, token, &event) {
-                            publication::release_signing(db, token)?;
-                            return Err(error);
+                signed = self
+                    .with_store_unchecked(|store| {
+                        let db = &mut store.private;
+                        match result {
+                            Ok(event) => {
+                                if let Err(error) = publication::finish_signing(db, token, &event) {
+                                    publication::release_signing(db, token)?;
+                                    return Err(error);
+                                }
+                                Ok(true)
+                            }
+                            Err(
+                                SocialError::InvalidSignature
+                                | SocialError::InvalidEvent
+                                | SocialError::IdentityMismatch,
+                            ) => {
+                                publication::reject_signing(db, token)?;
+                                Ok(true)
+                            }
+                            Err(error) => {
+                                publication::release_signing(db, token)?;
+                                tracing::debug!(
+                                    category = ?std::mem::discriminant(&error),
+                                    "publication signing deferred"
+                                );
+                                Ok(false)
+                            }
                         }
-                        signed = true;
-                    }
-                    Err(
-                        SocialError::InvalidSignature
-                        | SocialError::InvalidEvent
-                        | SocialError::IdentityMismatch,
-                    ) => {
-                        publication::reject_signing(db, token)?;
-                        signed = true;
-                    }
-                    Err(error) => {
-                        publication::release_signing(db, token)?;
-                        tracing::debug!(category = ?std::mem::discriminant(&error), "publication signing deferred");
-                    }
-                }
+                    })
+                    .await?;
             }
         }
-        let due = self.with_store(operation, |store| publication::retry_wait(&store.private))?;
+        let due = self
+            .with_store(operation, |store| publication::retry_wait(&store.private))
+            .await?;
         if due.is_none_or(|delay| !delay.is_zero()) {
             return Ok(signed);
         }
         let _slot = network
             .slot(RequestPriority::Interactive, operation)
             .await?;
-        let attempt = self.with_store(operation, |store| {
-            let attempt = publication::claim_attempt(&mut store.private)?;
-            if attempt.is_some() {
-                store.notify_views();
-            }
-            Ok(attempt)
-        })?;
+        let attempt = self
+            .with_store(operation, |store| {
+                let attempt = publication::claim_attempt(&mut store.private)?;
+                if attempt.is_some() {
+                    store.notify_views();
+                }
+                Ok(attempt)
+            })
+            .await?;
         let Some(attempt) = attempt else {
             return Ok(signed);
         };
@@ -1302,10 +1503,12 @@ impl SocialSession {
             .send_attempt(network, &signer, &attempt, &operation)
             .await;
         self.active_send.lock().unwrap().take();
-        let mut store = self.store.lock().unwrap();
-        let db = &mut store.as_mut().ok_or(SocialError::Retired)?.private;
-        publication::finish_attempt(db, &attempt, outcome)?;
-        store.as_ref().unwrap().notify_views();
+        self.with_store_unchecked(|store| {
+            publication::finish_attempt(&mut store.private, &attempt, outcome)?;
+            store.notify_views();
+            Ok(())
+        })
+        .await?;
         Ok(true)
     }
 
@@ -1331,12 +1534,16 @@ impl SocialSession {
         }
         let mut exposed = false;
         let result = peer
-            .send(&attempt.event, signer, operation, || {
-                if !self.with_store(operation, |store| {
-                    publication::attempt_is_active(&store.private, attempt)
-                })? {
+            .send(&attempt.event, operation, async {
+                if !self
+                    .with_store(operation, |store| {
+                        publication::attempt_is_active(&store.private, attempt)
+                    })
+                    .await?
+                {
                     return Err(SocialError::Cancelled);
                 }
+                signer.authorize().await?;
                 exposed = true;
                 Ok(())
             })

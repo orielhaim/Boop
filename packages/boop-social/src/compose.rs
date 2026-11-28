@@ -338,20 +338,25 @@ impl SocialSession {
         self.run(
             cancellation,
             move |session, operation, network| async move {
-                if let Some(existing) = session.with_store(&operation, |store| {
-                    publication::status_for_request(&store.private, &token, &request)
-                })? {
+                if let Some(existing) = session
+                    .with_store(&operation, |store| {
+                        publication::status_for_request(&store.private, &token, &request)
+                    })
+                    .await?
+                {
                     return Ok(existing);
                 }
                 session.ensure_blocks(&operation).await?;
                 let account = session.account_signer()?.account;
-                let unsigned = session.with_store(&operation, |store| {
-                    let action = action(&store.private)?;
-                    let unsigned =
-                        read_action(store, account, &operation, action)?.finalize_unsigned(account);
-                    crate::protocol::validate_unsigned(&unsigned)?;
-                    Ok(unsigned)
-                })?;
+                let unsigned = session
+                    .with_store(&operation, |store| {
+                        let action = action(&store.private)?;
+                        let unsigned = read_action(store, account, &operation, action)?
+                            .finalize_unsigned(account);
+                        crate::protocol::validate_unsigned(&unsigned)?;
+                        Ok(unsigned)
+                    })
+                    .await?;
                 session.discover(&network, &[account], &operation).await?;
                 session
                     .enqueue(&operation, &token, &request, &unsigned)
@@ -391,12 +396,16 @@ impl SocialSession {
                     }
                     Ok(())
                 };
-                session.with_store(&operation, |store| check_visibility(store))?;
+                session
+                    .with_store(&operation, |store| check_visibility(store))
+                    .await?;
                 let mut relay_coverage = Vec::new();
                 if matches!(lookup, ProfileLookup::Refresh) {
-                    let routes = session.with_store(&operation, |store| {
-                        crate::routing::Routing::load(&store.private, &[author])
-                    })?;
+                    let routes = session
+                        .with_store(&operation, |store| {
+                            crate::routing::Routing::load(&store.private, &[author])
+                        })
+                        .await?;
                     let targets = operation
                         .wait(routes.read_routes(
                             &[author],
@@ -442,27 +451,29 @@ impl SocialSession {
                     relay_coverage
                         .sort_unstable_by(|left, right| left.relay_url.cmp(&right.relay_url));
                 }
-                session.with_store(&operation, |store| {
-                    check_visibility(store)?;
-                    let (read, graph) = graph::read_graph(
-                        store,
-                        account,
-                        session.options.allow_loopback_relay,
-                        &operation,
-                    )?;
-                    let metadata = read
-                        .latest(&Coordinate::new(Kind::Metadata, author))?
-                        .filter(|event| !event.is_expired());
-                    let metadata = match metadata {
-                        Some(event) if read.withdrawals(&[&event])?.is_empty() => Some(event),
-                        _ => None,
-                    };
-                    Ok(ProfileView {
-                        profile: crate::presentation::profile(author, metadata.as_ref()),
-                        relationship: graph.relationship(&read, author, account)?,
-                        relay_coverage,
+                session
+                    .with_store(&operation, |store| {
+                        check_visibility(store)?;
+                        let (read, graph) = graph::read_graph(
+                            store,
+                            account,
+                            session.options.allow_loopback_relay,
+                            &operation,
+                        )?;
+                        let metadata = read
+                            .latest(&Coordinate::new(Kind::Metadata, author))?
+                            .filter(|event| !event.is_expired());
+                        let metadata = match metadata {
+                            Some(event) if read.withdrawals(&[&event])?.is_empty() => Some(event),
+                            _ => None,
+                        };
+                        Ok(ProfileView {
+                            profile: crate::presentation::profile(author, metadata.as_ref()),
+                            relationship: graph.relationship(&read, author, account)?,
+                            relay_coverage,
+                        })
                     })
-                })
+                    .await
             },
         )
         .await
@@ -527,26 +538,28 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _| async move {
-                session.with_store(&operation, |store| {
-                    let updated_at = crate::time::now().as_second();
-                    let id = store
-                        .private
-                        .query_row(
-                            "INSERT INTO social_drafts(updated_at,content) SELECT ?1,?2
+                session
+                    .with_store(&operation, |store| {
+                        let updated_at = crate::time::now().as_second();
+                        let id = store
+                            .private
+                            .query_row(
+                                "INSERT INTO social_drafts(updated_at,content) SELECT ?1,?2
                      WHERE (SELECT count(*) FROM social_drafts) < ?3 RETURNING id",
-                            (updated_at, encoded, MAX_DRAFTS),
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(private_error)?
-                        .ok_or(SocialError::PrivateStorageFull)?;
-                    Ok(LocalDraft {
-                        id,
-                        revision: 1,
-                        updated_at,
-                        content,
+                                (updated_at, encoded, MAX_DRAFTS),
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(private_error)?
+                            .ok_or(SocialError::PrivateStorageFull)?;
+                        Ok(LocalDraft {
+                            id,
+                            revision: 1,
+                            updated_at,
+                            content,
+                        })
                     })
-                })
+                    .await
             },
         )
         .await
@@ -559,7 +572,9 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _| async move {
-                session.with_store(&operation, |store| read_draft(&store.private, &id))
+                session
+                    .with_store(&operation, |store| read_draft(&store.private, &id))
+                    .await
             },
         )
         .await
@@ -579,7 +594,7 @@ impl SocialSession {
                         updated_at: row.get(2)?,
                     })
                 }).map_err(private_error)?.collect::<Result<Vec<_>, _>>().map_err(private_error)
-            })
+            }).await
         }).await
     }
 
@@ -593,30 +608,32 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _| async move {
-                session.with_store(&operation, |store| {
-                    let previous =
-                        read_draft(&store.private, &id)?.ok_or(SocialError::DraftNotFound)?;
-                    if previous.revision != expected_revision {
-                        return Err(SocialError::DraftConflict);
-                    }
-                    let revision = previous
-                        .revision
-                        .checked_add(1)
-                        .ok_or(SocialError::DraftConflict)?;
-                    let sql_revision =
-                        i64::try_from(revision).map_err(|_| SocialError::DraftConflict)?;
-                    let updated_at = crate::time::now().as_second();
-                    store.private.execute(
+                session
+                    .with_store(&operation, |store| {
+                        let previous =
+                            read_draft(&store.private, &id)?.ok_or(SocialError::DraftNotFound)?;
+                        if previous.revision != expected_revision {
+                            return Err(SocialError::DraftConflict);
+                        }
+                        let revision = previous
+                            .revision
+                            .checked_add(1)
+                            .ok_or(SocialError::DraftConflict)?;
+                        let sql_revision =
+                            i64::try_from(revision).map_err(|_| SocialError::DraftConflict)?;
+                        let updated_at = crate::time::now().as_second();
+                        store.private.execute(
                     "UPDATE social_drafts SET updated_at=?2,content=?3,revision=?4 WHERE id=?1",
                     (&id, updated_at, encoded, sql_revision),
                 ).map_err(private_error)?;
-                    Ok(LocalDraft {
-                        id,
-                        revision,
-                        updated_at,
-                        content,
+                        Ok(LocalDraft {
+                            id,
+                            revision,
+                            updated_at,
+                            content,
+                        })
                     })
-                })
+                    .await
             },
         )
         .await
@@ -630,18 +647,20 @@ impl SocialSession {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _| async move {
-                session.with_store(&operation, |store| {
-                    if let Some(previous) = read_draft(&store.private, &id)? {
-                        if previous.revision != expected_revision {
-                            return Err(SocialError::DraftConflict);
+                session
+                    .with_store(&operation, |store| {
+                        if let Some(previous) = read_draft(&store.private, &id)? {
+                            if previous.revision != expected_revision {
+                                return Err(SocialError::DraftConflict);
+                            }
+                            store
+                                .private
+                                .execute("DELETE FROM social_drafts WHERE id=?1", [&id])
+                                .map_err(private_error)?;
                         }
-                        store
-                            .private
-                            .execute("DELETE FROM social_drafts WHERE id=?1", [&id])
-                            .map_err(private_error)?;
-                    }
-                    Ok(())
-                })
+                        Ok(())
+                    })
+                    .await
             },
         )
         .await

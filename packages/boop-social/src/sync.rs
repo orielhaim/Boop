@@ -25,6 +25,7 @@ const LIMIT: usize = 128;
 const MAX_NEG_ITEMS: usize = 2048;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RELAY_COVERAGE_SCOPES: i64 = 20_000;
+const MAX_STABLE_COVERAGE_SCOPES: i64 = 20_000;
 const NEG_FRAME_LIMIT: u64 = 16_384;
 
 #[derive(Clone, uniffi::Record)]
@@ -129,6 +130,31 @@ pub(crate) fn clear_coverage(db: &Connection) -> Result<(), SocialError> {
     Ok(())
 }
 
+/// A checkpoint records relay history coverage, while relay provenance is
+/// stored on public events. Keep unscoped checkpoints only when their full
+/// interval remains in the retained cache; selected-relay reconciliation
+/// depends on provenance and must always be rebuilt. Notification checkpoints
+/// remain valid because their events were materialized into private state.
+pub(crate) fn clear_pruned_coverage(
+    db: &Connection,
+    retain_since: UtcTimestamp,
+) -> Result<(), SocialError> {
+    let retain_since = retain_since.as_second();
+    db.execute(
+        "DELETE FROM relay_coverage
+         WHERE scope NOT IN (
+             'notifications:p',
+             'notifications:P',
+             'notifications:own-posts'
+         )
+           AND (scope LIKE 'relay:window:%' OR coverage_since IS NULL OR coverage_since<?1
+                OR (next_since IS NOT NULL AND next_since<?1))",
+        [retain_since],
+    )
+    .map_err(private_error)?;
+    Ok(())
+}
+
 pub(crate) fn migrate_progress(db: &Connection) -> Result<(), SocialError> {
     db.execute_batch(
         "ALTER TABLE relay_coverage ADD COLUMN next_since INTEGER;
@@ -164,6 +190,11 @@ pub(crate) fn migrate_progress(db: &Connection) -> Result<(), SocialError> {
     Ok(())
 }
 
+pub(crate) fn migrate_stable_scopes(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch("ALTER TABLE relay_coverage ADD COLUMN coverage_since INTEGER;")
+        .map_err(private_error)
+}
+
 pub(crate) fn checkpoint(
     db: &Connection,
     relay: &str,
@@ -185,51 +216,167 @@ struct Continuation {
     width: SignedDuration,
 }
 
-fn read_progress(
+#[derive(Clone, Copy, Default)]
+struct StoredProgress {
+    through: Option<u64>,
+    resume: Option<Continuation>,
+    coverage_since: Option<UtcTimestamp>,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedProgress {
+    through: Option<u64>,
+    resume: Option<Continuation>,
+    coverage_since: UtcTimestamp,
+}
+
+struct ProgressUpdate {
+    through: Option<u64>,
+    resume: Option<Continuation>,
+    coverage_since: UtcTimestamp,
+    stable: bool,
+    clear_resume: Option<Continuation>,
+    max_scopes: i64,
+}
+
+type ProgressRow = (i64, Option<i64>, Option<i64>, Option<i64>);
+
+fn read_progress(db: &Connection, relay: &str, scope: &str) -> Result<StoredProgress, SocialError> {
+    let row: Option<ProgressRow> = db
+        .query_row(
+            "SELECT through,next_since,slice_seconds,coverage_since
+         FROM relay_coverage WHERE relay=?1 AND scope=?2",
+            (relay, scope),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(private_error)?;
+    Ok(row.map_or(
+        StoredProgress::default(),
+        |(through, since, width, coverage_since)| {
+            let resume = since
+                .and_then(|value| u64::try_from(value).ok())
+                .and_then(time::from_seconds)
+                .zip(width)
+                .map(|(since, width)| Continuation {
+                    since,
+                    width: SignedDuration::from_secs(width),
+                });
+            StoredProgress {
+                through: u64::try_from(through).ok(),
+                resume,
+                coverage_since: coverage_since
+                    .and_then(|value| u64::try_from(value).ok())
+                    .and_then(time::from_seconds),
+            }
+        },
+    ))
+}
+
+fn prepare_progress(
     db: &Connection,
     relay: &str,
     scope: &str,
-) -> Result<(Option<u64>, Option<Continuation>), SocialError> {
-    let row: Option<(i64, Option<i64>, Option<i64>)> = db.query_row(
-        "SELECT through,next_since,slice_seconds FROM relay_coverage WHERE relay=?1 AND scope=?2",
-        (relay, scope), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional().map_err(private_error)?;
-    Ok(row.map_or((None, None), |(through, since, width)| {
-        let resume = since
-            .and_then(|value| u64::try_from(value).ok())
-            .and_then(time::from_seconds)
-            .zip(width)
-            .map(|(since, width)| Continuation {
-                since,
-                width: SignedDuration::from_secs(width),
-            });
-        (u64::try_from(through).ok(), resume)
-    }))
+    requested_since: UtcTimestamp,
+    stable: bool,
+) -> Result<PreparedProgress, SocialError> {
+    let stored = read_progress(db, relay, scope)?;
+    let mut through = stored.through;
+    let mut resume = stored.resume;
+    let stored_since = stored.coverage_since;
+    let mut coverage_since = stored_since.unwrap_or(requested_since);
+    if stored_since.is_none() {
+        db.execute(
+            "UPDATE relay_coverage SET coverage_since=?3
+             WHERE relay=?1 AND scope=?2 AND coverage_since IS NULL",
+            (relay, scope, requested_since.as_second()),
+        )
+        .map_err(private_error)?;
+    }
+    if stable && stored_since.is_some() && requested_since < coverage_since {
+        // Expanding the history backward creates a gap before the old frontier.
+        // Rebuild this stable scope from the earlier bound before advancing it.
+        db.execute(
+            "UPDATE relay_coverage SET through=-1,next_since=NULL,slice_seconds=NULL,
+                 coverage_since=?3 WHERE relay=?1 AND scope=?2",
+            (relay, scope, requested_since.as_second()),
+        )
+        .map_err(private_error)?;
+        through = None;
+        resume = None;
+        coverage_since = requested_since;
+    } else if stable
+        && requested_since > coverage_since
+        && through
+            .is_none_or(|through| through.saturating_add(1) < requested_since.as_second() as u64)
+    {
+        // Move the baseline only when the saved frontier leaves a gap. When
+        // the frontier already covers the newer start, keep the older proof.
+        coverage_since = requested_since;
+        db.execute(
+            "UPDATE relay_coverage SET through=-1,next_since=NULL,slice_seconds=NULL,
+                 coverage_since=?3 WHERE relay=?1 AND scope=?2",
+            (relay, scope, requested_since.as_second()),
+        )
+        .map_err(private_error)?;
+        through = None;
+        resume = None;
+    }
+    Ok(PreparedProgress {
+        through,
+        resume,
+        coverage_since,
+    })
 }
 
 fn save_progress(
     db: &Connection,
     relay: &str,
     scope: &str,
-    through: Option<u64>,
-    resume: Option<Continuation>,
-    max_scopes: i64,
+    update: ProgressUpdate,
 ) -> Result<Option<i64>, SocialError> {
     db.query_row(
-        "INSERT INTO relay_coverage(relay,scope,through,next_since,slice_seconds)
-         SELECT ?1,?2,?3,?4,?5
+        "INSERT INTO relay_coverage(relay,scope,through,next_since,slice_seconds,coverage_since)
+         SELECT ?1,?2,?3,?4,?5,?6
          WHERE EXISTS (SELECT 1 FROM relay_coverage WHERE relay=?1 AND scope=?2)
-            OR (SELECT count(*) FROM relay_coverage) < ?6
+            OR (SELECT count(*) FROM relay_coverage
+                WHERE (scope LIKE 'window:%' OR scope LIKE 'relay:window:%'
+                       OR scope IN ('notifications:p','notifications:P','notifications:own-posts'))=?7) < ?10
          ON CONFLICT(relay,scope) DO UPDATE SET through=max(through,excluded.through),
-            next_since=excluded.next_since, slice_seconds=excluded.slice_seconds
+            next_since=CASE
+                WHEN ?8 IS NOT NULL AND next_since=?8 AND slice_seconds<=?9 THEN NULL
+                WHEN excluded.next_since IS NOT NULL
+                 AND (next_since IS NULL OR excluded.next_since>next_since
+                      OR (excluded.next_since=next_since AND excluded.slice_seconds<slice_seconds))
+                    THEN excluded.next_since
+                WHEN excluded.next_since IS NULL AND excluded.through>through THEN NULL
+                ELSE next_since END,
+            slice_seconds=CASE
+                WHEN ?8 IS NOT NULL AND next_since=?8 AND slice_seconds<=?9 THEN NULL
+                WHEN excluded.next_since IS NOT NULL
+                 AND (next_since IS NULL OR excluded.next_since>next_since
+                      OR (excluded.next_since=next_since AND excluded.slice_seconds<slice_seconds))
+                    THEN excluded.slice_seconds
+                WHEN excluded.next_since IS NULL AND excluded.through>through THEN NULL
+                ELSE slice_seconds END,
+            coverage_since=excluded.coverage_since
+         WHERE relay_coverage.coverage_since IS excluded.coverage_since
          RETURNING through",
         (
             relay,
             scope,
-            through.map_or(-1, |through| through as i64),
-            resume.map(|next| next.since.as_second()),
-            resume.map(|next| next.width.as_secs()),
-            max_scopes,
+            update.through.map_or(-1, |through| through as i64),
+            update.resume.map(|next| next.since.as_second()),
+            update.resume.map(|next| next.width.as_secs()),
+            update.coverage_since.as_second(),
+            i64::from(update.stable),
+            update.clear_resume.map(|next| next.since.as_second()),
+            update.clear_resume.map(|next| next.width.as_secs()),
+            if update.stable {
+                MAX_STABLE_COVERAGE_SCOPES
+            } else {
+                update.max_scopes
+            },
         ),
         |row| row.get::<_, i64>(0),
     )
@@ -237,26 +384,70 @@ fn save_progress(
     .map_err(private_error)
 }
 
+fn narrower_continuation(since: UtcTimestamp, until: UtcTimestamp) -> Option<Continuation> {
+    let width = (until - since).as_secs() / 2;
+    (width > 0).then_some(Continuation {
+        since,
+        width: SignedDuration::from_secs(width),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn update(
+        through: Option<u64>,
+        resume: Option<Continuation>,
+        coverage_since: UtcTimestamp,
+        stable: bool,
+        max_scopes: i64,
+    ) -> ProgressUpdate {
+        ProgressUpdate {
+            through,
+            resume,
+            coverage_since,
+            stable,
+            clear_resume: None,
+            max_scopes,
+        }
+    }
 
     #[test]
     fn checkpoint_budget_preserves_existing_coverage_and_rejects_new_scopes() {
         let db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
         migrate_progress(&db).unwrap();
+        migrate_stable_scopes(&db).unwrap();
 
         assert_eq!(
-            save_progress(&db, "wss://relay.example", "first", Some(10), None, 1).unwrap(),
+            save_progress(
+                &db,
+                "wss://relay.example",
+                "first",
+                update(Some(10), None, time::from_seconds(0).unwrap(), false, 1)
+            )
+            .unwrap(),
             Some(10)
         );
         assert_eq!(
-            save_progress(&db, "wss://relay.example", "second", Some(20), None, 1).unwrap(),
+            save_progress(
+                &db,
+                "wss://relay.example",
+                "second",
+                update(Some(20), None, time::from_seconds(0).unwrap(), false, 1)
+            )
+            .unwrap(),
             None
         );
         assert_eq!(
-            save_progress(&db, "wss://relay.example", "first", Some(30), None, 1).unwrap(),
+            save_progress(
+                &db,
+                "wss://relay.example",
+                "first",
+                update(Some(30), None, time::from_seconds(0).unwrap(), false, 1)
+            )
+            .unwrap(),
             Some(30)
         );
         assert_eq!(
@@ -265,6 +456,279 @@ mod tests {
         );
         assert_eq!(
             checkpoint(&db, "wss://relay.example", "second").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn stale_attempts_cannot_clear_or_rewind_a_saved_continuation() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        migrate_progress(&db).unwrap();
+        migrate_stable_scopes(&db).unwrap();
+        let relay = "wss://relay.example";
+        let scope = "feed";
+        let resume = |since: u64, width: i64| Continuation {
+            since: time::from_seconds(since).unwrap(),
+            width: SignedDuration::from_secs(width),
+        };
+
+        let coverage_since = time::from_seconds(50).unwrap();
+        save_progress(
+            &db,
+            relay,
+            scope,
+            update(Some(100), Some(resume(101, 60)), coverage_since, false, 10),
+        )
+        .unwrap();
+        // A repeated complete interval cannot erase the next historical slice.
+        save_progress(
+            &db,
+            relay,
+            scope,
+            update(Some(100), None, coverage_since, false, 10),
+        )
+        .unwrap();
+        // Nor can an older truncated attempt rewind the saved cursor.
+        save_progress(
+            &db,
+            relay,
+            scope,
+            update(None, Some(resume(99, 30)), coverage_since, false, 10),
+        )
+        .unwrap();
+        let stored = read_progress(&db, relay, scope).unwrap();
+        assert_eq!(stored.through, Some(100));
+        let continuation = stored.resume.unwrap();
+        assert_eq!(continuation.since.as_second(), 101);
+        assert_eq!(continuation.width.as_secs(), 60);
+
+        // A narrower retry at the same point is progress and must replace the
+        // wider slice so the dense interval can keep converging.
+        save_progress(
+            &db,
+            relay,
+            scope,
+            update(None, Some(resume(101, 30)), coverage_since, false, 10),
+        )
+        .unwrap();
+        let stored = read_progress(&db, relay, scope).unwrap();
+        assert_eq!(stored.resume.unwrap().width.as_secs(), 30);
+
+        save_progress(
+            &db,
+            relay,
+            scope,
+            update(None, Some(resume(101, 1)), coverage_since, false, 10),
+        )
+        .unwrap();
+        save_progress(
+            &db,
+            relay,
+            scope,
+            ProgressUpdate {
+                through: None,
+                resume: None,
+                coverage_since,
+                stable: false,
+                clear_resume: Some(resume(101, 1)),
+                max_scopes: 10,
+            },
+        )
+        .unwrap();
+        assert!(read_progress(&db, relay, scope).unwrap().resume.is_none());
+    }
+
+    #[test]
+    fn truncated_ranges_do_not_persist_zero_width_continuations() {
+        let start = time::from_seconds(100).unwrap();
+        assert!(narrower_continuation(start, start).is_none());
+        assert!(narrower_continuation(start, time::from_seconds(101).unwrap()).is_none());
+        let continuation = narrower_continuation(start, time::from_seconds(102).unwrap()).unwrap();
+        assert_eq!(continuation.since, start);
+        assert_eq!(continuation.width.as_secs(), 1);
+    }
+
+    #[test]
+    fn stable_window_scope_reuses_rows_and_preserves_contiguous_history() {
+        let first = Scope::new(
+            Filter::new().kind(Kind::TextNote),
+            History {
+                since: time::from_seconds(100).unwrap(),
+                until: time::from_seconds(200).unwrap(),
+            },
+        )
+        .stable_window(WindowHistoryLane::Latest);
+        let refreshed = Scope::new(
+            Filter::new().kind(Kind::TextNote),
+            History {
+                since: time::from_seconds(101).unwrap(),
+                until: time::from_seconds(201).unwrap(),
+            },
+        )
+        .stable_window(WindowHistoryLane::Latest);
+        assert_eq!(first.key(), refreshed.key());
+        assert_ne!(
+            first.key(),
+            Scope::new(Filter::new().kind(Kind::TextNote), first.range).key()
+        );
+        let catch_up = Scope::new(Filter::new().kind(Kind::TextNote), first.range)
+            .stable_window(WindowHistoryLane::CatchUp);
+        assert_ne!(first.key(), catch_up.key());
+        let older_lane = Scope::new(
+            Filter::new().kind(Kind::TextNote),
+            History {
+                since: time::from_seconds(0).unwrap(),
+                until: time::from_seconds(HISTORY_STEP.as_secs() as u64 + 200).unwrap(),
+            },
+        )
+        .stable_window(WindowHistoryLane::Older);
+        let same_older_lane = Scope::new(
+            Filter::new().kind(Kind::TextNote),
+            History {
+                since: time::from_seconds(1).unwrap(),
+                until: time::from_seconds(HISTORY_STEP.as_secs() as u64 + 201).unwrap(),
+            },
+        )
+        .stable_window(WindowHistoryLane::Older);
+        assert_eq!(older_lane.key(), same_older_lane.key());
+        assert_ne!(first.key(), older_lane.key());
+        assert!(first.key().starts_with("window:"));
+
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        migrate_progress(&db).unwrap();
+        migrate_stable_scopes(&db).unwrap();
+        let relay = "wss://relay.example";
+        let key = first.key();
+        let baseline = time::from_seconds(100).unwrap();
+        save_progress(
+            &db,
+            relay,
+            &key,
+            update(Some(150), None, baseline, true, 10),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_progress(&db, relay, &key, time::from_seconds(140).unwrap(), true).unwrap();
+        assert_eq!(prepared.through, Some(150));
+        assert_eq!(prepared.coverage_since, baseline);
+
+        let prepared =
+            prepare_progress(&db, relay, &key, time::from_seconds(90).unwrap(), true).unwrap();
+        assert_eq!(prepared.through, None);
+        assert!(prepared.resume.is_none());
+        assert_eq!(prepared.coverage_since.as_second(), 90);
+
+        for day in 1..=1_000 {
+            let since = 100 + day * 86_400;
+            let until = since + 10_000;
+            let refreshed = Scope::new(
+                Filter::new().kind(Kind::TextNote),
+                History {
+                    since: time::from_seconds(since).unwrap(),
+                    until: time::from_seconds(until).unwrap(),
+                },
+            )
+            .stable_window(WindowHistoryLane::Latest);
+            assert_eq!(refreshed.key(), key);
+            let prepared = prepare_progress(&db, relay, &key, refreshed.range.since, true).unwrap();
+            assert_eq!(prepared.through, None);
+            save_progress(
+                &db,
+                relay,
+                &key,
+                update(Some(until), None, prepared.coverage_since, true, 10),
+            )
+            .unwrap();
+        }
+        let row_count: i64 = db
+            .query_row("SELECT count(*) FROM relay_coverage", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(row_count, 1);
+    }
+
+    #[test]
+    fn pruning_invalidates_sync_coverage_but_preserves_notification_checkpoints() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        migrate_progress(&db).unwrap();
+        migrate_stable_scopes(&db).unwrap();
+
+        for scope in ["feed-scope", "relay:feed-scope"] {
+            assert_eq!(
+                save_progress(
+                    &db,
+                    "wss://relay.example",
+                    scope,
+                    update(Some(100), None, time::from_seconds(50).unwrap(), false, 10),
+                )
+                .unwrap(),
+                Some(100)
+            );
+        }
+        for scope in [
+            "notifications:p",
+            "notifications:P",
+            "notifications:own-posts",
+        ] {
+            assert_eq!(
+                save_progress(
+                    &db,
+                    "wss://relay.example",
+                    scope,
+                    update(Some(100), None, time::from_seconds(50).unwrap(), true, 10),
+                )
+                .unwrap(),
+                Some(100)
+            );
+        }
+        save_progress(
+            &db,
+            "wss://relay.example",
+            "window:unscoped",
+            update(
+                Some(200),
+                Some(Continuation {
+                    since: time::from_seconds(160).unwrap(),
+                    width: SignedDuration::from_secs(60),
+                }),
+                time::from_seconds(150).unwrap(),
+                true,
+                10,
+            ),
+        )
+        .unwrap();
+        save_progress(
+            &db,
+            "wss://relay.example",
+            "relay:window:selected",
+            update(Some(200), None, time::from_seconds(150).unwrap(), true, 10),
+        )
+        .unwrap();
+
+        clear_pruned_coverage(&db, time::from_seconds(150).unwrap()).unwrap();
+
+        for scope in ["feed-scope", "relay:feed-scope"] {
+            assert_eq!(checkpoint(&db, "wss://relay.example", scope).unwrap(), None);
+        }
+        for scope in [
+            "notifications:p",
+            "notifications:P",
+            "notifications:own-posts",
+        ] {
+            assert_eq!(
+                checkpoint(&db, "wss://relay.example", scope).unwrap(),
+                Some(100)
+            );
+        }
+        assert_eq!(
+            checkpoint(&db, "wss://relay.example", "window:unscoped").unwrap(),
+            Some(200)
+        );
+        assert_eq!(
+            checkpoint(&db, "wss://relay.example", "relay:window:selected").unwrap(),
             None
         );
     }
@@ -542,7 +1006,21 @@ pub(crate) struct Scope {
     pub(crate) filter: Filter,
     pub(crate) range: History,
     pub(crate) relay_specific: bool,
-    name: Option<&'static str>,
+    identity: ScopeIdentity,
+}
+
+#[derive(Clone, Copy)]
+enum ScopeIdentity {
+    ExactRange,
+    Named(&'static str),
+    Window(WindowHistoryLane),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WindowHistoryLane {
+    Latest,
+    CatchUp,
+    Older,
 }
 
 impl Scope {
@@ -551,27 +1029,56 @@ impl Scope {
             filter,
             range,
             relay_specific: false,
-            name: None,
+            identity: ScopeIdentity::ExactRange,
         }
     }
     pub(crate) fn named(mut self, name: &'static str) -> Self {
-        self.name = Some(name);
+        self.identity = ScopeIdentity::Named(name);
         self
     }
 
+    pub(crate) fn stable_window(mut self, lane: WindowHistoryLane) -> Self {
+        self.identity = ScopeIdentity::Window(lane);
+        self
+    }
+
+    fn stable(&self) -> bool {
+        !matches!(self.identity, ScopeIdentity::ExactRange)
+    }
+
     fn key(&self) -> String {
-        if let Some(name) = self.name {
-            return name.to_owned();
-        }
-        let filter = self
-            .filter
-            .clone()
-            .since(time::to_nostr(self.range.since))
-            .as_json();
+        let mut filter = self.filter.clone();
+        let key = match self.identity {
+            ScopeIdentity::Named(name) => return name.to_owned(),
+            ScopeIdentity::ExactRange => filter.since(time::to_nostr(self.range.since)).as_json(),
+            ScopeIdentity::Window(lane) => {
+                filter.since = None;
+                filter.until = None;
+                filter.limit = None;
+                let lane = match lane {
+                    WindowHistoryLane::Latest => "history".to_owned(),
+                    WindowHistoryLane::CatchUp => "catch-up".to_owned(),
+                    WindowHistoryLane::Older => format!(
+                        "older:{}",
+                        self.range
+                            .until
+                            .as_second()
+                            .div_euclid(HISTORY_STEP.as_secs())
+                    ),
+                };
+                let hash =
+                    crate::publication::fingerprint(&format!("window:{lane}:{}", filter.as_json()));
+                return if self.relay_specific {
+                    format!("relay:window:{hash}")
+                } else {
+                    format!("window:{hash}")
+                };
+            }
+        };
         if self.relay_specific {
-            crate::publication::fingerprint(&format!("relay:{filter}"))
+            crate::publication::fingerprint(&format!("relay:{key}"))
         } else {
-            crate::publication::fingerprint(&filter)
+            crate::publication::fingerprint(&key)
         }
     }
 }
@@ -584,12 +1091,25 @@ pub(crate) async fn history(
     operation: &Operation,
 ) -> Result<Vec<Coverage>, SocialError> {
     let key = scope.key();
-    let ((previous, resume), cache_epoch) = session.with_store(operation, |store| {
-        Ok((
-            read_progress(&store.private, relay_url, &key)?,
-            store.cache_epoch,
-        ))
-    })?;
+    let (progress, cache_epoch) = session
+        .with_store(operation, |store| {
+            Ok((
+                prepare_progress(
+                    &store.private,
+                    relay_url,
+                    &key,
+                    scope.range.since,
+                    scope.stable(),
+                )?,
+                store.cache_epoch,
+            ))
+        })
+        .await?;
+    let PreparedProgress {
+        through: previous,
+        resume,
+        coverage_since,
+    } = progress;
     let resume = resume.filter(|resume| resume.since <= scope.range.until);
     let mut since = resume
         .map(|resume| resume.since.max(scope.range.since))
@@ -600,7 +1120,8 @@ pub(crate) async fn history(
         })
         .unwrap_or(scope.range.since);
     let mut width = resume.map_or(HISTORY_STEP, |resume| resume.width);
-    let mut complete_through = previous;
+    let requested_until = time::to_nostr(scope.range.until).as_secs();
+    let mut complete_through = previous.map(|through| through.min(requested_until));
     let mut reports = Vec::new();
     for _ in 0..8 {
         let until = time::shift(since, width).min(scope.range.until);
@@ -609,13 +1130,15 @@ pub(crate) async fn history(
             .clone()
             .since(time::to_nostr(since))
             .until(time::to_nostr(until));
-        let local = session.with_store(operation, |store| {
-            store.public()?.reconcile_items_from(
-                &filter,
-                MAX_NEG_ITEMS as i32,
-                scope.relay_specific.then_some(relay_url),
-            )
-        })?;
+        let local = session
+            .with_store(operation, |store| {
+                store.public()?.reconcile_items_from(
+                    &filter,
+                    MAX_NEG_ITEMS as i32,
+                    scope.relay_specific.then_some(relay_url),
+                )
+            })
+            .await?;
         let (response, negotiated) = match local {
             Some(items) => match negotiate(peer, &filter, items, operation).await {
                 Ok(ids) => (download(peer, &filter, ids, operation).await, true),
@@ -660,29 +1183,41 @@ pub(crate) async fn history(
                     (width * 2).min(HISTORY_STEP)
                 },
             }),
-            CoverageState::LimitTruncated => Some(Continuation {
-                since,
-                width: SignedDuration::from_secs((until - since).as_secs() / 2),
-            }),
+            CoverageState::LimitTruncated => narrower_continuation(since, until),
             _ => None,
         };
+        let clear_resume = (report.state == CoverageState::LimitTruncated && resume.is_none())
+            .then_some(Continuation {
+                since,
+                width: until - since,
+            });
         let complete = report.state == CoverageState::Complete;
         if complete || report.state == CoverageState::LimitTruncated {
-            match session.with_store(operation, |store| {
-                if store.cache_epoch != cache_epoch {
-                    return Err(SocialError::CommitUnconfirmed);
-                }
-                save_progress(
-                    &store.private,
-                    relay_url,
-                    &key,
-                    complete.then_some(report.until),
-                    resume,
-                    MAX_RELAY_COVERAGE_SCOPES,
-                )
-            }) {
+            match session
+                .with_store(operation, |store| {
+                    if store.cache_epoch != cache_epoch {
+                        return Err(SocialError::CommitUnconfirmed);
+                    }
+                    save_progress(
+                        &store.private,
+                        relay_url,
+                        &key,
+                        ProgressUpdate {
+                            through: complete.then_some(report.until),
+                            resume,
+                            coverage_since,
+                            stable: scope.stable(),
+                            clear_resume,
+                            max_scopes: MAX_RELAY_COVERAGE_SCOPES,
+                        },
+                    )
+                })
+                .await
+            {
                 Ok(Some(through)) => {
-                    complete_through = u64::try_from(through).ok();
+                    complete_through = u64::try_from(through)
+                        .ok()
+                        .map(|through| through.min(requested_until));
                     report.complete_through = complete_through;
                 }
                 Ok(None) => {

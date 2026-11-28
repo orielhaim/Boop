@@ -600,41 +600,45 @@ async fn execute(
     session.ensure_blocks(&operation).await?;
     let loopback = session.options.allow_loopback_relay;
     if relay_urls.is_empty() {
-        return session.with_store(&operation, |store| {
+        return session
+            .with_store(&operation, |store| {
+                crate::moderation::refresh_distance(store, viewer, &operation)?;
+                let read = read_view(store, viewer, loopback)?;
+                let local = local_candidates(&read, &query, &operation)?;
+                let cached = local.events.keys().copied().collect();
+                project(
+                    &read,
+                    &query,
+                    local,
+                    Source {
+                        cached,
+                        remote: HashMap::new(),
+                    },
+                    viewer,
+                    limit,
+                    Vec::new(),
+                )
+            })
+            .await;
+    }
+    let (epoch, mut local) = session
+        .with_store(&operation, |store| {
+            let configured = routing::relays(&store.private)?;
+            if relay_urls.iter().any(|url| {
+                !configured
+                    .iter()
+                    .any(|relay| relay.read && relay.url == *url)
+            }) {
+                return Err(SocialError::Unauthorized);
+            }
             crate::moderation::refresh_distance(store, viewer, &operation)?;
             let read = read_view(store, viewer, loopback)?;
-            let local = local_candidates(&read, &query, &operation)?;
-            let cached = local.events.keys().copied().collect();
-            project(
-                &read,
-                &query,
-                local,
-                Source {
-                    cached,
-                    remote: HashMap::new(),
-                },
-                viewer,
-                limit,
-                Vec::new(),
-            )
-        });
-    }
-    let (epoch, mut local) = session.with_store(&operation, |store| {
-        let configured = routing::relays(&store.private)?;
-        if relay_urls.iter().any(|url| {
-            !configured
-                .iter()
-                .any(|relay| relay.read && relay.url == *url)
-        }) {
-            return Err(SocialError::Unauthorized);
-        }
-        crate::moderation::refresh_distance(store, viewer, &operation)?;
-        let read = read_view(store, viewer, loopback)?;
-        Ok((
-            store.cache_epoch,
-            local_candidates(&read, &query, &operation)?,
-        ))
-    })?;
+            Ok((
+                store.cache_epoch,
+                local_candidates(&read, &query, &operation)?,
+            ))
+        })
+        .await?;
     let mut cached = local.events.keys().copied().collect();
     let remote_deadline = operation
         .reserve(session.options.deadline() / 4)
@@ -701,31 +705,33 @@ async fn execute(
         coverage.push(report);
     }
     coverage.sort_unstable_by(|a, b| a.relay_url.cmp(&b.relay_url));
-    session.with_store(&operation, |store| {
-        crate::moderation::refresh_distance(store, viewer, &operation)?;
-        let read = read_view(store, viewer, loopback)?;
-        if store.cache_epoch != epoch {
-            local = local_candidates(&read, &query, &operation)?;
-            cached = BTreeSet::new();
-            for id in remote.keys() {
-                if let Some(event) = read.event(*id)? {
-                    local.events.insert(*id, event);
+    session
+        .with_store(&operation, |store| {
+            crate::moderation::refresh_distance(store, viewer, &operation)?;
+            let read = read_view(store, viewer, loopback)?;
+            if store.cache_epoch != epoch {
+                local = local_candidates(&read, &query, &operation)?;
+                cached = BTreeSet::new();
+                for id in remote.keys() {
+                    if let Some(event) = read.event(*id)? {
+                        local.events.insert(*id, event);
+                    }
+                }
+                for report in &mut coverage {
+                    report.state = CoverageState::Interrupted;
                 }
             }
-            for report in &mut coverage {
-                report.state = CoverageState::Interrupted;
-            }
-        }
-        project(
-            &read,
-            &query,
-            local,
-            Source { cached, remote },
-            viewer,
-            limit,
-            coverage,
-        )
-    })
+            project(
+                &read,
+                &query,
+                local,
+                Source { cached, remote },
+                viewer,
+                limit,
+                coverage,
+            )
+        })
+        .await
 }
 
 async fn fetch(

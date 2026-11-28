@@ -155,9 +155,37 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
         .unwrap();
     let now = Timestamp::now().as_secs();
     let writer = Keys::generate();
-    let stale = note(&writer, now - 30 * 86400, "evictable post");
+    let stale = note(&writer, now - 45 * 86400, "evictable post");
+    let notification_activity = note(&writer, now - 20 * 86400, "inside the inbox horizon");
+    let old_own_post = note(&signer.0, now - 45 * 86400, "old notification target");
+    let contacts = signer
+        .0
+        .sign_event(UnsignedEvent::new(
+            signer.0.public_key(),
+            Timestamp::from(now - 45 * 86400),
+            Kind::ContactList,
+            [Tag::public_key(writer.public_key())],
+            "",
+        ))
+        .unwrap();
+    let writer_metadata = writer
+        .sign_event(UnsignedEvent::new(
+            writer.public_key(),
+            Timestamp::from(now - 45 * 86400),
+            Kind::Metadata,
+            [],
+            r#"{"name":"active follow"}"#,
+        ))
+        .unwrap();
     let parent = note(&writer, now, "reply target");
-    for event in [&stale, &parent] {
+    for event in [
+        &stale,
+        &parent,
+        &contacts,
+        &writer_metadata,
+        &old_own_post,
+        &notification_activity,
+    ] {
         session
             .clone()
             .ingest_event(event.as_json(), SocialCancellation::new())
@@ -203,14 +231,23 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
             .unwrap()
             .is_none()
     );
-    assert!(
-        session
-            .clone()
-            .cached_event(parent.id.to_hex())
-            .await
-            .unwrap()
-            .is_some()
-    );
+    for kept in [
+        &parent,
+        &contacts,
+        &writer_metadata,
+        &old_own_post,
+        &notification_activity,
+    ] {
+        assert_eq!(
+            session
+                .clone()
+                .cached_event(kept.id.to_hex())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(kept.as_json().as_str())
+        );
+    }
     assert_eq!(
         session.clone().read_draft(draft.id.clone()).await.unwrap(),
         Some(draft.clone())
@@ -274,7 +311,7 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
         .await
         .unwrap();
     assert_eq!(resolved.profile.public_key, writer.public_key().to_hex());
-    assert_eq!(resolved.relationship.follows, None);
+    assert_eq!(resolved.relationship.follows, Some(true));
     assert!(resolved.relay_coverage.is_empty());
     let repeated = session
         .clone()
@@ -552,6 +589,111 @@ async fn notification_relay_is_explicit_and_receives_addressed_activity(
     .await
     .unwrap();
     assert_eq!(page.notifications[0].event_id, mention.id.to_hex());
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn notification_resolution_fetches_an_uncached_old_parent_by_id(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let viewer = signer.0.public_key();
+    let old_parent = note(
+        &signer.0,
+        Timestamp::now().as_secs() - 45 * 86400,
+        "old post",
+    );
+    let author = Keys::generate();
+    let reply = author
+        .sign_event(UnsignedEvent::new(
+            author.public_key(),
+            Timestamp::now(),
+            Kind::TextNote,
+            [Tag::public_key(viewer), Tag::event(old_parent.id)],
+            "new reply to the old post",
+        ))
+        .unwrap();
+    let mut relay = TestRelay::run(
+        History::Eose,
+        vec![reply.clone(), old_parent.clone()],
+        false,
+    )
+    .await;
+    assert!(
+        session
+            .clone()
+            .cached_event(old_parent.id.to_hex())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    session
+        .clone()
+        .configure_notification_relays(vec![relay.url.clone()])
+        .await
+        .unwrap();
+    let page = tokio::time::timeout(Duration::from_secs(18), async {
+        loop {
+            let page = session.clone().notifications(10, None).await.unwrap();
+            let has_reply = page
+                .notifications
+                .iter()
+                .any(|notification| notification.event_id == reply.id.to_hex());
+            let relay_covered = page
+                .coverage
+                .iter()
+                .any(|coverage| coverage.state == CoverageState::Complete);
+            if has_reply && relay_covered {
+                break page;
+            }
+            session
+                .clone()
+                .observe_notifications(page.revision, SocialCancellation::new())
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+    let page = match page {
+        Ok(page) => page,
+        Err(_) => {
+            let requested_by_id = relay.saw_id_request(old_parent.id).await;
+            panic!("reply was not resolved; target id requested={requested_by_id}");
+        }
+    };
+    assert_eq!(
+        page.notifications[0].kind,
+        boop_social::NotificationKind::Reply
+    );
+    assert_eq!(page.resolution_pending, 0);
+    assert!(!page.resolution_incomplete);
+    assert!(
+        page.coverage
+            .iter()
+            .any(|coverage| coverage.state == CoverageState::Complete)
+    );
+    assert!(relay.saw_id_request(old_parent.id).await);
+    let covered_through = page.coverage[0].complete_through.unwrap();
+    session
+        .clone()
+        .compact_public_cache(SocialCancellation::new())
+        .await
+        .unwrap();
+    let compacted = session.clone().notifications(10, None).await.unwrap();
+    assert_eq!(compacted.notifications[0].event_id, reply.id.to_hex());
+    assert!(!compacted.resolution_incomplete);
+    assert!(compacted.coverage[0].complete_through.unwrap() >= covered_through);
     engine.shutdown().await.unwrap();
 }
 
@@ -1438,6 +1580,7 @@ enum History {
 struct TestRelay {
     url: String,
     received: mpsc::Receiver<Event>,
+    requests: mpsc::Receiver<Filter>,
     task: JoinHandle<()>,
 }
 
@@ -1446,6 +1589,7 @@ impl TestRelay {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (sender, received) = mpsc::channel(32);
+        let (request_sender, requests) = mpsc::channel(256);
         let stored = Arc::new(stored);
         let attempts = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn(async move {
@@ -1461,6 +1605,7 @@ impl TestRelay {
                 let stored = stored.clone();
                 let attempts = attempts.clone();
                 let sender = sender.clone();
+                let request_sender = request_sender.clone();
                 let history = history.clone();
                 connections.spawn(async move {
                     let Ok(mut socket) = accept_async(stream).await else {
@@ -1482,6 +1627,7 @@ impl TestRelay {
                                 filters,
                             } => {
                                 for filter in filters {
+                                    let _ = request_sender.try_send(filter.clone().into_owned());
                                     for event in stored
                                         .iter()
                                         .filter(|event| {
@@ -1556,8 +1702,22 @@ impl TestRelay {
         Self {
             url,
             received,
+            requests,
             task,
         }
+    }
+
+    async fn saw_id_request(&mut self, id: nostr::prelude::EventId) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(filter) = self.requests.recv().await {
+                if filter.ids.as_ref().is_some_and(|ids| ids.contains(&id)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn next_published(&mut self) -> Event {
