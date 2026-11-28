@@ -1,22 +1,21 @@
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use boop_social::{
-    HostError, HostSigner, PublicationState, RelayConfig, SessionPolicy, SignEventRequest,
-    SigningPurpose, SocialCancellation, SocialEngine, SocialError, SocialOptions, SocialSession,
+    HostError, HostSigner, PublicationState, SessionPolicy, SignEventRequest, SigningPurpose,
+    SocialCancellation, SocialEngine, SocialError, SocialSession,
 };
 use nostr::event::SignEvent;
 use nostr::prelude::{Event, Keys, Kind, Timestamp, UnsignedEvent};
 use nostr_sdk::prelude::{Client, LocalRelay};
+use rstest::rstest;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
-const ENABLED: SessionPolicy = SessionPolicy {
-    enabled: true,
-    foreground: true,
-    unlocked: true,
-};
+use common::{ENABLED, STORAGE_KEY, await_publication, enable, options, root, write_relay};
 
 #[derive(Clone, Copy)]
 enum Signing {
@@ -119,26 +118,6 @@ impl HostSigner for TestSigner {
     }
 }
 
-fn engine(root: &TempDir, timeout_ms: u32, allow_loopback_relay: bool) -> Arc<SocialEngine> {
-    SocialEngine::new(SocialOptions {
-        storage_root: root.path().to_str().unwrap().to_string(),
-        cache_mib: 16,
-        operation_timeout_ms: timeout_ms,
-        allow_loopback_relay,
-    })
-    .unwrap()
-}
-
-async fn enable(engine: &Arc<SocialEngine>, signer: &Arc<TestSigner>) -> Arc<SocialSession> {
-    let session = engine
-        .clone()
-        .activate(signer.account.clone(), signer.clone(), vec![0x5a; 32])
-        .await
-        .unwrap();
-    session.clone().set_policy(ENABLED).unwrap();
-    session
-}
-
 async fn sign(session: &Arc<SocialSession>) -> Result<String, SocialError> {
     session
         .clone()
@@ -146,11 +125,11 @@ async fn sign(session: &Arc<SocialSession>) -> Result<String, SocialError> {
         .await
 }
 
+#[rstest]
 #[tokio::test]
-async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens() {
-    let root = tempfile::tempdir().unwrap();
+async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(root: TempDir) {
     let signer = TestSigner::new(Signing::Correct);
-    let engine = engine(&root, 10_000, true);
+    let engine = SocialEngine::new(options(&root, 10_000, true)).unwrap();
     let session = enable(&engine, &signer).await;
     let relay = LocalRelay::builder().build();
     relay.run().await.unwrap();
@@ -170,29 +149,19 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens()
         )
         .await
         .unwrap();
-    let returned = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let job = session
-                .clone()
-                .publication_status("round-trip".into())
-                .await
-                .unwrap()
-                .unwrap();
-            if job.state == PublicationState::Replicated
-                || job.state == PublicationState::Acknowledged
-            {
-                break session
-                    .clone()
-                    .retained_signed_event(job.event_id.unwrap())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    let job = await_publication(&session, "round-trip", Duration::from_secs(5), |job| {
+        matches!(
+            job.state,
+            PublicationState::Replicated | PublicationState::Acknowledged
+        )
     })
-    .await
-    .unwrap();
+    .await;
+    let returned = session
+        .clone()
+        .retained_signed_event(job.event_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     let event = Event::from_json(&returned).unwrap();
     event.verify().unwrap();
     assert_eq!(event.pubkey, signer.keys.public_key());
@@ -265,22 +234,29 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens()
     relay.shutdown();
 }
 
+#[rstest]
+#[case::other_key(Signing::OtherKey)]
+#[case::substituted_content(Signing::Substituted)]
 #[tokio::test]
-async fn refuses_invalid_signatures_and_mismatched_identity() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root, 5000, false);
-    for signing in [Signing::OtherKey, Signing::Substituted] {
-        let session = enable(&engine, &TestSigner::new(signing)).await;
-        assert!(matches!(
-            sign(&session).await,
-            Err(SocialError::InvalidSignature)
-        ));
-    }
+async fn refuses_invalid_signatures(root: TempDir, #[case] signing: Signing) {
+    let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
+    let session = enable(&engine, &TestSigner::new(signing)).await;
+    assert!(matches!(
+        sign(&session).await,
+        Err(SocialError::InvalidSignature)
+    ));
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn refuses_mismatched_identity(root: TempDir) {
+    let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
     let account = TestSigner::new(Signing::Correct);
     let other = TestSigner::new(Signing::Correct);
     let session = engine
         .clone()
-        .activate(account.account.clone(), other, vec![0x5a; 32])
+        .activate(account.account.clone(), other, STORAGE_KEY.to_vec())
         .await
         .unwrap();
     assert!(matches!(
@@ -295,10 +271,10 @@ async fn refuses_invalid_signatures_and_mismatched_identity() {
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn cancellation_lock_and_switch_revoke_in_flight_signing() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root, 5000, false);
+async fn cancellation_lock_and_switch_revoke_in_flight_signing(root: TempDir) {
+    let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
     let old_signer = TestSigner::new(Signing::Pending);
     let old = enable(&engine, &old_signer).await;
     let cancel = SocialCancellation::new();
@@ -356,10 +332,10 @@ async fn cancellation_lock_and_switch_revoke_in_flight_signing() {
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn host_deadline_and_mdk_style_authorization_revocation() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root, 300, false);
+async fn host_deadline_and_mdk_style_authorization_revocation(root: TempDir) {
+    let engine = SocialEngine::new(options(&root, 300, false)).unwrap();
     let blocked = TestSigner::new(Signing::Pending);
     let session = enable(&engine, &blocked).await;
     assert!(matches!(
@@ -378,10 +354,10 @@ async fn host_deadline_and_mdk_style_authorization_revocation() {
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn rejects_private_events_and_requires_opt_in_for_loopback() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root, 5000, false);
+async fn rejects_private_events_and_requires_opt_in_for_loopback(root: TempDir) {
+    let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
     let signer = TestSigner::new(Signing::Correct);
     let session = enable(&engine, &signer).await;
     let event = signer
@@ -404,7 +380,7 @@ async fn rejects_private_events_and_requires_opt_in_for_loopback() {
     assert!(matches!(
         session
             .clone()
-            .configure_relays(vec![write_relay("ws://127.0.0.1:80".into())])
+            .configure_relays(vec![write_relay("ws://127.0.0.1:80")])
             .await,
         Err(SocialError::UnsafeRelay)
     ));
@@ -412,17 +388,12 @@ async fn rejects_private_events_and_requires_opt_in_for_loopback() {
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn corrupt_cache_can_be_reset_and_root_lock_releases_after_shutdown() {
-    let root = tempfile::tempdir().unwrap();
+async fn corrupt_cache_can_be_reset_and_root_lock_releases_after_shutdown(root: TempDir) {
     let signer = TestSigner::new(Signing::Correct);
-    let engine = engine(&root, 5000, false);
-    let duplicate = SocialEngine::new(SocialOptions {
-        storage_root: root.path().to_str().unwrap().to_owned(),
-        cache_mib: 16,
-        operation_timeout_ms: 5000,
-        allow_loopback_relay: false,
-    });
+    let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
+    let duplicate = SocialEngine::new(options(&root, 5000, false));
     assert!(matches!(duplicate, Err(SocialError::Busy)));
 
     let session = enable(&engine, &signer).await;
@@ -432,7 +403,7 @@ async fn corrupt_cache_can_be_reset_and_root_lock_releases_after_shutdown() {
     assert!(matches!(
         engine
             .clone()
-            .activate(signer.account.clone(), signer.clone(), vec![0x5a; 32])
+            .activate(signer.account.clone(), signer.clone(), STORAGE_KEY.to_vec())
             .await,
         Err(SocialError::PublicStorage)
     ));
@@ -448,16 +419,16 @@ async fn corrupt_cache_can_be_reset_and_root_lock_releases_after_shutdown() {
     engine.clone().shutdown().await.unwrap();
     engine.clone().shutdown().await.unwrap();
     drop(engine);
-    let replacement = self::engine(&root, 5000, false);
+    let replacement = SocialEngine::new(options(&root, 5000, false)).unwrap();
     let restored = enable(&replacement, &signer).await;
     assert!(restored.recent_notes(20).await.unwrap().is_empty());
     replacement.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn invalidating_the_session_before_publication_sends_no_event() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root, 5000, true);
+async fn invalidating_the_session_before_publication_sends_no_event(root: TempDir) {
+    let engine = SocialEngine::new(options(&root, 5000, true)).unwrap();
     let signer = TestSigner::new(Signing::PauseBeforePublication);
     let session = enable(&engine, &signer).await;
     let relay = LocalRelay::builder().build();
@@ -504,13 +475,4 @@ async fn invalidating_the_session_before_publication_sends_no_event() {
     reader.shutdown().await;
     engine.shutdown().await.unwrap();
     relay.shutdown();
-}
-
-fn write_relay(url: String) -> RelayConfig {
-    RelayConfig {
-        url,
-        read: true,
-        write: true,
-        discovery: false,
-    }
 }

@@ -40,6 +40,7 @@ pub struct SocialSession {
     pub(crate) worker: AsyncMutex<()>,
     pub(crate) wake: Notify,
     pub(crate) active_send: Mutex<Option<(String, Arc<SocialCancellation>)>>,
+    pub(crate) windows: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -179,6 +180,18 @@ impl SocialSession {
 }
 
 impl SocialSession {
+    pub(crate) fn view_access(&self) -> Result<(CancellationToken, Arc<Network>), SocialError> {
+        let authorization = self.authorization.lock().unwrap();
+        if authorization.retired {
+            return Err(SocialError::Retired);
+        }
+        let active = authorization
+            .active
+            .as_ref()
+            .ok_or(SocialError::Unauthorized)?;
+        Ok((active.token.clone(), active.network.clone()))
+    }
+
     pub(crate) async fn close(&self) {
         self.invalidate();
         self.tasks.close();
@@ -195,7 +208,7 @@ impl SocialSession {
         }
     }
 
-    async fn run<T, F, Fut>(
+    pub(crate) async fn run<T, F, Fut>(
         self: Arc<Self>,
         cancellation: Arc<SocialCancellation>,
         action: F,
@@ -210,7 +223,7 @@ impl SocialSession {
             .await
     }
 
-    async fn run_with_budget<T, F, Fut>(
+    pub(crate) async fn run_with_budget<T, F, Fut>(
         self: Arc<Self>,
         cancellation: Arc<SocialCancellation>,
         budget: Option<std::time::Duration>,
@@ -286,6 +299,15 @@ impl SocialSession {
         event: Event,
         operation: &Operation,
     ) -> Result<(String, bool), SocialError> {
+        self.commit_from(event, None, operation).await
+    }
+
+    pub(crate) async fn commit_from(
+        &self,
+        event: Event,
+        relay: Option<&str>,
+        operation: &Operation,
+    ) -> Result<(String, bool), SocialError> {
         let _ingest = operation
             .wait(async { Ok(self.ingestion.lock().await) })
             .await?;
@@ -303,7 +325,7 @@ impl SocialSession {
                 }
                 let stream = store.public()?.subscribe_event(id)?;
                 if store.unconfirmed != Some(id) {
-                    store.public()?.enqueue(&event)?;
+                    store.public()?.enqueue_from(&event, relay)?;
                     store.unconfirmed = Some(id);
                 }
                 Ok(stream)
@@ -335,6 +357,41 @@ impl SocialSession {
             != id
         {
             return Err(SocialError::PublicStorage);
+        }
+        if let Some(relay) = relay.filter(|relay| relay.len() <= 232) {
+            let added = self.with_store(operation, |store| {
+                let public = store.public()?;
+                if public.seen_on_relay(id, relay)? {
+                    return Ok(false);
+                }
+                public.enqueue_from(&event, Some(relay))?;
+                Ok(true)
+            })?;
+            if added {
+                // NostrDB does not notify subscriptions for metadata-only commits.
+                let mut seen = false;
+                for delay in [2, 8, 32, 128] {
+                    operation
+                        .wait(async {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            Ok(())
+                        })
+                        .await?;
+                    seen = self.with_store(operation, |store| {
+                        if store.public()?.seen_on_relay(id, relay)? {
+                            store.notify_views();
+                            return Ok(true);
+                        }
+                        Ok(false)
+                    })?;
+                    if seen {
+                        break;
+                    }
+                }
+                if !seen {
+                    return Err(SocialError::CommitUnconfirmed);
+                }
+            }
         }
         if event.kind == Kind::RelayList {
             self.with_store(operation, |store| {
@@ -370,7 +427,9 @@ impl SocialSession {
                         &store.private,
                         &relays,
                         session.options.allow_loopback_relay,
-                    )
+                    )?;
+                    store.notify_views();
+                    Ok(())
                 })
             },
         )
@@ -522,14 +581,15 @@ impl SocialSession {
                             let _slot = network
                                 .live_slot(&operation.limited_to(connection_budget))
                                 .await?;
-                            let mut since = scope.since;
+                            let mut since = scope.range.since;
                             let mut retry = std::time::Duration::from_secs(1);
                             loop {
                                 let setup = operation.limited_to(connection_budget);
                                 let result = async {
                                     let peer = network.peer(&url, &setup).await?;
                                     peer.connect(&setup).await?;
-                                    sync::live(session, &peer, &scope, &mut since, operation).await
+                                    sync::live(session, &peer, &url, &scope, &mut since, operation)
+                                        .await
                                 }
                                 .await;
                                 match result {
@@ -643,7 +703,9 @@ impl SocialSession {
             SocialCancellation::new(),
             |session, operation, _| async move {
                 let publication = session.with_store(&operation, |store| {
-                    publication::cancel(&mut store.private, &token)
+                    let publication = publication::cancel(&mut store.private, &token)?;
+                    store.notify_views();
+                    Ok(publication)
                 })?;
                 if let Some((active_token, cancellation)) =
                     session.active_send.lock().unwrap().as_ref()
@@ -818,7 +880,7 @@ impl SocialSession {
         }
     }
 
-    fn account_signer(&self) -> Result<Arc<AccountSigner>, SocialError> {
+    pub(crate) fn account_signer(&self) -> Result<Arc<AccountSigner>, SocialError> {
         self.signer
             .lock()
             .unwrap()
@@ -826,7 +888,7 @@ impl SocialSession {
             .ok_or(SocialError::Retired)
     }
 
-    async fn discover(
+    pub(crate) async fn discover(
         &self,
         network: &Network,
         authors: &[PublicKey],
@@ -863,7 +925,7 @@ impl SocialSession {
         operation: &Operation,
         network: &Network,
     ) -> Result<Vec<(String, Scope)>, SocialError> {
-        let (authors, kinds, until) = query.parse()?;
+        let (authors, kinds, range) = query.parse()?;
         self.discover(network, &authors, operation).await?;
         let routing = self.with_store(operation, |store| {
             routing::Routing::load(&store.private, &authors)
@@ -889,12 +951,12 @@ impl SocialSession {
                     .map(|authors| {
                         (
                             url.clone(),
-                            Scope {
-                                authors: authors.to_vec(),
-                                kinds: kinds.clone(),
-                                since: query.since,
-                                until,
-                            },
+                            Scope::new(
+                                nostr::prelude::Filter::new()
+                                    .authors(authors.iter().copied())
+                                    .kinds(kinds.iter().copied()),
+                                range,
+                            ),
                         )
                     })
                     .collect::<Vec<_>>()
@@ -1040,7 +1102,11 @@ impl SocialSession {
             .slot(RequestPriority::Interactive, operation)
             .await?;
         let attempt = self.with_store(operation, |store| {
-            publication::claim_attempt(&mut store.private)
+            let attempt = publication::claim_attempt(&mut store.private)?;
+            if attempt.is_some() {
+                store.notify_views();
+            }
+            Ok(attempt)
         })?;
         let Some(attempt) = attempt else {
             return Ok(signed);
@@ -1063,6 +1129,7 @@ impl SocialSession {
         let mut store = self.store.lock().unwrap();
         let db = &mut store.as_mut().ok_or(SocialError::Retired)?.private;
         publication::finish_attempt(db, &attempt, outcome)?;
+        store.as_ref().unwrap().notify_views();
         Ok(true)
     }
 
@@ -1100,13 +1167,17 @@ impl SocialSession {
             .await;
         match result {
             Ok((true, _)) => {
-                let _ = self.commit_event(attempt.event.clone(), operation).await;
+                let _ = self
+                    .commit_from(attempt.event.clone(), Some(&attempt.relay_url), operation)
+                    .await;
                 AttemptOutcome::Accepted
             }
             Ok((false, message)) if message.starts_with("duplicate:") => {
                 match peer.fetch_exact(attempt.event.id, operation).await {
                     Ok(event) if protocol::validate(&event).is_ok() => {
-                        let _ = self.commit_event(event, operation).await;
+                        let _ = self
+                            .commit_from(event, Some(&attempt.relay_url), operation)
+                            .await;
                         AttemptOutcome::Accepted
                     }
                     _ => AttemptOutcome::Unknown,

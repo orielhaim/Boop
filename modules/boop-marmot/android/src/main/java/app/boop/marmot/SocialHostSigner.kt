@@ -54,6 +54,7 @@ internal class SocialHostSigner(
       SigningPurpose.PUBLIC_TEXT_NOTE -> kind == 1 && tags.length() == 0
       SigningPurpose.PUBLIC_EVENT -> kind in setOf(1, 6, 7, 16)
       SigningPurpose.PUBLIC_IDENTITY_STATE -> writeIdentity == null && kind in setOf(0, 3, 10000, 10002)
+      SigningPurpose.PUBLIC_MEDIA_UPLOAD -> kind == 24242 && permitsPublicMediaUpload(event)
     }
     if (!permitted || event.optString("pubkey") != account ||
       event.opt("id") !is String || event.opt("created_at") !is Number || event.opt("content") !is String) {
@@ -75,6 +76,26 @@ internal class SocialHostSigner(
     }
     authorize(request.account, request.generation)
     return signature
+  }
+
+  private fun permitsPublicMediaUpload(event: JSONObject): Boolean {
+    if (event.optString("content") != "Upload public social media") return false
+    val tags = event.optJSONArray("tags") ?: return false
+    if (tags.length() != 4) return false
+    val fields = mutableMapOf<String, String>()
+    for (index in 0 until tags.length()) {
+      val tag = tags.optJSONArray(index) ?: return false
+      if (tag.length() != 2 || tag.opt(0) !is String || tag.opt(1) !is String) return false
+      if (fields.put(tag.getString(0), tag.getString(1)) != null) return false
+    }
+    val hash = fields["x"] ?: return false
+    val server = fields["server"] ?: return false
+    val expiration = fields["expiration"]?.toLongOrNull() ?: return false
+    val created = event.optLong("created_at", -1)
+    val now = System.currentTimeMillis() / 1000
+    return fields["t"] == "upload" && hash.matches(Regex("[0-9a-f]{64}")) &&
+      server.length <= 253 && server.matches(Regex("[a-z0-9-]+(\\.[a-z0-9-]+)+")) &&
+      created in (now - 60)..now && expiration in (now + 1)..(now + 91)
   }
 
   override suspend fun identityOwned(account: String, generation: ULong, kind: IdentityKind): Boolean {

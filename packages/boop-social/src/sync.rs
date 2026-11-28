@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::time::Duration;
 
+use jiff::{SignedDuration, Timestamp as UtcTimestamp};
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
 use nostr::filter::MatchEventOptions;
 use nostr::prelude::{
@@ -14,11 +15,12 @@ use crate::protocol;
 use crate::relay::{Frame, Peer};
 use crate::runtime::Operation;
 use crate::storage::private_error;
+use crate::time;
 use crate::{RequestPriority, SocialError, SocialSession};
 
 pub(crate) const AUTHORS_PER_FILTER: usize = 32;
-const WINDOW: u64 = 7 * 24 * 60 * 60;
-const OVERLAP: u64 = 120;
+pub(crate) const HISTORY_STEP: SignedDuration = SignedDuration::from_hours(7 * 24);
+const OVERLAP: SignedDuration = SignedDuration::from_mins(2);
 const LIMIT: usize = 128;
 const MAX_NEG_ITEMS: usize = 2048;
 const NEG_FRAME_LIMIT: u64 = 16_384;
@@ -34,13 +36,17 @@ pub struct SyncQuery {
 }
 
 impl SyncQuery {
-    pub(crate) fn parse(&self) -> Result<(Vec<PublicKey>, Vec<Kind>, u64), SocialError> {
-        let now = Timestamp::now().as_secs();
-        let until = self.until.unwrap_or(now).min(now);
+    pub(crate) fn parse(&self) -> Result<(Vec<PublicKey>, Vec<Kind>, History), SocialError> {
+        let now = time::now();
+        let until = self
+            .until
+            .and_then(time::from_seconds)
+            .map_or(now, |until| until.min(now));
+        let since = time::from_seconds(self.since).ok_or(SocialError::InvalidConfiguration)?;
         if !(1..=96).contains(&self.authors.len())
             || self.kinds.len() > 24
             || self.relay_hints.len() > 16
-            || self.since > until
+            || since > until
         {
             return Err(SocialError::InvalidConfiguration);
         }
@@ -61,7 +67,7 @@ impl SyncQuery {
         for kind in &kinds {
             protocol::classify(*kind)?;
         }
-        Ok((authors, kinds, until))
+        Ok((authors, kinds, History { since, until }))
     }
 }
 
@@ -174,13 +180,17 @@ async fn close(peer: &Peer, id: &SubscriptionId) {
 use std::future::IntoFuture;
 
 async fn req(peer: &Peer, filter: &Filter, max: usize, operation: &Operation) -> Response {
+    req_many(peer, std::slice::from_ref(filter), max, operation).await
+}
+
+async fn req_many(peer: &Peer, filters: &[Filter], max: usize, operation: &Operation) -> Response {
     let id = SubscriptionId::generate();
     let mut receiver = peer.frames();
     let mut response = Response::default();
     let result = operation
         .wait(async {
             peer.relay
-                .subscribe(filter.clone())
+                .subscribe(filters.to_vec())
                 .with_id(id.clone())
                 .await
                 .map_err(|_| SocialError::Relay)?;
@@ -195,7 +205,9 @@ async fn req(peer: &Peer, filter: &Filter, max: usize, operation: &Operation) ->
                         }) if *subscription_id == id => {
                             total += 1;
                             if protocol::validate(&event).is_err()
-                                || !filter.match_event(&event, MatchEventOptions::default())
+                                || !filters.iter().any(|filter| {
+                                    filter.match_event(&event, MatchEventOptions::default())
+                                })
                             {
                                 response.invalid += 1;
                             } else if seen.insert(event.id) {
@@ -374,23 +386,37 @@ async fn download(
     response
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct History {
+    pub(crate) since: UtcTimestamp,
+    pub(crate) until: UtcTimestamp,
+}
+
 pub(crate) struct Scope {
-    pub(crate) authors: Vec<PublicKey>,
-    pub(crate) kinds: Vec<Kind>,
-    pub(crate) since: u64,
-    pub(crate) until: u64,
+    pub(crate) filter: Filter,
+    pub(crate) range: History,
+    pub(crate) relay_specific: bool,
 }
 
 impl Scope {
-    fn filter(&self) -> Filter {
-        Filter::new()
-            .authors(self.authors.iter().copied())
-            .kinds(self.kinds.iter().copied())
+    pub(crate) fn new(filter: Filter, range: History) -> Self {
+        Self {
+            filter,
+            range,
+            relay_specific: false,
+        }
     }
     fn key(&self) -> String {
-        self.filter()
-            .since(Timestamp::from_secs(self.since))
-            .as_json()
+        let filter = self
+            .filter
+            .clone()
+            .since(time::to_nostr(self.range.since))
+            .as_json();
+        if self.relay_specific {
+            format!("relay:{filter}")
+        } else {
+            filter
+        }
     }
 }
 
@@ -408,25 +434,27 @@ pub(crate) async fn history(
             store.cache_epoch,
         ))
     })?;
-    let mut since = previous.map_or(scope.since, |through| {
-        through
-            .min(scope.until)
-            .saturating_sub(OVERLAP)
-            .max(scope.since)
-    });
-    let mut width = WINDOW;
+    let mut since = previous
+        .and_then(time::from_seconds)
+        .map_or(scope.range.since, |through| {
+            time::shift(through.min(scope.range.until), -OVERLAP).max(scope.range.since)
+        });
+    let mut width = HISTORY_STEP;
     let mut complete_through = previous;
     let mut reports = Vec::new();
     for _ in 0..8 {
-        let until = since.saturating_add(width).min(scope.until);
+        let until = time::shift(since, width).min(scope.range.until);
         let filter = scope
-            .filter()
-            .since(Timestamp::from_secs(since))
-            .until(Timestamp::from_secs(until));
+            .filter
+            .clone()
+            .since(time::to_nostr(since))
+            .until(time::to_nostr(until));
         let local = session.with_store(operation, |store| {
-            store
-                .public()?
-                .reconcile_items(&filter, MAX_NEG_ITEMS as i32)
+            store.public()?.reconcile_items_from(
+                &filter,
+                MAX_NEG_ITEMS as i32,
+                scope.relay_specific.then_some(relay_url),
+            )
         })?;
         let (response, negotiated) = match local {
             Some(items) => match negotiate(peer, &filter, items, operation).await {
@@ -444,8 +472,8 @@ pub(crate) async fn history(
         let mut report = Coverage {
             relay_url: relay_url.to_owned(),
             scope: key.clone(),
-            since,
-            until,
+            since: time::to_nostr(since).as_secs(),
+            until: time::to_nostr(until).as_secs(),
             state: response.state,
             complete_through,
             received: 0,
@@ -454,7 +482,7 @@ pub(crate) async fn history(
             used_negentropy: negotiated,
         };
         for event in response.events {
-            match session.commit_event(event, operation).await {
+            match session.commit_from(event, Some(relay_url), operation).await {
                 Ok((_, true)) => report.previously_observed += 1,
                 Ok((_, false)) => report.received += 1,
                 Err(error) => {
@@ -468,7 +496,7 @@ pub(crate) async fn history(
                 if store.cache_epoch != cache_epoch {
                     return Err(SocialError::CommitUnconfirmed);
                 }
-                advance(&store.private, relay_url, &key, until)
+                advance(&store.private, relay_url, &key, report.until)
             }) {
                 Ok(through) => {
                     complete_through = Some(through);
@@ -483,12 +511,12 @@ pub(crate) async fn history(
         let state = report.state;
         reports.push(report);
         match state {
-            CoverageState::Complete if until < scope.until => {
-                since = until + 1;
-                width = WINDOW;
+            CoverageState::Complete if until < scope.range.until => {
+                since = time::shift(until, time::SECOND);
+                width = HISTORY_STEP;
             }
-            CoverageState::LimitTruncated if width > 0 => {
-                width = (until - since) / 2;
+            CoverageState::LimitTruncated if !width.is_zero() => {
+                width = SignedDuration::from_secs((until - since).as_secs() / 2);
             }
             _ => break,
         }
@@ -544,22 +572,35 @@ pub(crate) async fn identity_snapshot(
 pub(crate) async fn live(
     session: &SocialSession,
     peer: &Peer,
+    relay_url: &str,
     scope: &Scope,
-    since: &mut u64,
+    since: &mut UtcTimestamp,
     operation: &Operation,
 ) -> Result<(), SocialError> {
     let filter = scope
-        .filter()
-        .since(Timestamp::from_secs(
-            since.saturating_sub(OVERLAP).max(scope.since),
+        .filter
+        .clone()
+        .since(time::to_nostr(
+            time::shift(*since, -OVERLAP).max(scope.range.since),
         ))
         .limit(LIMIT);
+    live_filters(session, peer, relay_url, &[filter], since, operation).await
+}
+
+pub(crate) async fn live_filters(
+    session: &SocialSession,
+    peer: &Peer,
+    relay_url: &str,
+    filters: &[Filter],
+    since: &mut UtcTimestamp,
+    operation: &Operation,
+) -> Result<(), SocialError> {
     let id = SubscriptionId::generate();
     let mut receiver = peer.frames();
     let result = operation
         .wait(async {
             peer.relay
-                .subscribe(filter.clone())
+                .subscribe(filters.to_vec())
                 .with_id(id.clone())
                 .await
                 .map_err(|_| SocialError::Relay)?;
@@ -570,14 +611,18 @@ pub(crate) async fn live(
                             subscription_id,
                             event,
                         }) if *subscription_id == id
-                            && filter.match_event(&event, MatchEventOptions::default())
+                            && filters.iter().any(|filter| {
+                                filter.match_event(&event, MatchEventOptions::default())
+                            })
                             && protocol::validate(&event).is_ok() =>
                         {
-                            let timestamp =
-                                event.created_at.as_secs().min(Timestamp::now().as_secs());
+                            let now = time::now();
+                            let timestamp = time::from_seconds(event.created_at.as_secs())
+                                .map_or(now, |at| at.min(now));
                             session
-                                .commit_event(
+                                .commit_from(
                                     event.into_owned(),
+                                    Some(relay_url),
                                     &operation.limited_to(session.options.deadline()),
                                 )
                                 .await?;
@@ -597,12 +642,36 @@ pub(crate) async fn live(
     result
 }
 
+pub(crate) async fn related(
+    session: &SocialSession,
+    peer: &Peer,
+    relay_url: &str,
+    filters: &[Filter],
+    operation: &Operation,
+) -> Result<CoverageState, SocialError> {
+    let filters: Vec<_> = filters
+        .iter()
+        .map(|filter| {
+            filter
+                .clone()
+                .limit(filter.limit.unwrap_or(LIMIT).min(LIMIT))
+        })
+        .collect();
+    let response = req_many(peer, &filters, LIMIT, operation).await;
+    for event in response.events {
+        session
+            .commit_from(event, Some(relay_url), operation)
+            .await?;
+    }
+    Ok(response.state)
+}
+
 pub(crate) fn unavailable(relay_url: String, scope: &Scope) -> Coverage {
     Coverage {
         relay_url,
         scope: scope.key(),
-        since: scope.since,
-        until: scope.until,
+        since: time::to_nostr(scope.range.since).as_secs(),
+        until: time::to_nostr(scope.range.until).as_secs(),
         complete_through: None,
         state: CoverageState::Unavailable,
         received: 0,

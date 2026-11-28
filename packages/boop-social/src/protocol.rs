@@ -24,7 +24,7 @@ pub(crate) fn classify(kind: Kind) -> Result<PublicEventClass, SocialError> {
     use PublicEventClass::*;
     Ok(match kind.as_u16() {
         0 => Profile,
-        1 | 20 => Note,
+        1 | 20 | 21 | 22 => Note,
         3 => Follows,
         5 => Withdrawal,
         6 | 16 => Repost,
@@ -32,7 +32,7 @@ pub(crate) fn classify(kind: Kind) -> Result<PublicEventClass, SocialError> {
         1018 | 1068 => Poll,
         1111 => Comment,
         10002 => RelayDeclaration,
-        10000 | 30000 | 30003 => List,
+        10000 | 10003 | 10063 | 30000 | 30003 => List,
         30023 => Article,
         _ => return Err(SocialError::InvalidEvent),
     })
@@ -48,11 +48,26 @@ pub(crate) fn admit(raw: &str) -> Result<Event, SocialError> {
 }
 
 pub(crate) fn validate(event: &Event) -> Result<PublicEventClass, SocialError> {
-    let class = validate_payload(event.kind, event.created_at, &event.tags, &event.content)?;
+    let class = validate_cached_payload(event)?;
     if event.as_json().len() > MAX_EVENT_BYTES {
         return Err(SocialError::InvalidEvent);
     }
     event.verify().map_err(|_| SocialError::InvalidSignature)?;
+    Ok(class)
+}
+
+pub(crate) fn validate_cached_payload(event: &Event) -> Result<PublicEventClass, SocialError> {
+    let class = validate_payload(event.kind, event.created_at, &event.tags, &event.content)?;
+    if event.kind == Kind::Repost && !event.content.is_empty() {
+        let embedded = Event::from_json(&event.content).map_err(|_| SocialError::InvalidEvent)?;
+        let mut authors = event.tags.public_keys().peekable();
+        if embedded.kind != Kind::TextNote
+            || !event.tags.event_ids().any(|id| id == embedded.id)
+            || (authors.peek().is_some() && !authors.any(|key| key == embedded.pubkey))
+        {
+            return Err(SocialError::InvalidEvent);
+        }
+    }
     Ok(class)
 }
 
@@ -71,7 +86,8 @@ fn validate_payload(
     content: &str,
 ) -> Result<PublicEventClass, SocialError> {
     let class = classify(kind)?;
-    if created_at.as_secs() > Timestamp::now().as_secs().saturating_add(600)
+    let latest = crate::time::shift(crate::time::now(), jiff::SignedDuration::from_mins(10));
+    if created_at > crate::time::to_nostr(latest)
         || tags.len() > 128
         || tags.iter().any(|tag| {
             let fields = tag.as_slice();

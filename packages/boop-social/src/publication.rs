@@ -1,13 +1,18 @@
-use nostr::prelude::{Coordinate, Event, EventId, Timestamp, UnsignedEvent};
+use std::collections::HashMap;
+
+use jiff::SignedDuration;
+use nostr::prelude::{Coordinate, Event, EventId, UnsignedEvent};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::SocialError;
 use crate::config::MAX_EVENT_BYTES;
 use crate::storage::admit_event;
+use crate::time;
 
 const MAX_RELAYS: usize = 16;
 const MAX_TOKEN_BYTES: usize = 128;
 const MAX_PENDING_PUBLICATIONS: u32 = 256;
+const INITIAL_RETRY: SignedDuration = SignedDuration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PublicationState {
@@ -132,10 +137,10 @@ pub(crate) fn recover(db: &mut Connection) -> Result<(), SocialError> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(private_error)?
     };
-    let now = now();
+    let now = time::now();
     for (token, url, number, id, cancelled) in rows {
         let id = EventId::from_hex(&id).map_err(|_| SocialError::PrivateStorage)?;
-        let due_at = (!cancelled).then(|| now + retry_delay(id, number));
+        let due_at = (!cancelled).then(|| time::shift(now, retry_delay(id, number)).as_second());
         tx.execute(
             "UPDATE publication_relays SET state='unknown', uncertain=1, due_at=?3
              WHERE token=?1 AND url=?2",
@@ -147,6 +152,77 @@ pub(crate) fn recover(db: &mut Connection) -> Result<(), SocialError> {
         }
     }
     tx.commit().map_err(private_error)
+}
+
+pub(crate) fn states_for_events(
+    db: &Connection,
+    ids: &[EventId],
+) -> Result<HashMap<EventId, PublicationState>, SocialError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = serde_json::json!(ids.iter().map(EventId::to_hex).collect::<Vec<_>>()).to_string();
+    let mut statement = db
+        .prepare_cached(
+            "SELECT p.event_id, p.token, p.cancelled, r.state, r.uncertain
+         FROM json_each(?1) wanted
+         JOIN publications p ON p.event_id=wanted.value
+         LEFT JOIN publication_relays r ON r.token=p.token
+         ORDER BY p.event_id, p.created_at DESC, p.token",
+        )
+        .map_err(private_error)?;
+    let rows = statement
+        .query_map([ids], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<bool>>(4)?,
+            ))
+        })
+        .map_err(private_error)?;
+    let mut tokens = Vec::new();
+    for row in rows {
+        let (id, token, cancelled, state, uncertain) = row.map_err(private_error)?;
+        if tokens
+            .last()
+            .is_none_or(|(_, last, _, _): &(EventId, String, bool, Vec<_>)| last != &token)
+        {
+            let id = EventId::from_hex(&id).map_err(|_| SocialError::PrivateStorage)?;
+            tokens.push((id, token, cancelled, Vec::new()));
+        }
+        if let Some(state) = state {
+            tokens
+                .last_mut()
+                .unwrap()
+                .3
+                .push((decode_relay_state(&state)?, uncertain.unwrap_or(false)));
+        }
+    }
+    let mut result = HashMap::new();
+    for (id, _, cancelled, receipts) in tokens {
+        let state = publication_state(&receipts, true, false, cancelled, 0);
+        result
+            .entry(id)
+            .and_modify(|current| {
+                if matches!(
+                    state,
+                    PublicationState::Acknowledged
+                        | PublicationState::Replicated
+                        | PublicationState::PartiallyReplicated
+                ) && !matches!(
+                    *current,
+                    PublicationState::Acknowledged
+                        | PublicationState::Replicated
+                        | PublicationState::PartiallyReplicated
+                ) {
+                    *current = state;
+                }
+            })
+            .or_insert(state);
+    }
+    Ok(result)
 }
 
 pub(crate) fn status_for_request(
@@ -229,7 +305,7 @@ pub(crate) fn enqueue(
         (token, request, unsigned_json, coordinate, created_at),
     )
     .map_err(private_error)?;
-    let queued_at = now();
+    let queued_at = time::now().as_second();
     for url in relay_urls {
         tx.execute(
             "INSERT INTO publication_relays(token,url,due_at) VALUES (?1,?2,?3)
@@ -251,7 +327,9 @@ pub(crate) fn pending_signatures(db: &Connection) -> Result<Vec<String>, SocialE
         )
         .map_err(private_error)?;
     query
-        .query_map((MAX_PENDING_PUBLICATIONS, now()), |row| row.get(0))
+        .query_map((MAX_PENDING_PUBLICATIONS, time::now().as_second()), |row| {
+            row.get(0)
+        })
         .map_err(private_error)?
         .collect::<Result<_, _>>()
         .map_err(private_error)
@@ -266,7 +344,7 @@ pub(crate) fn claim_signing(
             "UPDATE publications SET signing=1, signing_attempts=signing_attempts+1
          WHERE token=?1 AND signing=0 AND event_id IS NULL AND cancelled=0 AND signing_rejected=0 AND signing_due_at<=?2
          RETURNING unsigned_event",
-            (token, now()),
+            (token, time::now().as_second()),
             |row| row.get(0),
         )
         .optional()
@@ -277,9 +355,9 @@ pub(crate) fn claim_signing(
 
 pub(crate) fn release_signing(db: &Connection, token: &str) -> Result<(), SocialError> {
     db.execute(
-        "UPDATE publications SET signing=0, signing_due_at=?2+(5 << min(signing_attempts-1, 6))
+        "UPDATE publications SET signing=0, signing_due_at=?2+(?3 << min(signing_attempts-1, 6))
          WHERE token=?1 AND signing=1",
-        (token, now()),
+        (token, time::now().as_second(), INITIAL_RETRY.as_secs()),
     )
     .map_err(private_error)?;
     Ok(())
@@ -368,13 +446,14 @@ pub(crate) fn status(db: &Connection, token: &str) -> Result<Option<Publication>
         )
         .map_err(private_error)?;
     let mut relays = Vec::new();
+    let now = time::now().as_second();
     let mut rows = query.query([token]).map_err(private_error)?;
     while let Some(row) = rows.next().map_err(private_error)? {
         let state: String = row.get(1).map_err(private_error)?;
         let state = decode_relay_state(&state)?;
         let due_at: Option<i64> = row.get(3).map_err(private_error)?;
         let next_attempt_at = due_at
-            .filter(|&seconds| state != RelayPublicationState::Pending || seconds > now())
+            .filter(|&seconds| state != RelayPublicationState::Pending || seconds > now)
             .map(u64::try_from)
             .transpose()
             .map_err(|_| SocialError::PrivateStorage)?;
@@ -390,7 +469,10 @@ pub(crate) fn status(db: &Connection, token: &str) -> Result<Option<Publication>
         PublicationState::Rejected
     } else {
         publication_state(
-            &relays,
+            &relays
+                .iter()
+                .map(|relay| (relay.state, relay.uncertain))
+                .collect::<Vec<_>>(),
             event_id.is_some(),
             signing,
             cancelled,
@@ -435,7 +517,7 @@ pub(crate) fn cancel(db: &mut Connection, token: &str) -> Result<Publication, So
 }
 
 pub(crate) fn claim_attempt(db: &mut Connection) -> Result<Option<Attempt>, SocialError> {
-    claim_due_attempt(db, now())
+    claim_due_attempt(db, time::now().as_second())
 }
 
 fn claim_due_attempt(db: &mut Connection, at: i64) -> Result<Option<Attempt>, SocialError> {
@@ -496,7 +578,9 @@ pub(crate) fn finish_attempt(
     let Some((cancelled, uncertain)) = prior else {
         return Err(SocialError::PublicationConflict);
     };
-    let retry_at = (!cancelled).then(|| now() + retry_delay(attempt.event.id, attempt.number));
+    let retry_at = (!cancelled).then(|| {
+        time::shift(time::now(), retry_delay(attempt.event.id, attempt.number)).as_second()
+    });
     let (state, uncertain, due_at) = match outcome {
         AttemptOutcome::Accepted => ("acknowledged", false, None),
         AttemptOutcome::Rejected if uncertain => ("unknown", true, None),
@@ -546,7 +630,7 @@ fn required_status(db: &Connection, token: &str) -> Result<Publication, SocialEr
 }
 
 fn publication_state(
-    relays: &[RelayPublication],
+    relays: &[(RelayPublicationState, bool)],
     signed: bool,
     signing: bool,
     cancelled: bool,
@@ -555,7 +639,7 @@ fn publication_state(
     use RelayPublicationState as R;
     let acknowledged = relays
         .iter()
-        .filter(|relay| relay.state == R::Acknowledged)
+        .filter(|(state, _)| *state == R::Acknowledged)
         .count();
     if acknowledged == 1 && relays.len() == 1 {
         PublicationState::Acknowledged
@@ -565,20 +649,20 @@ fn publication_state(
         PublicationState::PartiallyReplicated
     } else if relays
         .iter()
-        .any(|relay| relay.uncertain || (cancelled && relay.state == R::Publishing))
+        .any(|(state, uncertain)| *uncertain || (cancelled && *state == R::Publishing))
     {
         PublicationState::PossiblyPublished
-    } else if relays.iter().any(|relay| relay.state == R::Rejected)
+    } else if relays.iter().any(|(state, _)| *state == R::Rejected)
         && relays
             .iter()
-            .all(|relay| matches!(relay.state, R::Rejected | R::Cancelled))
+            .all(|(state, _)| matches!(state, R::Rejected | R::Cancelled))
     {
         PublicationState::Rejected
     } else if cancelled {
         PublicationState::Cancelled
-    } else if relays.iter().any(|relay| relay.state == R::Publishing) {
+    } else if relays.iter().any(|(state, _)| *state == R::Publishing) {
         PublicationState::Publishing
-    } else if relays.iter().any(|relay| relay.state == R::RetryPending) {
+    } else if relays.iter().any(|(state, _)| *state == R::RetryPending) {
         PublicationState::RetryPending
     } else if signed {
         PublicationState::Signed
@@ -624,14 +708,11 @@ fn decode_relay_state(state: &str) -> Result<RelayPublicationState, SocialError>
     })
 }
 
-fn retry_delay(id: EventId, attempt: u32) -> i64 {
-    let base = (5i64 << attempt.saturating_sub(1).min(10)).min(2700);
+fn retry_delay(id: EventId, attempt: u32) -> SignedDuration {
+    let base = (INITIAL_RETRY.as_secs() << attempt.saturating_sub(1).min(10))
+        .min(SignedDuration::from_mins(45).as_secs());
     let entropy = id.as_bytes()[attempt as usize % 32];
-    base + (i64::from(entropy) * base / 768)
-}
-
-fn now() -> i64 {
-    i64::try_from(Timestamp::now().as_secs()).unwrap_or(i64::MAX - 3600)
+    SignedDuration::from_secs(base + i64::from(entropy) * base / 768)
 }
 
 fn validate_token(token: &str) -> Result<(), SocialError> {
@@ -654,7 +735,8 @@ fn private_error(error: rusqlite::Error) -> SocialError {
 #[cfg(test)]
 mod tests {
     use nostr::event::SignEvent;
-    use nostr::prelude::{Keys, Kind};
+    use nostr::prelude::{Keys, Kind, Timestamp};
+    use rstest::{fixture, rstest};
 
     use super::*;
 
@@ -665,6 +747,13 @@ mod tests {
         )
         .unwrap();
         migrate(db).unwrap();
+    }
+
+    #[fixture]
+    fn db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        setup(&db);
+        db
     }
 
     fn note(keys: &Keys) -> UnsignedEvent {
@@ -722,8 +811,8 @@ mod tests {
             status.relays[1].state,
             RelayPublicationState::PossiblyPublished
         );
-        assert!(claim_attempt(&mut db).unwrap().is_none());
         let due = i64::try_from(status.relays[1].next_attempt_at.unwrap()).unwrap();
+        assert!(claim_due_attempt(&mut db, due - 1).unwrap().is_none());
         let retry = claim_due_attempt(&mut db, due).unwrap().unwrap();
         assert_eq!(retry.number, 2);
         assert_eq!(retry.event.as_json(), interrupted.event.as_json());
@@ -742,10 +831,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn cancel_keeps_uncertain_exposure_and_prevents_future_dispatch() {
-        let mut db = Connection::open_in_memory().unwrap();
-        setup(&db);
+    #[rstest]
+    fn cancel_keeps_uncertain_exposure_and_prevents_future_dispatch(mut db: Connection) {
         let keys = Keys::generate();
         let url = ["wss://one.example".into()];
         enqueue(&mut db, "token", "test", &note(&keys), &url).unwrap();
@@ -772,10 +859,8 @@ mod tests {
         assert!(claim_due_attempt(&mut db, due + 86_400).unwrap().is_none());
     }
 
-    #[test]
-    fn pending_identity_mutations_cannot_race_or_move_timestamps_backwards() {
-        let mut db = Connection::open_in_memory().unwrap();
-        setup(&db);
+    #[rstest]
+    fn pending_identity_mutations_cannot_race_or_move_timestamps_backwards(mut db: Connection) {
         let keys = Keys::generate();
         let urls = ["wss://one.example".into()];
         let mut profile = UnsignedEvent::new(
@@ -809,10 +894,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn invalid_signer_result_is_terminal_and_retains_the_unsigned_intent() {
-        let mut db = Connection::open_in_memory().unwrap();
-        setup(&db);
+    #[rstest]
+    fn invalid_signer_result_is_terminal_and_retains_the_unsigned_intent(mut db: Connection) {
         let account = Keys::generate();
         let unrelated = Keys::generate();
         let unsigned = note(&account);

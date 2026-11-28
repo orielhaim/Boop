@@ -1,0 +1,821 @@
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use nostr::prelude::{Filter, PublicKey};
+use tokio::sync::{Notify, OwnedSemaphorePermit, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::feed::{FeedNetwork, FeedQuery, Key, Source};
+use crate::host::parse_account;
+use crate::presentation::ReadView;
+use crate::runtime::Operation;
+use crate::sync::{HISTORY_STEP, History};
+use crate::time;
+use crate::{
+    ContentTarget, FeedSource, PostView, SocialCancellation, SocialError, SocialSession,
+    ThreadContext,
+};
+
+const MAX_WINDOW: usize = 120;
+const MAX_THREAD: usize = 80;
+const COALESCE: Duration = Duration::from_millis(40);
+const INITIAL_HISTORY: SignedDuration = SignedDuration::from_hours(24);
+static NEXT_GENERATION: Mutex<u64> = Mutex::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WindowRevision {
+    pub generation: u64,
+    pub sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum WindowSync {
+    Local,
+    Syncing,
+    Current,
+    Partial,
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WindowInfo {
+    pub anchor: Option<String>,
+    pub newer_available: bool,
+    pub older_cached: bool,
+    pub search_limited: bool,
+    pub sync: WindowSync,
+    pub thread: Option<ThreadContext>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WindowSnapshot {
+    pub revision: WindowRevision,
+    pub info: WindowInfo,
+    pub posts: Vec<PostView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WindowDelta {
+    pub revision: WindowRevision,
+    pub previous_sequence: u64,
+    pub info: Option<WindowInfo>,
+    pub upserted: Vec<PostView>,
+    pub removed: Vec<String>,
+    pub order: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum WindowUpdate {
+    Snapshot { snapshot: WindowSnapshot },
+    Delta { delta: WindowDelta },
+}
+
+enum WindowSource {
+    Feed(Source),
+    Thread(ContentTarget),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub(crate) filters: Vec<Filter>,
+    pub(crate) authority: Option<Filter>,
+    pub(crate) network: FeedNetwork,
+    pub(crate) missing: Vec<Filter>,
+    pub(crate) related: Vec<Filter>,
+    pub(crate) hints: Vec<String>,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            filters: Vec::new(),
+            authority: None,
+            network: FeedNetwork::Local,
+            missing: Vec::new(),
+            related: Vec::new(),
+            hints: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    ceiling: Option<Key>,
+    anchor: Option<Key>,
+    count: usize,
+}
+
+struct State {
+    snapshot: WindowSnapshot,
+    delta: Option<WindowDelta>,
+    layout: Layout,
+    keys: Vec<Key>,
+    page: usize,
+    plan: Plan,
+    request: u64,
+    history: History,
+    history_complete: bool,
+    seek_older: bool,
+    next_expiration: Option<Timestamp>,
+    sync: WindowSync,
+    cache_epoch: u64,
+}
+
+#[derive(uniffi::Object)]
+pub struct SocialWindow {
+    session: Arc<SocialSession>,
+    source: WindowSource,
+    viewer: PublicKey,
+    policy: CancellationToken,
+    stop: CancellationToken,
+    permit: Mutex<Option<OwnedSemaphorePermit>>,
+    state: Mutex<Option<State>>,
+    changed: watch::Sender<u64>,
+    pub(crate) network_wake: Arc<Notify>,
+}
+
+#[uniffi::export]
+impl SocialSession {
+    pub async fn open_feed(
+        self: Arc<Self>,
+        source: FeedSource,
+        page_size: u32,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Arc<SocialWindow>, SocialError> {
+        let viewer = parse_account(&self.account)?;
+        let source = Source::parse(source, viewer, self.options.allow_loopback_relay)?;
+        SocialWindow::open(
+            self,
+            WindowSource::Feed(source),
+            viewer,
+            page_size,
+            cancellation,
+        )
+        .await
+    }
+
+    pub async fn open_thread(
+        self: Arc<Self>,
+        target: ContentTarget,
+        limit: u32,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Arc<SocialWindow>, SocialError> {
+        let viewer = parse_account(&self.account)?;
+        SocialWindow::open(
+            self,
+            WindowSource::Thread(target),
+            viewer,
+            limit,
+            cancellation,
+        )
+        .await
+    }
+}
+
+#[uniffi::export]
+impl SocialWindow {
+    pub fn snapshot(&self) -> Result<WindowSnapshot, SocialError> {
+        self.check()?;
+        let state = self.state.lock().unwrap();
+        self.check()?;
+        Ok(state.as_ref().ok_or(SocialError::Closed)?.snapshot.clone())
+    }
+
+    /// The revision belongs to the caller. Cancelling a read leaves it available for replay.
+    pub async fn observe(
+        &self,
+        after: WindowRevision,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<WindowUpdate, SocialError> {
+        let operation = Operation::new(self.policy.clone(), cancellation, self.stop.clone(), None);
+        let mut changed = self.changed.subscribe();
+        operation
+            .wait(async {
+                loop {
+                    changed.borrow_and_update();
+                    {
+                        let state = self.state.lock().unwrap();
+                        let state = state.as_ref().ok_or(SocialError::Closed)?;
+                        if after != state.snapshot.revision {
+                            return Ok(match &state.delta {
+                                Some(delta)
+                                    if after.generation == delta.revision.generation
+                                        && after.sequence == delta.previous_sequence =>
+                                {
+                                    WindowUpdate::Delta {
+                                        delta: delta.clone(),
+                                    }
+                                }
+                                _ => WindowUpdate::Snapshot {
+                                    snapshot: state.snapshot.clone(),
+                                },
+                            });
+                        }
+                    }
+                    changed.changed().await.map_err(|_| SocialError::Closed)?;
+                }
+            })
+            .await
+    }
+
+    pub async fn set_anchor(
+        self: Arc<Self>,
+        revision: WindowRevision,
+        id: String,
+    ) -> Result<WindowRevision, SocialError> {
+        self.command(revision, Command::Anchor(id)).await
+    }
+
+    pub async fn load_older(
+        self: Arc<Self>,
+        revision: WindowRevision,
+    ) -> Result<WindowRevision, SocialError> {
+        self.command(revision, Command::Older).await
+    }
+
+    pub async fn load_newer(
+        self: Arc<Self>,
+        revision: WindowRevision,
+    ) -> Result<WindowRevision, SocialError> {
+        self.command(revision, Command::Newer).await
+    }
+
+    pub async fn refresh(
+        self: Arc<Self>,
+        revision: WindowRevision,
+    ) -> Result<WindowRevision, SocialError> {
+        self.command(revision, Command::Refresh).await
+    }
+
+    pub async fn jump_to_latest(
+        self: Arc<Self>,
+        revision: WindowRevision,
+    ) -> Result<WindowRevision, SocialError> {
+        self.command(revision, Command::Latest).await
+    }
+
+    pub fn close_window(&self) {
+        self.stop.cancel();
+        self.state.lock().unwrap().take();
+        self.permit.lock().unwrap().take();
+    }
+}
+
+impl Drop for SocialWindow {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+enum Command {
+    Anchor(String),
+    Older,
+    Newer,
+    Refresh,
+    Latest,
+}
+
+impl SocialWindow {
+    async fn open(
+        session: Arc<SocialSession>,
+        source: WindowSource,
+        viewer: PublicKey,
+        page_size: u32,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Arc<Self>, SocialError> {
+        let max = if matches!(&source, WindowSource::Feed(_)) {
+            40
+        } else {
+            MAX_THREAD
+        };
+        let page = page_size as usize;
+        if !(1..=max).contains(&page) {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        session
+            .run(
+                cancellation,
+                move |session, operation, network| async move {
+                    let permit = session
+                        .windows
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| SocialError::Busy)?;
+                    let (policy, current) = session.view_access()?;
+                    if !Arc::ptr_eq(&current, &network) {
+                        return Err(SocialError::Cancelled);
+                    }
+                    let stop = policy.child_token();
+                    let mut state = State::new(page)?;
+                    let window = Arc::new(Self {
+                        session: session.clone(),
+                        source,
+                        viewer,
+                        policy,
+                        stop,
+                        permit: Mutex::new(Some(permit)),
+                        state: Mutex::new(None),
+                        changed: watch::channel(0).0,
+                        network_wake: Arc::new(Notify::new()),
+                    });
+                    let changes =
+                        session.with_store(&operation, |store| Ok(store.changes.subscribe()))?;
+                    window.project(&mut state, &operation, None)?;
+                    if state.plan.network == FeedNetwork::Local {
+                        state.snapshot.info.sync = WindowSync::Local;
+                    }
+                    *window.state.lock().unwrap() = Some(state);
+                    let weak = Arc::downgrade(&window);
+                    let stop = window.stop.clone();
+                    let network_future = crate::window_sync::run(
+                        weak.clone(),
+                        session.clone(),
+                        network,
+                        stop.clone(),
+                    );
+                    session.tasks.spawn_on(
+                        async move {
+                            tokio::join!(
+                                observe_store(weak.clone(), changes, stop),
+                                network_future
+                            );
+                            if let Some(window) = weak.upgrade() {
+                                window.close_window();
+                            }
+                        },
+                        &session.runtime,
+                    );
+                    Ok(window)
+                },
+            )
+            .await
+    }
+
+    fn check(&self) -> Result<(), SocialError> {
+        if self.stop.is_cancelled() {
+            return Err(SocialError::Closed);
+        }
+        Ok(())
+    }
+
+    fn operation(&self) -> Operation {
+        Operation::new(
+            self.policy.clone(),
+            SocialCancellation::new(),
+            self.stop.clone(),
+            Some(self.session.options.deadline()),
+        )
+    }
+
+    async fn command(
+        self: Arc<Self>,
+        revision: WindowRevision,
+        command: Command,
+    ) -> Result<WindowRevision, SocialError> {
+        self.check()?;
+        let session = self.session.clone();
+        session
+            .run(
+                SocialCancellation::new(),
+                move |_, operation, _| async move {
+                    self.check()?;
+                    let mut state = self.state.lock().unwrap();
+                    let state = state.as_mut().ok_or(SocialError::Closed)?;
+                    if state.snapshot.revision.generation != revision.generation
+                        || state.snapshot.revision.sequence < revision.sequence
+                    {
+                        return Err(SocialError::InvalidConfiguration);
+                    }
+                    self.project(state, &operation, Some(command))?;
+                    Ok(state.snapshot.revision)
+                },
+            )
+            .await
+    }
+
+    fn project(
+        &self,
+        state: &mut State,
+        operation: &Operation,
+        command: Option<Command>,
+    ) -> Result<(), SocialError> {
+        self.check()?;
+        let old_plan = state.plan.clone();
+        let (mut layout, mut seek_older, mut history, mut request) =
+            (state.layout, state.seek_older, state.history, state.request);
+        let mut sync = state.sync;
+        let mut history_complete = state.history_complete;
+        if matches!(command, Some(Command::Refresh | Command::Latest)) {
+            history = latest_history();
+            request += 1;
+            history_complete = false;
+            sync = WindowSync::Syncing;
+        }
+        let mut cache_epoch = state.cache_epoch;
+        let (posts, keys, mut info, plan, expiration) =
+            self.session.with_store(operation, |store| {
+                if store.cache_epoch != cache_epoch {
+                    cache_epoch = store.cache_epoch;
+                    layout = Layout {
+                        ceiling: None,
+                        anchor: None,
+                        count: state.page,
+                    };
+                    seek_older = false;
+                    history = latest_history();
+                    history_complete = false;
+                    request += 1;
+                    sync = WindowSync::Syncing;
+                }
+                let read = ReadView::new(
+                    &store.public()?.db,
+                    &store.private,
+                    self.viewer,
+                    self.session.options.allow_loopback_relay,
+                )?;
+                match &self.source {
+                    WindowSource::Thread(target) => {
+                        if !matches!(command, None | Some(Command::Refresh)) {
+                            return Err(SocialError::InvalidConfiguration);
+                        }
+                        let projection = crate::thread::build(&read, target, state.page)?;
+                        let plan = Plan {
+                            related: projection.related,
+                            missing: projection.missing,
+                            hints: projection.hints,
+                            network: FeedNetwork::Configured,
+                            ..Plan::default()
+                        };
+                        Ok((
+                            projection.view.posts,
+                            Vec::new(),
+                            WindowInfo {
+                                anchor: None,
+                                newer_available: false,
+                                older_cached: false,
+                                search_limited: false,
+                                sync,
+                                thread: Some(projection.view.context),
+                            },
+                            plan,
+                            projection.next_expiration,
+                        ))
+                    }
+                    WindowSource::Feed(source) => {
+                        let query = source.query(&read, self.viewer)?;
+                        let search_limited = std::cell::Cell::new(false);
+                        let page = |upper, lower, count, nearest_lower| {
+                            let page =
+                                query.page(&read, operation, upper, lower, count, nearest_lower)?;
+                            search_limited.set(search_limited.get() || page.search_limited);
+                            Ok::<_, SocialError>(page.rows)
+                        };
+                        match &command {
+                            Some(Command::Anchor(id)) => {
+                                let key = state
+                                    .keys
+                                    .iter()
+                                    .find(|key| key.id.to_hex() == *id)
+                                    .copied()
+                                    .ok_or(SocialError::InvalidConfiguration)?;
+                                layout.anchor = Some(key);
+                                layout.ceiling = state.keys.first().copied();
+                            }
+                            Some(Command::Latest) => {
+                                layout = Layout {
+                                    ceiling: None,
+                                    anchor: None,
+                                    count: state.page,
+                                };
+                                seek_older = false;
+                            }
+                            Some(Command::Newer) => {
+                                seek_older = false;
+                                if let Some(top) = state.keys.first().copied() {
+                                    let newer = page(None, Some(top), state.page + 1, true)?;
+                                    if newer.len() > state.page {
+                                        layout.ceiling = Some(newer[1].0);
+                                    } else {
+                                        layout.ceiling = None;
+                                    }
+                                    layout.count = (layout.count + state.page).min(MAX_WINDOW);
+                                }
+                            }
+                            Some(Command::Older) => {
+                                if layout.ceiling.is_none() {
+                                    layout.ceiling = state.keys.first().copied();
+                                }
+                                seek_older = true;
+                                if query.network != FeedNetwork::Local
+                                    && history.since != Timestamp::UNIX_EPOCH
+                                    && (history_complete || !matches!(sync, WindowSync::Syncing))
+                                {
+                                    if history_complete {
+                                        let until = history.since;
+                                        history = History {
+                                            since: time::shift(until, -HISTORY_STEP),
+                                            until,
+                                        };
+                                    }
+                                    request += 1;
+                                    history_complete = false;
+                                    sync = WindowSync::Syncing;
+                                }
+                            }
+                            _ => {}
+                        }
+                        let mut rows = page(layout.ceiling, None, layout.count + 1, false)?;
+                        if seek_older && rows.len() > layout.count {
+                            if layout.count == MAX_WINDOW {
+                                let shift =
+                                    page(layout.ceiling, None, MAX_WINDOW + state.page, false)?;
+                                let offset = shift.len().saturating_sub(MAX_WINDOW);
+                                layout.ceiling = shift.get(offset).map(|(key, _)| *key);
+                                rows = shift.into_iter().skip(offset).collect();
+                                if let Some(key) = rows.last().map(|(key, _)| *key) {
+                                    let older = page(Some(key), None, 2, false)?;
+                                    if let Some(next) =
+                                        older.into_iter().find(|(candidate, _)| *candidate < key)
+                                    {
+                                        rows.push(next);
+                                    }
+                                }
+                            } else {
+                                layout.count = (layout.count + state.page).min(MAX_WINDOW);
+                                rows = page(layout.ceiling, None, layout.count + 1, false)?;
+                            }
+                            seek_older = false;
+                        }
+                        if let Some(anchor) = layout.anchor
+                            && rows
+                                .get(layout.count)
+                                .is_some_and(|(key, _)| *key >= anchor)
+                            && !matches!(command, Some(Command::Older | Command::Newer))
+                        {
+                            layout.ceiling = Some(anchor);
+                            rows = page(layout.ceiling, None, layout.count + 1, false)?;
+                        }
+                        let older_cached = rows.len() > layout.count;
+                        rows.truncate(layout.count);
+                        let newer_available = if let Some(ceiling) = layout.ceiling {
+                            !page(None, Some(ceiling), 1, false)?.is_empty()
+                        } else {
+                            false
+                        };
+                        let keys: Vec<_> = rows.iter().map(|(key, _)| *key).collect();
+                        if layout.anchor.is_some_and(|key| !keys.contains(&key)) {
+                            layout.anchor = None;
+                        }
+                        let events = rows.into_iter().map(|(_, event)| event).collect::<Vec<_>>();
+                        let projection = read.posts(&events)?;
+                        let FeedQuery {
+                            filters,
+                            authority,
+                            network,
+                            next_expiration,
+                        } = query;
+                        let plan = Plan {
+                            filters,
+                            authority,
+                            network,
+                            missing: projection.missing,
+                            related: projection.related,
+                            hints: projection.hints,
+                        };
+                        let sync = if plan.network == FeedNetwork::Local {
+                            WindowSync::Local
+                        } else {
+                            sync
+                        };
+                        Ok((
+                            projection.posts,
+                            keys,
+                            WindowInfo {
+                                anchor: layout.anchor.map(|key| key.id.to_hex()),
+                                newer_available,
+                                older_cached,
+                                search_limited: search_limited.get(),
+                                sync,
+                                thread: None,
+                            },
+                            plan,
+                            next_expiration
+                                .into_iter()
+                                .chain(projection.next_expiration)
+                                .min(),
+                        ))
+                    }
+                }
+            })?;
+        operation.check()?;
+        self.check()?;
+        if old_plan.filters != plan.filters
+            || old_plan.authority != plan.authority
+            || old_plan.network != plan.network
+        {
+            request += 1;
+            history = latest_history();
+            history_complete = false;
+            if plan.network != FeedNetwork::Local {
+                info.sync = WindowSync::Syncing;
+            }
+        }
+        state.layout = layout;
+        state.seek_older = seek_older;
+        state.keys = keys;
+        state.history = history;
+        state.history_complete = history_complete;
+        state.next_expiration = expiration;
+        state.sync = info.sync;
+        state.cache_epoch = cache_epoch;
+        if state.request != request || old_plan != plan {
+            state.request = request;
+            self.network_wake.notify_one();
+        }
+        state.plan = plan;
+        self.publish(state, posts, info);
+        Ok(())
+    }
+
+    fn publish(&self, state: &mut State, posts: Vec<PostView>, info: WindowInfo) {
+        if posts == state.snapshot.posts && info == state.snapshot.info {
+            return;
+        }
+        let previous = state.snapshot.revision;
+        let revision = WindowRevision {
+            sequence: previous.sequence + 1,
+            ..previous
+        };
+        let old: std::collections::HashMap<_, _> = state
+            .snapshot
+            .posts
+            .iter()
+            .map(|post| (post.id.as_str(), post))
+            .collect();
+        let new: std::collections::HashSet<_> = posts.iter().map(|post| post.id.as_str()).collect();
+        let old_ids = state.snapshot.posts.iter().map(|post| post.id.as_str());
+        let new_ids = posts.iter().map(|post| post.id.as_str());
+        let order = old_ids
+            .ne(new_ids)
+            .then(|| posts.iter().map(|post| post.id.clone()).collect());
+        state.delta = Some(WindowDelta {
+            revision,
+            previous_sequence: previous.sequence,
+            info: (info != state.snapshot.info).then(|| info.clone()),
+            upserted: posts
+                .iter()
+                .filter(|post| old.get(post.id.as_str()) != Some(post))
+                .cloned()
+                .collect(),
+            removed: state
+                .snapshot
+                .posts
+                .iter()
+                .filter(|post| !new.contains(post.id.as_str()))
+                .map(|post| post.id.clone())
+                .collect(),
+            order,
+        });
+        state.snapshot = WindowSnapshot {
+            revision,
+            posts,
+            info,
+        };
+        self.changed.send_replace(revision.sequence);
+    }
+
+    pub(crate) fn network_plan(&self) -> Option<(u64, History, Plan)> {
+        let state = self.state.lock().unwrap();
+        state
+            .as_ref()
+            .map(|state| (state.request, state.history, state.plan.clone()))
+    }
+
+    pub(crate) fn network_result(
+        &self,
+        request: u64,
+        plan: &Plan,
+        history_complete: bool,
+        sync: WindowSync,
+    ) {
+        if self.check().is_err() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap();
+        if let Some(state) = guard.as_mut()
+            && state.request == request
+            && state.plan == *plan
+        {
+            state.history_complete = history_complete;
+            state.sync = sync;
+            if self.project(state, &self.operation(), None).is_err() {
+                let mut info = state.snapshot.info.clone();
+                info.sync = WindowSync::Partial;
+                self.publish(state, state.snapshot.posts.clone(), info);
+            }
+        }
+    }
+
+    fn expires_at(&self) -> Option<Timestamp> {
+        let state = self.state.lock().unwrap();
+        state.as_ref()?.next_expiration
+    }
+}
+
+fn latest_history() -> History {
+    let until = time::now();
+    History {
+        since: time::shift(until, -INITIAL_HISTORY),
+        until,
+    }
+}
+
+impl State {
+    fn new(page: usize) -> Result<Self, SocialError> {
+        let generation = {
+            let mut next = NEXT_GENERATION.lock().unwrap();
+            let generation = *next;
+            *next = generation.checked_add(1).ok_or(SocialError::Runtime)?;
+            generation
+        };
+        Ok(Self {
+            snapshot: WindowSnapshot {
+                revision: WindowRevision {
+                    generation,
+                    sequence: 0,
+                },
+                info: WindowInfo {
+                    anchor: None,
+                    newer_available: false,
+                    older_cached: false,
+                    search_limited: false,
+                    sync: WindowSync::Syncing,
+                    thread: None,
+                },
+                posts: Vec::new(),
+            },
+            delta: None,
+            layout: Layout {
+                ceiling: None,
+                anchor: None,
+                count: page,
+            },
+            keys: Vec::new(),
+            plan: Plan::default(),
+            page,
+            request: 0,
+            history: latest_history(),
+            history_complete: false,
+            seek_older: false,
+            next_expiration: None,
+            sync: WindowSync::Syncing,
+            cache_epoch: 0,
+        })
+    }
+}
+
+async fn observe_store(
+    window: Weak<SocialWindow>,
+    mut changes: watch::Receiver<u64>,
+    stop: CancellationToken,
+) {
+    let Some(mut revision) = window.upgrade().map(|window| window.changed.subscribe()) else {
+        return;
+    };
+    loop {
+        let expires_at = window.upgrade().and_then(|window| window.expires_at());
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            result = revision.changed() => {
+                if result.is_err() { break; }
+                continue;
+            }
+            result = changes.changed() => {
+                if result.is_err() { break; }
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(COALESCE) => {},
+                }
+                changes.borrow_and_update();
+            }
+            () = async {
+                if let Some(at) = expires_at {
+                    let delay = Duration::try_from(at - time::now()).unwrap_or_default();
+                    tokio::time::sleep(delay).await;
+                } else {
+                    std::future::pending().await
+                }
+            } => {}
+        }
+        let Some(window) = window.upgrade() else {
+            break;
+        };
+        let mut guard = window.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else { break };
+        if window.project(state, &window.operation(), None).is_err() {
+            state.next_expiration = None;
+        }
+    }
+}

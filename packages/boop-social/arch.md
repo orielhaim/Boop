@@ -1004,6 +1004,8 @@ The SDK provides functional, observable following feeds, profile feeds, thread v
 
 The consumer does not need to implement Nostr protocol handling, feed merging, deduplication, thread reconstruction, or engagement aggregation in JavaScript.
 
+See the [standalone SDK documentation](README.md#feeds-and-threads) for the native API, window behavior, and public media transfer limits.
+
 ---
 
 # Phase 4: Social graph, discovery, search, and moderation

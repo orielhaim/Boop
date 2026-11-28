@@ -1,0 +1,532 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use futures::future::{BoxFuture, join_all};
+use jiff::{SignedDuration, Timestamp};
+use nostr::prelude::{Filter, PublicKey};
+use tokio::time::Instant;
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+use crate::feed::FeedNetwork;
+use crate::relay::{Network, RequestPriority};
+use crate::routing::{self, Routing};
+use crate::runtime::Operation;
+use crate::sync::{self, History, Scope};
+use crate::time;
+use crate::window::Plan;
+use crate::{
+    CoverageState, SocialCancellation, SocialError, SocialSession, SocialWindow, WindowSync,
+};
+
+const MAX_HISTORY_ROUTES: usize = 24;
+const MAX_LIVE_ROUTES: usize = 2;
+const MAX_LIVE_FILTERS: usize = 16;
+const MAX_RELATED_SCOPES: usize = 24;
+const RELATED_BATCH: usize = 4;
+const CATCH_UP: Duration = Duration::from_secs(30);
+const COVER_OVERLAP: SignedDuration = SignedDuration::from_mins(3);
+
+type Routes = BTreeMap<String, Vec<Filter>>;
+type Attempts = HashMap<(String, String), (Instant, bool)>;
+
+struct RoutesForWindow {
+    feed: Routes,
+    related: Routes,
+    live: Routes,
+}
+
+pub(crate) async fn run(
+    window: Weak<SocialWindow>,
+    session: Arc<SocialSession>,
+    network: Arc<Network>,
+    stop: CancellationToken,
+) {
+    let Some(wake) = window.upgrade().map(|window| window.network_wake.clone()) else {
+        return;
+    };
+    let mut state = SyncState::default();
+    loop {
+        if stop.is_cancelled() {
+            break;
+        }
+        let Some((request, history, plan)) =
+            window.upgrade().and_then(|window| window.network_plan())
+        else {
+            break;
+        };
+        let operation = operation(&stop, Some(session.options.deadline()));
+        if plan.network == FeedNetwork::Local {
+            state.live = None;
+        } else {
+            let result = update(
+                &session,
+                &network,
+                &stop,
+                &operation,
+                &plan,
+                (request, history),
+                &mut state,
+            )
+            .await;
+            if let Some(window) = window.upgrade() {
+                match result {
+                    Ok((complete, status)) => {
+                        window.network_result(request, &plan, complete, status)
+                    }
+                    Err(_) => window.network_result(request, &plan, false, WindowSync::Partial),
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            () = wake.notified() => {},
+            () = async {
+                if plan.network == FeedNetwork::Local { std::future::pending().await }
+                else { tokio::time::sleep(CATCH_UP).await }
+            } => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct SyncState {
+    feed: Routes,
+    request: Option<(u64, History)>,
+    history_complete: bool,
+    latest_through: Option<Timestamp>,
+    history_attempts: Attempts,
+    related_attempts: Attempts,
+    live: Option<(Routes, DropGuard, Instant)>,
+}
+
+async fn update(
+    session: &Arc<SocialSession>,
+    network: &Arc<Network>,
+    stop: &CancellationToken,
+    operation: &Operation,
+    plan: &Plan,
+    requested: (u64, History),
+    state: &mut SyncState,
+) -> Result<(bool, WindowSync), SocialError> {
+    let (request, history) = requested;
+    let routes = route(session, network, operation, plan).await?;
+    if routes.feed.is_empty() && routes.related.is_empty() {
+        state.live = None;
+        return Ok((false, WindowSync::Offline));
+    }
+    if state.live.as_ref().is_none_or(|(existing, _, since)| {
+        *existing != routes.live && since.elapsed() >= Duration::from_secs(2)
+    }) {
+        state.live = None;
+        let live_stop = stop.child_token();
+        for (url, filters) in &routes.live {
+            session.tasks.spawn_on(
+                follow(
+                    session.clone(),
+                    network.clone(),
+                    live_stop.clone(),
+                    url.clone(),
+                    filters.clone(),
+                ),
+                &session.runtime,
+            );
+        }
+        state.live = Some((routes.live, live_stop.drop_guard(), Instant::now()));
+    }
+    let new_history = state.request != Some((request, history)) || state.feed != routes.feed;
+    if new_history {
+        state.history_attempts.clear();
+        state.history_complete = false;
+    }
+    let historical = !state.history_complete;
+    let now = time::now();
+    let mut incomplete = false;
+    if historical
+        || state
+            .latest_through
+            .is_none_or(|time| now - time >= COVER_OVERLAP / 2)
+    {
+        let fetch = if historical {
+            history
+        } else {
+            let through = state.latest_through.unwrap_or(now);
+            History {
+                since: time::shift(through, -COVER_OVERLAP),
+                until: now,
+            }
+        };
+        let work = operation.reserve(Duration::from_millis(300));
+        let attempts = historical.then_some(&mut state.history_attempts);
+        let range_complete =
+            sync_history(session, network, &work, &routes.feed, plan, fetch, attempts).await;
+        if historical {
+            state.feed = routes.feed;
+            state.request = Some((request, history));
+            state.history_complete = range_complete;
+        }
+        if range_complete && now - fetch.until <= COVER_OVERLAP {
+            state.latest_through = Some(fetch.until);
+        }
+        incomplete |= !range_complete;
+    }
+    incomplete |= !sync_related(
+        session,
+        network,
+        operation,
+        routes.related,
+        &mut state.related_attempts,
+    )
+    .await;
+    let complete = state.history_complete;
+    Ok((
+        complete,
+        if incomplete || !complete {
+            WindowSync::Partial
+        } else {
+            WindowSync::Current
+        },
+    ))
+}
+
+async fn route(
+    session: &SocialSession,
+    network: &Network,
+    operation: &Operation,
+    plan: &Plan,
+) -> Result<RoutesForWindow, SocialError> {
+    let authors = plan
+        .filters
+        .iter()
+        .filter_map(|filter| filter.authors.as_ref())
+        .flatten()
+        .copied()
+        .chain(
+            plan.authority
+                .iter()
+                .flat_map(|filter| filter.authors.iter().flatten())
+                .copied(),
+        )
+        .chain(
+            plan.related
+                .iter()
+                .filter_map(|filter| filter.authors.as_ref())
+                .flatten()
+                .copied()
+                .take(128),
+        )
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if !authors.is_empty() && !matches!(plan.network, FeedNetwork::Selected(_)) {
+        let discover = operation.limited_to(Duration::from_millis(750));
+        let _ = session.discover(network, &authors, &discover).await;
+    }
+    let (routing, configured) = session.with_store(operation, |store| {
+        Ok((
+            Routing::load(&store.private, &authors)?,
+            routing::relays(&store.private)?,
+        ))
+    })?;
+    let mut fallback: Vec<_> = configured
+        .iter()
+        .filter(|relay| relay.read)
+        .take(4)
+        .map(|relay| relay.url.clone())
+        .collect();
+    if fallback.is_empty() {
+        fallback.extend(
+            configured
+                .iter()
+                .filter(|relay| relay.discovery)
+                .take(2)
+                .map(|relay| relay.url.clone()),
+        );
+    }
+    let mut read = routing
+        .read_routes(&authors, &[], session.options.allow_loopback_relay)
+        .await?;
+    if read.is_empty() {
+        for relay in &fallback {
+            read.insert(relay.clone(), authors.clone());
+        }
+    }
+    let mut feed = Routes::new();
+    if plan.network != FeedNetwork::PublicReferences {
+        for filter in &plan.filters {
+            match &plan.network {
+                FeedNetwork::Selected(url) => add(&mut feed, url, filter.clone()),
+                FeedNetwork::Discovery => {
+                    for relay in configured.iter().filter(|relay| relay.discovery).take(8) {
+                        add(&mut feed, &relay.url, filter.clone());
+                    }
+                }
+                _ => route_filter(&mut feed, filter, &fallback, &read),
+            }
+        }
+    }
+    let mut related = Routes::new();
+    if let Some(authority) = &plan.authority {
+        route_filter(&mut related, authority, &fallback, &read);
+    }
+    let fallback = match &plan.network {
+        FeedNetwork::Selected(url) => vec![url.clone()],
+        _ => fallback,
+    };
+    for filter in plan
+        .missing
+        .iter()
+        .chain(if plan.network == FeedNetwork::PublicReferences {
+            plan.filters.as_slice()
+        } else {
+            &[]
+        })
+        .chain(&plan.related)
+        .take(MAX_RELATED_SCOPES)
+    {
+        if filter.authors.is_some() && !matches!(plan.network, FeedNetwork::Selected(_)) {
+            route_filter(&mut related, filter, &fallback, &read);
+        } else {
+            for url in fallback.iter().take(2) {
+                add(&mut related, url, filter.clone());
+            }
+        }
+        if filter.ids.is_some() {
+            for url in plan.hints.iter().take(2) {
+                add(&mut related, url, filter.clone());
+            }
+        }
+    }
+    let mut live = Routes::new();
+    for (url, filters) in feed.iter().chain(&related) {
+        if live.len() == MAX_LIVE_ROUTES && !live.contains_key(url) {
+            continue;
+        }
+        for filter in filters.iter().filter(|filter| filter.ids.is_none()) {
+            let is_feed = feed
+                .get(url)
+                .is_some_and(|filters| filters.contains(filter));
+            let filter = if is_feed {
+                filter.clone().limit(0)
+            } else {
+                filter.clone().limit(16)
+            };
+            let items = live.entry(url.clone()).or_default();
+            if items.len() < MAX_LIVE_FILTERS && !items.contains(&filter) {
+                items.push(filter);
+            }
+        }
+    }
+    Ok(RoutesForWindow {
+        feed,
+        related,
+        live,
+    })
+}
+
+fn route_filter(
+    out: &mut Routes,
+    filter: &Filter,
+    fallback: &[String],
+    authors_by_relay: &BTreeMap<String, Vec<PublicKey>>,
+) {
+    if let Some(authors) = &filter.authors {
+        for (url, routed) in authors_by_relay {
+            let authors: std::collections::BTreeSet<_> = routed
+                .iter()
+                .copied()
+                .filter(|key| authors.contains(key))
+                .collect();
+            if !authors.is_empty() {
+                let mut filter = filter.clone();
+                filter.authors = Some(authors);
+                add(out, url, filter);
+            }
+        }
+    } else {
+        for url in fallback {
+            add(out, url, filter.clone());
+        }
+    }
+}
+
+fn add(routes: &mut Routes, url: &str, filter: Filter) {
+    let items = routes.entry(url.to_owned()).or_default();
+    if !items.contains(&filter) {
+        items.push(filter);
+    }
+}
+
+async fn sync_history(
+    session: &SocialSession,
+    network: &Network,
+    operation: &Operation,
+    routes: &Routes,
+    plan: &Plan,
+    history: History,
+    mut attempts: Option<&mut Attempts>,
+) -> bool {
+    let selected = matches!(plan.network, FeedNetwork::Selected(_));
+    let mut scopes: Vec<_> = routes
+        .iter()
+        .flat_map(|(url, filters)| {
+            filters
+                .iter()
+                .map(move |filter| ((url.clone(), filter.as_json()), filter.clone()))
+        })
+        .collect();
+    let total = scopes.len();
+    if let Some(attempts) = attempts.as_ref() {
+        scopes.retain(|(key, _)| !attempts.get(key).is_some_and(|(_, complete)| *complete));
+        scopes.sort_by_key(|(key, _)| attempts.get(key).map(|(last, _)| *last));
+    }
+    let reports = join_all(scopes.into_iter().take(MAX_HISTORY_ROUTES).map(
+        |(key, filter)| async move {
+            let mut scope = Scope::new(filter, history);
+            scope.relay_specific = selected;
+            let url = &key.0;
+            let result = with_peer(network, url, operation, |peer| {
+                Box::pin(async move {
+                    let reports = sync::history(session, &peer, url, &scope, operation).await?;
+                    Ok(reports.last().is_some_and(|last| {
+                        last.state == CoverageState::Complete
+                            && last.until == time::to_nostr(history.until).as_secs()
+                    }))
+                })
+            })
+            .await;
+            (key, result.unwrap_or(false))
+        },
+    ))
+    .await;
+    if let Some(attempts) = attempts.as_mut() {
+        let now = Instant::now();
+        attempts.extend(
+            reports
+                .into_iter()
+                .map(|(key, complete)| (key, (now, complete))),
+        );
+        attempts.values().filter(|(_, complete)| *complete).count() == total
+    } else {
+        reports.len() == total && reports.into_iter().all(|(_, complete)| complete)
+    }
+}
+
+async fn sync_related(
+    session: &SocialSession,
+    network: &Network,
+    operation: &Operation,
+    routes: Routes,
+    attempted: &mut Attempts,
+) -> bool {
+    let now = Instant::now();
+    attempted.retain(|_, (at, _)| now.duration_since(*at) < CATCH_UP);
+    let expected = routes.values().map(Vec::len).sum::<usize>();
+    let mut batches = Vec::new();
+    for (url, filters) in &routes {
+        let available: Vec<_> = filters
+            .iter()
+            .filter_map(|filter| {
+                let key = (url.clone(), filter.as_json());
+                (!attempted.contains_key(&key)).then_some((key, filter.clone()))
+            })
+            .collect();
+        batches.extend(
+            available
+                .chunks(RELATED_BATCH)
+                .map(|batch| (url.clone(), batch.to_vec())),
+        );
+    }
+    let reports = join_all(
+        batches
+            .into_iter()
+            .take(MAX_RELATED_SCOPES / RELATED_BATCH)
+            .map(|(url, batch)| async move {
+                let (keys, filters): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+                let url = url.as_str();
+                let result = with_peer(network, url, operation, |peer| {
+                    Box::pin(async move {
+                        sync::related(session, &peer, url, &filters, operation).await
+                    })
+                })
+                .await;
+                (keys, matches!(result, Ok(CoverageState::Complete)))
+            }),
+    )
+    .await;
+    for (keys, complete) in reports {
+        attempted.extend(
+            keys.into_iter()
+                .map(|key| (key, (now, complete)))
+                .take(256usize.saturating_sub(attempted.len())),
+        );
+    }
+    routes
+        .into_iter()
+        .flat_map(|(url, filters)| {
+            filters
+                .into_iter()
+                .map(move |filter| (url.clone(), filter.as_json()))
+        })
+        .filter(|key| attempted.get(key).is_some_and(|(_, complete)| *complete))
+        .count()
+        == expected
+}
+
+async fn with_peer<'a, T>(
+    network: &Network,
+    url: &str,
+    operation: &Operation,
+    action: impl FnOnce(Arc<crate::relay::Peer>) -> BoxFuture<'a, Result<T, SocialError>>,
+) -> Result<T, SocialError> {
+    let _permit = network.slot(RequestPriority::Normal, operation).await?;
+    let setup = operation.limited_to(Duration::from_secs(2));
+    let peer = network.peer(url, &setup).await?;
+    peer.connect(&setup).await?;
+    action(peer).await
+}
+
+async fn follow(
+    session: Arc<SocialSession>,
+    network: Arc<Network>,
+    stop: CancellationToken,
+    url: String,
+    filters: Vec<Filter>,
+) {
+    let operation = operation(&stop, None);
+    let mut since = time::now();
+    let mut delay = Duration::from_secs(1);
+    while !stop.is_cancelled() {
+        let setup = operation.limited_to(Duration::from_secs(4));
+        let started = time::now();
+        let result = async {
+            let _permit = network.live_slot(&setup).await?;
+            let peer = network.peer(&url, &setup).await?;
+            peer.connect(&setup).await?;
+            sync::live_filters(&session, &peer, &url, &filters, &mut since, &operation).await
+        }
+        .await;
+        if matches!(result, Err(SocialError::Cancelled | SocialError::Retired)) {
+            break;
+        }
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = if since >= started {
+            Duration::from_secs(1)
+        } else {
+            (delay * 2).min(CATCH_UP)
+        };
+    }
+}
+
+fn operation(stop: &CancellationToken, timeout: Option<Duration>) -> Operation {
+    Operation::new(
+        stop.clone(),
+        SocialCancellation::new(),
+        CancellationToken::new(),
+        timeout,
+    )
+}

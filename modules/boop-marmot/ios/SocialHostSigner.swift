@@ -63,6 +63,7 @@ actor SocialHostSigner: HostSigner {
     switch request.purpose {
     case .publicTextNote where kind == 1 && tags.isEmpty: break
     case .publicEvent where [1, 6, 7, 16].contains(kind): break
+    case .publicMediaUpload where kind == 24242 && permitsPublicMediaUpload(event): break
     default: throw HostError.Unauthorized
     }
     let signature: String
@@ -82,6 +83,25 @@ actor SocialHostSigner: HostSigner {
     }
     try await authorize(account: request.account, generation: request.generation)
     return signature
+  }
+
+  private func permitsPublicMediaUpload(_ event: [String: Any]) -> Bool {
+    guard event["content"] as? String == "Upload public social media",
+      let tags = event["tags"] as? [[String]], tags.count == 4,
+      let created = event["created_at"] as? Int else { return false }
+    var fields: [String: String] = [:]
+    for tag in tags {
+      guard tag.count == 2, fields.updateValue(tag[1], forKey: tag[0]) == nil else {
+        return false
+      }
+    }
+    let now = Int(Date().timeIntervalSince1970)
+    guard fields["t"] == "upload",
+      let hash = fields["x"], hash.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil,
+      let server = fields["server"], server.utf8.count <= 253,
+      server.range(of: #"\A[a-z0-9-]+(\.[a-z0-9-]+)+\z"#, options: .regularExpression) != nil,
+      let expiration = fields["expiration"].flatMap(Int.init) else { return false }
+    return ((now - 60)...now).contains(created) && ((now + 1)...(now + 91)).contains(expiration)
   }
 
   func identityOwned(account: String, generation: UInt64, kind: IdentityKind) async throws -> Bool {

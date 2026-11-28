@@ -1,12 +1,14 @@
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use boop_social::{
-    CoverageState, HostError, HostIdentityRequest, HostSigner, IdentityKind, Publication,
-    PublicationState, RelayConfig, RelayPublicationState, RequestPriority, SessionPolicy,
-    SignEventRequest, SocialCancellation, SocialEngine, SocialError, SocialOptions, SocialSession,
-    SyncQuery,
+    CoverageState, FeedSource, HostError, HostIdentityRequest, HostSigner, IdentityKind,
+    PublicationState, RelayConfig, RelayPublicationState, RequestPriority, SignEventRequest,
+    SocialCancellation, SocialEngine, SocialError, SocialSession, SocialWindow, SyncQuery,
+    WindowSync, WindowUpdate,
 };
 use futures::{SinkExt, StreamExt};
 use nostr::event::SignEvent;
@@ -15,17 +17,14 @@ use nostr::prelude::{
     UnsignedEvent,
 };
 use nostr_sdk::prelude::{Client, LocalRelay};
+use rstest::{fixture, rstest};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-const ENABLED: SessionPolicy = SessionPolicy {
-    enabled: true,
-    foreground: true,
-    unlocked: true,
-};
+use common::{await_publication, enable, options, root, write_relay};
 
 struct TestSigner(Keys);
 
@@ -59,32 +58,24 @@ impl HostSigner for TestSigner {
     }
 }
 
-fn engine(root: &TempDir) -> Arc<SocialEngine> {
-    engine_with_timeout(root, 2500)
+struct TestAccount {
+    engine: Arc<SocialEngine>,
+    session: Arc<SocialSession>,
+    signer: Arc<TestSigner>,
+    _root: TempDir,
 }
 
-fn engine_with_timeout(root: &TempDir, operation_timeout_ms: u32) -> Arc<SocialEngine> {
-    SocialEngine::new(SocialOptions {
-        storage_root: root.path().to_str().unwrap().into(),
-        cache_mib: 16,
-        operation_timeout_ms,
-        allow_loopback_relay: true,
-    })
-    .unwrap()
-}
-
-async fn activate(engine: &Arc<SocialEngine>, signer: &Arc<TestSigner>) -> Arc<SocialSession> {
-    let session = engine
-        .clone()
-        .activate(
-            signer.0.public_key().to_hex(),
-            signer.clone(),
-            vec![0x3a; 32],
-        )
-        .await
-        .unwrap();
-    session.clone().set_policy(ENABLED).unwrap();
-    session
+#[fixture]
+async fn account(#[default(2500)] timeout_ms: u32, root: TempDir) -> TestAccount {
+    let signer = Arc::new(TestSigner(Keys::generate()));
+    let engine = SocialEngine::new(options(&root, timeout_ms, true)).unwrap();
+    let session = enable(&engine, &signer).await;
+    TestAccount {
+        engine,
+        session,
+        signer,
+        _root: root,
+    }
 }
 
 fn note(keys: &Keys, time: u64, content: &str) -> Event {
@@ -96,6 +87,278 @@ fn note(keys: &Keys, time: u64, content: &str) -> Event {
         content,
     ))
     .unwrap()
+}
+
+async fn wait_window(
+    window: &SocialWindow,
+    predicate: impl Fn(&boop_social::WindowSnapshot) -> bool,
+) -> boop_social::WindowSnapshot {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let snapshot = window.snapshot().unwrap();
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+            window
+                .observe(snapshot.revision, SocialCancellation::new())
+                .await
+                .unwrap();
+        }
+    })
+    .await
+    .expect("expected window state")
+}
+
+#[rstest]
+#[tokio::test]
+async fn following_window_requeries_the_verified_follow_scope(#[future(awt)] account: TestAccount) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let alice = Keys::generate();
+    let bob = Keys::generate();
+    let second = Timestamp::now().as_secs() - 10;
+    let alice_note = note(&alice, second, "Alice");
+    let bob_note = note(&bob, second, "Bob");
+    let follow = |author, time| {
+        signer
+            .0
+            .sign_event(UnsignedEvent::new(
+                signer.0.public_key(),
+                Timestamp::from(time),
+                Kind::ContactList,
+                [Tag::public_key(author)],
+                "",
+            ))
+            .unwrap()
+    };
+    for event in [&alice_note, &bob_note, &follow(alice.public_key(), second)] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let window = session
+        .clone()
+        .open_feed(FeedSource::Following, 10, SocialCancellation::new())
+        .await
+        .unwrap();
+    let before = window.snapshot().unwrap();
+    assert_eq!(
+        before.posts.iter().map(|post| &post.id).collect::<Vec<_>>(),
+        [&alice_note.id.to_hex()]
+    );
+    assert_eq!(before.posts[0].relationship.follows, Some(true));
+    session
+        .clone()
+        .ingest_event(
+            follow(bob.public_key(), second + 1).as_json(),
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let after = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .first()
+            .is_some_and(|post| post.id == bob_note.id.to_hex())
+    })
+    .await;
+    assert_eq!(after.posts.len(), 1);
+    window.close_window();
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn cached_window_pages_colliding_ids_and_replays_after_cancel_or_gap(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let second = Timestamp::now().as_secs() - 5;
+    let mut ids = Vec::new();
+    for index in 0..37 {
+        let event = note(&author, second, &format!("same second {index}"));
+        ids.push(event.id.to_hex());
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    ids.sort_unstable_by(|left, right| right.cmp(left));
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::Profile {
+                public_key: author.public_key().to_hex(),
+            },
+            5,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let initial = window.snapshot().unwrap();
+    assert_eq!(
+        initial
+            .posts
+            .iter()
+            .map(|post| &post.id)
+            .collect::<Vec<_>>(),
+        ids[..5].iter().collect::<Vec<_>>()
+    );
+    window
+        .clone()
+        .set_anchor(initial.revision, ids[2].clone())
+        .await
+        .unwrap();
+    let pinned = wait_window(&window, |snapshot| {
+        snapshot.info.sync == WindowSync::Offline
+    })
+    .await;
+    let cancel = SocialCancellation::new();
+    {
+        let receive = window.observe(pinned.revision, cancel.clone());
+        tokio::pin!(receive);
+        tokio::select! {
+            biased;
+            result = &mut receive => panic!("receive unexpectedly completed: {result:?}"),
+            () = tokio::task::yield_now() => cancel.cancel(),
+        }
+        assert!(matches!(receive.await, Err(SocialError::Cancelled)));
+    }
+    let new = note(&author, second + 1, "live update");
+    session
+        .clone()
+        .ingest_event(new.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let updated = window
+        .observe(pinned.revision, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert!(matches!(updated, WindowUpdate::Delta { delta } if
+        delta.upserted.is_empty() && delta.info.as_ref().is_some_and(|info| info.newer_available && info.anchor.as_deref() == Some(&ids[2]))));
+    for _ in 0..7 {
+        window
+            .clone()
+            .load_older(window.snapshot().unwrap().revision)
+            .await
+            .unwrap();
+    }
+    let last = window.snapshot().unwrap();
+    assert_eq!(
+        last.posts.iter().map(|post| &post.id).collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+    assert!(!last.info.older_cached);
+    assert!(
+        matches!(window.observe(pinned.revision, SocialCancellation::new()).await.unwrap(),
+        WindowUpdate::Snapshot { snapshot } if snapshot.revision == last.revision)
+    );
+    window.clone().jump_to_latest(last.revision).await.unwrap();
+    assert_eq!(window.snapshot().unwrap().posts[0].id, new.id.to_hex());
+    session.invalidate();
+    assert!(matches!(window.snapshot(), Err(SocialError::Closed)));
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let old = note(&author, now - 3 * 24 * 60 * 60, "old relay note");
+    let live = note(&author, now - 2 * 24 * 60 * 60, "late relay note");
+    session
+        .clone()
+        .ingest_event(live.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let relay = TestRelay::run(
+        History::Live(Arc::new(live.clone())),
+        vec![old.clone()],
+        false,
+    )
+    .await;
+    session
+        .clone()
+        .configure_relays(vec![RelayConfig {
+            url: relay.url.clone(),
+            read: true,
+            write: false,
+            discovery: false,
+        }])
+        .await
+        .unwrap();
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::Relay {
+                url: relay.url.clone(),
+            },
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let latest = wait_window(&window, |snapshot| {
+        snapshot.info.sync == WindowSync::Current
+            && snapshot
+                .posts
+                .iter()
+                .any(|post| post.id == live.id.to_hex())
+    })
+    .await;
+    assert_eq!(latest.posts.len(), 1);
+    window.clone().load_older(latest.revision).await.unwrap();
+    let past = wait_window(&window, |snapshot| {
+        snapshot.posts.iter().any(|post| post.id == old.id.to_hex())
+    })
+    .await;
+    assert_eq!(
+        past.posts
+            .iter()
+            .map(|post| post.id.as_str())
+            .collect::<Vec<_>>(),
+        [live.id.to_hex(), old.id.to_hex()]
+    );
+    let profile = author
+        .sign_event(UnsignedEvent::new(
+            author.public_key(),
+            Timestamp::from(now),
+            Kind::Metadata,
+            [],
+            r#"{"name":"updated local profile"}"#,
+        ))
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(profile.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let related = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .all(|post| post.author.name.as_deref() == Some("updated local profile"))
+    })
+    .await;
+    assert_eq!(related.posts.len(), 2);
+    window.close_window();
+    engine.shutdown().await.unwrap();
 }
 
 #[derive(Clone)]
@@ -232,15 +495,6 @@ impl Drop for TestRelay {
     }
 }
 
-fn relay_config(url: &str) -> RelayConfig {
-    RelayConfig {
-        url: url.into(),
-        read: true,
-        write: true,
-        discovery: false,
-    }
-}
-
 fn query(author: &Keys, since: u64, until: u64) -> SyncQuery {
     SyncQuery {
         authors: vec![author.public_key().to_hex()],
@@ -252,11 +506,14 @@ fn query(author: &Keys, since: u64, until: u64) -> SyncQuery {
     }
 }
 
+#[rstest]
 #[tokio::test]
-async fn committed_eose_and_duplicate_history_are_distinct_from_a_disconnect() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root);
-    let session = activate(&engine, &Arc::new(TestSigner(Keys::generate()))).await;
+async fn committed_eose_and_duplicate_history_are_distinct_from_a_disconnect(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
     let author = Keys::generate();
     let now = Timestamp::now().as_secs();
     let repeated = note(&author, now - 20, "repeated event");
@@ -271,8 +528,8 @@ async fn committed_eose_and_duplicate_history_are_distinct_from_a_disconnect() {
     session
         .clone()
         .configure_relays(vec![
-            relay_config(&complete.url),
-            relay_config(&incomplete.url),
+            write_relay(&complete.url),
+            write_relay(&incomplete.url),
         ])
         .await
         .unwrap();
@@ -322,18 +579,25 @@ async fn committed_eose_and_duplicate_history_are_distinct_from_a_disconnect() {
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
+#[case::below_limit(127, CoverageState::Complete)]
+#[case::at_limit(128, CoverageState::LimitTruncated)]
 #[tokio::test]
-async fn saturated_timestamp_window_cannot_advance_coverage() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root);
-    let session = activate(&engine, &Arc::new(TestSigner(Keys::generate()))).await;
+async fn timestamp_coverage_requires_a_complete_relay_response(
+    #[future(awt)] account: TestAccount,
+    #[case] count: usize,
+    #[case] expected: CoverageState,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
     let author = Keys::generate();
     let second = Timestamp::now().as_secs() - 10;
     let event = note(&author, second, "repeated at relay page limit");
-    let relay = TestRelay::run(History::Eose, vec![event; 128], false).await;
+    let relay = TestRelay::run(History::Eose, vec![event; count], false).await;
     session
         .clone()
-        .configure_relays(vec![relay_config(&relay.url)])
+        .configure_relays(vec![write_relay(&relay.url)])
         .await
         .unwrap();
     let report = session
@@ -342,21 +606,27 @@ async fn saturated_timestamp_window_cannot_advance_coverage() {
         .await
         .unwrap();
     assert!(!report.is_empty());
+    let complete_through = (expected == CoverageState::Complete).then_some(second);
     assert!(
         report
             .iter()
-            .all(|coverage| coverage.state == CoverageState::LimitTruncated
-                && coverage.complete_through.is_none()),
+            .all(|coverage| coverage.state == expected
+                && coverage.complete_through == complete_through),
         "{report:?}"
     );
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn relay_eose_cannot_checkpoint_an_event_when_the_lmdb_map_is_full() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine_with_timeout(&root, 750);
-    let session = activate(&engine, &Arc::new(TestSigner(Keys::generate()))).await;
+async fn relay_eose_cannot_checkpoint_an_event_when_the_lmdb_map_is_full(
+    #[future(awt)]
+    #[with(750)]
+    account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
     let filler = Keys::generate();
     let now = Timestamp::now().as_secs();
     let body = "x".repeat(31_000);
@@ -381,7 +651,7 @@ async fn relay_eose_cannot_checkpoint_an_event_when_the_lmdb_map_is_full() {
     let relay = TestRelay::run(History::Eose, vec![uncommitted.clone()], false).await;
     session
         .clone()
-        .configure_relays(vec![relay_config(&relay.url)])
+        .configure_relays(vec![write_relay(&relay.url)])
         .await
         .unwrap();
     let report = session
@@ -402,18 +672,21 @@ async fn relay_eose_cannot_checkpoint_an_event_when_the_lmdb_map_is_full() {
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn subscription_commits_an_event_sent_after_eose_and_cancels() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root);
-    let session = activate(&engine, &Arc::new(TestSigner(Keys::generate()))).await;
+async fn subscription_commits_an_event_sent_after_eose_and_cancels(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
     let author = Keys::generate();
     let now = Timestamp::now().as_secs();
     let event = Arc::new(note(&author, now, "after EOSE"));
     let relay = TestRelay::run(History::Live(event.clone()), vec![], false).await;
     session
         .clone()
-        .configure_relays(vec![relay_config(&relay.url)])
+        .configure_relays(vec![write_relay(&relay.url)])
         .await
         .unwrap();
     let mut scope = query(&author, now - 10, now);
@@ -445,17 +718,20 @@ async fn subscription_commits_an_event_sent_after_eose_and_cancels() {
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn negentropy_download_does_not_republish_cache_only_events() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root);
-    let session = activate(&engine, &Arc::new(TestSigner(Keys::generate()))).await;
+async fn negentropy_download_does_not_republish_cache_only_events(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
     let relay = LocalRelay::builder().build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     session
         .clone()
-        .configure_relays(vec![relay_config(&url)])
+        .configure_relays(vec![write_relay(&url)])
         .await
         .unwrap();
 
@@ -511,11 +787,14 @@ async fn negentropy_download_does_not_republish_cache_only_events() {
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn nip65_discovery_routes_authors_to_their_outbox_as_one_scope() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root);
-    let session = activate(&engine, &Arc::new(TestSigner(Keys::generate()))).await;
+async fn nip65_discovery_routes_authors_to_their_outbox_as_one_scope(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
     let authors = [Keys::generate(), Keys::generate()];
     let now = Timestamp::now().as_secs();
     let expected = authors
@@ -575,44 +854,22 @@ async fn nip65_discovery_routes_authors_to_their_outbox_as_one_scope() {
     engine.shutdown().await.unwrap();
 }
 
-async fn await_publication(
-    session: &Arc<SocialSession>,
-    token: &str,
-    reached: impl Fn(&Publication) -> bool,
-) -> Publication {
-    let mut interval = tokio::time::interval(Duration::from_millis(50));
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            interval.tick().await;
-            let status = session
-                .clone()
-                .publication_status(token.into())
-                .await
-                .unwrap()
-                .unwrap();
-            if reached(&status) {
-                return status;
-            }
-        }
-    })
-    .await
-    .expect("publication did not reach the expected relay state")
-}
-
+#[rstest]
 #[tokio::test]
-async fn lost_ack_retries_the_original_signed_event_after_account_reopen() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root);
-    let signer = Arc::new(TestSigner(Keys::generate()));
-    let session = activate(&engine, &signer).await;
+async fn lost_ack_retries_the_original_signed_event_after_account_reopen(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
     let mut stable = TestRelay::run(History::Eose, vec![], false).await;
     let mut unreliable = TestRelay::run(History::Eose, vec![], true).await;
     session
         .clone()
-        .configure_relays(vec![
-            relay_config(&stable.url),
-            relay_config(&unreliable.url),
-        ])
+        .configure_relays(vec![write_relay(&stable.url), write_relay(&unreliable.url)])
         .await
         .unwrap();
     let enqueue = |active: Arc<SocialSession>| {
@@ -625,7 +882,7 @@ async fn lost_ack_retries_the_original_signed_event_after_account_reopen() {
     enqueue(session.clone()).await.unwrap();
     let first = unreliable.next_published().await;
     assert_eq!(stable.next_published().await.as_json(), first.as_json());
-    let uncertain = await_publication(&session, "note-1", |status| {
+    let uncertain = await_publication(&session, "note-1", Duration::from_secs(15), |status| {
         status
             .relays
             .iter()
@@ -645,14 +902,14 @@ async fn lost_ack_retries_the_original_signed_event_after_account_reopen() {
     engine.clone().retire(session.generation()).await.unwrap();
     assert!(matches!(enqueue(session).await, Err(SocialError::Retired)));
 
-    let reopened = activate(&engine, &signer).await;
+    let reopened = enable(&engine, &signer).await;
     assert_eq!(
         enqueue(reopened.clone()).await.unwrap().event_id,
         uncertain.event_id
     );
     let repeated = unreliable.next_published().await;
     assert_eq!(repeated.as_json(), first.as_json());
-    let done = await_publication(&reopened, "note-1", |status| {
+    let done = await_publication(&reopened, "note-1", Duration::from_secs(15), |status| {
         status.state == PublicationState::Replicated
     })
     .await;
@@ -672,15 +929,42 @@ async fn lost_ack_retries_the_original_signed_event_after_account_reopen() {
             .attempts,
         2
     );
+    let window = reopened
+        .open_feed(
+            FeedSource::Profile {
+                public_key: signer.0.public_key().to_hex(),
+            },
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let view = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .any(|post| post.id == repeated.id.to_hex())
+    })
+    .await;
+    assert_eq!(
+        view.posts[0].publication,
+        Some(PublicationState::Replicated)
+    );
+    window.close_window();
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
 #[tokio::test]
-async fn addressable_history_is_preserved_and_withdrawal_requires_the_author() {
-    let root = tempfile::tempdir().unwrap();
-    let engine = engine(&root);
-    let signer = Arc::new(TestSigner(Keys::generate()));
-    let session = activate(&engine, &signer).await;
+async fn addressable_history_is_preserved_and_withdrawal_requires_the_author(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
     let now = Timestamp::now();
     let article = |identifier: &str, content: &str| {
         signer

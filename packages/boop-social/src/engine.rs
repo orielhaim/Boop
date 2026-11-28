@@ -98,6 +98,7 @@ impl SocialEngine {
                 worker: Default::default(),
                 wake: Default::default(),
                 active_send: Default::default(),
+                windows: Arc::new(Semaphore::new(8)),
             });
             state.active = Some(session.clone());
             Ok(session)

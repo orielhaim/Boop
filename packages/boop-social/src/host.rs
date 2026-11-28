@@ -13,6 +13,7 @@ pub enum SigningPurpose {
     PublicTextNote,
     PublicEvent,
     PublicIdentityState,
+    PublicMediaUpload,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -62,6 +63,47 @@ pub(crate) fn parse_account(account: &str) -> Result<PublicKey, SocialError> {
 }
 
 impl AccountSigner {
+    pub(crate) async fn sign_media_upload(
+        &self,
+        mut event: UnsignedEvent,
+    ) -> Result<Event, SocialError> {
+        if event.kind != Kind::BlossomAuth
+            || event.pubkey != self.account
+            || event.content != crate::media::UPLOAD_CONTENT
+            || event.tags.len() != 4
+        {
+            return Err(SocialError::Unauthorized);
+        }
+        event.ensure_id();
+        self.sign_for(event, SigningPurpose::PublicMediaUpload)
+            .await
+    }
+
+    async fn sign_for(
+        &self,
+        unsigned: UnsignedEvent,
+        purpose: SigningPurpose,
+    ) -> Result<Event, SocialError> {
+        self.authorize().await?;
+        let signature = self
+            .host
+            .sign_event(SignEventRequest {
+                version: 1,
+                account: self.account.to_hex(),
+                generation: self.generation,
+                purpose,
+                unsigned_json: unsigned.as_json(),
+            })
+            .await?;
+        let signature =
+            Signature::from_hex(&signature).map_err(|_| SocialError::InvalidSignature)?;
+        let event = unsigned
+            .add_signature(signature)
+            .map_err(|_| SocialError::InvalidSignature)?;
+        self.authorize().await?;
+        Ok(event)
+    }
+
     pub(crate) async fn authorize(&self) -> Result<(), SocialError> {
         let actual = self.host.public_key().await?;
         if parse_account(&actual).ok() != Some(self.account) {
@@ -154,24 +196,7 @@ impl AsyncSignEvent for AccountSigner {
             };
             unsigned.ensure_id();
             protocol::validate_unsigned(&unsigned)?;
-            self.authorize().await?;
-            let signature = self
-                .host
-                .sign_event(SignEventRequest {
-                    version: 1,
-                    account: self.account.to_hex(),
-                    generation: self.generation,
-                    purpose,
-                    unsigned_json: unsigned.as_json(),
-                })
-                .await?;
-            let signature =
-                Signature::from_hex(&signature).map_err(|_| SocialError::InvalidSignature)?;
-            let event = unsigned
-                .add_signature(signature)
-                .map_err(|_| SocialError::InvalidSignature)?;
-            self.authorize().await?;
-            Ok(event)
+            self.sign_for(unsigned, purpose).await
         })
     }
 }

@@ -267,7 +267,7 @@ impl RelayEndpoint {
         Ok(Self(url))
     }
 
-    async fn resolve(
+    pub(crate) async fn resolve(
         &self,
         dns: Arc<Semaphore>,
         operation: &Operation,

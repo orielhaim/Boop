@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
-use nostr::prelude::{Event, Kind, PublicKey, Timestamp};
+use jiff::SignedDuration;
+use nostr::prelude::{Event, Kind, PublicKey};
 use nostr_gossip::{BestRelaySelection, GossipAllowedRelays, NostrGossip};
 use nostr_gossip_memory::prelude::NostrGossipMemory;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::SocialError;
 use crate::relay::canonical_url;
+use crate::time;
 
 const MAX_CONFIGURED_RELAYS: usize = 64;
 
@@ -283,7 +285,7 @@ pub(crate) fn discovery_targets(
     conn: &Connection,
     authors: &[PublicKey],
 ) -> Result<Vec<(String, Vec<PublicKey>)>, SocialError> {
-    let now = Timestamp::now().as_secs() as i64;
+    let now = time::now().as_second();
     let mut result = Vec::new();
     let mut statement = conn
         .prepare_cached(
@@ -317,23 +319,28 @@ pub(crate) fn mark_discovered(
     authors: &[PublicKey],
     complete: bool,
 ) -> Result<(), SocialError> {
-    let now = Timestamp::now().as_secs() as i64;
+    let now = time::now();
+    let ttl = if complete {
+        SignedDuration::from_mins(15)
+    } else {
+        SignedDuration::from_secs(30)
+    };
+    let expires = time::shift(now, ttl).as_second();
     let transaction = conn
         .unchecked_transaction()
         .map_err(private_storage_error)?;
     transaction
-        .execute("DELETE FROM discovery_attempts WHERE expires <= ?1", [now])
+        .execute(
+            "DELETE FROM discovery_attempts WHERE expires <= ?1",
+            [now.as_second()],
+        )
         .map_err(private_storage_error)?;
     for author in authors {
         transaction
             .execute(
                 "INSERT INTO discovery_attempts(relay,author,expires) VALUES (?1,?2,?3)
              ON CONFLICT(relay,author) DO UPDATE SET expires=excluded.expires",
-                (
-                    relay,
-                    author.to_hex(),
-                    now + if complete { 900 } else { 30 },
-                ),
+                (relay, author.to_hex(), expires),
             )
             .map_err(private_storage_error)?;
     }

@@ -1,4 +1,4 @@
-use nostr::prelude::{Event, EventId, Kind, PublicKey, RelayUrl, Tag, Timestamp, UnsignedEvent};
+use nostr::prelude::{Event, EventId, Kind, PublicKey, RelayUrl, Tag, UnsignedEvent};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -277,12 +277,24 @@ pub(crate) fn prepare(
     if !changed {
         return Ok(None);
     }
-    let now = Timestamp::now();
-    let timestamp = current.map_or(now, |event| now.max(event.created_at + 1u64));
-    if timestamp.as_secs() > now.as_secs().saturating_add(300) {
+    let now = crate::time::now();
+    let timestamp = match current {
+        Some(event) => crate::time::from_seconds(event.created_at.as_secs())
+            .and_then(|previous| previous.checked_add(crate::time::SECOND).ok())
+            .ok_or(SocialError::IdentityConflict)?
+            .max(now),
+        None => now,
+    };
+    if timestamp - now > jiff::SignedDuration::from_mins(5) {
         return Err(SocialError::IdentityConflict);
     }
-    let mut unsigned = UnsignedEvent::new(account, timestamp, kind, tags, content);
+    let mut unsigned = UnsignedEvent::new(
+        account,
+        crate::time::to_nostr(timestamp),
+        kind,
+        tags,
+        content,
+    );
     unsigned.ensure_id();
     protocol::validate_unsigned(&unsigned)?;
     Ok(Some(unsigned))
@@ -385,7 +397,7 @@ fn append_relay_role(
 #[cfg(test)]
 mod tests {
     use nostr::event::SignEvent;
-    use nostr::prelude::Keys;
+    use nostr::prelude::{Keys, Timestamp};
     use serde_json::json;
 
     use super::*;

@@ -1,0 +1,1615 @@
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
+
+use nostr::nips::nip01::Nip01Tag;
+use nostr::nips::nip10::{Marker, Nip10Tag};
+use nostr::nips::nip18::Nip18Tag;
+use nostr::nips::nip22::{self, CommentTarget, Nip22Tag};
+use nostr::nips::nip30::Nip30Tag;
+use nostr::nips::nip73::ExternalContentId;
+use nostr::prelude::{
+    Coordinate, Event, EventId, Filter, Kind, MatchEventOptions, Metadata, PublicKey, RelayUrl,
+    Signature, SingleLetterTag, Tag, Timestamp,
+};
+use nostrdb::{Filter as NativeFilter, Ndb, NdbStrVariant, Note, Transaction};
+use rusqlite::Connection;
+
+use crate::content::{self, ContentDocument, ContentNode};
+use crate::media::{self, MediaAttachment};
+use crate::{PublicationState, SocialError, protocol, publication, relay};
+
+const FILTER_BATCH: usize = 48;
+const REPLACEMENT_LIMIT: i32 = 4097;
+const RELATED_LIMIT: usize = 512;
+const MAX_REFERENCE_LOOKUPS: usize = 192;
+const MAX_HINTS: usize = 8;
+const MAX_TAG_INDEX_BYTES: usize = 246;
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ContentTarget {
+    Event { id: String },
+    Address { coordinate: String },
+    External { identifier: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ProfileSummary {
+    pub public_key: String,
+    pub metadata_event_id: Option<String>,
+    pub name: Option<String>,
+    pub display_name: Option<String>,
+    pub about: Option<String>,
+    pub picture: Option<String>,
+    pub banner: Option<String>,
+    pub website: Option<String>,
+    /// The author's claim. This field does not indicate independent verification.
+    pub nip05: Option<String>,
+    pub media: Vec<MediaAttachment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PostVisibility {
+    Visible,
+    Sensitive,
+    Expired,
+    Withdrawn,
+    Muted,
+    Superseded,
+}
+
+impl PostVisibility {
+    pub(crate) fn visible(self) -> bool {
+        matches!(self, Self::Visible | Self::Sensitive)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AuthorRelationship {
+    pub is_self: bool,
+    pub follows: Option<bool>,
+    pub follows_you: Option<bool>,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Record)]
+pub struct ReactionLabel {
+    pub text: String,
+    pub emoji_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ReactionSummary {
+    pub reaction: ReactionLabel,
+    pub known_count: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct EngagementSummary {
+    pub known_replies: u32,
+    pub known_reposts: u32,
+    pub known_quotes: u32,
+    pub reactions: Vec<ReactionSummary>,
+    pub your_reactions: Vec<ReactionLabel>,
+    pub scan_limited: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PostPreview {
+    pub id: String,
+    pub kind: PostKind,
+    pub author: ProfileSummary,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub title: Option<String>,
+    pub excerpt: Option<String>,
+    pub visibility: PostVisibility,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ContentReference {
+    pub target: ContentTarget,
+    pub preview: Option<PostPreview>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PostKind {
+    Note,
+    Picture,
+    Video,
+    Article,
+    Comment,
+    Repost,
+    Poll,
+}
+
+impl PostKind {
+    fn from_nostr(kind: Kind) -> Option<Self> {
+        Some(match kind.as_u16() {
+            1 => Self::Note,
+            20 => Self::Picture,
+            21 | 22 => Self::Video,
+            30023 => Self::Article,
+            1111 => Self::Comment,
+            6 | 16 => Self::Repost,
+            1068 => Self::Poll,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PostView {
+    pub id: String,
+    pub coordinate: Option<String>,
+    pub kind: PostKind,
+    pub author: ProfileSummary,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub title: Option<String>,
+    pub content_warning: Option<String>,
+    pub content: Option<ContentDocument>,
+    pub attachments: Vec<MediaAttachment>,
+    pub mentions: Vec<ProfileSummary>,
+    pub references: Vec<ContentReference>,
+    pub reply_to: Option<ContentTarget>,
+    pub thread_root: Option<ContentTarget>,
+    pub quote: Option<ContentReference>,
+    pub repost: Option<ContentReference>,
+    pub engagement: EngagementSummary,
+    pub relationship: AuthorRelationship,
+    pub publication: Option<PublicationState>,
+    pub visibility: PostVisibility,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Target {
+    Event(EventId),
+    Address(Coordinate),
+    External(String),
+}
+
+impl Target {
+    pub(crate) fn parse(value: &ContentTarget) -> Result<Self, SocialError> {
+        match value {
+            ContentTarget::Event { id } => EventId::from_hex(id).ok().map(Self::Event),
+            ContentTarget::Address { coordinate } => {
+                valid_coordinate(coordinate).map(Self::Address)
+            }
+            ContentTarget::External { identifier } => external_identifier(identifier),
+        }
+        .ok_or(SocialError::InvalidConfiguration)
+    }
+
+    pub(crate) fn view(&self) -> ContentTarget {
+        match self {
+            Self::Event(id) => ContentTarget::Event { id: id.to_hex() },
+            Self::Address(coordinate) => ContentTarget::Address {
+                coordinate: coordinate.to_string(),
+            },
+            Self::External(identifier) => ContentTarget::External {
+                identifier: content::sanitize_text(identifier).into_owned(),
+            },
+        }
+    }
+
+    pub(crate) fn aliases(event: &Event) -> impl Iterator<Item = Self> {
+        std::iter::once(Self::Event(event.id)).chain(
+            event
+                .coordinate()
+                .and_then(validate_coordinate)
+                .map(Self::Address),
+        )
+    }
+
+    pub(crate) fn matches(&self, event: &Event) -> bool {
+        match self {
+            Self::Event(id) => *id == event.id,
+            Self::Address(address) => event.coordinate().as_ref() == Some(address),
+            Self::External(_) => false,
+        }
+    }
+}
+
+fn external_identifier(value: &str) -> Option<Target> {
+    if value.is_empty()
+        || value.len() > 512
+        || value.chars().any(char::is_control)
+        || content::contains_secret_identifier(value)
+    {
+        return None;
+    }
+    if let ExternalContentId::Url(url) = value.parse::<ExternalContentId>().ok()?
+        && (!matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some())
+    {
+        return None;
+    }
+    Some(Target::External(value.to_owned()))
+}
+
+fn valid_coordinate(value: &str) -> Option<Coordinate> {
+    if value.len() > crate::config::MAX_EVENT_BYTES {
+        return None;
+    }
+    let coordinate = Coordinate::parse(value).ok()?;
+    validate_coordinate(coordinate)
+}
+
+fn validate_coordinate(coordinate: Coordinate) -> Option<Coordinate> {
+    coordinate.public_key.xonly().ok()?;
+    protocol::classify(coordinate.kind).ok()?;
+    (coordinate.identifier.len() <= 4096
+        && !coordinate.identifier.chars().any(char::is_control)
+        && !content::contains_secret_identifier(&coordinate.identifier)
+        && (coordinate.kind.is_replaceable() || coordinate.kind.is_addressable()))
+    .then_some(coordinate)
+}
+
+#[derive(Clone)]
+pub(crate) struct Reference {
+    pub(crate) target: Target,
+    relay: Option<RelayUrl>,
+    kind: Option<Kind>,
+}
+
+impl Reference {
+    fn new(target: Target, relay: Option<RelayUrl>, kind: Option<Kind>) -> Self {
+        Self {
+            target,
+            relay,
+            kind,
+        }
+    }
+
+    pub(crate) fn hint(&self, allow_loopback: bool) -> Option<String> {
+        let url = self.relay.as_ref()?.to_string();
+        if content::contains_secret_identifier(&url) {
+            return None;
+        }
+        relay::canonical_url(&url, allow_loopback).ok()
+    }
+
+    pub(crate) fn matches(&self, event: &Event) -> bool {
+        self.target.matches(event) && self.kind.is_none_or(|kind| event.kind == kind)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ReplyReferences {
+    pub(crate) root: Option<Reference>,
+    pub(crate) parent: Option<Reference>,
+    pub(crate) explicit_root: bool,
+}
+
+pub(crate) fn reply_references(event: &Event) -> ReplyReferences {
+    match event.kind {
+        Kind::TextNote => nip10_references(event),
+        Kind::Comment => ReplyReferences {
+            root: comment_address(event, true)
+                .or_else(|| nip22::extract_root(event).and_then(comment_reference)),
+            parent: comment_address(event, false)
+                .or_else(|| nip22::extract_parent(event).and_then(comment_reference)),
+            explicit_root: true,
+        },
+        _ => ReplyReferences::default(),
+    }
+}
+
+fn nip10_references(event: &Event) -> ReplyReferences {
+    let mut root: Option<Reference> = None;
+    let mut parent: Option<Reference> = None;
+    let mut positional = Vec::new();
+    let mut marked = false;
+    for tag in event.tags.iter() {
+        let [name, _, rest @ ..] = tag.as_slice() else {
+            continue;
+        };
+        if name != "e" || rest.get(1).is_some_and(|marker| marker == "mention") {
+            continue;
+        }
+        let Ok(Nip10Tag::Event {
+            id,
+            relay_hint,
+            marker,
+            ..
+        }) = Nip10Tag::try_from(tag)
+        else {
+            continue;
+        };
+        let reference = Reference::new(Target::Event(id), relay_hint, Some(Kind::TextNote));
+        marked |= marker.is_some();
+        match marker {
+            Some(Marker::Root) => {
+                if root
+                    .as_ref()
+                    .is_some_and(|first| first.target != reference.target)
+                {
+                    return ReplyReferences::default();
+                }
+                root = Some(reference);
+            }
+            Some(Marker::Reply) => {
+                if parent
+                    .as_ref()
+                    .is_some_and(|first| first.target != reference.target)
+                {
+                    return ReplyReferences::default();
+                }
+                parent = Some(reference);
+            }
+            None => positional.push(reference),
+        }
+    }
+    if marked {
+        ReplyReferences {
+            parent: parent.or_else(|| root.clone()),
+            explicit_root: root.is_some(),
+            root,
+        }
+    } else {
+        ReplyReferences {
+            explicit_root: positional.len() > 1,
+            root: positional.first().cloned(),
+            parent: positional.pop(),
+        }
+    }
+}
+
+fn comment_address(event: &Event, root: bool) -> Option<Reference> {
+    let mut address = None;
+    let mut kind = None;
+    for tag in event
+        .tags
+        .iter()
+        .filter_map(|tag| Nip22Tag::try_from(tag).ok())
+    {
+        match tag {
+            Nip22Tag::Coordinate {
+                coordinate,
+                relay_hint,
+                uppercase,
+            } if uppercase == root => {
+                let coordinate = validate_coordinate(coordinate)?;
+                let target = Target::Address(coordinate.clone());
+                if address
+                    .as_ref()
+                    .is_some_and(|previous: &Reference| previous.target != target)
+                {
+                    return None;
+                }
+                address = Some(Reference::new(target, relay_hint, Some(coordinate.kind)));
+            }
+            Nip22Tag::Kind {
+                kind: declared,
+                uppercase,
+            } if uppercase == root => {
+                if kind.is_some_and(|previous| previous != declared) {
+                    return None;
+                }
+                kind = Some(declared);
+            }
+            _ => {}
+        }
+    }
+    address.filter(|address| address.kind == kind)
+}
+
+fn comment_reference(target: CommentTarget<'_>) -> Option<Reference> {
+    Some(match target {
+        CommentTarget::Event {
+            id,
+            relay_hint,
+            kind,
+            ..
+        } => {
+            if kind.is_some_and(|kind| kind == Kind::TextNote || !post_kind(kind)) {
+                return None;
+            }
+            Reference::new(
+                Target::Event(id),
+                relay_hint.map(|hint| hint.into_owned()),
+                kind,
+            )
+        }
+        CommentTarget::Coordinate {
+            address,
+            relay_hint,
+        } => Reference::new(
+            Target::Address(validate_coordinate(address.into_owned())?),
+            relay_hint.map(|hint| hint.into_owned()),
+            None,
+        ),
+        CommentTarget::External { content, .. } => {
+            Reference::new(external_identifier(&content.to_string())?, None, None)
+        }
+    })
+}
+
+fn quote_reference(tag: &Tag) -> Option<Reference> {
+    match Nip18Tag::try_from(tag).ok()? {
+        Nip18Tag::Quote { id, relay_hint, .. } => {
+            Some(Reference::new(Target::Event(id), relay_hint, None))
+        }
+        Nip18Tag::QuoteAddress {
+            coordinate,
+            relay_hint,
+        } => Some(Reference::new(
+            Target::Address(validate_coordinate(coordinate)?),
+            relay_hint,
+            None,
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn repost_reference(event: &Event) -> Option<Reference> {
+    let kind = match event.kind {
+        Kind::Repost => Some(Kind::TextNote),
+        Kind::GenericRepost => event
+            .tags
+            .iter()
+            .find_map(|tag| match Nip18Tag::try_from(tag) {
+                Ok(Nip18Tag::Kind(kind)) if post_kind(kind) => Some(kind),
+                _ => None,
+            }),
+        _ => return None,
+    };
+    let id = event
+        .tags
+        .iter()
+        .rev()
+        .find_map(|tag| match Nip18Tag::try_from(tag) {
+            Ok(Nip18Tag::Event { id, relay_hint }) => {
+                Some(Reference::new(Target::Event(id), relay_hint, kind))
+            }
+            _ => None,
+        });
+    id.or_else(|| {
+        let kind = kind?;
+        if !kind.is_addressable() {
+            return None;
+        }
+        event
+            .tags
+            .iter()
+            .find_map(|tag| match Nip01Tag::try_from(tag) {
+                Ok(Nip01Tag::Coordinate {
+                    coordinate,
+                    relay_hint,
+                }) if coordinate.kind == kind => Some(Reference::new(
+                    Target::Address(validate_coordinate(coordinate)?),
+                    relay_hint,
+                    Some(kind),
+                )),
+                _ => None,
+            })
+    })
+}
+
+pub(crate) fn post_kind(kind: Kind) -> bool {
+    PostKind::from_nostr(kind).is_some()
+}
+
+pub(crate) fn native_filter(filter: &Filter) -> Result<NativeFilter, SocialError> {
+    let ids = filter.ids.as_ref().map_or(0, BTreeSet::len)
+        + filter.authors.as_ref().map_or(0, BTreeSet::len);
+    let tag_bytes = filter
+        .generic_tags
+        .values()
+        .flatten()
+        .map(|value| value.len() + 8)
+        .sum::<usize>();
+    let tag_count = filter
+        .generic_tags
+        .values()
+        .map(BTreeSet::len)
+        .sum::<usize>();
+    let data = ids * 32 + tag_bytes + filter.search.as_ref().map_or(0, String::len);
+    let elements = (ids + tag_count + 24) * 8;
+    // The native builder splits each 4 KiB page into element and data arenas.
+    let pages = 1 + (data / 3072).max(elements / 1024);
+    if pages > 256 || filter.generic_tags.len() > 4 {
+        return Err(SocialError::InvalidConfiguration);
+    }
+    let mut out = NativeFilter::new_with_capacity(pages as i32);
+    if let Some(ids) = &filter.ids {
+        out = out.ids(ids.iter().map(EventId::as_bytes));
+    }
+    if let Some(authors) = &filter.authors {
+        out = out.authors(authors.iter().map(PublicKey::as_bytes));
+    }
+    if let Some(kinds) = &filter.kinds {
+        out = out.kinds(kinds.iter().map(|kind| u64::from(kind.as_u16())));
+    }
+    if let Some(since) = filter.since {
+        out = out.since(since.as_secs());
+    }
+    if let Some(until) = filter.until {
+        // NostrDB seeks and matches an exclusive upper time bound.
+        out = out.until(until.as_secs().saturating_add(1));
+    }
+    if let Some(limit) = filter.limit {
+        out = out.limit(limit as u64);
+    }
+    if let Some(search) = &filter.search {
+        if search.contains('\0') {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        out = out.search(search);
+    }
+    for (name, tags) in &filter.generic_tags {
+        out.start_tag_field(name.as_char())
+            .map_err(|_| SocialError::InvalidConfiguration)?;
+        for value in tags.iter() {
+            if value.contains('\0') {
+                return Err(SocialError::InvalidConfiguration);
+            }
+            if let Ok(id) = EventId::from_hex(value) {
+                out.add_id_element(id.as_bytes())
+            } else {
+                out.add_str_element(value)
+            }
+            .map_err(|_| SocialError::InvalidConfiguration)?;
+        }
+        out.end_field();
+    }
+    Ok(out.build())
+}
+
+pub(crate) fn event_from_note(note: &Note<'_>) -> Result<Event, SocialError> {
+    let kind = Kind::from_u16(u16::try_from(note.kind()).map_err(|_| SocialError::InvalidEvent)?);
+    protocol::classify(kind)?;
+    if note.is_rumor() {
+        return Err(SocialError::InvalidEvent);
+    }
+    let tags = note
+        .tags()
+        .iter()
+        .map(|tag| {
+            Tag::parse(tag.into_iter().map(|value| match value.variant() {
+                NdbStrVariant::Str(text) => text.to_owned(),
+                NdbStrVariant::Id(bytes) => EventId::from_byte_array(*bytes).to_hex(),
+            }))
+            .map_err(|_| SocialError::InvalidEvent)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Event::new(
+        EventId::from_byte_array(*note.id()),
+        PublicKey::from_slice(note.pubkey()).map_err(|_| SocialError::InvalidEvent)?,
+        Timestamp::from_secs(note.created_at()),
+        kind,
+        tags,
+        note.content(),
+        Signature::from_byte_array(*note.sig()),
+    ))
+}
+
+pub(crate) struct ReadView<'a> {
+    pub(crate) db: &'a Ndb,
+    pub(crate) transaction: Transaction,
+    private: &'a Connection,
+    viewer: PublicKey,
+    pub(crate) allow_loopback: bool,
+}
+
+pub(crate) struct ProjectedPosts {
+    pub(crate) posts: Vec<PostView>,
+    pub(crate) related: Vec<Filter>,
+    pub(crate) missing: Vec<Filter>,
+    pub(crate) hints: Vec<String>,
+    pub(crate) next_expiration: Option<jiff::Timestamp>,
+}
+
+impl<'a> ReadView<'a> {
+    pub(crate) fn new(
+        db: &'a Ndb,
+        private: &'a Connection,
+        viewer: PublicKey,
+        allow_loopback: bool,
+    ) -> Result<Self, SocialError> {
+        Ok(Self {
+            db,
+            transaction: Transaction::new(db).map_err(|_| SocialError::PublicStorage)?,
+            private,
+            viewer,
+            allow_loopback,
+        })
+    }
+
+    pub(crate) fn event(&self, id: EventId) -> Result<Option<Event>, SocialError> {
+        match self.db.get_note_by_id(&self.transaction, id.as_bytes()) {
+            Ok(note) => match event_from_note(&note) {
+                Ok(event) => Ok(Some(event)),
+                Err(SocialError::InvalidEvent) => Ok(None),
+                Err(error) => Err(error),
+            },
+            Err(nostrdb::Error::NotFound) => Ok(None),
+            Err(_) => Err(SocialError::PublicStorage),
+        }
+    }
+
+    pub(crate) fn resolve(&self, target: &Target) -> Result<Option<Event>, SocialError> {
+        match target {
+            Target::Event(id) => self.event(*id),
+            Target::Address(address) => self.latest(address),
+            Target::External(_) => Ok(None),
+        }
+    }
+
+    fn scan_unindexed(&self, filter: &Filter, limit: usize) -> Result<Vec<Event>, SocialError> {
+        let mut broad = filter.clone();
+        broad.limit = Some(REPLACEMENT_LIMIT as usize);
+        broad.generic_tags.retain(|_, values| {
+            values
+                .iter()
+                .all(|value| value.len() <= MAX_TAG_INDEX_BYTES)
+        });
+        let native = native_filter(&broad)?;
+        self.db
+            .try_fold(
+                &self.transaction,
+                &[native],
+                Ok((Vec::new(), 0)),
+                |result, note| {
+                    let (mut events, scanned) = result.expect("visitor stops on error");
+                    if scanned + 1 >= REPLACEMENT_LIMIT {
+                        return ControlFlow::Break(Err(SocialError::PublicStorage));
+                    }
+                    let event = match event_from_note(&note) {
+                        Ok(event) => event,
+                        Err(error) => return ControlFlow::Break(Err(error)),
+                    };
+                    if filter.match_event(&event, MatchEventOptions::new()) {
+                        events.push(event);
+                        if events.len() >= limit {
+                            return ControlFlow::Break(Ok((events, scanned + 1)));
+                        }
+                    }
+                    ControlFlow::Continue(Ok((events, scanned + 1)))
+                },
+            )
+            .map_err(|_| SocialError::PublicStorage)?
+            .map(|(matches, _)| matches)
+    }
+
+    pub(crate) fn latest(&self, coordinate: &Coordinate) -> Result<Option<Event>, SocialError> {
+        Ok(self
+            .latest_many(std::slice::from_ref(coordinate))?
+            .remove(coordinate))
+    }
+
+    fn latest_many(
+        &self,
+        coordinates: &[Coordinate],
+    ) -> Result<BTreeMap<Coordinate, Event>, SocialError> {
+        let mut latest = BTreeMap::new();
+        for batch in coordinates.chunks(16) {
+            let filters = batch
+                .iter()
+                .map(|coordinate| {
+                    let mut filter = protocol::replacement_filter(coordinate);
+                    // Oversize keys are skipped by NostrDB's native tag index.
+                    if coordinate.identifier.len() > MAX_TAG_INDEX_BYTES {
+                        filter.generic_tags.clear();
+                        filter = filter.limit(REPLACEMENT_LIMIT as usize);
+                    } else {
+                        filter = filter.limit(2);
+                    }
+                    native_filter(&filter)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut ties = BTreeSet::new();
+            let retrieved = self
+                .db
+                .try_fold(&self.transaction, &filters, Ok(()), |outcome, note| {
+                    let event = match event_from_note(&note) {
+                        Ok(event) => event,
+                        Err(error) => return ControlFlow::Break(Err(error)),
+                    };
+                    if let Some(coordinate) = event.coordinate()
+                        && batch.contains(&coordinate)
+                    {
+                        match latest.entry(coordinate.clone()) {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(event);
+                            }
+                            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                if entry.get().created_at == event.created_at {
+                                    ties.insert(coordinate);
+                                }
+                                if protocol::wins(&event, entry.get()) {
+                                    entry.insert(event);
+                                }
+                            }
+                        }
+                    }
+                    ControlFlow::Continue(outcome)
+                })
+                .map_err(|_| SocialError::PublicStorage)?;
+            retrieved?;
+            for coordinate in ties {
+                if coordinate.identifier.len() > MAX_TAG_INDEX_BYTES {
+                    continue;
+                }
+                let winner = latest
+                    .get_mut(&coordinate)
+                    .expect("observed replacement tie");
+                let timestamp = winner.created_at;
+                let filter = protocol::replacement_filter(&coordinate)
+                    .since(timestamp)
+                    .until(timestamp);
+                let filter = native_filter(&filter)?;
+                let outcome = self
+                    .db
+                    .try_fold(&self.transaction, &[filter], Ok(0), |count, note| {
+                        let index = count.unwrap_or_default() + 1;
+                        if index >= REPLACEMENT_LIMIT {
+                            return ControlFlow::Break(Err(SocialError::PublicStorage));
+                        }
+                        if note.id() < winner.id.as_bytes() {
+                            match event_from_note(&note) {
+                                Ok(event) if event.coordinate().as_ref() == Some(&coordinate) => {
+                                    *winner = event
+                                }
+                                Ok(_) => {}
+                                Err(error) => return ControlFlow::Break(Err(error)),
+                            }
+                        }
+                        ControlFlow::Continue(Ok(index))
+                    })
+                    .map_err(|_| SocialError::PublicStorage)?;
+                outcome?;
+            }
+        }
+        Ok(latest)
+    }
+
+    pub(crate) fn posts(&self, events: &[Event]) -> Result<ProjectedPosts, SocialError> {
+        let now = crate::time::to_nostr(crate::time::now());
+        let events: Vec<_> = events
+            .iter()
+            .filter(|event| post_kind(event.kind))
+            .collect();
+        let mut projected = ProjectedPosts {
+            posts: Vec::with_capacity(events.len()),
+            related: Vec::new(),
+            missing: Vec::new(),
+            hints: Vec::new(),
+            next_expiration: None,
+        };
+        if events.is_empty() {
+            return Ok(projected);
+        }
+        let mut targets: BTreeMap<Target, Option<&Event>> = events
+            .iter()
+            .flat_map(|event| Target::aliases(event).map(|target| (target, Some(*event))))
+            .collect();
+        let mut needed_coordinates: BTreeSet<_> = events
+            .iter()
+            .filter_map(|event| event.coordinate().and_then(validate_coordinate))
+            .collect();
+        let post_inputs: Vec<_> = events.iter().map(|event| PostInput::new(event)).collect();
+        for input in &post_inputs {
+            for reference in input.references() {
+                if targets.len().saturating_sub(events.len()) >= MAX_REFERENCE_LOOKUPS
+                    && !targets.contains_key(&reference.target)
+                {
+                    continue;
+                }
+                targets.entry(reference.target.clone()).or_insert(None);
+                if let Target::Address(address) = &reference.target {
+                    needed_coordinates.insert(address.clone());
+                }
+                if projected.hints.len() < MAX_HINTS
+                    && let Some(hint) = reference.hint(self.allow_loopback)
+                    && !projected.hints.contains(&hint)
+                {
+                    projected.hints.push(hint);
+                }
+            }
+        }
+        let latest = self.latest_many(&needed_coordinates.into_iter().collect::<Vec<_>>())?;
+        let mut resolved: BTreeMap<Target, Event> = BTreeMap::new();
+        let mut missing = Vec::new();
+        for (target, known) in targets {
+            match target {
+                Target::Address(ref coordinate) => {
+                    if let Some(event) = latest.get(coordinate) {
+                        resolved.insert(target, event.clone());
+                    } else {
+                        missing.push(target);
+                    }
+                }
+                Target::Event(_) if known.is_some() => {
+                    resolved.insert(target, known.expect("checked cached event").clone());
+                }
+                Target::Event(id) => {
+                    if let Some(event) = self.event(id)? {
+                        resolved.insert(target, event);
+                    } else {
+                        missing.push(target);
+                    }
+                }
+                Target::External(_) => {}
+            }
+        }
+        projected.missing = resolution_filters(missing.iter());
+        projected.related.extend(resolution_filters(
+            resolved
+                .keys()
+                .filter(|target| matches!(target, Target::Address(_))),
+        ));
+
+        let mut authors: BTreeSet<_> = resolved.values().map(|event| event.pubkey).collect();
+        let author_limit = authors.len() + MAX_REFERENCE_LOOKUPS;
+        for input in &post_inputs {
+            for author in &input.mentions {
+                if authors.len() == author_limit {
+                    break;
+                }
+                authors.insert(*author);
+            }
+        }
+        // Follow lists and mutes are projected only from available public state.
+        // Private host relationship data must never be routed to a public relay.
+        let mut state_keys: Vec<_> = authors
+            .iter()
+            .flat_map(|key| {
+                [
+                    Coordinate::new(Kind::Metadata, *key),
+                    Coordinate::new(Kind::ContactList, *key),
+                ]
+            })
+            .collect();
+        state_keys.push(Coordinate::new(Kind::MuteList, self.viewer));
+        state_keys.push(Coordinate::new(Kind::ContactList, self.viewer));
+        state_keys.sort();
+        state_keys.dedup();
+        let author_state = self.latest_many(&state_keys)?;
+        let author_list: Vec<_> = authors.iter().copied().collect();
+        projected
+            .related
+            .extend(author_list.chunks(FILTER_BATCH).map(|chunk| {
+                Filter::new().authors(chunk.iter().copied()).kinds([
+                    Kind::Metadata,
+                    Kind::ContactList,
+                    Kind::from_u16(10063),
+                ])
+            }));
+
+        let post_targets: BTreeSet<_> = events
+            .iter()
+            .flat_map(|event| Target::aliases(event))
+            .collect();
+        let engagement_filters = reference_filters(
+            post_targets.iter(),
+            &[
+                ('e', &[1, 6, 7, 16, 1111]),
+                ('a', &[7, 16, 1111]),
+                ('q', &[1, 20, 1111, 30023]),
+            ],
+        );
+        let (mut related, scan_limited) = self.read_related(&engagement_filters, RELATED_LIMIT)?;
+        projected.related.extend(engagement_filters);
+        if scan_limited {
+            let viewer_filters: Vec<_> =
+                reference_filters(post_targets.iter(), &[('e', &[7]), ('a', &[7])])
+                    .into_iter()
+                    .map(|filter| filter.author(self.viewer))
+                    .collect();
+            let (viewer_events, _) = self.read_related(&viewer_filters, MAX_REFERENCE_LOOKUPS)?;
+            let mut seen: HashSet<_> = related.iter().map(|event| event.id).collect();
+            related.extend(
+                viewer_events
+                    .into_iter()
+                    .filter(|event| seen.insert(event.id)),
+            );
+        }
+
+        let event_ids: Vec<_> = events.iter().map(|event| event.id).collect();
+        let publication = publication::states_for_events(self.private, &event_ids)?;
+        let checked: Vec<_> = resolved
+            .values()
+            .chain(author_state.values())
+            .chain(related.iter())
+            .collect();
+        projected.next_expiration = checked
+            .iter()
+            .filter_map(|event| crate::time::expiration_cutoff(event.tags.expiration(), now))
+            .min();
+        let withdrawals = self.withdrawals(&checked)?;
+        projected.related.extend(reference_filters(
+            resolved.keys().filter(|target| {
+                !matches!(target,
+                Target::Address(address) if !address.kind.is_addressable())
+            }),
+            &[('e', &[5]), ('a', &[5])],
+        ));
+        let follows = available_state(
+            &author_state,
+            self.viewer,
+            Kind::ContactList,
+            now,
+            &withdrawals,
+        );
+        let muted = available_state(
+            &author_state,
+            self.viewer,
+            Kind::MuteList,
+            now,
+            &withdrawals,
+        );
+        let mut muted_authors = HashSet::new();
+        let mut muted_events = HashSet::new();
+        let mut muted_hashtags = HashSet::new();
+        if let Some(event) = muted {
+            for tag in event.tags.iter() {
+                let [name, value, ..] = tag.as_slice() else {
+                    continue;
+                };
+                match name.as_str() {
+                    "p" => {
+                        muted_authors.extend(PublicKey::from_hex(value).ok());
+                    }
+                    "e" => {
+                        muted_events.extend(EventId::from_hex(value).ok());
+                    }
+                    "t" => {
+                        muted_hashtags.insert(value.to_lowercase());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let viewer_follows: Option<HashSet<_>> =
+            follows.map(|event| event.tags.public_keys().collect());
+        let mut profiles = HashMap::new();
+        for author in authors {
+            let metadata =
+                available_state(&author_state, author, Kind::Metadata, now, &withdrawals);
+            profiles.insert(author, profile(author, metadata));
+        }
+        let visibility = |event: &Event| {
+            if withdrawals.contains(&event.id) {
+                PostVisibility::Withdrawn
+            } else if event.is_expired_at(now) {
+                PostVisibility::Expired
+            } else if muted_authors.contains(&event.pubkey)
+                || muted_events.contains(&event.id)
+                || event.tags.iter().any(|tag| {
+                    matches!(tag.as_slice(), [name, value, ..]
+                    if name == "t" && muted_hashtags.contains(&value.to_lowercase()))
+                })
+            {
+                PostVisibility::Muted
+            } else if event
+                .coordinate()
+                .as_ref()
+                .and_then(|coordinate| latest.get(coordinate))
+                .is_some_and(|latest| latest.id != event.id)
+            {
+                PostVisibility::Superseded
+            } else if tag_value(event, "content-warning").is_some()
+                || event.tags.iter().any(|tag| match tag.as_slice() {
+                    [name, ..] => name == "content-warning",
+                    _ => false,
+                })
+            {
+                PostVisibility::Sensitive
+            } else {
+                PostVisibility::Visible
+            }
+        };
+        let mut aggregates = aggregate_engagement(
+            &post_targets,
+            &related,
+            &resolved,
+            self.viewer,
+            &visibility,
+            scan_limited,
+        );
+        let preview = |reference: &Reference| {
+            let target = reference.target.view();
+            let preview = resolved
+                .get(&reference.target)
+                .filter(|event| post_kind(event.kind) && reference.matches(event))
+                .map(|event| {
+                    make_preview(event, profiles[&event.pubkey].clone(), visibility(event))
+                });
+            ContentReference { target, preview }
+        };
+        for (event, input) in events.into_iter().zip(post_inputs) {
+            let state = visibility(event);
+            let is_public_content = state.visible();
+            let relationship = AuthorRelationship {
+                is_self: event.pubkey == self.viewer,
+                follows: viewer_follows
+                    .as_ref()
+                    .map(|follows| follows.contains(&event.pubkey)),
+                follows_you: available_state(
+                    &author_state,
+                    event.pubkey,
+                    Kind::ContactList,
+                    now,
+                    &withdrawals,
+                )
+                .map(|event| event.tags.public_keys().any(|key| key == self.viewer)),
+                muted: muted_authors.contains(&event.pubkey),
+            };
+            let mut references = Vec::new();
+            let mut mentions = Vec::new();
+            if is_public_content {
+                let mut seen = HashSet::new();
+                references.extend(
+                    input
+                        .links
+                        .iter()
+                        .filter(|reference| {
+                            input
+                                .quote
+                                .as_ref()
+                                .is_none_or(|quote| quote.target != reference.target)
+                                && seen.insert(reference.target.clone())
+                        })
+                        .map(preview),
+                );
+                mentions.extend(
+                    input
+                        .mentions
+                        .iter()
+                        .filter_map(|author| profiles.get(author).cloned()),
+                );
+            }
+            projected.posts.push(PostView {
+                id: event.id.to_hex(),
+                coordinate: event
+                    .coordinate()
+                    .and_then(validate_coordinate)
+                    .map(|coordinate| coordinate.to_string()),
+                kind: PostKind::from_nostr(event.kind).expect("projectable post kind"),
+                author: profiles[&event.pubkey].clone(),
+                created_at: event.created_at.as_secs(),
+                expires_at: event.tags.expiration().map(|timestamp| timestamp.as_secs()),
+                title: is_public_content.then(|| title(event)).flatten(),
+                content_warning: if state == PostVisibility::Sensitive {
+                    tag_value(event, "content-warning").and_then(|value| bounded_text(value, 160))
+                } else {
+                    None
+                },
+                content: is_public_content.then_some(input.document).flatten(),
+                attachments: if is_public_content {
+                    media::attachments(event)
+                } else {
+                    Vec::new()
+                },
+                mentions,
+                references,
+                reply_to: input.reply.parent.map(|reference| reference.target.view()),
+                thread_root: input.reply.root.map(|reference| reference.target.view()),
+                quote: if is_public_content {
+                    input.quote.as_ref().map(preview)
+                } else {
+                    None
+                },
+                repost: if is_public_content {
+                    input.repost.as_ref().map(preview)
+                } else {
+                    None
+                },
+                engagement: aggregates.remove(&event.id).unwrap_or_default(),
+                relationship,
+                publication: publication.get(&event.id).copied(),
+                visibility: state,
+            });
+        }
+        projected.hints.sort_unstable();
+        Ok(projected)
+    }
+
+    pub(crate) fn read_related(
+        &self,
+        filters: &[Filter],
+        limit: usize,
+    ) -> Result<(Vec<Event>, bool), SocialError> {
+        let mut notes = BTreeMap::new();
+        let mut unindexed = Vec::new();
+        let mut limited = false;
+        for filter in filters {
+            if is_unindexed(filter) {
+                unindexed.extend(self.scan_unindexed(filter, limit + 1)?);
+                unindexed.sort_unstable_by_key(|event| (Reverse(event.created_at), event.id));
+                unindexed.dedup_by_key(|event| event.id);
+                limited |= unindexed.len() > limit;
+                unindexed.truncate(limit);
+                continue;
+            }
+            let native = native_filter(filter)?;
+            let rows = self
+                .db
+                .query(&self.transaction, &[native], (limit + 1) as i32)
+                .map_err(|_| SocialError::PublicStorage)?;
+            limited |= rows.len() > limit;
+            for row in rows {
+                notes.insert((Reverse(row.note.created_at()), *row.note.id()), row.note);
+                if notes.len() > limit {
+                    limited = true;
+                    notes.pop_last();
+                }
+            }
+        }
+        let mut events = notes
+            .into_values()
+            .map(|note| event_from_note(&note))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !unindexed.is_empty() {
+            events.extend(unindexed);
+            events.sort_unstable_by_key(|event| (Reverse(event.created_at), event.id));
+            events.dedup_by_key(|event| event.id);
+            limited |= events.len() > limit;
+            events.truncate(limit);
+        }
+        Ok((events, limited))
+    }
+
+    fn withdrawals(&self, targets: &[&Event]) -> Result<HashSet<EventId>, SocialError> {
+        let mut index: HashMap<Target, Vec<&Event>> = HashMap::new();
+        for event in targets {
+            for alias in Target::aliases(event).filter(|target| {
+                !matches!(target, Target::Address(address) if !address.kind.is_addressable())
+            }) {
+                index.entry(alias).or_default().push(event);
+            }
+        }
+        let mut withdrawn = HashSet::new();
+        let mut apply = |request: Event| {
+            for target in request.tags.iter().filter_map(tagged_target) {
+                if let Some(events) = index.get(&target) {
+                    withdrawn.extend(
+                        events
+                            .iter()
+                            .filter(|event| protocol::withdraws(&request, event))
+                            .map(|event| event.id),
+                    );
+                }
+            }
+        };
+        for filter in reference_filters(index.keys(), &[('e', &[5]), ('a', &[5])]) {
+            if is_unindexed(&filter) {
+                for request in self.scan_unindexed(&filter, REPLACEMENT_LIMIT as usize)? {
+                    apply(request);
+                }
+                continue;
+            }
+            let native = native_filter(&filter.limit(REPLACEMENT_LIMIT as usize))?;
+            let outcome = self
+                .db
+                .try_fold(&self.transaction, &[native], Ok(0), |count, note| {
+                    let count = count.unwrap_or_default() + 1;
+                    if count >= REPLACEMENT_LIMIT {
+                        return ControlFlow::Break(Err(SocialError::PublicStorage));
+                    }
+                    let request = match event_from_note(&note) {
+                        Ok(event) => event,
+                        Err(error) => return ControlFlow::Break(Err(error)),
+                    };
+                    apply(request);
+                    ControlFlow::Continue(Ok(count))
+                })
+                .map_err(|_| SocialError::PublicStorage)?;
+            outcome?;
+        }
+        Ok(withdrawn)
+    }
+}
+
+fn is_unindexed(filter: &Filter) -> bool {
+    filter
+        .generic_tags
+        .values()
+        .flatten()
+        .any(|value| value.len() > MAX_TAG_INDEX_BYTES)
+}
+
+fn available_state<'a>(
+    data: &'a BTreeMap<Coordinate, Event>,
+    author: PublicKey,
+    kind: Kind,
+    now: Timestamp,
+    withdrawals: &HashSet<EventId>,
+) -> Option<&'a Event> {
+    data.get(&Coordinate::new(kind, author))
+        .filter(|event| !event.is_expired_at(now) && !withdrawals.contains(&event.id))
+}
+
+fn bounded_text(value: &str, max: usize) -> Option<String> {
+    let text: String = content::sanitize_text(value.trim())
+        .chars()
+        .take(max)
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
+fn profile(author: PublicKey, event: Option<&Event>) -> ProfileSummary {
+    let data = event
+        .and_then(|event| Metadata::from_json(&event.content).ok())
+        .unwrap_or_default();
+    let address = |value: &str| media::safe_public_url(value).map(|url| url.to_string());
+    ProfileSummary {
+        public_key: author.to_hex(),
+        metadata_event_id: event.map(|event| event.id.to_hex()),
+        name: data
+            .name
+            .as_deref()
+            .and_then(|value| bounded_text(value, 80)),
+        display_name: data
+            .display_name
+            .as_deref()
+            .and_then(|value| bounded_text(value, 80)),
+        about: data
+            .about
+            .as_deref()
+            .and_then(|value| bounded_text(value, 320)),
+        picture: data.picture.as_deref().and_then(address),
+        banner: data.banner.as_deref().and_then(address),
+        website: data.website.as_deref().and_then(address),
+        nip05: data
+            .nip05
+            .as_deref()
+            .and_then(|value| bounded_text(value, 128)),
+        media: event.map(media::attachments).unwrap_or_default(),
+    }
+}
+
+fn tag_value<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
+    event.tags.iter().find_map(|tag| match tag.as_slice() {
+        [name, value, ..] if name == key => Some(value.as_str()),
+        _ => None,
+    })
+}
+
+fn title(event: &Event) -> Option<String> {
+    tag_value(event, "title").and_then(|value| bounded_text(value, 160))
+}
+
+fn make_preview(event: &Event, author: ProfileSummary, visibility: PostVisibility) -> PostPreview {
+    let previewable = visibility == PostVisibility::Visible;
+    let repost = matches!(event.kind, Kind::Repost | Kind::GenericRepost);
+    PostPreview {
+        id: event.id.to_hex(),
+        kind: PostKind::from_nostr(event.kind).expect("projectable preview kind"),
+        author,
+        created_at: event.created_at.as_secs(),
+        expires_at: event.tags.expiration().map(|timestamp| timestamp.as_secs()),
+        title: previewable.then(|| title(event)).flatten(),
+        excerpt: (previewable && !repost)
+            .then(|| bounded_text(&event.content, 220))
+            .flatten(),
+        visibility,
+    }
+}
+
+struct PostInput {
+    document: Option<ContentDocument>,
+    reply: ReplyReferences,
+    quote: Option<Reference>,
+    repost: Option<Reference>,
+    links: Vec<Reference>,
+    mentions: BTreeSet<PublicKey>,
+}
+
+impl PostInput {
+    fn new(event: &Event) -> Self {
+        let is_repost = matches!(event.kind, Kind::Repost | Kind::GenericRepost);
+        let document = (!is_repost).then(|| content::document(event));
+        let mut links = Vec::new();
+        let mut mentions = BTreeSet::new();
+        if let Some(document) = &document {
+            for node in &document.nodes {
+                match node {
+                    ContentNode::Mention { public_key, .. } if mentions.len() < 8 => {
+                        mentions.extend(PublicKey::from_hex(public_key).ok());
+                    }
+                    ContentNode::Event {
+                        id, relay_hints, ..
+                    } if links.len() < 8 => {
+                        if let Ok(id) = EventId::from_hex(id) {
+                            links.push(Reference::new(
+                                Target::Event(id),
+                                relay_hints
+                                    .first()
+                                    .and_then(|relay| RelayUrl::parse(relay).ok()),
+                                None,
+                            ));
+                        }
+                    }
+                    ContentNode::Address {
+                        author,
+                        kind,
+                        identifier,
+                        relay_hints,
+                    } if links.len() < 8 => {
+                        let coordinate = format!("{kind}:{author}:{identifier}");
+                        if let Some(coordinate) = valid_coordinate(&coordinate) {
+                            links.push(Reference::new(
+                                Target::Address(coordinate),
+                                relay_hints
+                                    .first()
+                                    .and_then(|relay| RelayUrl::parse(relay).ok()),
+                                None,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let quote = (!is_repost)
+            .then(|| {
+                event
+                    .tags
+                    .iter()
+                    .find_map(quote_reference)
+                    .or_else(|| links.first().cloned())
+            })
+            .flatten();
+        Self {
+            document,
+            reply: reply_references(event),
+            quote,
+            repost: repost_reference(event),
+            links,
+            mentions,
+        }
+    }
+
+    fn references(&self) -> impl Iterator<Item = &Reference> {
+        self.reply
+            .parent
+            .iter()
+            .chain(self.reply.root.iter())
+            .chain(self.quote.iter())
+            .chain(self.repost.iter())
+            .chain(&self.links)
+    }
+}
+
+pub(crate) fn resolution_filters<'a>(targets: impl IntoIterator<Item = &'a Target>) -> Vec<Filter> {
+    let mut ids = BTreeSet::new();
+    let mut filters = Vec::new();
+    for target in targets {
+        match target {
+            Target::Event(id) => {
+                ids.insert(*id);
+            }
+            Target::Address(coordinate) => filters.push(protocol::replacement_filter(coordinate)),
+            Target::External(_) => {}
+        }
+    }
+    let ids: Vec<_> = ids.into_iter().collect();
+    let mut id_filters: Vec<_> = ids
+        .chunks(FILTER_BATCH)
+        .map(|ids| Filter::new().ids(ids.iter().copied()))
+        .collect();
+    id_filters.extend(filters);
+    id_filters
+}
+
+pub(crate) fn reference_filters<'a>(
+    targets: impl IntoIterator<Item = &'a Target>,
+    tag_kinds: &[(char, &[u16])],
+) -> Vec<Filter> {
+    let mut ids = BTreeSet::new();
+    let mut addresses = BTreeSet::new();
+    let mut external = BTreeSet::new();
+    for target in targets {
+        match target {
+            Target::Event(id) => {
+                ids.insert(id.to_hex());
+            }
+            Target::Address(coordinate) => {
+                addresses.insert(coordinate.to_string());
+            }
+            Target::External(identifier) => {
+                external.insert(identifier.clone());
+            }
+        }
+    }
+    let ids: Vec<_> = ids.into_iter().collect();
+    let addresses: Vec<_> = addresses.into_iter().collect();
+    let external: Vec<_> = external.into_iter().collect();
+    let mut filters = Vec::new();
+    for &(tag, kinds) in tag_kinds {
+        let mut groups: Vec<&[String]> = Vec::new();
+        match tag {
+            'e' | 'E' => groups.push(&ids),
+            'a' | 'A' => groups.push(&addresses),
+            'i' | 'I' => groups.push(&external),
+            'q' => groups.extend([ids.as_slice(), addresses.as_slice()]),
+            _ => unreachable!("reference tag expected"),
+        }
+        let tag = SingleLetterTag::try_from(tag).expect("valid reference tag");
+        for group in groups {
+            filters.extend(group.chunks(FILTER_BATCH).map(|chunk| {
+                Filter::new()
+                    .kinds(kinds.iter().copied().map(Kind::from))
+                    .custom_tags(tag, chunk.iter().cloned())
+            }));
+        }
+    }
+    filters
+}
+
+fn tagged_target(tag: &Tag) -> Option<Target> {
+    let [name, value, ..] = tag.as_slice() else {
+        return None;
+    };
+    match name.as_str() {
+        "e" => EventId::from_hex(value).ok().map(Target::Event),
+        "a" => valid_coordinate(value).map(Target::Address),
+        _ => None,
+    }
+}
+
+fn reaction_label(event: &Event) -> Option<ReactionLabel> {
+    let label = match event.content.as_str() {
+        "" | "+" => "❤️",
+        "-" => "👎",
+        text if text.chars().count() <= 32
+            && !text.chars().any(char::is_control)
+            && content::sanitize_text(text).as_ref() == text =>
+        {
+            text
+        }
+        _ => return None,
+    };
+    let emoji_url = label
+        .strip_prefix(':')
+        .and_then(|label| label.strip_suffix(':'))
+        .and_then(|shortcode| {
+            event
+                .tags
+                .iter()
+                .find_map(|tag| match Nip30Tag::try_from(tag) {
+                    Ok(Nip30Tag::Emoji {
+                        shortcode: name,
+                        image_url,
+                        ..
+                    }) if name == shortcode => {
+                        media::safe_public_url(image_url.as_ref()).map(|url| url.to_string())
+                    }
+                    _ => None,
+                })
+        });
+    Some(ReactionLabel {
+        text: label.to_owned(),
+        emoji_url,
+    })
+}
+
+fn valid_reply(event: &Event, parent: &Event) -> bool {
+    let links = reply_references(event);
+    if links
+        .parent
+        .as_ref()
+        .is_none_or(|reference| !reference.matches(parent))
+    {
+        return false;
+    }
+    if (event.kind == Kind::TextNote) != (parent.kind == Kind::TextNote) {
+        return false;
+    }
+    let Some(root) = links.root else {
+        return event.kind == Kind::TextNote;
+    };
+    if event.kind == Kind::TextNote && !links.explicit_root && root.target.matches(parent) {
+        return true;
+    }
+    reply_references(parent).root.map_or_else(
+        || root.matches(parent),
+        |parent_root| root.target == parent_root.target,
+    )
+}
+
+fn aggregate_engagement(
+    targets: &BTreeSet<Target>,
+    related: &[Event],
+    resolved: &BTreeMap<Target, Event>,
+    viewer: PublicKey,
+    visibility: &impl Fn(&Event) -> PostVisibility,
+    scan_limited: bool,
+) -> HashMap<EventId, EngagementSummary> {
+    let mut result: HashMap<_, EngagementSummary> = targets
+        .iter()
+        .filter_map(|target| {
+            if let Target::Event(id) = target {
+                Some((
+                    *id,
+                    EngagementSummary {
+                        scan_limited,
+                        ..Default::default()
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut reactions: HashMap<EventId, BTreeMap<ReactionLabel, u32>> = HashMap::new();
+    let mut your_reactions: HashMap<EventId, BTreeSet<ReactionLabel>> = HashMap::new();
+    let mut seen_reactions = HashSet::new();
+    for event in related.iter().filter(|event| visibility(event).visible()) {
+        let target = if event.kind == Kind::Reaction {
+            event
+                .tags
+                .iter()
+                .rev()
+                .find_map(|tag| {
+                    let target = tagged_target(tag)?;
+                    matches!(target, Target::Event(_)).then_some(target)
+                })
+                .or_else(|| event.tags.iter().rev().find_map(tagged_target))
+        } else if matches!(event.kind, Kind::Repost | Kind::GenericRepost) {
+            repost_reference(event).map(|reference| reference.target)
+        } else {
+            reply_references(event).parent.map(|parent| parent.target)
+        };
+        if let Some(target) = target.as_ref().filter(|target| targets.contains(*target))
+            && let Some(target) = resolved.get(target)
+            && let Some(summary) = result.get_mut(&target.id)
+            && target.id != event.id
+        {
+            match event.kind {
+                Kind::Reaction => {
+                    if let Some(label) = reaction_label(event)
+                        && seen_reactions.insert((target.id, event.pubkey, label.clone()))
+                    {
+                        *reactions
+                            .entry(target.id)
+                            .or_default()
+                            .entry(label.clone())
+                            .or_default() += 1;
+                        if event.pubkey == viewer {
+                            your_reactions.entry(target.id).or_default().insert(label);
+                        }
+                    }
+                }
+                Kind::Repost | Kind::GenericRepost => summary.known_reposts += 1,
+                Kind::TextNote | Kind::Comment if valid_reply(event, target) => {
+                    summary.known_replies += 1;
+                }
+                _ => {}
+            }
+        }
+        let quote = (post_kind(event.kind)
+            && !matches!(event.kind, Kind::Repost | Kind::GenericRepost))
+        .then(|| event.tags.iter().find_map(quote_reference))
+        .flatten();
+        if let Some(reference) = quote
+            && let Some(quoted) = resolved.get(&reference.target)
+            && let Some(summary) = result.get_mut(&quoted.id)
+            && quoted.id != event.id
+        {
+            summary.known_quotes += 1;
+        }
+    }
+    for (id, summary) in &mut result {
+        summary.reactions = reactions
+            .remove(id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(reaction, known_count)| ReactionSummary {
+                reaction,
+                known_count,
+            })
+            .collect();
+        summary.your_reactions = your_reactions
+            .remove(id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    }
+    result
+}

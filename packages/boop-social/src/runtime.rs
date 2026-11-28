@@ -52,6 +52,10 @@ pub(crate) struct Operation {
 }
 
 impl Operation {
+    pub(crate) fn policy_token(&self) -> &CancellationToken {
+        &self.policy
+    }
+
     pub(crate) fn new(
         policy: CancellationToken,
         caller: Arc<SocialCancellation>,
@@ -122,5 +126,38 @@ impl Operation {
                 result
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::original_deadline(15, 0, 10)]
+    #[case::shorter_limit(4, 0, 4)]
+    #[case::reserved_budget(15, 3, 7)]
+    #[tokio::test(start_paused = true)]
+    async fn operation_uses_the_earliest_monotonic_deadline(
+        #[case] limit: u64,
+        #[case] reserve: u64,
+        #[case] expected: u64,
+    ) {
+        let start = Instant::now();
+        let operation = Operation::new(
+            CancellationToken::new(),
+            SocialCancellation::new(),
+            CancellationToken::new(),
+            Some(Duration::from_secs(10)),
+        )
+        .limited_to(Duration::from_secs(limit))
+        .reserve(Duration::from_secs(reserve));
+        let result: Result<(), _> = operation.wait(pending()).await;
+        assert!(matches!(result, Err(SocialError::Deadline)));
+        assert_eq!(Instant::now() - start, Duration::from_secs(expected));
     }
 }

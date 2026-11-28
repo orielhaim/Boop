@@ -23,7 +23,7 @@ Coverage distinguishes complete, partial, limit-truncated, unavailable, interrup
 
 ## Store and validate events
 
-NostrDB owns public event bytes and indexes. SQLCipher schema version 2 preserves the version 1 signed-event table and adds account-scoped relay, coverage and publication state. Its 16,384-page limit bounds durable state. Cache reset closes NostrDB and preserves encrypted jobs and acknowledgements. The public LMDB map is configurable from 16 to 512 MiB.
+NostrDB owns public event bytes and indexes. SQLCipher schema version 3 preserves the signed-event table, relay configuration, coverage, and publication state. An event ID index makes publication receipts a batched presentation lookup. The 16,384-page limit bounds durable state. Cache reset closes NostrDB and preserves encrypted jobs and acknowledgements. The public LMDB map is configurable from 16 to 512 MiB.
 
 Public events must be in the supported kind set and pass envelope, tag, timestamp, ID and signature checks. Original Nostr events remain queryable by ID. Replacement selects the newest timestamp and then the lowest event ID for a tie. Addressable kinds are scoped by author, kind and identifier. The SDK validates typed references before exposing them. Expiration and authorized deletion requests produce local visibility flags. The underlying event remains in the cache. The SDK does not publish deletion requests.
 
@@ -36,6 +36,26 @@ Pass a caller-generated operation token to `enqueue_note` or `enqueue_public_eve
 A lost acknowledgement leaves a possibly published result. A later verified acknowledgement can resolve that uncertainty. If the enqueue committed before a caller was cancelled, use `cancel_publication` with the same token to prevent future dispatch. Cancellation cannot retract a frame already sent to a relay. Acknowledgement describes the relay's response and does not guarantee permanent access or remote removal.
 
 For profile, follow, relay and mute changes, supply the expected event ID or explicitly request first-time initialization. Standalone writes require complete reads of the selected authority set, preserve unrecognized tags and profile fields, and serialize local replacements. A cached head absent from those responses prevents a write. Boop delegates protected identity changes to MDK. MDK checks the current native head independently before writing profile, follow and relay declarations. It also owns the encrypted mute/block list. Concurrent writers on other devices can still publish replacements.
+
+## Feeds and threads
+
+Call `SocialSession.open_feed(source, page_size, cancellation)` or `open_thread(target, limit, cancellation)` after enabling the session. Both return a `SocialWindow` with an immediately readable cache snapshot. Following uses the current public follow list plus the active account. Profile, public follow set, hashtag and selected relay use the same timeline engine. Discover reads configured discovery relays. Search uses NostrDB's local full-text index, and Bookmarks read the active account's public NIP-51 entries. The SDK keeps encrypted list contents opaque.
+
+Read `snapshot()` once, then call `observe(revision, cancellation)` with the last revision applied. A delta replaces or removes rows by ID and provides the complete visible ID order when that order changes. `info` changes carry the anchor, availability, synchronization and thread structure. A consumer that misses a sequence receives a snapshot and can resume from that revision. No receive call owns a mutable cursor. Cancellation leaves the caller's supplied revision valid for retry. `close_window()`, policy revocation and retirement release the window and cancel network work. Closing the Kotlin object also releases its native handle.
+
+Feed order is descending by `(created_at, id)`. NostrDB seeks to the timestamp and Rust resolves IDs at the page boundary, including ties larger than one page. Search sets `search_limited` when it hits NostrDB's 128-result cap. `set_anchor` freezes the visible ceiling and exposes newer-content availability. `load_older` and `load_newer` expand or shift the retained slice, and `jump_to_latest` follows the live head again. A session admits up to eight windows. Feed pages contain up to 40 posts with up to 120 retained in one window. A thread exposes bounded ancestry and reply nodes by post ID, with detached branches and missing context marked separately.
+
+Cached content, related events and publication receipts are read together under the account store lock and one NostrDB transaction. Native post-commit notifications coalesce into projection updates. The window also reprojects when an observed event expires. Profile, quote and engagement lookups are batched, and engagement counts represent verified local observations. Withdrawal, expiry and mute state suppress display material while the underlying public event stays in the cache. The SDK keeps signed publications in its durable queue until they also appear in the public cache.
+
+Windows use Phase 2 relay routing, historical reconciliation and WebSocket subscriptions. A window requests inclusive historical ranges, overlaps catch-up reads and preserves the user's position when events arrive out of order. A range saturated within a single second stays partial if reconciliation cannot prove coverage. Selected-relay windows use NostrDB's relay index. Relay evidence from earlier cache versions can be recovered by synchronizing again. This design follows MarmotKit's cache-first window and caller-owned revision model and uses bounded historical scopes independently of live subscriptions, as in Applesauce's timeline loader. [Applesauce timeline loader source](https://github.com/hzrd149/applesauce/blob/master/packages/loaders/src/loaders/timeline-loader.ts)
+
+## Content and public media
+
+Ordinary notes preserve literal text. NIP-23 articles use Pulldown-cmark to produce typed inlines and structure. Presentation resolves public Nostr identifiers, hashtags, links, mentions, and custom emoji. It suppresses secret identifiers and projects HTML as inert text. The underlying signed event retains its original bytes.
+
+Pulldown-cmark and Linkify keep parsing independent of the unpublished MarmotKit workspace crate and its Odin build. The SDK uses rust-nostr's NIP codecs and `nostr-blossom` for authorization and descriptor decoding. Reqwest streams public HTTP responses under SDK limits. Social disables automatic redirects, validates each destination and pins the checked DNS result.
+
+NIP-92 descriptors include safe URLs, hashes, MIME types, dimensions, alt text, previews and bounded fallbacks. `download_public_media` is explicit and returns a temporary local file lease for a host player or viewer. It streams up to 64 MiB, verifies a declared hash and size, and stops on cancellation or account policy changes. A download lease exposes a computed hash and whether it was verified against a known hash. `upload_public_media` requires explicitly supplied detached bytes up to 16 MiB, uses a host-signed BUD-11 authorization restricted to the upload hash and server, and returns a validated descriptor. Use `enqueue_public_media_note` to attach public descriptors to a durable publication. The Social SDK has no private Marmot media handles or credentials. [NIP-92](https://github.com/nostr-protocol/nips/blob/master/92.md) · [Blossom](https://github.com/hzrd149/blossom)
 
 ## Dependencies
 
@@ -51,6 +71,8 @@ Rust 1.89 is the minimum supported toolchain. Social uses the published Nostr cr
 
 Social uses NostrDB directly because `nostr-ndb` 0.45.2 reports success at queue admission and uses its general query path for reconciliation. Social requires a confirmed transaction read and detects when a reconciliation query would exceed its local bound. [Adapter source](https://docs.rs/crate/nostr-ndb/0.45.2/source/src/lib.rs)
 
+Jiff handles absolute UTC arithmetic for persisted retry times, relay coverage, and expiration. Nostr events and filters keep rust-nostr timestamps, and the database keeps Unix seconds. Tokio uses its monotonic clock for deadlines, connection timeouts, and sleeping. Jiff builds with the `std` feature and without a time-zone database. [Jiff timestamp API](https://docs.rs/jiff/1.0.3/jiff/struct.Timestamp.html)
+
 ## Verify and build
 
 From this directory, run the standalone checks.
@@ -63,7 +85,9 @@ cargo tree --locked -e normal,build,dev
 cargo tree --locked -i faster-hex
 ```
 
-The Rust fixtures use local loopback relays to verify invalid signatures, commit notification and cleanup, capacity failures, replacement, duplicate history, download-only reconciliation, reconnects and the loss of an acknowledgement across restart. The Android instrumentation fixture loads generated bindings and signs with a generated MDK identity. It also exercises delivery when supplied a controlled relay. [Boop development instructions](../../DEVELOPMENT.md)
+Rust tests share isolated fixtures and named cases through rstest. Deadline tests use paused Tokio time. Loopback integration tests use real time because the engine owns its runtime and uses real sockets. [rstest fixture API](https://docs.rs/rstest/0.29.0/rstest/attr.fixture.html)
+
+The Rust fixtures use local loopback relays to verify validation, commit observation and capacity failures, replacement, duplicate history, download-only reconciliation, reconnects, and retry after a lost acknowledgement. Window tests exercise same-second paging, anchor retention, cancelled observation, sequence recovery, relay history, live content and related-event updates. Thread and media fixtures cover missing ancestry, visibility and parsing. The Android instrumentation fixture loads generated bindings and signs with a generated MDK identity. It also exercises delivery when supplied a controlled relay. [Boop development instructions](../../DEVELOPMENT.md)
 
 ```sh
 bun scripts/build-native.ts android armeabi-v7a,arm64-v8a,x86,x86_64

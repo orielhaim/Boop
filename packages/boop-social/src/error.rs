@@ -60,6 +60,18 @@ pub enum SocialError {
     UnsafeRelay,
     #[error("Relay operation failed")]
     Relay,
+    #[error("Invalid public media description")]
+    InvalidMedia,
+    #[error("Media URL is not admitted")]
+    UnsafeMedia,
+    #[error("Public media transfer failed")]
+    MediaTransfer,
+    #[error("Public media exceeded its size limit")]
+    MediaTooLarge,
+    #[error("Public media did not match its content hash or size")]
+    MediaIntegrity,
+    #[error("The server may have received the public upload")]
+    MediaUploadUncertain,
     #[error("Storage path or I/O failure")]
     Filesystem,
     #[error("Public event cache failed")]
