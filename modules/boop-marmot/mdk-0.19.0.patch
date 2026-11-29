@@ -1849,26 +1849,58 @@ index 2c75f46..b5ca9b0 100644
      /// account removal and shutdown abort it with the indexer copies.
      fn spawn_account_publication_copy(
 diff --git a/crates/marmot-app/Cargo.toml b/crates/marmot-app/Cargo.toml
+index 6a4228e..0d3a498 100644
 --- a/crates/marmot-app/Cargo.toml
 +++ b/crates/marmot-app/Cargo.toml
-@@ -68,3 +68,4 @@
+@@ -66,7 +66,9 @@ tracing.workspace = true
+ transport-nostr.workspace = true
+ transport-nostr-adapter = { workspace = true, features = ["sdk"] }
  transport-nostr-peeler.workspace = true
++caseless = "=0.2.2"
  unicode-segmentation.workspace = true
 +unicode-normalization = "0.1"
  url.workspace = true
+ zeroize.workspace = true
+
 diff --git a/Cargo.lock b/Cargo.lock
+index bf7cf53..85b210b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -3523,5 +3523,6 @@
+@@ -819,6 +819,15 @@ dependencies = [
+  "thiserror 2.0.18",
+ ]
+
++[[package]]
++name = "caseless"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
++dependencies = [
++ "unicode-normalization",
++]
++
+ [[package]]
+ name = "cast"
+ version = "0.3.0"
+@@ -3470,6 +3479,7 @@ dependencies = [
+  "base64",
+  "bip39",
+  "bytes",
++ "caseless",
+  "cgka-engine",
+  "cgka-traits",
+  "chacha20poly1305 0.10.1",
+@@ -3522,6 +3532,7 @@ dependencies = [
+  "transport-nostr",
   "transport-nostr-adapter",
   "transport-nostr-peeler",
-  "unicode-segmentation",
 + "unicode-normalization",
+  "unicode-segmentation",
   "url",
   "zeroize",
 diff --git a/crates/marmot-app/src/runtime/social_identity.rs b/crates/marmot-app/src/runtime/social_identity.rs
 new file mode 100644
-index 0000000..b4c815c
+index 0000000..ec2d4cb
 --- /dev/null
 +++ b/crates/marmot-app/src/runtime/social_identity.rs
 @@ -0,0 +1,243 @@
@@ -2178,15 +2210,25 @@ index 4faa90c..5567ad0 100644
              .await
              .expect("seed follow list");
 diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_blocks.rs
+index f3d3dab..3cbf263 100644
 --- a/crates/marmot-app/src/user_blocks.rs
 +++ b/crates/marmot-app/src/user_blocks.rs
-@@ -8,4 +8,5 @@
- use std::sync::Arc;
-+use unicode_normalization::UnicodeNormalization;
+@@ -1,5 +1,6 @@
+ //! Account-private block policy and NIP-51 synchronization.
+ use crate::{AppError, MarmotApp};
++use caseless::Caseless;
+ use cgka_traits::{TransportEndpoint, TransportEndpointFailureKind};
+ use futures::{StreamExt, stream};
+ use nostr::prelude::{EventBuilder, FinalizeEventAsync, Kind, PublicKey, Tag, Timestamp};
+@@ -9,6 +10,7 @@ use std::sync::Arc;
  use storage_sqlite::{PendingBlockPublication, StoredBlockList};
  use transport_nostr::DirectoryEventQuery;
  use transport_nostr_peeler::{NostrTransportEvent, SdkSigner};
-@@ -235,21 +235,44 @@
++use unicode_normalization::UnicodeNormalization;
+
+ use nostr_directory::MUTE_LIST_KIND;
+ pub use storage_sqlite::{BlockListSnapshot, BlockedUser};
+@@ -235,21 +237,44 @@ impl MarmotApp {
          target: &str,
          blocked: bool,
      ) -> Result<(), AppError> {
@@ -2217,15 +2259,14 @@ diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_b
              && storage.is_user_blocked(&target)? == blocked
          {
 -            return Ok(());
--        }
--        self.fetch_block_list(label).await?;
 +            return Ok(Some(true));
 +        }
 +        match self.fetch_block_list(label).await {
 +            Ok(()) => {}
 +            Err(AppError::BlockListUnavailable) if expected.is_some() => return Ok(None),
 +            Err(error) => return Err(error),
-+        }
+         }
+-        self.fetch_block_list(label).await?;
          let list = storage.stored_block_list()?;
 +        if let Some(expected) = expected {
 +            let actual = (!list.event_id.is_empty()).then_some(list.event_id.as_str());
@@ -2236,7 +2277,7 @@ diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_b
          let pending = storage.pending_block_publication()?;
          let retrying_uncertain = pending.is_some();
          let event = if let Some(pending) = pending {
-@@ -260,7 +283,7 @@
+@@ -260,7 +285,7 @@ impl MarmotApp {
                  .map_err(|_| AppError::BlockListUnavailable)?
          } else {
              if storage.is_user_blocked(&target)? == blocked {
@@ -2245,7 +2286,7 @@ diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_b
              }
              let mut public = list.public_tags;
              let mut private = list.private_tags;
-@@ -329,7 +352,7 @@
+@@ -329,7 +354,7 @@ impl MarmotApp {
                  storage
                      .clear_block_publication()
                      .map_err(|_| AppError::BlockPublicationUncertain)?;
@@ -2254,7 +2295,7 @@ diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_b
              }
              other => {
                  let failures = match &other {
-@@ -357,6 +381,171 @@
+@@ -357,6 +382,185 @@ impl MarmotApp {
              }
          }
      }
@@ -2285,8 +2326,10 @@ diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_b
 +        }
 +
 +        let operation = format!(
-+            "social:{name}:{}:{value}",
-+            if is_private { "private" } else { "public" }
++            "social:{}:{}:{}",
++            entry[0],
++            if is_private { "private" } else { "public" },
++            entry[1],
 +        );
 +        let pending = storage.pending_block_publication()?;
 +        let retrying_uncertain = pending.is_some();
@@ -2303,11 +2346,16 @@ diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_b
 +            } else {
 +                &mut public
 +            };
-+            let existed = entries.iter().any(|tag| social_mute_tag_matches(tag, &entry));
++            let existed = entries
++                .iter()
++                .any(|tag| social_mute_tag_matches(tag, &entry));
 +            if existed == present {
 +                return Ok(Some(true));
 +            }
 +            if present {
++                if !social_mute_entry_count_allowed(entries.len()) {
++                    return Err(AppError::BlockListUnavailable);
++                }
 +                entries.push(entry);
 +            } else {
 +                entries.retain(|tag| !social_mute_tag_matches(tag, &entry));
@@ -2398,24 +2446,31 @@ diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_b
 +    }
 +    let value = normalized_social_mute_value(name, value)
 +        .filter(|value| !value.is_empty())
++        .filter(|value| value.len() <= 180)
 +        .ok_or(AppError::BlockListUnavailable)?;
 +    if name == "t" && value.chars().any(char::is_whitespace) {
 +        return Err(AppError::BlockListUnavailable);
 +    }
 +    Ok(vec![name.to_owned(), value])
- }
- 
++}
++
++fn social_mute_entry_count_allowed(entries: usize) -> bool {
++    entries < 512
++}
++
 +fn normalized_social_mute_value(name: &str, value: &str) -> Option<String> {
 +    match name {
-+        "t" => Some(social_fold(value.trim_start_matches('#'))),
++        "t" => Some(social_fold(value).trim_start_matches('#').to_owned()),
 +        "word" => Some(social_fold(value.trim())),
-+        "e" => nostr::prelude::EventId::from_hex(value).ok().map(|event| event.to_hex()),
++        "e" => nostr::prelude::EventId::from_hex(value)
++            .ok()
++            .map(|event| event.to_hex()),
 +        _ => None,
 +    }
 +}
 +
 +fn social_fold(value: &str) -> String {
-+    value.nfkc().flat_map(char::to_lowercase).nfc().collect()
++    value.nfkc().default_case_fold().nfc().collect()
 +}
 +
 +fn social_mute_tag_matches(tag: &[String], entry: &[String]) -> bool {
@@ -2423,9 +2478,31 @@ diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_b
 +        return false;
 +    }
 +    normalized_social_mute_value(&tag[0], &tag[1]).is_some_and(|normalized| normalized == entry[1])
-+}
-+
+ }
+
  fn event_is_newer(event: &NostrTransportEvent, current: &StoredBlockList) -> bool {
+@@ -401,6 +605,21 @@ mod tests {
+     use super::*;
+     use nostr::prelude::FinalizeEvent;
+     use transport_nostr_peeler::MarmotNostrSigner;
++
++    #[test]
++    fn social_mute_tags_use_folded_canonical_values_and_a_total_limit() {
++        assert_eq!(
++            social_mute_entry("t", "＃Straße").unwrap(),
++            vec!["t".to_owned(), "strasse".to_owned()]
++        );
++        assert_eq!(
++            social_mute_entry("word", "  Straße  ").unwrap(),
++            vec!["word".to_owned(), "strasse".to_owned()]
++        );
++        assert!(social_mute_entry_count_allowed(511));
++        assert!(!social_mute_entry_count_allowed(512));
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn user_blocks_private_legacy_interop_and_unreadable_event_preserves_state() {
+         let dir = tempfile::tempdir().unwrap();
 diff --git a/crates/marmot-uniffi/src/commands/user_blocks.rs b/crates/marmot-uniffi/src/commands/user_blocks.rs
 --- a/crates/marmot-uniffi/src/commands/user_blocks.rs
 +++ b/crates/marmot-uniffi/src/commands/user_blocks.rs

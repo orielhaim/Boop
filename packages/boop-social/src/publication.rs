@@ -357,7 +357,12 @@ pub(crate) fn states_for_events(
         let (all_cancelled, receipts) = events.entry(id).or_insert_with(|| (true, BTreeMap::new()));
         *all_cancelled &= cancelled;
         if let (Some(url), Some(state)) = (url, state) {
-            let receipt = (decode_relay_state(&state)?, uncertain.unwrap_or(false));
+            let state = decode_relay_state(&state)?;
+            let receipt = (
+                state,
+                uncertain.unwrap_or(false)
+                    || (cancelled && state == RelayPublicationState::Publishing),
+            );
             receipts
                 .entry(url)
                 .and_modify(|current| {
@@ -804,6 +809,13 @@ pub(crate) fn finish_attempt(
 pub(crate) fn claim_local_ingestion(
     db: &mut Connection,
 ) -> Result<Option<LocalIngestion>, SocialError> {
+    claim_local_ingestion_at(db, time::now().as_second())
+}
+
+fn claim_local_ingestion_at(
+    db: &mut Connection,
+    now: i64,
+) -> Result<Option<LocalIngestion>, SocialError> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(private_error)?;
@@ -814,7 +826,7 @@ pub(crate) fn claim_local_ingestion(
              JOIN signed_events s ON s.id=p.event_id
              WHERE r.local_pending=1 AND r.local_due_at>=0 AND r.local_due_at<=?1
              ORDER BY r.local_due_at, p.created_at, p.token, r.url LIMIT 1",
-            [time::now().as_second()],
+            [now],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
@@ -826,12 +838,17 @@ pub(crate) fn claim_local_ingestion(
     let attempts = previous_attempts
         .checked_add(1)
         .ok_or(SocialError::PrivateStorage)?;
-    tx.execute(
-        "UPDATE publication_relays SET local_due_at=-1, local_attempts=?4
+    let claimed = tx
+        .execute(
+            "UPDATE publication_relays SET local_due_at=-1, local_attempts=?4
          WHERE token=?1 AND url=?2 AND local_pending=1 AND local_due_at>=0 AND local_due_at<=?3",
-        (&token, &relay_url, time::now().as_second(), attempts),
-    )
-    .map_err(private_error)?;
+            (&token, &relay_url, now, attempts),
+        )
+        .map_err(private_error)?;
+    if claimed != 1 {
+        tx.commit().map_err(private_error)?;
+        return Ok(None);
+    }
     tx.commit().map_err(private_error)?;
     Ok(Some(LocalIngestion {
         token,
@@ -846,6 +863,15 @@ pub(crate) fn finish_local_ingestion(
     ingestion: &LocalIngestion,
     committed: bool,
 ) -> Result<(), SocialError> {
+    finish_local_ingestion_at(db, ingestion, committed, time::now().as_second())
+}
+
+fn finish_local_ingestion_at(
+    db: &Connection,
+    ingestion: &LocalIngestion,
+    committed: bool,
+    now: i64,
+) -> Result<(), SocialError> {
     if committed {
         db.execute(
             "UPDATE publication_relays SET local_pending=0, local_due_at=NULL
@@ -855,7 +881,7 @@ pub(crate) fn finish_local_ingestion(
         .map_err(private_error)?;
     } else {
         let retry_at = time::shift(
-            time::now(),
+            jiff::Timestamp::from_second(now).map_err(|_| SocialError::Runtime)?,
             retry_delay(ingestion.event.id, ingestion.attempts),
         )
         .as_second();
@@ -1005,6 +1031,7 @@ mod tests {
         .unwrap();
         migrate(db).unwrap();
         crate::identity::migrate(db).unwrap();
+        crate::identity::migrate_receipt_ordering(db).unwrap();
         db.execute_batch(
             "ALTER TABLE publication_relays
                 ADD COLUMN local_pending INTEGER NOT NULL DEFAULT 0;
@@ -1148,7 +1175,7 @@ mod tests {
         ));
         assert!(matches!(
             crate::identity::host_receipt(&db, "host", "pending intent"),
-            Ok(crate::identity::HostReceipt::Uncertain)
+            Ok(crate::identity::HostReceipt::Uncertain { .. })
         ));
     }
 
@@ -1240,15 +1267,21 @@ mod tests {
         let attempt = claim_attempt(&mut db).unwrap().unwrap();
         finish_attempt(&mut db, &attempt, AttemptOutcome::Accepted).unwrap();
 
-        let first = claim_local_ingestion(&mut db).unwrap().unwrap();
+        let attempt_at = 1_700_000_000;
+        db.execute(
+            "UPDATE publication_relays SET local_due_at=?1 WHERE token='local-ingest'",
+            [attempt_at],
+        )
+        .unwrap();
+        let first = claim_local_ingestion_at(&mut db, attempt_at)
+            .unwrap()
+            .unwrap();
         assert_eq!(first.event, event);
         assert_eq!(first.relay_url, url);
         let status = required_status(&db, "local-ingest").unwrap();
         assert_eq!(status.state, PublicationState::Acknowledged);
         assert!(status.local_cache_pending);
-        finish_local_ingestion(&db, &first, false).unwrap();
-        assert!(claim_local_ingestion(&mut db).unwrap().is_none());
-
+        finish_local_ingestion_at(&db, &first, false, attempt_at).unwrap();
         let retry_at: i64 = db
             .query_row(
                 "SELECT local_due_at FROM publication_relays WHERE token='local-ingest'",
@@ -1256,15 +1289,26 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        db.execute(
-            "UPDATE publication_relays SET local_due_at=?1 WHERE token='local-ingest'",
-            [time::now().as_second()],
-        )
-        .unwrap();
-        let retry = claim_local_ingestion(&mut db).unwrap().unwrap();
+        assert_eq!(
+            retry_at,
+            time::shift(
+                jiff::Timestamp::from_second(attempt_at).unwrap(),
+                retry_delay(event.id, 1),
+            )
+            .as_second()
+        );
+        assert!(
+            claim_local_ingestion_at(&mut db, retry_at - 1)
+                .unwrap()
+                .is_none()
+        );
+
+        let retry = claim_local_ingestion_at(&mut db, retry_at)
+            .unwrap()
+            .unwrap();
         assert_eq!(retry.attempts, 2);
         assert_eq!(retry.event.id, first.event.id);
-        finish_local_ingestion(&db, &retry, true).unwrap();
+        finish_local_ingestion_at(&db, &retry, true, retry_at).unwrap();
         assert!(
             !required_status(&db, "local-ingest")
                 .unwrap()
@@ -1278,7 +1322,6 @@ mod tests {
             )
             .unwrap()
         );
-        assert!(retry_at > time::now().as_second());
         assert!(release_receipts(&mut db, &["local-ingest".into()]).is_ok());
     }
 
@@ -1311,6 +1354,28 @@ mod tests {
         assert_eq!(
             states_for_events(&db, &[id]).unwrap().get(&id),
             Some(&PublicationState::Replicated)
+        );
+    }
+
+    #[rstest]
+    fn event_replication_preserves_uncertain_cancelled_token(db: Connection) {
+        let id = EventId::from_hex(&"23".repeat(32)).unwrap();
+        db.execute(
+            "INSERT INTO publications(token,request,unsigned_event,created_at,event_id,cancelled)
+             VALUES ('cancelled','cancelled','',1,?1,1), ('active','active','',2,?1,0)",
+            [id.to_hex()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO publication_relays(token,url,state,uncertain) VALUES
+                ('cancelled','wss://one.example','publishing',0),
+                ('active','wss://two.example','pending',0);",
+        )
+        .unwrap();
+
+        assert_eq!(
+            states_for_events(&db, &[id]).unwrap().get(&id),
+            Some(&PublicationState::PossiblyPublished)
         );
     }
 

@@ -157,7 +157,8 @@ impl Mutes {
 }
 
 pub(crate) fn fold(text: &str) -> String {
-    text.nfkc().flat_map(char::to_lowercase).nfc().collect()
+    use caseless::Caseless;
+    text.nfkc().default_case_fold().nfc().collect()
 }
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
@@ -249,12 +250,8 @@ impl Moderation {
 
     pub(crate) fn set_mutes(&mut self, event: Option<&Event>, private: &[Tag], ready: bool) {
         self.mute_head = event.map(|event| event.id);
-        self.mute_expiration = event.and_then(|event| {
-            crate::time::expiration_cutoff(
-                event.tags.expiration(),
-                crate::time::to_nostr(crate::time::now()),
-            )
-        });
+        self.mute_expiration =
+            event.and_then(|event| crate::time::event_expiration(event.tags.expiration()));
         self.published = Mutes::default();
         if let Some(event) = event {
             self.published
@@ -273,7 +270,6 @@ impl Moderation {
 
     pub(crate) fn next_expiration(&self) -> Option<jiff::Timestamp> {
         self.mute_expiration
-            .filter(|expiration| *expiration > crate::time::now())
     }
 
     pub(crate) fn invalidate_mutes(&mut self) {
@@ -320,8 +316,11 @@ impl Moderation {
             }
             published.add(list.public_tags.iter().chain(&list.private_tags));
         }
-        self.published = published;
-        self.mutes_ready = snapshot.mute_list.is_some();
+        if snapshot.mute_list.is_some() || self.host_mute_list.is_some() {
+            self.set_mutes(None, &[], false);
+            self.published = published;
+            self.mutes_ready = snapshot.mute_list.is_some();
+        }
         self.host_mute_list = snapshot.mute_list;
         self.host_revision = Some(snapshot.revision);
         self.blocks = Some(blocks);
@@ -364,6 +363,7 @@ impl Moderation {
             return PostVisibility::Muted;
         }
         if self.settings.filter_spam
+            && crate::presentation::post_kind(event.kind)
             && (event.tags.public_keys().take(33).count() > 32
                 || linkify::LinkFinder::new()
                     .links(&event.content)
@@ -394,14 +394,8 @@ pub(crate) fn refresh_distance(
     op: &Operation,
 ) -> Result<(), SocialError> {
     if store.moderation.max_social_distance().is_some() {
-        let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
-        let read = crate::presentation::ReadView::new(&public.db, &store.private, viewer, false)?;
-        store.graph.discover(
-            &read,
-            (store.cache_epoch(), public.graph_revision()),
-            viewer,
-            op,
-        )?;
+        debug_assert_eq!(store.viewer, viewer);
+        store.refresh_graph(op)?;
     }
     Ok(())
 }
@@ -641,7 +635,63 @@ pub(crate) async fn refresh_mutes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{EventId, Keys, Signature};
+    use nostr::prelude::{EventBuilder, EventId, FinalizeEvent, Keys, Signature};
+
+    #[test]
+    fn fold_uses_full_unicode_case_folding() {
+        assert_eq!(fold("Straße"), "strasse");
+        assert_eq!(fold("Σς"), "σσ");
+    }
+
+    #[test]
+    fn spam_limits_mentions_without_hiding_large_contact_lists() {
+        let keys = Keys::generate();
+        let tags: Vec<_> = (0..64)
+            .map(|_| Tag::public_key(Keys::generate().public_key()))
+            .collect();
+        let moderation = Moderation {
+            blocks: Some(HashSet::new()),
+            mutes_ready: true,
+            ..Moderation::default()
+        };
+        let event = |kind| {
+            EventBuilder::new(kind, "")
+                .tags(tags.clone())
+                .finalize(&keys)
+                .unwrap()
+        };
+        assert_eq!(
+            moderation.decision(&event(Kind::ContactList), None),
+            PostVisibility::Visible
+        );
+        assert_eq!(
+            moderation.decision(&event(Kind::TextNote), None),
+            PostVisibility::Filtered
+        );
+    }
+
+    #[test]
+    fn authoritative_mutes_replace_expired_fallback_cutoff() {
+        let mut moderation = Moderation {
+            blocks: Some(HashSet::new()),
+            mute_expiration: Some(jiff::Timestamp::UNIX_EPOCH),
+            mutes_ready: true,
+            ..Moderation::default()
+        };
+        assert!(!moderation.ready());
+        moderation
+            .update_host(host_snapshot(
+                1,
+                Some(crate::HostMuteList {
+                    event_id: None,
+                    public_tags: Vec::new(),
+                    private_tags: Vec::new(),
+                }),
+            ))
+            .unwrap();
+        assert!(moderation.ready());
+        assert_eq!(moderation.next_expiration(), None);
+    }
 
     fn host_snapshot(
         revision: u64,

@@ -23,12 +23,14 @@ async-wsocket = { version = "=0.17.0", default-features = false }
 async-trait = "0.1.89"
 base64 = "0.22.1"
 bitcoin_hashes = "1.1"
+caseless = "=0.2.2"
 faster-hex = { version = "0.10", default-features = false, features = ["std"] }
 futures = "0.3.31"
+ipnet = "=2.12.2"
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 linkify = "0.12"
 nostr = { version = "=0.45.8", features = ["os-rng"] }
-nostr-blossom = { version = "=0.45.2", git = "https://github.com/orielhaim/nostr.git", rev = "29bc477eb5da9cb5fea597eb125da4eda5e35376" }
+nostr-blossom = { version = "=0.45.2", git = "https://github.com/orielhaim/nostr.git", rev = "bf5fb7b400d5bd88d03b344392a96cdcaf4b7de3" }
 nostr-sdk = "=0.45.7"
 nostr-gossip = "=0.45.1"
 nostr-gossip-memory = "=0.45.1"

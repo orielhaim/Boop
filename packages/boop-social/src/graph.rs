@@ -68,6 +68,12 @@ pub(crate) struct Discover {
     frontier_truncated: bool,
 }
 
+impl Discover {
+    pub(crate) fn next_expiration(&self) -> Option<jiff::Timestamp> {
+        self.next_expiration
+    }
+}
+
 pub(crate) struct GraphCache {
     graph: SocialGraph,
     revision: Option<(u64, u64)>,
@@ -117,6 +123,10 @@ fn add_list(graph: &mut SocialGraph, event: &Event, keys: impl IntoIterator<Item
 }
 
 impl GraphCache {
+    pub(crate) fn next_expiration(&self) -> Option<jiff::Timestamp> {
+        self.discover.next_expiration()
+    }
+
     pub(crate) fn distances(&self) -> Option<&BTreeMap<PublicKey, u8>> {
         self.revision.map(|_| &self.discover.distances)
     }
@@ -474,6 +484,17 @@ pub(crate) fn read_graph<'a>(
     let read = ReadView::new(&public.db, &store.private, viewer, allow_loopback)?;
     store.graph.refresh(&read, revision, viewer, operation)?;
     Ok((read, &store.graph))
+}
+
+impl AccountStore {
+    /// Refreshes the cached graph before a consumer reads graph-derived policy.
+    pub(crate) fn refresh_graph(&mut self, operation: &Operation) -> Result<(), SocialError> {
+        let viewer = self.viewer;
+        let public = self.public.as_ref().ok_or(SocialError::PublicStorage)?;
+        let revision = (self.cache_epoch(), public.graph_revision());
+        let read = ReadView::new(&public.db, &self.private, viewer, false)?;
+        self.graph.refresh(&read, revision, viewer, operation)
+    }
 }
 
 #[uniffi::export]

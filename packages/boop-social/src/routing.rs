@@ -234,12 +234,32 @@ impl Routing {
             routes.entry(urls[0].clone()).or_default().push(*author);
         }
         if routes.len() > MAX_READ_ROUTES {
-            return Err(SocialError::Busy);
+            routes.clear();
+            let mut uncovered: BTreeSet<_> = candidates.keys().copied().collect();
+            while !uncovered.is_empty() && routes.len() < MAX_READ_ROUTES {
+                let mut by_url = BTreeMap::<_, Vec<_>>::new();
+                for author in &uncovered {
+                    for url in &candidates[author] {
+                        by_url.entry(url).or_default().push(*author);
+                    }
+                }
+                let (url, covered) = by_url
+                    .into_iter()
+                    .max_by_key(|(_, covered)| covered.len())
+                    .ok_or(SocialError::Busy)?;
+                for author in &covered {
+                    uncovered.remove(author);
+                }
+                routes.insert(url.clone(), covered);
+            }
+            if !uncovered.is_empty() {
+                return Err(SocialError::Busy);
+            }
         }
         // Keep every author on one relay, then spend the remaining route budget on
         // additional mirrors. This bounds the mixed union without losing coverage.
         for (author, urls) in &candidates {
-            for url in urls.iter().skip(1) {
+            for url in urls {
                 if !routes.contains_key(url) && routes.len() == MAX_READ_ROUTES {
                     continue;
                 }

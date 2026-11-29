@@ -124,12 +124,10 @@ impl Query {
             SearchQuery::Text { text, scope } => {
                 let original = query_text(&text, 2048)?;
                 if scope != SearchScope::Profiles
-                    && let Some(hashtag) = original.strip_prefix('#')
-                    && content::valid_hashtag(hashtag)
+                    && original.starts_with('#')
+                    && let Some(hashtag) = content::hashtag(original)
                 {
-                    return Self::parse(SearchQuery::Hashtag {
-                        hashtag: hashtag.to_owned(),
-                    });
+                    return Ok(Self::Hashtag(hashtag));
                 }
                 if scope == SearchScope::All
                     && (original.starts_with("nostr:")
@@ -165,11 +163,7 @@ impl Query {
                 })
             }
             SearchQuery::Hashtag { hashtag } => {
-                let hashtag = query_text(hashtag.trim_start_matches('#'), 128)?;
-                if !content::valid_hashtag(hashtag) {
-                    return Err(invalid);
-                }
-                Ok(Self::Hashtag(hashtag.to_lowercase()))
+                Ok(Self::Hashtag(content::hashtag(&hashtag).ok_or(invalid)?))
             }
             SearchQuery::Identifier { identifier } => {
                 let text = query_text(&identifier, 2048)?;
@@ -603,7 +597,7 @@ async fn execute(
     if relay_urls.is_empty() {
         return session
             .with_store(&operation, |store| {
-                crate::moderation::refresh_distance(store, viewer, &operation)?;
+                store.refresh_graph(&operation)?;
                 let read = read_view(store, viewer, loopback)?;
                 let local = local_candidates(&read, &query, &operation)?;
                 let cached = local.events.keys().copied().collect();
@@ -635,7 +629,6 @@ async fn execute(
             }) {
                 return Err(SocialError::Unauthorized);
             }
-            crate::moderation::refresh_distance(store, viewer, &operation)?;
             let read = read_view(store, viewer, loopback)?;
             let cache_reader = CacheMembership::start(store.public()?.db.clone(), cache_lease)?;
             Ok((
@@ -723,7 +716,7 @@ async fn execute(
     session.ensure_blocks(&operation).await?;
     session
         .with_store(&operation, |store| {
-            crate::moderation::refresh_distance(store, viewer, &operation)?;
+            store.refresh_graph(&operation)?;
             let read = read_view(store, viewer, loopback)?;
             if store.cache_epoch() != epoch {
                 local = local_candidates(&read, &query, &operation)?;

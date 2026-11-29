@@ -337,24 +337,22 @@ class BoopMarmotModule : Module() {
     AsyncFunction("removeAccount") Coroutine { key: String ->
       socialLifecycle.withLock {
         lifecycle.withLock {
-          protocol {
-            if (closingAccount || signerAccount == key || session?.account == key || key in transitioningAccounts)
-              throw problem("AccountBusy")
-            if (marmotRuntime == null) throw problem("AccountClosed")
-            transitioningAccounts += key
-          }
+          if (closingAccount || signerAccount == key || session?.account == key || key in transitioningAccounts)
+            throw problem("AccountBusy")
+          if (marmotRuntime == null) throw problem("AccountClosed")
+          transitioningAccounts += key
         }
         try {
-          socialOwner?.retire(key)
-          awaitSocialSignerCalls()
-          markPendingSocialCleanup(key)
-          lifecycle.withLock {
-            protocol {
+          protocol {
+            socialOwner?.retire(key)
+            awaitSocialSignerCalls()
+            markPendingSocialCleanup(key)
+            lifecycle.withLock {
               val kit = marmotRuntime ?: throw problem("AccountClosed")
               if (kit.listAccounts().any { it.accountIdHex == key && it.localSigning }) kit.removeAccount(key)
             }
+            cleanupSocialAccount(key)
           }
-          cleanupSocialAccount(key)
         } finally {
           withContext(NonCancellable) { lifecycle.withLock { transitioningAccounts -= key } }
         }
@@ -365,27 +363,32 @@ class BoopMarmotModule : Module() {
         val context = appContext.reactContext?.applicationContext ?: throw problem("AccountClosed")
         if (!hasPendingSocialCleanup(context, key)) throw problem("AccountClosed")
         lifecycle.withLock {
-          protocol {
-            if (marmotRuntime?.listAccounts()?.any { it.accountIdHex == key && it.localSigning } != false)
-              throw problem("AccountBusy")
-          }
+          if (key in transitioningAccounts || closingAccount) throw problem("AccountBusy")
+          transitioningAccounts += key
         }
-        cleanupSocialAccount(key)
+        try {
+          protocol {
+            if (lifecycle.withLock {
+                marmotRuntime?.listAccounts()?.any { it.accountIdHex == key && it.localSigning } != false
+              }) throw problem("AccountBusy")
+            cleanupSocialAccount(key)
+          }
+        } finally {
+          withContext(NonCancellable) { lifecycle.withLock { transitioningAccounts -= key } }
+        }
       }
     }
     AsyncFunction("signOutAccount") Coroutine { key: String, deleteKeyPackages: Boolean ->
       socialLifecycle.withLock {
         lifecycle.withLock {
-          protocol {
-            if (session?.account == key || closingAccount || key in transitioningAccounts) throw problem("AccountBusy")
-            transitioningAccounts += key
-          }
+          if (session?.account == key || closingAccount || key in transitioningAccounts) throw problem("AccountBusy")
+          transitioningAccounts += key
         }
         try {
-          socialOwner?.retire(key)
-          awaitSocialSignerCalls()
-          lifecycle.withLock {
-            protocol {
+          protocol {
+            socialOwner?.retire(key)
+            awaitSocialSignerCalls()
+            lifecycle.withLock {
               val outcome = (marmotRuntime ?: throw problem("AccountClosed")).signOut(key, deleteKeyPackages)
               securityObservations.filterValues { it.account == key }.keys.toList().forEach(::stopAccountSecurityEventsLocked)
               if (signerAccount == key) { signerAccount = null; signerGeneration++ }
@@ -400,35 +403,33 @@ class BoopMarmotModule : Module() {
     AsyncFunction("signOutAndWipeAccount") Coroutine { key: String ->
       socialLifecycle.withLock {
         lifecycle.withLock {
-          protocol {
-            if ((session?.account != null && session?.account != key) || closingAccount || key in transitioningAccounts)
-              throw problem("AccountBusy")
-            transitioningAccounts += key
-          }
+          if ((session?.account != null && session?.account != key) || closingAccount || key in transitioningAccounts)
+            throw problem("AccountBusy")
+          transitioningAccounts += key
         }
         try {
-          socialOwner?.retire(key)
-          awaitSocialSignerCalls()
-          markPendingSocialCleanup(key)
-          withContext(NonCancellable + Dispatchers.IO) { shutdownLocked(false, false) }
-          val outcome = lifecycle.withLock {
-            protocol {
+          protocol {
+            socialOwner?.retire(key)
+            awaitSocialSignerCalls()
+            markPendingSocialCleanup(key)
+            withContext(NonCancellable + Dispatchers.IO) { shutdownLocked(false, false) }
+            val outcome = lifecycle.withLock {
               if (closingAccount || session != null) throw problem("AccountBusy")
               val outcome = (marmotRuntime ?: throw problem("AccountClosed")).signOutAndWipe(key)
               securityObservations.filterValues { it.account == key }.keys.toList().forEach(::stopAccountSecurityEventsLocked)
               if (signerAccount == key) { signerAccount = null; signerGeneration++ }
               outcome
             }
+            val socialCleanup = if (outcome.localCleanup.completed) {
+              runCatching { cleanupSocialAccount(key) }.fold(
+                onSuccess = { mapOf("completed" to true, "reason" to null) },
+                onFailure = { mapOf("completed" to false, "reason" to "SocialCleanupFailedAfterAccountRemoval") },
+              )
+            } else {
+              mapOf("completed" to false, "reason" to "MarmotCleanupIncomplete")
+            }
+            wipeOutcomeWire(outcome).toMutableMap().apply { put("socialCleanup", socialCleanup) }
           }
-          val socialCleanup = if (outcome.localCleanup.completed) {
-            runCatching { cleanupSocialAccount(key) }.fold(
-              onSuccess = { mapOf("completed" to true, "reason" to null) },
-              onFailure = { mapOf("completed" to false, "reason" to "SocialCleanupFailedAfterAccountRemoval") },
-            )
-          } else {
-            mapOf("completed" to false, "reason" to "MarmotCleanupIncomplete")
-          }
-          wipeOutcomeWire(outcome).toMutableMap().apply { put("socialCleanup", socialCleanup) }
         } finally {
           withContext(NonCancellable) { lifecycle.withLock { transitioningAccounts -= key } }
         }
@@ -447,15 +448,15 @@ class BoopMarmotModule : Module() {
     AsyncFunction("releaseSignerAccount") Coroutine { key: String ->
       socialLifecycle.withLock {
         lifecycle.withLock {
-          protocol {
-            if (session?.account == key || closingAccount || key in transitioningAccounts) throw problem("AccountBusy")
-            if (signerAccount == key) { signerAccount = null; signerGeneration++ }
-            transitioningAccounts += key
-          }
+          if (session?.account == key || closingAccount || key in transitioningAccounts) throw problem("AccountBusy")
+          if (signerAccount == key) { signerAccount = null; signerGeneration++ }
+          transitioningAccounts += key
         }
         try {
-          socialOwner?.retire(key)
-          awaitSocialSignerCalls()
+          protocol {
+            socialOwner?.retire(key)
+            awaitSocialSignerCalls()
+          }
         } finally {
           withContext(NonCancellable) { lifecycle.withLock { transitioningAccounts -= key } }
         }
@@ -1906,6 +1907,8 @@ class BoopMarmotModule : Module() {
       }
       SocialStorageKey.remove(context, account)
       clearPendingSocialCleanup(context, account)
+    } catch (error: CancellationException) {
+      throw error
     } catch (_: Throwable) {
       throw problem("SocialCleanupFailedAfterAccountRemoval")
     }
@@ -1919,9 +1922,21 @@ class BoopMarmotModule : Module() {
       if (!Regex("[0-9a-f]{64}").matches(account)) {
         record.delete()
       } else if (account in existingAccounts) {
-        clearPendingSocialCleanup(context, account)
+        try {
+          clearPendingSocialCleanup(context, account)
+        } catch (error: CancellationException) {
+          throw error
+        } catch (error: Exception) {
+          Log.w("BoopMarmot", "Could not clear stale Social cleanup marker (${error.javaClass.simpleName})")
+        }
       } else {
-        runCatching { cleanupSocialAccount(account) }
+        try {
+          cleanupSocialAccount(account)
+        } catch (error: CancellationException) {
+          throw error
+        } catch (error: Exception) {
+          Log.w("BoopMarmot", "Could not finish pending Social account cleanup (${error.javaClass.simpleName})")
+        }
       }
     }
   }

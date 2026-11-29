@@ -755,9 +755,6 @@ impl SocialSession {
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Vec<Coverage>, SocialError> {
         self.run(cancellation, |session, operation, network| async move {
-            let cache_epoch = session
-                .with_store(&operation, |store| Ok(store.cache_epoch()))
-                .await?;
             let scopes = session.scopes(&query, &operation, &network).await?;
             let work = operation.reserve(std::time::Duration::from_millis(25));
             let reports = futures::stream::iter(scopes)
@@ -769,37 +766,39 @@ impl SocialSession {
                         let mut unavailable = sync::unavailable(url.clone(), &scope);
                         let Ok(_slot) = network.slot(query.priority, operation).await else {
                             unavailable.state = crate::CoverageState::Interrupted;
-                            return vec![unavailable];
+                            return (None, vec![unavailable]);
                         };
                         let connect = operation.limited_to(std::time::Duration::from_secs(2));
                         let Ok(peer) = network.peer(&url, &connect).await else {
-                            return vec![unavailable];
+                            return (None, vec![unavailable]);
                         };
                         if peer.connect(&connect).await.is_err() {
-                            return vec![unavailable];
+                            return (None, vec![unavailable]);
                         }
                         let incomplete =
                             |error: &SocialError| sync::incomplete(url.clone(), &scope, error);
                         sync::history(session, &peer, &url, &scope, operation)
                             .await
-                            .unwrap_or_else(|error| vec![incomplete(&error)])
+                            .map(|(epoch, reports)| (Some(epoch), reports))
+                            .unwrap_or_else(|error| (None, vec![incomplete(&error)]))
                     }
                 })
                 .buffered(6)
                 .collect::<Vec<_>>()
                 .await;
             let current = session
-                .with_store(&operation, |store| Ok(store.cache_epoch() == cache_epoch))
+                .with_store(&operation, |store| Ok(store.cache_epoch()))
                 .await?;
             Ok(reports
                 .into_iter()
-                .flatten()
-                .map(|mut report| {
-                    if !current {
-                        report.state = crate::CoverageState::Uncommitted;
-                        report.complete_through = None;
-                    }
-                    report
+                .flat_map(|(epoch, reports)| {
+                    reports.into_iter().map(move |mut report| {
+                        if epoch.is_some_and(|epoch| epoch != current) {
+                            report.state = crate::CoverageState::Uncommitted;
+                            report.complete_through = None;
+                        }
+                        report
+                    })
                 })
                 .collect())
         })
@@ -847,7 +846,11 @@ impl SocialSession {
                                 }
                                 .await;
                                 match result {
-                                    Err(SocialError::Relay | SocialError::Busy) => {
+                                    Err(
+                                        SocialError::Relay
+                                        | SocialError::Busy
+                                        | SocialError::Deadline,
+                                    ) => {
                                         operation
                                             .wait(async {
                                                 tokio::time::sleep(retry).await;
@@ -856,9 +859,7 @@ impl SocialSession {
                                             .await?;
                                         retry = (retry * 2).min(std::time::Duration::from_secs(30));
                                     }
-                                    Err(SocialError::Deadline) => {
-                                        retry = std::time::Duration::from_secs(1)
-                                    }
+                                    Ok(()) => retry = std::time::Duration::from_secs(1),
                                     result => return result,
                                 }
                             }
@@ -1031,6 +1032,16 @@ impl SocialSession {
                 return Ok(None);
             }
             if owned && kind == IdentityKind::Mutes {
+                let base_head = session
+                    .with_store(&operation, |store| {
+                        let coordinate = Coordinate::new(Kind::MuteList, signer.account);
+                        crate::lists::authoritative_head(
+                            &store.private,
+                            &coordinate,
+                            store.public()?.latest(&coordinate)?,
+                        )
+                    })
+                    .await?;
                 session
                     .delegate_identity(
                         &operation,
@@ -1038,6 +1049,7 @@ impl SocialSession {
                         &request,
                         &signer,
                         Some(signer.identity_request(change, base, None)),
+                        base_head.as_ref(),
                     )
                     .await?;
                 return Ok(None);
@@ -1057,6 +1069,18 @@ impl SocialSession {
                 .await?;
             let unsigned = identity::prepare(signer.account, &base, latest.as_ref(), &change)?;
             if owned {
+                if unsigned.is_none() {
+                    session
+                        .verify_host_identity_noop(
+                            &operation,
+                            &signer,
+                            &base,
+                            &change,
+                            latest.as_ref(),
+                        )
+                        .await?;
+                    return Ok(None);
+                }
                 session
                     .delegate_identity(
                         &operation,
@@ -1064,6 +1088,7 @@ impl SocialSession {
                         &request,
                         &signer,
                         unsigned.map(|event| signer.identity_request(change, base, Some(event))),
+                        latest.as_ref(),
                     )
                     .await?;
                 return Ok(None);
@@ -1140,7 +1165,7 @@ impl SocialSession {
                         peer.connect(operation)
                             .await
                             .map_err(|_| SocialError::IdentityUnavailable)?;
-                        sync::identity_snapshot(session, &peer, filter, operation).await
+                        sync::identity_snapshot(session, &peer, &url, filter, operation).await
                     }
                 })
                 .buffer_unordered(4)
@@ -1189,21 +1214,51 @@ impl SocialSession {
         {
             HostReceipt::Missing => return Ok(false),
             HostReceipt::Confirmed => return Ok(true),
-            HostReceipt::Uncertain => {}
+            HostReceipt::Uncertain { .. } => {}
         }
+        let receipt_order = self
+            .with_store(operation, |store| {
+                identity::host_receipt(&store.private, token, request)
+            })
+            .await?;
+        let HostReceipt::Uncertain {
+            base_event_id,
+            base_created_at,
+        } = receipt_order
+        else {
+            return Err(SocialError::HostIdentityMutation);
+        };
         let observed = operation
             .wait(async {
                 signer.authorize().await?;
                 let account = signer.account.to_hex();
                 let kind = change.kind();
                 let observed = if kind == IdentityKind::Mutes {
-                    match signer
-                        .host
-                        .block_list(account, signer.generation)
-                        .await?
-                        .mute_list
-                    {
-                        Some(head) => identity::mute_change_observed(head, base, change)?,
+                    let head = signer.host.block_list(account, signer.generation).await?;
+                    let cached = self
+                        .with_store(operation, |store| {
+                            let coordinate = Coordinate::new(Kind::MuteList, signer.account);
+                            let event = crate::lists::authoritative_head(
+                                &store.private,
+                                &coordinate,
+                                store.public()?.latest(&coordinate)?,
+                            )?;
+                            Ok(event.filter(|event| {
+                                head.mute_list
+                                    .as_ref()
+                                    .and_then(|mute| mute.event_id.as_deref())
+                                    == Some(event.id.to_hex().as_str())
+                            }))
+                        })
+                        .await?;
+                    match head.mute_list {
+                        Some(head) => identity::mute_change_observed(
+                            head,
+                            base_event_id.as_deref(),
+                            base_created_at,
+                            cached.as_ref(),
+                            change,
+                        )?,
                         None => false,
                     }
                 } else {
@@ -1215,6 +1270,11 @@ impl SocialSession {
                         Some(raw) => {
                             let event = admit_event(&raw)?;
                             !event.is_expired()
+                                && identity::ranks_after_base(
+                                    base_event_id.as_deref(),
+                                    base_created_at,
+                                    &event,
+                                )
                                 && identity::change_observed(signer.account, &event, base, change)
                         }
                         None => false,
@@ -1241,9 +1301,11 @@ impl SocialSession {
         request: &str,
         signer: &AccountSigner,
         mutation: Option<crate::HostIdentityRequest>,
+        base_head: Option<&Event>,
     ) -> Result<(), SocialError> {
         self.with_store(operation, |store| {
-            identity::claim_host_receipt(&store.private, token, request)
+            let mutation = mutation.as_ref().ok_or(SocialError::HostIdentityMutation)?;
+            identity::claim_host_receipt(&store.private, token, request, &mutation.base, base_head)
         })
         .await?;
         let mut dispatched = false;
@@ -1326,6 +1388,38 @@ impl SocialSession {
                 .await?;
             }
             operation.check()?;
+        }
+        Ok(())
+    }
+
+    async fn verify_host_identity_noop(
+        &self,
+        operation: &Operation,
+        signer: &AccountSigner,
+        base: &IdentityBase,
+        change: &IdentityChange,
+        expected: Option<&Event>,
+    ) -> Result<(), SocialError> {
+        let raw = operation
+            .wait(async {
+                signer.authorize().await?;
+                let raw = signer
+                    .host
+                    .authoritative_identity(
+                        signer.account.to_hex(),
+                        signer.generation,
+                        change.kind(),
+                    )
+                    .await?;
+                signer.authorize().await?;
+                Ok(raw)
+            })
+            .await?;
+        let observed = raw.as_deref().map(admit_event).transpose()?;
+        if observed.as_ref().map(|event| event.id) != expected.map(|event| event.id)
+            || identity::prepare(signer.account, base, observed.as_ref(), change)?.is_some()
+        {
+            return Err(SocialError::HostIdentityMutation);
         }
         Ok(())
     }

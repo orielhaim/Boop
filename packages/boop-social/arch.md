@@ -723,7 +723,7 @@ Allow loopback relays only through explicit development and test configuration.
 
 Use anonymous public reads where possible.
 
-Do not automatically perform NIP-42 authentication against arbitrary relays. Authentication must follow an explicit policy because it discloses the account identity.
+The current SDK uses anonymous relay connections. It installs no NIP-42 authenticator and does not answer relay challenges. Relays that require authentication can restrict reads or reject publications. Any future support requires an explicit policy because authentication discloses the account identity.
 
 Do not reuse private messaging routing information for unrelated public social requests.
 
@@ -984,6 +984,8 @@ Prevent unsafe HTML rendering, dangerous URI handling, and accidental exposure o
 
 Support NIP-92 metadata and Blossom public media operations. The pinned `nostr-blossom` client handles public transfers, BUD-01 redirect rules, endpoint discovery, scoped signing and integrity checks. The SDK supplies an HTTPS-only transport with DNS admission, account-scoped staging and file leases, and cancellation tied to the active account. Typed composition uses the same attachment descriptors for posts, replies, quotes and encrypted drafts.
 
+Composition and presentation compare parsed URL identities and preserve punctuation that belongs to a signed URL. A media download with no known SHA-256 can only request the original URL. Explicit fallbacks, BUD-03 mirrors and redirects require a known digest, which the transfer verifies before releasing the file. A staging append can commit before returning cancellation or deadline. The caller reads the committed byte offset before retrying.
+
 Separate:
 
 - Public social media.
@@ -1135,26 +1137,26 @@ Be explicit about the limits of background notification availability on mobile o
 
 Prioritize interoperable standards.
 
-| Standard         | Purpose                                    |
-| ---------------- | ------------------------------------------ |
-| NIP-01           | Basic events and protocol                  |
-| NIP-02           | Follow lists                               |
-| NIP-10           | Text-note threads                          |
-| NIP-18           | Reposts                                    |
-| NIP-19 / 21 / 27 | Identifiers, links, and references         |
-| NIP-22           | Comments                                   |
-| NIP-25           | Reactions                                  |
-| NIP-30           | Custom emoji                               |
-| NIP-42           | Controlled relay authentication            |
-| NIP-44           | Encryption through the host when required  |
-| NIP-50           | Search                                     |
-| NIP-51           | Lists and bookmarks                        |
-| NIP-56           | Reporting                                  |
-| NIP-65           | Relay routing                              |
-| NIP-77           | Negentropy                                 |
-| NIP-92           | Media attachments                          |
-| Blossom          | Public media storage and transfer          |
-| NIP-09           | Incoming deletion-request interoperability |
+| Standard         | Purpose                                       |
+| ---------------- | --------------------------------------------- |
+| NIP-01           | Basic events and protocol                     |
+| NIP-02           | Follow lists                                  |
+| NIP-10           | Text-note threads                             |
+| NIP-18           | Reposts                                       |
+| NIP-19 / 21 / 27 | Identifiers, links, and references            |
+| NIP-22           | Comments                                      |
+| NIP-25           | Reactions                                     |
+| NIP-30           | Custom emoji                                  |
+| NIP-42           | Unsupported. Relay connections are anonymous. |
+| NIP-44           | Encryption through the host when required     |
+| NIP-50           | Search                                        |
+| NIP-51           | Lists and bookmarks                           |
+| NIP-56           | Reporting                                     |
+| NIP-65           | Relay routing                                 |
+| NIP-77           | Negentropy                                    |
+| NIP-92           | Media attachments                             |
+| Blossom          | Public media storage and transfer             |
+| NIP-09           | Incoming deletion-request interoperability    |
 
 Evaluate NIP-23 articles, NIP-68 picture events, NIP-71 video events, NIP-88 polls, and other established social standards.
 

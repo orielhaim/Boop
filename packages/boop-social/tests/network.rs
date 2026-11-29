@@ -695,6 +695,68 @@ async fn notification_relay_is_explicit_and_receives_addressed_activity(
 
 #[rstest]
 #[tokio::test]
+async fn large_follow_list_and_unfollow_update_the_inbox(#[future(awt)] account: TestAccount) {
+    use boop_social::NotificationKind;
+    use nostr::prelude::{EventBuilder, FinalizeEvent};
+
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now();
+    let mut contacts: Vec<_> = (0..48)
+        .map(|_| Tag::public_key(Keys::generate().public_key()))
+        .collect();
+    contacts.push(Tag::public_key(signer.0.public_key()));
+    let follow = EventBuilder::new(Kind::ContactList, "")
+        .custom_created_at(now)
+        .tags(contacts)
+        .finalize(&author)
+        .unwrap();
+    let unfollow = EventBuilder::new(Kind::ContactList, "")
+        .custom_created_at(Timestamp::from_secs(now.as_secs() + 1))
+        .finalize(&author)
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(follow.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let inbox = session.clone().notifications(10, None).await.unwrap();
+    assert!(matches!(&inbox.notifications[..], [item]
+        if item.kind == NotificationKind::Follow && item.event_id == follow.id.to_hex()));
+    session
+        .clone()
+        .ingest_event(unfollow.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let updated = tokio::time::timeout(
+        Duration::from_secs(3),
+        session
+            .clone()
+            .observe_notifications(inbox.revision, SocialCancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(updated > inbox.revision);
+    assert!(
+        session
+            .clone()
+            .notifications(10, None)
+            .await
+            .unwrap()
+            .notifications
+            .is_empty()
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn notification_resolution_fetches_an_uncached_old_parent_by_id(
     #[future(awt)] account: TestAccount,
 ) {
@@ -1135,6 +1197,76 @@ async fn report_is_confirmed_bound_to_author_and_idempotent_after_cache_reset(
     assert_eq!(repeat.event_id, acknowledged.event_id);
     engine.shutdown().await.unwrap();
     relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_graph_expiration_updates_an_open_profile_window(#[future(awt)] account: TestAccount) {
+    use boop_social::ModerationSettings;
+    use nostr::prelude::{EventBuilder, FinalizeEvent};
+
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let direct = Keys::generate();
+    let indirect = Keys::generate();
+    let now = Timestamp::now();
+    let follow = EventBuilder::new(Kind::ContactList, "")
+        .tag(Tag::public_key(direct.public_key()))
+        .finalize(&signer.0)
+        .unwrap();
+    let expiring = EventBuilder::new(Kind::ContactList, "")
+        .tags([
+            Tag::public_key(indirect.public_key()),
+            Tag::parse(["expiration", &(now.as_secs() + 3).to_string()]).unwrap(),
+        ])
+        .finalize(&direct)
+        .unwrap();
+    let post = note(&indirect, now.as_secs(), "Two hops away");
+    for event in [follow, expiring, post.clone()] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    session
+        .clone()
+        .set_moderation_settings(ModerationSettings {
+            max_social_distance: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::Profile {
+                public_key: indirect.public_key().to_hex(),
+            },
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let initial = window.snapshot().unwrap();
+    assert!(matches!(&initial.posts[..], [item] if item.id == post.id.to_hex()));
+    tokio::time::timeout(Duration::from_secs(7), async {
+        let mut snapshot = initial;
+        while !snapshot.posts.is_empty() {
+            window
+                .observe(snapshot.revision, SocialCancellation::new())
+                .await
+                .unwrap();
+            snapshot = window.snapshot().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    engine.shutdown().await.unwrap();
 }
 
 #[rstest]
@@ -1860,10 +1992,11 @@ impl TestRelay {
 
     async fn shutdown(mut self) {
         self.stop.cancel();
-        tokio::time::timeout(Duration::from_secs(5), self.task.take().unwrap())
+        tokio::time::timeout(Duration::from_secs(5), self.task.as_mut().unwrap())
             .await
             .expect("relay fixture did not stop")
             .expect("relay fixture failed");
+        self.task.take();
     }
 }
 
@@ -1994,6 +2127,64 @@ async fn search_combines_native_english_and_hebrew_title_matching_without_stale_
     assert!(
         matches!(&result.hits[..], [SearchHit::Post { post, .. }] if post.id == hebrew.id.to_hex())
     );
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn search_ranks_the_same_graph_on_cold_and_warm_reads(#[future(awt)] account: TestAccount) {
+    use boop_social::{SearchHit, SearchQuery, SearchRequest, SearchScope};
+    use nostr::prelude::{EventBuilder, FinalizeEvent};
+
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let friend = Keys::generate();
+    let mutual = Keys::generate();
+    let outsider = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let preferred = note(&mutual, now - 1, "Straße ranking");
+    let other = note(&outsider, now, "STRASSE ranking");
+    let list = |author: &Keys, follow| {
+        EventBuilder::new(Kind::ContactList, "")
+            .tag(Tag::public_key(follow))
+            .finalize(author)
+            .unwrap()
+    };
+    for event in [
+        list(&signer.0, friend.public_key()),
+        list(&friend, mutual.public_key()),
+        preferred.clone(),
+        other.clone(),
+    ] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let search = || {
+        session.clone().search(
+            SearchRequest {
+                query: SearchQuery::Text {
+                    text: "strasse ranking".into(),
+                    scope: SearchScope::Posts,
+                },
+                limit: 10,
+                remote_relays: Vec::new(),
+            },
+            SocialCancellation::new(),
+        )
+    };
+    for result in [search().await.unwrap(), search().await.unwrap()] {
+        assert!(matches!(&result.hits[..],
+            [SearchHit::Post { post: first, .. }, SearchHit::Post { post: second, .. }]
+                if first.id == preferred.id.to_hex() && second.id == other.id.to_hex()
+        ));
+    }
     engine.shutdown().await.unwrap();
 }
 

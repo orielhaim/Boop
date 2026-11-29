@@ -159,9 +159,7 @@ fn text_and_tags(post: &PostComposition) -> Result<(String, Vec<Tag>), SocialErr
     }
     let mut tags = Vec::new();
     for hashtag in &post.hashtags {
-        if !content::valid_hashtag(hashtag) {
-            return Err(SocialError::InvalidEvent);
-        }
+        let hashtag = content::hashtag(hashtag).ok_or(SocialError::InvalidEvent)?;
         tags.push(Tag::hashtag(hashtag));
     }
     for mention in &post.mentioned_authors {

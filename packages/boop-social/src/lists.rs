@@ -365,7 +365,9 @@ impl ListEntry {
                     .map_err(|_| SocialError::InvalidEvent)?
             }
             Self::Hashtag { hashtag } if matches!(kind, Mutes | Interests | InterestSet) => {
-                let value = crate::moderation::fold(hashtag.trim_start_matches('#'));
+                let value = crate::moderation::fold(hashtag)
+                    .trim_start_matches('#')
+                    .to_owned();
                 if !safe_text(&value, 180) || value.chars().any(char::is_whitespace) {
                     return Err(SocialError::InvalidEvent);
                 }
@@ -564,7 +566,14 @@ impl SocialSession {
                 {
                     return Ok(None);
                 }
-                if store.lists.0.remove(coordinate).is_some() {
+                if let Some(head) = &head
+                    && store
+                        .lists
+                        .0
+                        .get(coordinate)
+                        .is_some_and(|(id, _)| *id == head.id)
+                    && store.lists.0.remove(coordinate).is_some()
+                {
                     store.notify_views();
                 }
                 Ok(head)
@@ -633,6 +642,16 @@ mod tests {
             retained_head(&db, &address, None),
             Err(SocialError::PrivateStorage)
         ));
+    }
+
+    #[test]
+    fn hashtag_mute_normalizes_compatibility_prefix_after_case_folding() {
+        let tag = ListEntry::Hashtag {
+            hashtag: "＃Straße".to_owned(),
+        }
+        .tag(ListKind::Mutes)
+        .unwrap();
+        assert_eq!(tag.as_slice(), ["t", "strasse"]);
     }
 }
 
@@ -768,7 +787,7 @@ impl SocialSession {
                 .with_store(&operation, |store| {
                     let public = store.public()?;
                     let mut event = public.latest(&coordinate)?;
-                    if include_private {
+                    if include_private || owner == signer.account {
                         event = retained_head(&store.private, &coordinate, event)?;
                     }
                     match event {
@@ -846,6 +865,19 @@ impl SocialSession {
                     .await?;
                 let signer = session.account_signer()?;
                 let coordinate = address.coordinate(signer.account)?;
+                let change = match change {
+                    ListChange::SetEntry {
+                        privacy,
+                        entry,
+                        present,
+                    } => ListChange::SetEntry {
+                        privacy,
+                        entry: ListEntry::from_tag(&entry.tag(address.kind)?, address.kind)
+                            .ok_or(SocialError::InvalidEvent)?,
+                        present,
+                    },
+                    change => change,
+                };
                 if address.kind == ListKind::Mutes
                     && operation
                         .wait(signer.identity_owned(IdentityKind::Mutes))
@@ -859,8 +891,6 @@ impl SocialSession {
                     else {
                         return Err(SocialError::InvalidConfiguration);
                     };
-                    let entry = ListEntry::from_tag(&entry.tag(address.kind)?, address.kind)
-                        .ok_or(SocialError::InvalidEvent)?;
                     if matches!(entry, ListEntry::Author { .. }) {
                         return Err(SocialError::Unauthorized);
                     }
@@ -887,6 +917,15 @@ impl SocialSession {
                     {
                         return Ok(None);
                     }
+                    let base_head = session
+                        .with_store(&operation, |store| {
+                            crate::lists::authoritative_head(
+                                &store.private,
+                                &coordinate,
+                                store.public()?.latest(&coordinate)?,
+                            )
+                        })
+                        .await?;
                     return session
                         .delegate_identity(
                             &operation,
@@ -894,6 +933,7 @@ impl SocialSession {
                             &request,
                             &signer,
                             Some(signer.identity_request(change, base, None)),
+                            base_head.as_ref(),
                         )
                         .await
                         .map(|()| None);
@@ -932,8 +972,6 @@ impl SocialSession {
                         entry,
                         present,
                     } => {
-                        let entry = ListEntry::from_tag(&entry.tag(address.kind)?, address.kind)
-                            .ok_or(SocialError::InvalidEvent)?;
                         let edit = |tags: &mut Vec<Tag>| -> Result<bool, SocialError> {
                             let matches = |tag: &Tag| {
                                 ListEntry::from_tag(tag, address.kind).as_ref() == Some(&entry)

@@ -442,12 +442,20 @@ impl<'a, 'db> Reconstruction<'a, 'db> {
             if let Some(root) = &edge.root {
                 self.hint(root);
             }
-            if detached_node
-                && let Some(parent) = self.resolve(&edge.parent.target)?
-                && (!edge.parent.matches(&parent) || !valid_parent(event.kind, parent.kind))
-            {
-                self.inconsistent = true;
-                continue;
+            if detached_node && let Some(parent) = self.resolve(&edge.parent.target)? {
+                if !edge.parent.matches(&parent) || !valid_parent(event.kind, parent.kind) {
+                    self.inconsistent = true;
+                    continue;
+                }
+                let parent_path = self.ancestry(&edge.parent.target, Some(parent))?;
+                let same_root = match (path.root_id, parent_path.root_id) {
+                    (Some(root), Some(parent_root)) => root == parent_root,
+                    _ => root_aliases.contains(&parent_path.root),
+                };
+                if !same_root {
+                    self.inconsistent = true;
+                    continue;
+                }
             }
             output.push(ThreadReply {
                 post_id: event.id.to_hex(),
@@ -590,6 +598,38 @@ mod tests {
             ]
         );
         assert_eq!(result.view.posts.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn known_parent_from_another_thread_does_not_attach_detached_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let public = PublicStore::open(directory.path(), 16, None).unwrap();
+        let private = Connection::open_in_memory().unwrap();
+        crate::publication::migrate(&private).unwrap();
+        crate::lists::migrate_withdrawals(&private).unwrap();
+        let author = Keys::generate();
+        let root = EventBuilder::new(Kind::TextNote, "selected thread")
+            .finalize(&author)
+            .unwrap();
+        let foreign_root = EventBuilder::new(Kind::TextNote, "foreign thread")
+            .finalize(&author)
+            .unwrap();
+        let foreign_parent = TextNoteReplyBuilder::new("foreign parent", &foreign_root)
+            .finalize(&author)
+            .unwrap();
+        let misplaced = TextNoteReplyBuilder::new("misplaced", &foreign_parent)
+            .root(&root)
+            .finalize(&author)
+            .unwrap();
+        for event in [&root, &foreign_root, &foreign_parent, &misplaced] {
+            store(&public, event).await;
+        }
+
+        let read = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
+        let result = build(&read, &Target::Event(root.id).view(), 20).unwrap();
+
+        assert!(result.view.context.incomplete);
+        assert!(result.view.context.replies.is_empty());
     }
 
     #[tokio::test]

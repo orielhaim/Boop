@@ -10,7 +10,9 @@ use boop_social::{
     SocialEngine, SocialError, SocialSession,
 };
 use nostr::event::SignEvent;
-use nostr::prelude::{Event, Keys, Kind, Tag, Timestamp, UnsignedEvent};
+use nostr::prelude::{
+    Event, EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp, UnsignedEvent,
+};
 use nostr_sdk::prelude::{Client, LocalRelay};
 use rstest::rstest;
 use tempfile::TempDir;
@@ -135,16 +137,15 @@ impl HostSigner for TestSigner {
         if !self.owns_profile.load(Ordering::Acquire) {
             return Err(HostError::Unauthorized);
         }
+        let expected = match request.base {
+            IdentityBase::Current { event_id } => Some(event_id),
+            IdentityBase::Initialize => None,
+        };
         let event = UnsignedEvent::from_json(request.unsigned_json.unwrap()).unwrap();
         let event = self.keys.sign_event(event).unwrap();
-        assert!(
-            self.authoritative_profile
-                .lock()
-                .unwrap()
-                .replace(event)
-                .is_none(),
-            "host mutation was dispatched twice"
-        );
+        let mut profile = self.authoritative_profile.lock().unwrap();
+        assert_eq!(profile.as_ref().map(|event| event.id.to_hex()), expected);
+        profile.replace(event);
         Err(HostError::SigningFailed)
     }
 
@@ -220,6 +221,20 @@ async fn uncertain_identity_receipt_reconciles_from_authoritative_host_without_d
     let session = enable(&engine, &host).await;
     let relay = LocalRelay::builder().build();
     relay.run().await.unwrap();
+    let base_event = EventBuilder::new(Kind::Metadata, "{}")
+        .custom_created_at(Timestamp::from_secs(
+            Timestamp::now().as_secs().saturating_sub(10),
+        ))
+        .finalize(&host.keys)
+        .unwrap();
+    *host.authoritative_profile.lock().unwrap() = Some(base_event.clone());
+    assert!(
+        relay
+            .add_event(base_event.clone())
+            .await
+            .unwrap()
+            .is_success()
+    );
     session
         .clone()
         .configure_relays(vec![write_relay(relay.url().await.to_string())])
@@ -232,7 +247,9 @@ async fn uncertain_identity_receipt_reconciles_from_authoritative_host_without_d
     let mutate = |session: Arc<SocialSession>| {
         session.mutate_identity(
             "profile-write".to_owned(),
-            IdentityBase::Initialize,
+            IdentityBase::Current {
+                event_id: base_event.id.to_hex(),
+            },
             change.clone(),
             SocialCancellation::new(),
         )

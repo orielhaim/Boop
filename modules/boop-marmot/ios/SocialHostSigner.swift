@@ -242,9 +242,10 @@ actor SocialTransitionGate {
     }
   }
 
-  func withLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
+  func withLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
     await acquire()
     do {
+      try Task.checkCancellation()
       let result = try await operation()
       release()
       return result

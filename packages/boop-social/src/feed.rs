@@ -104,13 +104,9 @@ impl Source {
                     .map_err(|_| SocialError::InvalidAccount)?;
                 Self::FollowSet(address)
             }
-            FeedSource::Hashtag { hashtag } => {
-                let hashtag = text(hashtag.trim_start_matches('#').to_lowercase(), 100)?;
-                if hashtag.chars().any(char::is_whitespace) {
-                    return Err(SocialError::InvalidConfiguration);
-                }
-                Self::Hashtag(hashtag)
-            }
+            FeedSource::Hashtag { hashtag } => Self::Hashtag(
+                crate::content::hashtag(&hashtag).ok_or(SocialError::InvalidConfiguration)?,
+            ),
             FeedSource::Bookmarks { identifier } => {
                 Self::Bookmarks(bookmark_coordinate(identifier)?)
             }

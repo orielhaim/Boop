@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::content::{contains_secret_identifier, content_links, sanitize_text};
+use crate::content::{contains_secret_identifier, content_link_ranges, sanitize_text};
 use crate::host::AccountSigner;
 use crate::relay::RelayEndpoint;
 use crate::runtime::Operation;
@@ -194,26 +194,65 @@ pub(crate) fn reset_downloads(directory: &Path) -> Result<(), SocialError> {
     std::fs::create_dir(path).map_err(|_| SocialError::Filesystem)
 }
 
-fn public_endpoint(url: &Url) -> Option<RelayEndpoint> {
-    if url.scheme() != "https" {
-        return None;
-    }
-    let mut checked = url.clone();
-    checked.set_scheme("wss").ok()?;
-    RelayEndpoint::parse(checked.as_str(), false).ok()
-}
-
 pub(crate) fn safe_public_url(input: &str) -> Option<Url> {
     if input.len() > 2048 || contains_secret_identifier(input) {
         return None;
     }
     let url = Url::parse(input).ok()?;
-    public_endpoint(&url)?;
+    if url.as_str().len() > 2048 {
+        return None;
+    }
+    RelayEndpoint::for_https(&url).ok()?;
     Some(url)
 }
 
-fn hash_from_url(url: &Url) -> Option<sha256::Hash> {
-    extract_sha256(url.path())
+fn download_candidates(
+    primary: Url,
+    hash: Option<sha256::Hash>,
+    fallbacks: &[String],
+    servers: Vec<Url>,
+) -> Vec<Url> {
+    let Some(hash) = hash else {
+        return vec![primary];
+    };
+    let mirrors = BlossomUri::new(hash, "bin").candidate_urls(
+        servers
+            .into_iter()
+            .filter(|url| safe_public_url(url.as_str()).is_some()),
+        [],
+    );
+    let mut seen = HashSet::new();
+    std::iter::once(primary)
+        .chain(fallbacks.iter().filter_map(|url| safe_public_url(url)))
+        .chain(mirrors)
+        .filter(|url| seen.insert(url.clone()))
+        .take(MAX_ORIGINS)
+        .collect()
+}
+
+fn inline_urls(text: &str) -> Vec<(Url, &str)> {
+    content_link_ranges(text)
+        .filter_map(|(link, end)| Some((safe_public_url(link)?, &text[end..])))
+        .collect()
+}
+
+fn matches_inline(link: &(Url, &str), tagged: &Url) -> bool {
+    if link.0 == *tagged {
+        return true;
+    }
+    // Linkify can trim punctuation that is part of a signed attachment URL.
+    // Recover it only when those exact bytes follow the link in the content.
+    let Some((_, end)) = content_link_ranges(tagged.as_str()).next() else {
+        return false;
+    };
+    let (prefix, suffix) = tagged.as_str().split_at(end);
+    !suffix.is_empty()
+        && suffix.bytes().all(|byte| byte.is_ascii_punctuation())
+        && safe_public_url(prefix).is_some_and(|prefix| prefix == link.0)
+        && link.1.strip_prefix(suffix).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(|ch: char| ch.is_whitespace() || ")]}>\"'.,;!?".contains(ch))
+        })
 }
 
 fn mime(value: &str) -> Option<String> {
@@ -252,7 +291,7 @@ fn attachment(url: &Url, author: PublicKey) -> MediaAttachment {
     MediaAttachment {
         url: url.to_string(),
         mime_type: None,
-        sha256: hash_from_url(url).map(|hash| hash.to_string()),
+        sha256: extract_sha256(url).map(|hash| hash.to_string()),
         size: None,
         width: None,
         height: None,
@@ -265,16 +304,7 @@ fn attachment(url: &Url, author: PublicKey) -> MediaAttachment {
     }
 }
 
-fn imeta(fields: &[String], urls: &HashSet<&str>, event: &Event) -> Option<MediaAttachment> {
-    let mut tagged_urls = fields.iter().filter_map(|field| field.strip_prefix("url "));
-    let tagged_url = tagged_urls.next()?;
-    if tagged_urls.next().is_some()
-        || fields.len() < 2
-        || (!urls.contains(tagged_url) && !matches!(event.kind.as_u16(), 20..=22 | 34235 | 34236))
-    {
-        return None;
-    }
-    let url = safe_public_url(tagged_url)?;
+fn imeta(fields: &[String], url: &Url, author: PublicKey) -> Option<MediaAttachment> {
     let values: Vec<_> = fields
         .iter()
         .filter_map(|field| field.split_once(' '))
@@ -294,7 +324,7 @@ fn imeta(fields: &[String], urls: &HashSet<&str>, event: &Event) -> Option<Media
     {
         return None;
     }
-    let mut result = attachment(&url, event.pubkey);
+    let mut result = attachment(url, author);
     let declared_hash = values.iter().find_map(|value| {
         if let Nip94Tag::Sha256(hash) = value {
             Some(*hash)
@@ -303,7 +333,7 @@ fn imeta(fields: &[String], urls: &HashSet<&str>, event: &Event) -> Option<Media
         }
     });
     if let Some(hash) = declared_hash {
-        if hash_from_url(&url).is_some_and(|expected| expected.to_byte_array() != hash.to_bytes())
+        if extract_sha256(url).is_some_and(|expected| expected.to_byte_array() != hash.to_bytes())
             || values
                 .iter()
                 .any(|value| matches!(value, Nip94Tag::Sha256(other) if *other != hash))
@@ -334,7 +364,7 @@ fn imeta(fields: &[String], urls: &HashSet<&str>, event: &Event) -> Option<Media
                 if result.preview_url.is_none() =>
             {
                 if let Some(url) = safe_public_url(url.as_str()) {
-                    let embedded = hash_from_url(&url);
+                    let embedded = extract_sha256(&url);
                     let hash = hash.map(|value| sha256::Hash::from_byte_array(value.to_bytes()));
                     if embedded
                         .zip(hash)
@@ -345,7 +375,9 @@ fn imeta(fields: &[String], urls: &HashSet<&str>, event: &Event) -> Option<Media
                     }
                 }
             }
-            Nip94Tag::Fallback(url) if result.fallbacks.len() < MAX_ORIGINS - 1 => {
+            Nip94Tag::Fallback(url)
+                if result.sha256.is_some() && result.fallbacks.len() < MAX_ORIGINS - 1 =>
+            {
                 if let Some(url) = safe_public_url(url.as_str()).map(|url| url.to_string())
                     && !result.fallbacks.contains(&url)
                     && url != result.url
@@ -357,7 +389,7 @@ fn imeta(fields: &[String], urls: &HashSet<&str>, event: &Event) -> Option<Media
         }
     }
     if result.mime_type.is_none() {
-        result.mime_type = inline_mime(&url).map(str::to_owned);
+        result.mime_type = inline_mime(url).map(str::to_owned);
     }
     Some(result)
 }
@@ -369,13 +401,24 @@ pub(crate) fn attachments(event: &Event) -> Vec<MediaAttachment> {
     if event.kind == Kind::Metadata {
         return profile_attachments(event);
     }
-    let links: Vec<_> = content_links(&event.content).collect();
-    let mut attachments = attachment_tags(event, &links.iter().copied().collect());
-    for url in links.into_iter().filter_map(safe_public_url) {
+    let links = inline_urls(&event.content);
+    let mut described = HashSet::new();
+    let dedicated = matches!(event.kind.as_u16(), 20..=22 | 34235 | 34236);
+    let mut attachments = attachment_tags(event, |url| {
+        let mut matched = false;
+        for link in &links {
+            if matches_inline(link, url) {
+                described.insert(link.0.clone());
+                matched = true;
+            }
+        }
+        matched || dedicated
+    });
+    for (url, _) in links {
         if attachments.len() >= MAX_ATTACHMENTS {
             break;
         }
-        if !attachments.iter().any(|item| item.url == url.as_str()) {
+        if described.insert(url.clone()) {
             let mut media = attachment(&url, event.pubkey);
             media.mime_type = inline_mime(&url).map(str::to_owned);
             if media.sha256.is_some() || media.mime_type.is_some() {
@@ -393,24 +436,47 @@ fn profile_attachments(event: &Event) -> Vec<MediaAttachment> {
     let links: HashSet<_> = ["picture", "banner"]
         .into_iter()
         .filter_map(|field| value.get(field)?.as_str())
+        .filter_map(safe_public_url)
         .collect();
-    attachment_tags(event, &links)
+    attachment_tags(event, |url| links.contains(url))
 }
 
-fn attachment_tags(event: &Event, links: &HashSet<&str>) -> Vec<MediaAttachment> {
-    let mut seen = HashSet::new();
-    event
-        .tags
-        .iter()
-        .filter_map(|tag| {
-            let [name, fields @ ..] = tag.as_slice() else {
-                return None;
-            };
-            (name == "imeta")
-                .then(|| imeta(fields, links, event))
-                .flatten()
-        })
-        .filter(|attachment| seen.insert(attachment.url.clone()))
+fn attachment_tags(event: &Event, mut matches: impl FnMut(&Url) -> bool) -> Vec<MediaAttachment> {
+    let mut positions = HashMap::<Url, usize>::new();
+    let mut entries: Vec<Option<MediaAttachment>> = Vec::new();
+    for tag in event.tags.iter() {
+        let [name, fields @ ..] = tag.as_slice() else {
+            continue;
+        };
+        if name != "imeta" {
+            continue;
+        }
+        let tagged = fields.iter().filter_map(|field| field.strip_prefix("url "));
+        let valid = fields.len() >= 2 && tagged.clone().count() == 1;
+        for url in tagged
+            .filter_map(safe_public_url)
+            .filter(|url| matches(url))
+        {
+            let media = valid.then(|| imeta(fields, &url, event.pubkey)).flatten();
+            let index = *positions.entry(url).or_insert(entries.len());
+            if index == entries.len() {
+                entries.push(media);
+            } else {
+                let current = &mut entries[index];
+                match (&*current, media) {
+                    (Some(a), Some(b)) if a.sha256.is_none() => *current = Some(b),
+                    (Some(a), Some(b)) if b.sha256.is_some() && a.sha256 != b.sha256 => {
+                        *current = None
+                    }
+                    (_, None) => *current = None,
+                    _ => {}
+                }
+            }
+        }
+    }
+    entries
+        .into_iter()
+        .flatten()
         .take(MAX_ATTACHMENTS)
         .collect()
 }
@@ -423,7 +489,7 @@ pub(crate) fn compose_attachments(
     if attachments.len() > MAX_ATTACHMENTS {
         return Err(SocialError::InvalidMedia);
     }
-    let inline: HashSet<_> = content_links(&text).collect();
+    let inline = inline_urls(&text);
     let mut missing = Vec::new();
     let mut seen = HashSet::new();
     for attachment in attachments {
@@ -435,7 +501,7 @@ pub(crate) fn compose_attachments(
             .sha256
             .parse()
             .map_err(|_| SocialError::InvalidMedia)?;
-        if hash_from_url(&url).is_some_and(|embedded| embedded != hash) {
+        if extract_sha256(&url).is_some_and(|embedded| embedded != hash) {
             return Err(SocialError::MediaIntegrity);
         }
         let media_type = mime(&attachment.mime_type).ok_or(SocialError::InvalidMedia)?;
@@ -465,7 +531,7 @@ pub(crate) fn compose_attachments(
             fields.push(format!("alt {alt}"));
         }
         tags.push(Tag::parse(fields).map_err(|_| SocialError::InvalidMedia)?);
-        if !inline.contains(url.as_str()) {
+        if !inline.iter().any(|link| matches_inline(link, &url)) {
             missing.push(url);
         }
     }
@@ -537,7 +603,7 @@ async fn blossom_client(
         .connect_timeout(connect)
         .read_timeout(Duration::from_secs(limits.idle_timeout_secs.into()));
     if pin_origin {
-        let endpoint = public_endpoint(&url).ok_or(SocialError::UnsafeMedia)?;
+        let endpoint = RelayEndpoint::for_https(&url).map_err(|_| SocialError::UnsafeMedia)?;
         let host = url.domain().ok_or(SocialError::UnsafeMedia)?;
         let mut addresses = operation
             .limited_to(connect)
@@ -671,7 +737,8 @@ impl SocialSession {
         .await
     }
 
-    /// Appends up to one MiB. After cancellation, query staged_bytes before retrying.
+    /// Appends up to one MiB. A `Cancelled` or `Deadline` result can follow a
+    /// committed write. Query `staged_bytes` for the next offset before retrying.
     pub async fn append_public_media(
         self: Arc<Self>,
         source: Arc<PublicMediaSource>,
@@ -806,7 +873,7 @@ impl SocialSession {
                             .map_err(|_| SocialError::InvalidMedia)
                     })
                     .transpose()?;
-                let path_hash = hash_from_url(&primary);
+                let path_hash = extract_sha256(&primary);
                 if path_hash
                     .zip(explicit)
                     .is_some_and(|(path, metadata)| path != metadata)
@@ -836,31 +903,10 @@ impl SocialSession {
                         Ok((store.directory.join(DOWNLOADS_DIRECTORY), servers))
                     })
                     .await?;
-                let mirrors = expected_hash
-                    .map(|hash| {
-                        BlossomUri::new(hash, "bin").candidate_urls(
-                            servers
-                                .into_iter()
-                                .filter(|url| safe_public_url(url.as_str()).is_some())
-                                .take(MAX_ORIGINS - 1),
-                            [],
-                        )
-                    })
-                    .unwrap_or_default();
                 let client =
                     blossom_client(&session, primary.clone(), &operation, limits, false).await?;
-                let mut seen = HashSet::new();
-                let urls = std::iter::once(primary)
-                    .chain(
-                        attachment
-                            .fallbacks
-                            .iter()
-                            .take(MAX_ORIGINS - 1)
-                            .filter_map(|url| safe_public_url(url)),
-                    )
-                    .chain(mirrors)
-                    .filter(|url| seen.insert(url.clone()))
-                    .take(MAX_ORIGINS);
+                let urls =
+                    download_candidates(primary, expected_hash, &attachment.fallbacks, servers);
                 let options = DownloadOptions {
                     max_bytes: limits.max_bytes,
                     expected_size: attachment.size,
@@ -972,6 +1018,104 @@ mod tests {
         );
         assert_eq!(entries[0].alt.as_deref(), Some("With spaces"));
         assert_eq!(entries[0].fallbacks, ["https://mirror.example.net/a.png"]);
+    }
+
+    #[rstest]
+    #[case::normalized(
+        "See https://EXAMPLE.com:443/a.png",
+        "https://example.com/a.png",
+        false
+    )]
+    #[case::punctuation(
+        "See (https://EXAMPLE.com/a.png?label=a.)",
+        "https://example.com/a.png?label=a.",
+        false
+    )]
+    #[case::appended("Caption", "https://example.com/a.png?label=a.", true)]
+    fn composition_roundtrips_verified_metadata(
+        #[case] text: &str,
+        #[case] url: &str,
+        #[case] appended: bool,
+    ) {
+        let sha256 = sha256::Hash::hash(b"image").to_string();
+        let mut tags = Vec::new();
+        let content = compose_attachments(
+            text.to_owned(),
+            &[PostAttachment {
+                url: url.to_owned(),
+                sha256: sha256.clone(),
+                mime_type: "image/png".to_owned(),
+                size: 5,
+                width: None,
+                height: None,
+                alt: None,
+            }],
+            &mut tags,
+        )
+        .unwrap();
+        assert_eq!(
+            content,
+            if appended {
+                format!("{text}\n{url}")
+            } else {
+                text.to_owned()
+            }
+        );
+        let signed = EventBuilder::new(Kind::TextNote, content)
+            .tags(tags)
+            .finalize(&Keys::generate())
+            .unwrap();
+        let entries = attachments(&signed);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, url);
+        assert_eq!(entries[0].sha256, Some(sha256));
+    }
+
+    #[test]
+    fn mirror_budget_counts_distinct_urls_and_requires_an_expected_hash() {
+        let primary = Url::parse("https://example.com/a.png").unwrap();
+        let fallback = "https://alternate.example.com/a.png".to_owned();
+        let fallbacks = vec![fallback.clone(); MAX_ORIGINS + 1];
+        let server = |name| Url::parse(name).unwrap();
+        let mut servers = vec![server("https://mirror.example.com"); MAX_ORIGINS + 1];
+        servers.push(server("https://other.example.com"));
+        assert_eq!(
+            download_candidates(primary.clone(), None, &fallbacks, servers.clone()),
+            std::slice::from_ref(&primary)
+        );
+        let hash = sha256::Hash::hash(b"image");
+        assert_eq!(
+            download_candidates(primary.clone(), Some(hash), &fallbacks, servers)
+                .into_iter()
+                .map(|url| url.to_string())
+                .collect::<Vec<_>>(),
+            [
+                primary.to_string(),
+                fallback,
+                format!("https://mirror.example.com/{hash}.bin"),
+                format!("https://other.example.com/{hash}.bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn conflicting_integrity_metadata_never_falls_back_to_a_bare_link() {
+        let url = "https://example.com/a.png?label=a.";
+        let hash = sha256::Hash::hash(b"image");
+        let conflicting = sha256::Hash::hash(b"other");
+        let event = EventBuilder::new(Kind::TextNote, url)
+            .tags([hash, conflicting].map(|hash| {
+                Tag::parse(["imeta", &format!("url {url}"), &format!("x {hash}")]).unwrap()
+            }))
+            .finalize(&Keys::generate())
+            .unwrap();
+        assert!(attachments(&event).is_empty());
+    }
+
+    #[test]
+    fn media_urls_do_not_inherit_the_relay_provenance_limit() {
+        let url = format!("https://example.com/image.png?token={}", "a".repeat(512));
+        assert!(safe_public_url(&url).is_some());
     }
 
     #[rstest]

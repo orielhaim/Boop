@@ -539,6 +539,7 @@ impl SocialWindow {
             let graph = store
                 .graph
                 .discover(&read, graph_revision, self.viewer, operation)?;
+            let graph_expiration = graph.next_expiration();
             let read = read.with_distances(Some(&graph.distances));
             match &self.source {
                 WindowSource::Thread(target) => {
@@ -565,7 +566,11 @@ impl SocialWindow {
                             thread: Some(projection.view.context),
                         },
                         plan,
-                        projection.next_expiration,
+                        projection
+                            .next_expiration
+                            .into_iter()
+                            .chain(graph_expiration)
+                            .min(),
                     ))
                 }
                 WindowSource::Feed(source) => {
@@ -598,7 +603,6 @@ impl SocialWindow {
                             seek_older = false;
                         }
                         Some(Command::Newer) => {
-                            history_lane = WindowHistoryLane::Latest;
                             seek_older = false;
                             if let Some(top) = state.keys.first().copied() {
                                 let newer = page(None, Some(top), state.page + 1, true)?;
@@ -712,6 +716,7 @@ impl SocialWindow {
                         next_expiration
                             .into_iter()
                             .chain(projection.next_expiration)
+                            .chain(graph_expiration)
                             .min(),
                     ))
                 }

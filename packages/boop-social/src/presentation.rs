@@ -435,7 +435,16 @@ fn comment_reference(target: CommentTarget<'_>) -> Option<Reference> {
 }
 
 pub(crate) fn quote_reference(tag: &Tag) -> Option<Reference> {
-    match Nip18Tag::try_from(tag).ok()? {
+    let mut fields = tag.as_slice().to_vec();
+    if fields.first().is_some_and(|kind| kind == "q")
+        && let Some(relay) = fields.get(2)
+        && !relay.is_empty()
+        && RelayUrl::parse(relay).is_err()
+    {
+        fields[2].clear();
+    }
+    let tag = Tag::parse(fields).ok()?;
+    match Nip18Tag::try_from(&tag).ok()? {
         Nip18Tag::Quote { id, relay_hint, .. } => {
             Some(Reference::new(Target::Event(id), relay_hint, None))
         }
@@ -1621,6 +1630,13 @@ fn aggregate_engagement(
     let mut your_reactions: HashMap<EventId, BTreeSet<ReactionLabel>> = HashMap::new();
     let mut seen_reactions = HashSet::new();
     for event in related.iter().filter(|event| visibility(event).visible()) {
+        let repost = matches!(event.kind, Kind::Repost | Kind::GenericRepost).then(|| {
+            repost_reference(event).filter(|reference| {
+                resolved
+                    .get(&reference.target)
+                    .is_some_and(|target| reference.matches(target))
+            })
+        });
         let target = if event.kind == Kind::Reaction {
             event
                 .tags
@@ -1632,7 +1648,7 @@ fn aggregate_engagement(
                 })
                 .or_else(|| event.tags.iter().rev().find_map(tagged_target))
         } else if matches!(event.kind, Kind::Repost | Kind::GenericRepost) {
-            repost_reference(event).map(|reference| reference.target)
+            repost.flatten().map(|reference| reference.target)
         } else {
             reply_references(event).parent.map(|parent| parent.target)
         };
@@ -1667,6 +1683,7 @@ fn aggregate_engagement(
             let mut quoted_ids = HashSet::new();
             for reference in event.tags.iter().filter_map(quote_reference) {
                 if let Some(quoted) = resolved.get(&reference.target)
+                    && reference.matches(quoted)
                     && let Some(summary) = result.get_mut(&quoted.id)
                     && quoted.id != event.id
                     && quoted_ids.insert(quoted.id)
@@ -1693,4 +1710,47 @@ fn aggregate_engagement(
             .collect();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use nostr::nips::nip18::Nip18Tag;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys};
+
+    use super::*;
+
+    #[test]
+    fn engagement_checks_repost_kind_and_keeps_quote_with_invalid_relay_hint() {
+        let author = Keys::generate();
+        let target = EventBuilder::new(Kind::TextNote, "target")
+            .finalize(&author)
+            .unwrap();
+        let mislabeled_repost = EventBuilder::new(Kind::GenericRepost, "")
+            .tags([
+                Tag::from(Nip18Tag::Event {
+                    id: target.id,
+                    relay_hint: None,
+                }),
+                Tag::from(Nip18Tag::Kind(Kind::LongFormTextNote)),
+            ])
+            .finalize(&Keys::generate())
+            .unwrap();
+        let quote = EventBuilder::new(Kind::TextNote, "quote")
+            .tag(Tag::parse(vec!["q".into(), target.id.to_hex(), "bad relay".into()]).unwrap())
+            .finalize(&Keys::generate())
+            .unwrap();
+        let targets = BTreeSet::from([Target::Event(target.id)]);
+        let resolved = BTreeMap::from([(Target::Event(target.id), target.clone())]);
+        let summary = aggregate_engagement(
+            &targets,
+            &[mislabeled_repost, quote],
+            &resolved,
+            author.public_key(),
+            &|_| PostVisibility::Visible,
+            false,
+        );
+        let summary = summary.get(&target.id).unwrap();
+        assert_eq!(summary.known_reposts, 0);
+        assert_eq!(summary.known_quotes, 1);
+    }
 }

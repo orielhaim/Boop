@@ -162,8 +162,13 @@ fn redact_encoded(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(redacted)
 }
 
-pub(crate) fn valid_hashtag(text: &str) -> bool {
-    text.len() <= 128 && HASHTAG.is_match(text)
+pub(crate) fn hashtag(text: &str) -> Option<String> {
+    let raw = text.trim_start_matches('#');
+    if raw.len() > 128 || contains_secret_identifier(raw) {
+        return None;
+    }
+    let value = raw.to_lowercase();
+    (value.len() <= 128 && HASHTAG.is_match(&value)).then_some(value)
 }
 
 pub(crate) fn contains_secret_identifier(text: &str) -> bool {
@@ -202,8 +207,32 @@ pub(crate) fn reference(text: &str) -> Option<Nip19> {
     Some(entity)
 }
 
-pub(crate) fn content_links(text: &str) -> impl Iterator<Item = &str> {
-    LINKS.links(text).map(|link| link.as_str())
+pub(crate) fn content_link_ranges(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    LINKS.links(text).map(|link| (link.as_str(), link.end()))
+}
+
+fn reference_boundary(text: &str, token: regex::Match<'_>) -> bool {
+    !text[..token.start()]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric)
+        && !text[token.end()..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
+}
+
+pub(crate) fn inline_references(text: &str) -> impl Iterator<Item = Nip19> {
+    LINKS
+        .spans(text)
+        .filter(|span| span.kind().is_none())
+        .flat_map(|span| {
+            let text = span.as_str();
+            TOKEN
+                .find_iter(text)
+                .filter(move |token| reference_boundary(text, *token))
+                .filter_map(|token| reference(token.as_str()))
+        })
 }
 
 fn link_url(text: &str) -> Option<String> {
@@ -296,9 +325,7 @@ fn entities(text: &str, emoji: &HashMap<String, String>, nodes: &mut Vec<Content
             {
                 continue;
             }
-            Some(ContentNode::Hashtag {
-                name: name.to_lowercase(),
-            })
+            hashtag(name).map(|name| ContentNode::Hashtag { name })
         } else if let Some(shortcode) = token_text
             .strip_prefix(':')
             .and_then(|s| s.strip_suffix(':'))
@@ -308,15 +335,7 @@ fn entities(text: &str, emoji: &HashMap<String, String>, nodes: &mut Vec<Content
                 image_url: url.clone(),
             })
         } else {
-            if text[..token.start()]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric)
-                || text[token.end()..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_alphanumeric)
-            {
+            if !reference_boundary(text, token) {
                 continue;
             }
             entity(token_text)

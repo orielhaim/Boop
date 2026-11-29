@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nostr::prelude::{
@@ -38,6 +38,7 @@ pub(crate) struct PublicStore {
 struct GraphRevision {
     subscription: AtomicU64,
     revision: AtomicU64,
+    pending: AtomicBool,
 }
 
 impl PublicStore {
@@ -67,6 +68,7 @@ impl PublicStore {
             config = config.set_sub_callback(move |subscription| {
                 if subscription == graph_revision.subscription.load(Ordering::Acquire) {
                     graph_revision.revision.fetch_add(1, Ordering::Release);
+                    graph_revision.pending.store(true, Ordering::Release);
                 }
                 changes.send_modify(|revision| *revision = revision.wrapping_add(1));
             });
@@ -96,6 +98,18 @@ impl PublicStore {
     }
 
     pub(crate) fn graph_revision(&self) -> u64 {
+        if let Some(subscription) = self.graph_commits
+            && self.graph_revision.pending.swap(false, Ordering::AcqRel)
+            && self
+                .db
+                .poll_for_notes(subscription, VIEW_COMMIT_LIMIT as u32)
+                .len()
+                == VIEW_COMMIT_LIMIT
+        {
+            // NostrDB only invokes the callback when a note fits in its queue.
+            self.graph_revision.pending.store(true, Ordering::Release);
+            self.graph_revision.revision.fetch_add(1, Ordering::Release);
+        }
         self.graph_revision.revision.load(Ordering::Acquire)
     }
 
@@ -255,7 +269,7 @@ pub(crate) fn private_error(error: rusqlite::Error) -> SocialError {
 }
 
 pub(crate) struct AccountStore {
-    viewer: PublicKey,
+    pub(crate) viewer: PublicKey,
     pub(crate) graph: crate::graph::GraphCache,
     pub(crate) public: Option<PublicStore>,
     pub(crate) private: Connection,
@@ -312,7 +326,7 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        if version > 7 {
+        if version > 8 {
             return Err(SocialError::UnsupportedSchema);
         }
         private
@@ -440,6 +454,14 @@ impl AccountStore {
             ).map_err(private_error)?;
             update
                 .pragma_update(None, "user_version", 7)
+                .map_err(private_error)?;
+            update.commit().map_err(private_error)?;
+        }
+        if version < 8 {
+            let update = private.transaction().map_err(private_error)?;
+            crate::identity::migrate_receipt_ordering(&update)?;
+            update
+                .pragma_update(None, "user_version", 8)
                 .map_err(private_error)?;
             update.commit().map_err(private_error)?;
         }
@@ -649,6 +671,10 @@ impl AccountStore {
             let notes = public
                 .db
                 .poll_for_notes(subscription, VIEW_COMMIT_LIMIT as u32);
+            if notes.len() == VIEW_COMMIT_LIMIT {
+                self.changes
+                    .send_modify(|revision| *revision = revision.wrapping_add(1));
+            }
             self.commit_sequence += notes.len() as u64;
             self.view_commits.extend(notes);
             let overflow = self.view_commits.len().saturating_sub(VIEW_COMMIT_LIMIT);
@@ -747,6 +773,8 @@ impl AccountStore {
                 .revision
                 .fetch_add(1, Ordering::Release);
             self.notify_views();
+            // Relationship changes can alter notification visibility without adding a row.
+            self.notify_notifications();
         }
     }
 }
@@ -811,6 +839,29 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn graph_commit_wakes_notification_observers_without_a_new_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::generate();
+        let store = AccountStore::open(
+            dir.path(),
+            &keys.public_key().to_hex(),
+            Zeroizing::new(vec![42; 32]),
+            16,
+        )
+        .unwrap();
+        let mut notifications = store.notification_revision.subscribe();
+        let before = *notifications.borrow_and_update();
+
+        store.observe_graph_commit(Kind::ContactList);
+
+        tokio::time::timeout(Duration::from_secs(1), notifications.changed())
+            .await
+            .expect("relationship changes wake notification observers")
+            .unwrap();
+        assert_ne!(*notifications.borrow_and_update(), before);
+    }
+
     #[rstest::rstest]
     #[case::cancelled_before_public_ingestion(false)]
     #[case::recovery_of_public_commit_from_version_five(true)]
@@ -849,6 +900,8 @@ mod tests {
                  ALTER TABLE publication_relays DROP COLUMN local_pending;
                  ALTER TABLE publication_relays DROP COLUMN local_due_at;
                  ALTER TABLE publication_relays DROP COLUMN local_attempts;
+                 ALTER TABLE host_identity_receipts DROP COLUMN base_created_at;
+                 ALTER TABLE host_identity_receipts DROP COLUMN base_event_id;
                  PRAGMA user_version=5;",
                 )
                 .unwrap();

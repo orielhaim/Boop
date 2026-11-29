@@ -268,6 +268,7 @@ impl SocialSession {
             }
             unsigned.ensure_id();
             crate::protocol::validate_unsigned(&unsigned)?;
+            let mut seen = BTreeSet::new();
             let urls = poll
                 .relays
                 .iter()
@@ -275,6 +276,7 @@ impl SocialSession {
                     crate::relay::canonical_url(url.as_str(), session.options.allow_loopback_relay)
                         .ok()
                 })
+                .filter(|url| seen.insert(url.clone()))
                 .take(8)
                 .collect();
             session

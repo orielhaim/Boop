@@ -2080,7 +2080,7 @@ actor Runtime {
   }
 
   func selectSigner(_ key: String) throws -> Document {
-    guard !transitioningAccounts.contains(key) else { throw problem("AccountBusy") }
+    guard transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     guard signerAccount == nil || signerAccount == key else { throw problem("AccountBusy") }
     let kit = try existingRuntime()
     guard try availableSigner(kit, key) else { throw problem("AccountSignedOut") }
@@ -2289,9 +2289,13 @@ actor Runtime {
   // The caller owns changingAccount across construction and use.
   private func prepare(_ next: Configuration, start: Bool = true) async throws -> Marmot {
     if let kit, configuration == next {
-      if start && !started { try await startRuntime(kit) }
+      if start && !started {
+        guard transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
+        try await startRuntime(kit)
+      }
       return kit
     }
+    guard transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     guard active == nil else { throw problem("AccountBusy") }
     if activeCalls > 0 { await withCheckedContinuation { drained.append($0) } }
     try await stopRuntime()
@@ -2345,6 +2349,7 @@ actor Runtime {
   }
 
   func prepareImport(token: String, input: String, password: String) async throws -> String {
+    guard transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     let kit = try existingRuntime()
     changingAccount = true
     defer { endTransition() }
@@ -2365,7 +2370,7 @@ actor Runtime {
   }
 
   func install(token: String?, name: String?, about: String?, general: [String], inbox: [String], discovery: [String]) async throws -> String {
-    guard !changingAccount else { throw problem("AccountBusy") }
+    guard !changingAccount, transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     changingAccount = true
     defer { endTransition() }
     let current: Marmot
@@ -2381,6 +2386,7 @@ actor Runtime {
   }
 
   func onboarding(key: String, action: String, step: String?, revision: String?, epoch: String?) async throws -> Document? {
+    guard transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     let kit = try existingRuntime()
     changingAccount = true
     defer { endTransition() }
@@ -2434,6 +2440,7 @@ actor Runtime {
   }
 
   func beginAccountTransition(_ key: String, operation: AccountTransitionOperation) throws {
+    guard !changingAccount else { throw problem("AccountBusy") }
     guard !transitioningAccounts.contains(key) else { throw problem("AccountBusy") }
     switch operation {
     case .remove:
@@ -2465,6 +2472,7 @@ actor Runtime {
   }
 
   func resumeSetup() async throws {
+    guard transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     let kit = try existingRuntime()
     changingAccount = true
     defer { endTransition() }
@@ -2500,7 +2508,7 @@ actor Runtime {
   }
 
   func signIn(_ key: String) async throws {
-    guard !transitioningAccounts.contains(key) else { throw problem("AccountBusy") }
+    guard transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     let kit = try existingRuntime()
     changingAccount = true
     defer { endTransition() }
@@ -2508,7 +2516,7 @@ actor Runtime {
   }
 
   func open(key: String, general: [String], discovery: [String], mediaOrigin: String?) async throws -> String {
-    guard !changingAccount else { throw problem("AccountBusy") }
+    guard !changingAccount, transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     changingAccount = true
     defer { endTransition() }
     guard signerAccount == key else { throw problem("IdentityMismatch") }

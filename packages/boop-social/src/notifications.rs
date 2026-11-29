@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::moderation::operation;
 use crate::presentation::{
-    ReadView, Target, post_kind, quote_reference, reply_references, repost_reference,
+    ReadView, Reference, Target, post_kind, quote_reference, reply_references, repost_reference,
     resolution_filters,
 };
 use crate::relay::Network;
@@ -29,6 +29,7 @@ const MAX_ROWS: u32 = 2048;
 const MAX_PENDING_TARGETS: usize = 192;
 const MAX_PENDING_TARGETS_BATCH: usize = 48;
 const MAX_PENDING_SOURCES_BATCH: usize = 48;
+const MAX_CONTENT_MENTION_SCAN: usize = 16_384;
 const INBOX_SCOPES: [&str; 3] = [
     "notifications:p",
     "notifications:P",
@@ -150,21 +151,23 @@ fn kind(
     if event.pubkey == viewer || !LIVE_KINDS.contains(&event.kind.as_u16()) || event.is_expired() {
         return Ok(None);
     }
-    let verifies_target = |target: &Target| -> Result<bool, SocialError> {
-        let target = read.resolve(target)?;
-        match target {
-            Some(target) => Ok(target.pubkey == viewer
-                && post_kind(target.kind)
-                && (event.kind != Kind::PollResponse
-                    || (target.kind == Kind::Poll
-                        && event
-                            .tags
-                            .iter()
-                            .any(|tag| tag.kind() == "response" && tag.content().is_some())))
-                && read.withdrawals(&[&target])?.is_empty()),
-            None => Ok(false),
-        }
-    };
+    let verifies_target =
+        |target: &Target, reference: Option<&Reference>| -> Result<bool, SocialError> {
+            let target = read.resolve(target)?;
+            match target {
+                Some(target) => Ok(reference.is_none_or(|reference| reference.matches(&target))
+                    && target.pubkey == viewer
+                    && post_kind(target.kind)
+                    && (event.kind != Kind::PollResponse
+                        || (target.kind == Kind::Poll
+                            && event
+                                .tags
+                                .iter()
+                                .any(|tag| tag.kind() == "response" && tag.content().is_some())))
+                    && read.withdrawals(&[&target])?.is_empty()),
+                None => Ok(false),
+            }
+        };
     let addressed = event.tags.public_keys().any(|key| key == viewer);
     if event.kind == Kind::ContactList {
         if !addressed {
@@ -176,12 +179,13 @@ fn kind(
         .then_some(NotificationKind::Follow));
     }
     if let Some(reference) = repost_reference(event) {
-        return Ok(verifies_target(&reference.target)?.then_some(NotificationKind::Repost));
+        return Ok(verifies_target(&reference.target, Some(&reference))?
+            .then_some(NotificationKind::Repost));
     }
     if matches!(event.kind.as_u16(), 7 | 1018) {
         let tag = event.tags.event_ids().last();
         return Ok(match tag {
-            Some(id) if verifies_target(&Target::Event(id))? => {
+            Some(id) if verifies_target(&Target::Event(id), None)? => {
                 Some(if event.kind == Kind::Reaction {
                     NotificationKind::Reaction
                 } else {
@@ -193,18 +197,17 @@ fn kind(
     }
     let reply = reply_references(event);
     for reference in reply.parent.iter().chain(reply.root.iter()) {
-        if verifies_target(&reference.target)? {
+        if verifies_target(&reference.target, Some(reference))? {
             return Ok(Some(NotificationKind::Reply));
         }
     }
     for reference in event.tags.iter().filter_map(quote_reference).take(8) {
-        if verifies_target(&reference.target)? {
+        if verifies_target(&reference.target, Some(&reference))? {
             return Ok(Some(NotificationKind::Quote));
         }
     }
-    let explicit_mention = crate::content::content_links(&event.content)
-        .filter_map(crate::content::reference)
-        .any(|reference| match reference {
+    let explicit_mention =
+        crate::content::inline_references(&event.content).any(|reference| match reference {
             Nip19::Pubkey(key) => key == viewer,
             Nip19::Profile(profile) => profile.public_key == viewer,
             _ => false,
@@ -819,6 +822,77 @@ fn scan(store: &AccountStore, viewer: PublicKey) -> Result<(), SocialError> {
     Ok(())
 }
 
+fn scan_cached_content_mentions(
+    store: &AccountStore,
+    viewer: PublicKey,
+    operation: &crate::runtime::Operation,
+) -> Result<(), SocialError> {
+    let read = ReadView::new(&store.public()?.db, &store.private, viewer, false)?;
+    let since = crate::time::to_nostr(crate::time::shift(crate::time::now(), -RETAIN));
+    let filter = crate::presentation::native_filter(
+        &Filter::new()
+            .kinds(LIVE_KINDS.iter().copied().map(Kind::from))
+            .since(since)
+            .limit(MAX_CONTENT_MENTION_SCAN + 1),
+    )?;
+    let writes = store
+        .private
+        .unchecked_transaction()
+        .map_err(private_error)?;
+    let mut scanned = 0usize;
+    let changed = read
+        .db
+        .try_fold(&read.transaction, &[filter], Ok(false), |state, note| {
+            scanned += 1;
+            if scanned > MAX_CONTENT_MENTION_SCAN {
+                return ControlFlow::Break(Ok(state.unwrap_or(false)));
+            }
+            if scanned.is_multiple_of(64)
+                && let Err(error) = operation.check()
+            {
+                return ControlFlow::Break(Err(error));
+            }
+            if note.pubkey() == viewer.as_bytes() {
+                return ControlFlow::Continue(Ok(state.unwrap_or(false)));
+            }
+            let mentions_viewer = crate::content::inline_references(note.content()).any(
+                |reference| match reference {
+                    Nip19::Pubkey(key) => key == viewer,
+                    Nip19::Profile(profile) => profile.public_key == viewer,
+                    _ => false,
+                },
+            );
+            if !mentions_viewer {
+                return ControlFlow::Continue(Ok(state.unwrap_or(false)));
+            }
+            let event = match crate::presentation::event_from_note(&note) {
+                Ok(event) => event,
+                Err(error) => return ControlFlow::Break(Err(error)),
+            };
+            match record(store, viewer, &event, &read) {
+                Ok(updated) => ControlFlow::Continue(Ok(updated || state.unwrap_or(false))),
+                Err(error) => ControlFlow::Break(Err(error)),
+            }
+        })
+        .map_err(crate::storage::public_error)??;
+    prune(store, viewer)?;
+    writes.commit().map_err(private_error)?;
+    if scanned > MAX_CONTENT_MENTION_SCAN {
+        store
+            .private
+            .execute(
+                "UPDATE social_notification_resolution_state
+                 SET incomplete_until=max(incomplete_until,?1) WHERE id=1",
+                [crate::time::shift(crate::time::now(), RETAIN).as_second()],
+            )
+            .map_err(private_error)?;
+    }
+    if changed {
+        store.notify_notifications();
+    }
+    Ok(())
+}
+
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SocialNotification> {
     let kind: u16 = row.get(1)?;
     Ok(SocialNotification {
@@ -900,8 +974,9 @@ pub(crate) async fn observe_inbox(
     let mut mute_revision = None;
     let mut last_resolution_attempt = None;
     let mut resolution_due = has_pending.then(Instant::now);
-    let mut resolution_cursor = (0, 0);
+    let mut resolution_cursor = (0, 0, 0);
     let mut recover_commits = false;
+    let mut projection_expiration = None;
     loop {
         let op = operation(&stop, Some(session.options.deadline()));
         if recover_commits {
@@ -922,6 +997,7 @@ pub(crate) async fn observe_inbox(
                         }
                     } else {
                         scan(store, viewer)?;
+                        scan_cached_content_mentions(store, viewer, &op)?;
                     }
                     Ok(next)
                 })
@@ -931,18 +1007,54 @@ pub(crate) async fn observe_inbox(
                 recover_commits = false;
             }
         }
-        let revision = session
+        let expired_projection =
+            projection_expiration.is_some_and(|expiration| expiration <= crate::time::now());
+        let graph_state = session
             .with_store(&op, |store| {
-                Ok((store.cache_epoch(), store.public()?.graph_revision()))
+                store.refresh_graph(&op)?;
+                Ok((
+                    (store.cache_epoch(), store.public()?.graph_revision()),
+                    store
+                        .moderation
+                        .next_expiration()
+                        .into_iter()
+                        .chain(store.graph.next_expiration())
+                        .min(),
+                ))
             })
             .await;
-        if let Ok(revision) = revision
-            && mute_revision != Some(revision)
-            && crate::moderation::refresh_mutes(&session, &op)
-                .await
-                .is_ok()
-        {
-            mute_revision = Some(revision);
+        match graph_state {
+            Ok((revision, expiration)) => {
+                projection_expiration = expiration;
+                if mute_revision != Some(revision) || expired_projection {
+                    if crate::moderation::refresh_mutes(&session, &op)
+                        .await
+                        .is_ok()
+                    {
+                        mute_revision = Some(revision);
+                        if expired_projection {
+                            let _ = session
+                                .with_store(&op, |store| {
+                                    store.notify_notifications();
+                                    Ok(())
+                                })
+                                .await;
+                        }
+                    } else if expired_projection {
+                        projection_expiration = Some(crate::time::shift(
+                            crate::time::now(),
+                            jiff::SignedDuration::from_secs(2),
+                        ));
+                    }
+                }
+            }
+            Err(_) if expired_projection => {
+                projection_expiration = Some(crate::time::shift(
+                    crate::time::now(),
+                    jiff::SignedDuration::from_secs(2),
+                ));
+            }
+            Err(_) => {}
         }
         let next = session
             .with_store(&op, |store| {
@@ -1071,16 +1183,16 @@ pub(crate) async fn observe_inbox(
                 if let Some((_, urls)) = &scope {
                     if urls.is_empty() {
                         let pending_op = operation(&stop, Some(session.options.deadline()));
-                        if let Ok((changed, next, _)) = session.with_store(&pending_op, |store| {
-                            let changed = prune_pending(store, viewer, true)?;
-                            let (reprocessed, next, pending) = reprocess_cached_pending(store, viewer, resolution_cursor.1)?;
-                            if changed {
+                        if let Ok((processed, next, _)) = session.with_store(&pending_op, |store| {
+                            let pruned = prune_pending(store, viewer, true)?;
+                            let (reprocessed, next, pending) = reprocess_cached_pending(store, viewer, resolution_cursor.2)?;
+                            if pruned || reprocessed {
                                 store.notify_notifications();
                             }
-                            Ok((changed || reprocessed, next, pending))
+                            Ok((true, next, pending))
                         }).await {
-                            attempted = changed;
-                            next_cursor.1 = next;
+                            attempted = processed;
+                            next_cursor.2 = next;
                         }
                     }
                     for url in urls {
@@ -1115,6 +1227,15 @@ pub(crate) async fn observe_inbox(
                     _ => None,
                 };
             }
+            () = async {
+                if let Some(expiration) = projection_expiration {
+                    let delay = Duration::try_from(expiration - crate::time::now())
+                        .unwrap_or_default();
+                    tokio::time::sleep(delay).await;
+                } else {
+                    std::future::pending().await
+                }
+            } => {}
             () = async {
                 if let Some(delay) = retry { tokio::time::sleep(delay).await; }
                 else { std::future::pending().await }
@@ -1179,8 +1300,8 @@ async fn deliver_one(
                 store
                     .private
                     .execute(
-                        "UPDATE social_notifications SET delivered=3 WHERE id=?1",
-                        [&item.id],
+                        "UPDATE social_notifications SET delivered=3 WHERE id=?1 AND event_id=?2",
+                        (&item.id, &item.event_id),
                     )
                     .map_err(private_error)?;
                 progress = true;
@@ -1200,12 +1321,24 @@ async fn deliver_one(
             if !store.moderation.ready() {
                 return Ok(None);
             }
-            let queued: bool = store.private.query_row(
-                "SELECT EXISTS(SELECT 1 FROM social_notifications
-                 WHERE id=?1 AND read=0 AND delivered IN (0,4) AND delivery_due<=?2)",
-                (&item.id, now.as_second()),
-                |row| row.get(0),
-            ).map_err(private_error)?;
+            let rechecked_at = crate::time::now();
+            let recheck_cutoff = crate::time::shift(rechecked_at, -DELIVERY_AGE).as_second();
+            crate::moderation::refresh_distance(store, signer.account, op)?;
+            let queued: bool = store
+                .private
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM social_notifications
+                 WHERE id=?1 AND event_id=?2 AND read=0 AND delivered IN (0,4)
+                   AND created_at>=?3 AND delivery_due<=?4)",
+                    (
+                        &item.id,
+                        &item.event_id,
+                        recheck_cutoff,
+                        rechecked_at.as_second(),
+                    ),
+                    |row| row.get(0),
+                )
+                .map_err(private_error)?;
             if !queued {
                 return Ok(None);
             }
@@ -1214,8 +1347,9 @@ async fn deliver_one(
                 && store
                     .private
                     .execute(
-                        "UPDATE social_notifications SET delivered=3 WHERE id=?1 AND delivered IN (0,4)",
-                        [&item.id],
+                        "UPDATE social_notifications SET delivered=3
+                         WHERE id=?1 AND event_id=?2 AND delivered IN (0,4)",
+                        (&item.id, &item.event_id),
                     )
                     .map_err(private_error)?
                     != 0
@@ -1226,7 +1360,7 @@ async fn deliver_one(
         })
         .await?;
     if eligible != Some(true) {
-        return Ok(false);
+        return Ok(true);
     }
     let dispatch = op.wait(async {
         let platform_id = sha256::Hash::hash(format!("{}:{}", session.account, item.id).as_bytes());
@@ -1249,22 +1383,26 @@ async fn deliver_one(
     let (status, due) = match delivered {
         Ok(()) => (1, 0),
         Err(SocialError::NotificationPermissionUnavailable) => (2, 0),
-        Err(SocialError::NotificationDeliveryFailed) => {
-            (4, crate::time::shift(now, DELIVERY_RETRY).as_second())
-        }
+        Err(SocialError::NotificationDeliveryFailed) => (
+            4,
+            crate::time::shift(crate::time::now(), DELIVERY_RETRY).as_second(),
+        ),
         Err(error) => return Err(error),
     };
-    session.with_store(op, |store| {
-        store
-            .private
-            .execute(
-                "UPDATE social_notifications SET delivered=?2,delivery_due=?3 WHERE id=?1 AND delivered IN (0,4)",
-                (item.id, status, due),
-            )
-            .map_err(private_error)?;
-        store.notify_notifications();
-        Ok(())
-    }).await?;
+    session
+        .with_store(op, |store| {
+            store
+                .private
+                .execute(
+                    "UPDATE social_notifications SET delivered=?3,delivery_due=?4
+                 WHERE id=?1 AND event_id=?2 AND delivered IN (0,4)",
+                    (item.id, item.event_id, status, due),
+                )
+                .map_err(private_error)?;
+            store.notify_notifications();
+            Ok(())
+        })
+        .await?;
     Ok(true)
 }
 
@@ -1300,7 +1438,10 @@ async fn catch_up(
                 sync::history(&session, &peer, &url, &scope, &op).await
             }
             .await;
-            let through = result.ok().and_then(|coverage| {
+            let through = result.ok().and_then(|(epoch, coverage)| {
+                if !session.cache_epoch_matches(epoch) {
+                    return None;
+                }
                 coverage
                     .last()
                     .filter(|report| report.state == CoverageState::Complete)
@@ -1331,8 +1472,8 @@ async fn resolve_pending_targets(
     stop: CancellationToken,
     url: String,
     viewer: PublicKey,
-    cursor: (usize, usize),
-) -> (bool, (usize, usize)) {
+    cursor: (usize, usize, usize),
+) -> (bool, (usize, usize, usize)) {
     let op = operation(&stop, Some(session.options.deadline()));
     let (targets, next_cursor, has_candidates) = match session
         .with_store(&op, |store| {
@@ -1349,17 +1490,16 @@ async fn resolve_pending_targets(
                 store.notify_notifications();
             }
             let (reprocessed, cached_cursor, has_cached) =
-                reprocess_cached_pending(store, viewer, cursor.1)?;
+                reprocess_cached_pending(store, viewer, cursor.2)?;
             if !configured {
                 return Ok((
                     Vec::new(),
-                    (cursor.0, cached_cursor),
+                    (cursor.0, cursor.1, cached_cursor),
                     reprocessed || has_cached,
                 ));
             }
             let (targets, next_target, has_targets) = pending_targets(store, viewer, cursor.0)?;
-            let (sources, next_source, has_sources) =
-                pending_sources(store, viewer, cached_cursor)?;
+            let (sources, next_source, has_sources) = pending_sources(store, viewer, cursor.1)?;
             let mut requests =
                 Vec::with_capacity(MAX_PENDING_TARGETS_BATCH + MAX_PENDING_SOURCES_BATCH);
             let mut targets = targets.into_iter();
@@ -1377,11 +1517,8 @@ async fn resolve_pending_targets(
                 requests,
                 (
                     next_target,
-                    if has_sources {
-                        next_source
-                    } else {
-                        cached_cursor
-                    },
+                    if has_sources { next_source } else { cursor.1 },
+                    cached_cursor,
                 ),
                 has_targets || has_sources || reprocessed || has_cached,
             ))
@@ -1646,8 +1783,11 @@ mod tests {
 
     use futures::StreamExt;
     use nostr::nips::nip10::TextNoteReplyBuilder;
-    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Timestamp};
+    use nostr::nips::nip18::Nip18Tag;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Tag, Timestamp, ToBech32};
     use rusqlite::Connection;
+    use tokio_util::sync::CancellationToken;
+    use zeroize::Zeroizing;
 
     use super::*;
     use crate::storage::PublicStore;
@@ -1704,5 +1844,75 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn repost_notification_rejects_a_target_with_the_wrong_kind() {
+        let directory = tempfile::tempdir().unwrap();
+        let public = PublicStore::open(directory.path(), 16, None).unwrap();
+        let private = Connection::open_in_memory().unwrap();
+        let viewer = Keys::generate();
+        let other = Keys::generate();
+        let article = EventBuilder::new(Kind::LongFormTextNote, "article")
+            .tag(Tag::identifier("article"))
+            .finalize(&viewer)
+            .unwrap();
+        let repost = EventBuilder::new(Kind::Repost, "")
+            .tag(Tag::from(Nip18Tag::Event {
+                id: article.id,
+                relay_hint: None,
+            }))
+            .finalize(&other)
+            .unwrap();
+        store(&public, &article).await;
+        store(&public, &repost).await;
+
+        let read = ReadView::new(&public.db, &private, viewer.public_key(), false).unwrap();
+        assert_eq!(kind(&repost, viewer.public_key(), &read).unwrap(), None);
+    }
+
+    #[test]
+    fn quote_target_survives_an_invalid_optional_relay_hint() {
+        let id = EventId::from_hex(&"24".repeat(32)).unwrap();
+        let tag = Tag::parse(vec!["q".into(), id.to_hex(), "not a relay URL".into()]).unwrap();
+
+        assert_eq!(quote_reference(&tag).unwrap().target, Target::Event(id));
+    }
+
+    #[tokio::test]
+    async fn content_only_mentions_are_recovered_from_the_bounded_cache_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let viewer = Keys::generate();
+        let author = Keys::generate();
+        let account = AccountStore::open(
+            directory.path(),
+            &viewer.public_key().to_hex(),
+            Zeroizing::new(vec![42; 32]),
+            16,
+        )
+        .unwrap();
+        let event = EventBuilder::new(
+            Kind::TextNote,
+            format!(
+                "A content-only mention: nostr:{}",
+                viewer.public_key().to_bech32().unwrap()
+            ),
+        )
+        .finalize(&author)
+        .unwrap();
+        store(account.public().unwrap(), &event).await;
+        let operation = crate::moderation::operation(&CancellationToken::new(), None);
+
+        scan_cached_content_mentions(&account, viewer.public_key(), &operation).unwrap();
+
+        let row: (String, String) = account
+            .private
+            .query_row(
+                "SELECT event_id,author FROM social_notifications WHERE kind=0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (event.id.to_hex(), author.public_key().to_hex()));
     }
 }

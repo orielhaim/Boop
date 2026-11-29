@@ -489,7 +489,8 @@ async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> bool {
             let url = &key.0;
             let result = with_peer(network, url, operation, |peer| {
                 Box::pin(async move {
-                    let reports = sync::history(session, &peer, url, &scope, operation).await?;
+                    let (_, reports) =
+                        sync::history(session, &peer, url, &scope, operation).await?;
                     Ok(reports.last().is_some_and(|last| {
                         last.state == CoverageState::Complete
                             && last.until == time::to_nostr(history.until).as_secs()
@@ -607,7 +608,6 @@ pub(crate) async fn follow(
     let mut delay = Duration::from_secs(1);
     while !stop.is_cancelled() {
         let setup = operation.limited_to(Duration::from_secs(4));
-        let started = time::now();
         let result = async {
             let _permit = network.live_slot(&setup).await?;
             let peer = network.peer(&url, &setup).await?;
@@ -619,15 +619,15 @@ pub(crate) async fn follow(
         if matches!(result, Err(SocialError::Cancelled | SocialError::Retired)) {
             break;
         }
+        if result.is_ok() {
+            delay = Duration::from_secs(1);
+            continue;
+        }
         tokio::select! {
             () = stop.cancelled() => break,
             () = tokio::time::sleep(delay) => {}
         }
-        delay = if since >= started {
-            Duration::from_secs(1)
-        } else {
-            (delay * 2).min(CATCH_UP)
-        };
+        delay = (delay * 2).min(CATCH_UP);
     }
 }
 

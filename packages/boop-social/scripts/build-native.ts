@@ -10,7 +10,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { availableParallelism } from "node:os";
+import { availableParallelism, homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -121,6 +121,23 @@ async function fingerprint(configuration: unknown) {
     const bytes = await readFile(join(root, path));
     hash.update(JSON.stringify([path, bytes.length]));
     hash.update(bytes);
+  }
+  const cargoDirectories = new Set([
+    resolve(root, env.CARGO_HOME ?? join(homedir(), ".cargo")),
+  ]);
+  for (let directory = root; ; directory = dirname(directory)) {
+    cargoDirectories.add(join(directory, ".cargo"));
+    if (dirname(directory) === directory) break;
+  }
+  for (const directory of cargoDirectories) {
+    for (const name of ["config", "config.toml"]) {
+      const path = join(directory, name);
+      const config = Bun.file(path);
+      if (!(await config.exists())) continue;
+      const bytes = await readFile(path);
+      hash.update(JSON.stringify([path, bytes.length]));
+      hash.update(bytes);
+    }
   }
   return hash.digest("hex");
 }
@@ -439,6 +456,12 @@ async function android(abiValue: string | undefined, output?: string) {
   const requested = new Set(abis.map(({ name }) => name));
   const otherAbis = [...targets.keys()].filter((name) => !requested.has(name));
   const files = [kotlinPath, "jniLibs"];
+  const allRequestedLibrariesExist = async () =>
+    (
+      await Promise.all(
+        libraries.map((file) => Bun.file(join(dest, file)).exists()),
+      )
+    ).every(Boolean);
   if (
     (
       await Promise.all(
@@ -447,6 +470,7 @@ async function android(abiValue: string | undefined, output?: string) {
         ),
       )
     ).every((exists) => !exists) &&
+    (await allRequestedLibrariesExist()) &&
     (await isCurrent(dest, input, files))
   ) {
     console.info(dest);
@@ -496,10 +520,6 @@ async function android(abiValue: string | undefined, output?: string) {
             ]
           : []),
       ];
-      const targetFlags = `CARGO_TARGET_${key.toUpperCase()}_RUSTFLAGS`;
-      const globalFlags =
-        env.CARGO_ENCODED_RUSTFLAGS !== undefined ||
-        env.RUSTFLAGS !== undefined;
       run(
         [
           "cargo",
@@ -510,7 +530,7 @@ async function android(abiValue: string | undefined, output?: string) {
           abi.rustTarget,
           "--lib",
           "--",
-          ...(globalFlags ? requiredFlags : []),
+          ...requiredFlags,
           "-C",
           "link-arg=-Wl,--exclude-libs,ALL",
         ],
@@ -521,9 +541,6 @@ async function android(abiValue: string | undefined, output?: string) {
             ANDROID_NDK_HOME: ndk,
             ANDROID_NDK_ROOT: ndk,
             [`CARGO_TARGET_${key.toUpperCase()}_LINKER`]: clang,
-            [targetFlags]: [env[targetFlags], ...requiredFlags]
-              .filter(Boolean)
-              .join(" "),
             [`CC_${key}`]: clang,
             [`CFLAGS_${key}`]: `--target=${abi.clangTarget}`,
             [`AR_${key}`]: tool("llvm-ar"),
@@ -585,6 +602,10 @@ async function android(abiValue: string | undefined, output?: string) {
     for (const abi of rebuilt) {
       await writeProvenance(abi.directory, abi.input, [basename(abi.artifact)]);
     }
+    if (!(await allRequestedLibrariesExist()))
+      throw new Error(
+        "An Android ABI was removed while publishing. Run the build again.",
+      );
     await writeProvenance(dest, input, files);
     console.info(dest);
   } finally {

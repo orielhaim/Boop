@@ -1091,7 +1091,7 @@ pub(crate) async fn history(
     relay_url: &str,
     scope: &Scope,
     operation: &Operation,
-) -> Result<Vec<Coverage>, SocialError> {
+) -> Result<(u64, Vec<Coverage>), SocialError> {
     let key = scope.key();
     let (progress, cache_epoch) = session
         .with_store(operation, |store| {
@@ -1254,7 +1254,7 @@ pub(crate) async fn history(
     if !session.cache_epoch_matches(cache_epoch) {
         return Err(SocialError::CommitUnconfirmed);
     }
-    Ok(reports)
+    Ok((cache_epoch, reports))
 }
 
 pub(crate) async fn discover(
@@ -1281,13 +1281,16 @@ pub(crate) async fn discover(
 pub(crate) async fn identity_snapshot(
     session: &SocialSession,
     peer: &Peer,
+    relay_url: &str,
     filter: Filter,
     operation: &Operation,
 ) -> Result<Option<Event>, SocialError> {
     let response = req(peer, &filter.limit(LIMIT), LIMIT, operation).await;
     let mut latest = None;
     for event in response.events {
-        session.commit_event(event.clone(), operation).await?;
+        session
+            .commit_from(event.clone(), Some(relay_url), operation)
+            .await?;
         if latest
             .as_ref()
             .is_none_or(|previous| protocol::wins(&event, previous))
@@ -1330,6 +1333,8 @@ pub(crate) async fn live_filters(
 ) -> Result<(), SocialError> {
     let id = SubscriptionId::generate();
     let mut receiver = peer.frames();
+    let mut reached_eose = false;
+    let mut committing = false;
     let result = operation
         .wait(async {
             peer.relay
@@ -1352,6 +1357,7 @@ pub(crate) async fn live_filters(
                             let now = time::now();
                             let timestamp = time::from_seconds(event.created_at.as_secs())
                                 .map_or(now, |at| at.min(now));
+                            committing = true;
                             session
                                 .commit_from(
                                     event.into_owned(),
@@ -1359,7 +1365,13 @@ pub(crate) async fn live_filters(
                                     &operation.limited_to(session.options.deadline()),
                                 )
                                 .await?;
+                            committing = false;
                             *since = (*since).max(timestamp);
+                        }
+                        Ok(RelayMessage::EndOfStoredEvents(subscription_id))
+                            if *subscription_id == id =>
+                        {
+                            reached_eose = true
                         }
                         Ok(RelayMessage::Closed {
                             subscription_id, ..
@@ -1373,7 +1385,11 @@ pub(crate) async fn live_filters(
         })
         .await;
     close(peer, &id).await;
-    result
+    match result {
+        Err(SocialError::Deadline) if reached_eose && !committing => Ok(()),
+        Err(SocialError::Deadline) => Err(SocialError::Relay),
+        result => result,
+    }
 }
 
 pub(crate) async fn related(
@@ -1383,21 +1399,47 @@ pub(crate) async fn related(
     filters: &[Filter],
     operation: &Operation,
 ) -> Result<CoverageState, SocialError> {
-    let filters: Vec<_> = filters
-        .iter()
-        .map(|filter| {
-            filter
-                .clone()
-                .limit(filter.limit.unwrap_or(LIMIT).min(LIMIT))
-        })
-        .collect();
-    let response = req_many(peer, &filters, LIMIT, operation).await;
-    for event in response.events {
-        session
-            .commit_from(event, Some(relay_url), operation)
-            .await?;
+    let mut batches = Vec::new();
+    let mut exact = Vec::new();
+    let mut slots = 0;
+    let mut broad = Vec::new();
+    for filter in filters {
+        if let Some(ids) = &filter.ids {
+            let ids: Vec<_> = ids.iter().copied().collect();
+            for ids in ids.chunks(LIMIT - 1) {
+                // Leave room for EOSE before the relay response limit.
+                if slots + ids.len() >= LIMIT {
+                    batches.push(std::mem::take(&mut exact));
+                    slots = 0;
+                }
+                let mut part = filter.clone();
+                part.ids = Some(ids.iter().copied().collect());
+                slots += ids.len();
+                exact.push(part.limit(ids.len()));
+            }
+        } else {
+            broad.push(
+                filter
+                    .clone()
+                    .limit(filter.limit.unwrap_or(LIMIT).min(LIMIT)),
+            );
+        }
     }
-    Ok(response.state)
+    batches.extend([exact, broad].into_iter().filter(|batch| !batch.is_empty()));
+    let mut state = CoverageState::Complete;
+    for filters in batches {
+        operation.check()?;
+        let response = req_many(peer, &filters, LIMIT, operation).await;
+        for event in response.events {
+            session
+                .commit_from(event, Some(relay_url), operation)
+                .await?;
+        }
+        if state == CoverageState::Complete {
+            state = response.state;
+        }
+    }
+    Ok(state)
 }
 
 pub(crate) fn unavailable(relay_url: String, scope: &Scope) -> Coverage {

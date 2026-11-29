@@ -3,12 +3,13 @@ use std::future::{Future, IntoFuture};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::stream::SplitSink;
 use futures::{Sink, SinkExt, StreamExt};
+use ipnet::IpNet;
 use nostr::prelude::{ClientMessage, Event, EventId, Filter, RelayMessage};
 use nostr::types::Url;
 use nostr_sdk::client::Client;
@@ -30,27 +31,32 @@ use crate::config::{MAX_CONTACT_LIST_BYTES, MAX_EVENT_BYTES, MAX_RELAY_MESSAGE_B
 use crate::runtime::Operation;
 
 fn admitted_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !matches!(a, 0 | 10 | 127 | 224..=255)
-                && !matches!(
-                    (a, b),
-                    (100, 64..=127) | (169, 254) | (172, 16..=31) | (192, 168) | (198, 18..=19)
-                )
-                && !matches!(
-                    (a, b, c),
-                    (192, 0, 0 | 2) | (192, 88, 99) | (198, 51, 100) | (203, 0, 113)
-                )
-        }
-        IpAddr::V6(ip) => {
-            let [a, b, ..] = ip.segments();
-            (0x2000..=0x3fff).contains(&a)
-                && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
-                && a != 0x2002
-                && a != 0x3fff
-        }
-    }
+    static PUBLIC_V6: LazyLock<IpNet> = LazyLock::new(|| "2000::/3".parse().unwrap());
+    static SPECIAL_USE: LazyLock<[IpNet; 18]> = LazyLock::new(|| {
+        [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.0.2.0/24",
+            "192.88.99.0/24",
+            "192.168.0.0/16",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "224.0.0.0/3",
+            "2001::/23",
+            "2001:db8::/32",
+            "2002::/16",
+            "3fff::/16",
+        ]
+        .map(|prefix| prefix.parse().unwrap())
+    });
+    (ip.is_ipv4() || PUBLIC_V6.contains(&ip))
+        && !SPECIAL_USE.iter().any(|prefix| prefix.contains(&ip))
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -139,51 +145,49 @@ impl WebSocketTransport for CheckedTransport {
                 .resolve(self.dns.clone(), &operation)
                 .await
                 .map_err(Error::transport)?;
-            let mut socket = None;
-            for address in addresses {
-                let tcp = match operation
-                    .wait(async {
-                        TcpStream::connect(address)
+            let socket = operation
+                .wait(async {
+                    let attempt_budget = if addresses.len() > 4 {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    let attempts = futures::stream::iter(addresses.into_iter().enumerate())
+                        .map(|(index, address)| async move {
+                            if (1..4).contains(&index) {
+                                tokio::time::sleep(Duration::from_millis(150 * index as u64)).await;
+                            }
+                            tokio::time::timeout(attempt_budget, async {
+                                let tcp = TcpStream::connect(address).await.ok()?;
+                                let config = WebSocketConfig::default()
+                                    .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                                    .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                                    .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
+                                let (socket, _) = client_async_tls_with_config(
+                                    url.as_str(),
+                                    tcp,
+                                    Some(config),
+                                    None,
+                                )
+                                .await
+                                .ok()?;
+                                Some(socket)
+                            })
                             .await
-                            .map_err(|_| SocialError::Relay)
-                    })
-                    .await
-                {
-                    Ok(stream) => stream,
-                    Err(
-                        error @ (SocialError::Cancelled
-                        | SocialError::Deadline
-                        | SocialError::Retired),
-                    ) => {
-                        return Err(Error::transport(error));
+                            .ok()
+                            .flatten()
+                        })
+                        .buffer_unordered(4);
+                    futures::pin_mut!(attempts);
+                    while let Some(attempt) = attempts.next().await {
+                        if let Some(socket) = attempt {
+                            return Ok(socket);
+                        }
                     }
-                    Err(_) => continue,
-                };
-                let config = WebSocketConfig::default()
-                    .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                    .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                    .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
-                match operation
-                    .wait(async {
-                        client_async_tls_with_config(url.as_str(), tcp, Some(config), None)
-                            .await
-                            .map_err(|_| SocialError::Relay)
-                    })
-                    .await
-                {
-                    Ok((connected, _)) => {
-                        socket = Some(connected);
-                        break;
-                    }
-                    Err(
-                        error @ (SocialError::Cancelled
-                        | SocialError::Deadline
-                        | SocialError::Retired),
-                    ) => return Err(Error::transport(error)),
-                    Err(_) => continue,
-                }
-            }
-            let socket = socket.ok_or_else(|| Error::transport(SocialError::Relay))?;
+                    Err(SocialError::Relay)
+                })
+                .await
+                .map_err(Error::transport)?;
             operation.check().map_err(Error::transport)?;
             let (sink, stream) = socket.split();
             let incoming = Incoming(channel.clone(), self.frame_bytes.clone());
@@ -362,6 +366,18 @@ fn native_message(
 pub(crate) struct RelayEndpoint(Url);
 
 impl RelayEndpoint {
+    pub(crate) fn for_https(url: &Url) -> Result<Self, SocialError> {
+        if url.scheme() != "https" {
+            return Err(SocialError::UnsafeRelay);
+        }
+        let mut checked = url.clone();
+        checked
+            .set_scheme("wss")
+            .map_err(|_| SocialError::UnsafeRelay)?;
+        validate_address(&checked, false)?;
+        Ok(Self(checked))
+    }
+
     pub(crate) fn parse(input: &str, allow_loopback: bool) -> Result<Self, SocialError> {
         if input.len() > crate::storage::MAX_RELAY_PROVENANCE_BYTES {
             return Err(SocialError::UnsafeRelay);

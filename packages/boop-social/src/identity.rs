@@ -113,11 +113,22 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
     .map_err(private_error)
 }
 
+pub(crate) fn migrate_receipt_ordering(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "ALTER TABLE host_identity_receipts ADD COLUMN base_event_id TEXT;
+         ALTER TABLE host_identity_receipts ADD COLUMN base_created_at INTEGER;",
+    )
+    .map_err(private_error)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HostReceipt {
     Missing,
     Confirmed,
-    Uncertain,
+    Uncertain {
+        base_event_id: Option<String>,
+        base_created_at: Option<u64>,
+    },
 }
 
 pub(crate) fn host_receipt(
@@ -125,20 +136,23 @@ pub(crate) fn host_receipt(
     token: &str,
     request: &str,
 ) -> Result<HostReceipt, SocialError> {
-    let existing: Option<(String, bool)> = db
+    let existing: Option<(String, bool, Option<String>, Option<i64>)> = db
         .query_row(
-            "SELECT request, complete FROM host_identity_receipts WHERE token=?1",
+            "SELECT request, complete, base_event_id, base_created_at FROM host_identity_receipts WHERE token=?1",
             [token],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(private_error)?;
     match existing {
-        Some((old, _)) if old != publication::fingerprint(request) => {
+        Some((old, _, _, _)) if old != publication::fingerprint(request) => {
             Err(SocialError::PublicationConflict)
         }
-        Some((_, true)) => Ok(HostReceipt::Confirmed),
-        Some((_, false)) => Ok(HostReceipt::Uncertain),
+        Some((_, true, _, _)) => Ok(HostReceipt::Confirmed),
+        Some((_, false, base_event_id, base_created_at)) => Ok(HostReceipt::Uncertain {
+            base_event_id,
+            base_created_at: base_created_at.and_then(|time| u64::try_from(time).ok()),
+        }),
         None => {
             if publication::status_for_request(db, token, request)?.is_some() {
                 return Err(SocialError::PublicationConflict);
@@ -161,11 +175,13 @@ pub(crate) fn claim_host_receipt(
     db: &Connection,
     token: &str,
     request: &str,
+    base: &IdentityBase,
+    base_head: Option<&Event>,
 ) -> Result<(), SocialError> {
     match host_receipt(db, token, request)? {
         HostReceipt::Missing => {}
         HostReceipt::Confirmed => return Err(SocialError::PublicationConflict),
-        HostReceipt::Uncertain => return Err(SocialError::HostIdentityMutation),
+        HostReceipt::Uncertain { .. } => return Err(SocialError::HostIdentityMutation),
     }
     let count: u32 = db
         .query_row("SELECT count(*) FROM host_identity_receipts", [], |row| {
@@ -175,9 +191,23 @@ pub(crate) fn claim_host_receipt(
     if count >= 4096 {
         return Err(SocialError::PrivateStorageFull);
     }
+    let ordering = match (base, base_head) {
+        (IdentityBase::Current { event_id }, Some(event))
+            if EventId::from_hex(event_id).ok() == Some(event.id) =>
+        {
+            Some((event.id.to_hex(), event.created_at.as_secs() as i64))
+        }
+        (IdentityBase::Initialize, None) | (IdentityBase::Current { .. }, None) => None,
+        _ => return Err(SocialError::IdentityConflict),
+    };
     db.execute(
-        "INSERT INTO host_identity_receipts(token, request) VALUES (?1, ?2)",
-        (token, publication::fingerprint(request)),
+        "INSERT INTO host_identity_receipts(token, request, base_event_id, base_created_at) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            token,
+            publication::fingerprint(request),
+            ordering.as_ref().map(|(id, _)| id),
+            ordering.as_ref().map(|(_, created_at)| created_at),
+        ],
     )
     .map_err(private_error)?;
     Ok(())
@@ -185,13 +215,18 @@ pub(crate) fn claim_host_receipt(
 
 pub(crate) fn mute_change_observed(
     head: crate::HostMuteList,
-    base: &IdentityBase,
+    base_event_id: Option<&str>,
+    base_created_at: Option<u64>,
+    head_event: Option<&Event>,
     change: &IdentityChange,
 ) -> Result<bool, SocialError> {
     let Some(id) = head.event_id.and_then(|id| EventId::from_hex(&id).ok()) else {
         return Ok(false);
     };
-    if !is_successor(base, id) {
+    let Some(head_event) = head_event.filter(|event| event.id == id) else {
+        return Ok(false);
+    };
+    if !ranks_after_base(base_event_id, base_created_at, head_event) {
         return Ok(false);
     }
     let IdentityChange::SetMuteListEntry {
@@ -225,6 +260,21 @@ pub(crate) fn is_successor(base: &IdentityBase, current: EventId) -> bool {
         }
         IdentityBase::Initialize => true,
     }
+}
+
+pub(crate) fn ranks_after_base(
+    base_event_id: Option<&str>,
+    base_created_at: Option<u64>,
+    event: &Event,
+) -> bool {
+    let (Some(base_event_id), Some(base_created_at)) = (base_event_id, base_created_at) else {
+        return false;
+    };
+    let Some(base_id) = EventId::from_hex(base_event_id).ok() else {
+        return false;
+    };
+    event.created_at.as_secs() > base_created_at
+        || (event.created_at.as_secs() == base_created_at && event.id < base_id)
 }
 
 pub(crate) fn change_observed(
@@ -328,6 +378,8 @@ pub(crate) fn prepare(
     let mut tags: Vec<Tag> = current
         .map(|event| event.tags.iter().cloned().collect())
         .unwrap_or_default();
+    // Expiration belongs to the inherited head. New durable identity events must not inherit it.
+    tags.retain(|tag| tag.kind() != "expiration");
     let mut content = current
         .map(|event| event.content.clone())
         .unwrap_or_default();
@@ -672,18 +724,22 @@ mod tests {
         let connection = Connection::open(&path).unwrap();
         publication::migrate(&connection).unwrap();
         migrate(&connection).unwrap();
+        migrate_receipt_ordering(&connection).unwrap();
         let token = "host-edit";
         let request = "follow-one-account";
+        let keys = Keys::generate();
+        let base_event = state(&keys, Kind::ContactList, &[], "", Timestamp::from_secs(100));
+        let base = base(&base_event);
         assert_eq!(
             host_receipt(&connection, token, request).unwrap(),
             HostReceipt::Missing
         );
-        claim_host_receipt(&connection, token, request).unwrap();
+        claim_host_receipt(&connection, token, request, &base, Some(&base_event)).unwrap();
         drop(connection);
 
         let connection = Connection::open(&path).unwrap();
         assert!(matches!(
-            claim_host_receipt(&connection, token, request),
+            claim_host_receipt(&connection, token, request, &base, Some(&base_event)),
             Err(SocialError::HostIdentityMutation)
         ));
         assert!(matches!(
@@ -691,7 +747,14 @@ mod tests {
             Err(SocialError::PublicationConflict)
         ));
         let rejected = "host-preflight-rejected";
-        claim_host_receipt(&connection, rejected, request).unwrap();
+        claim_host_receipt(
+            &connection,
+            rejected,
+            request,
+            &IdentityBase::Initialize,
+            None,
+        )
+        .unwrap();
         finish_host_receipt(
             &connection,
             rejected,
@@ -705,7 +768,14 @@ mod tests {
         );
 
         let confirmed = "host-confirmed";
-        claim_host_receipt(&connection, confirmed, request).unwrap();
+        claim_host_receipt(
+            &connection,
+            confirmed,
+            request,
+            &IdentityBase::Initialize,
+            None,
+        )
+        .unwrap();
         finish_host_receipt(&connection, confirmed, &Ok(()), true).unwrap();
         assert_eq!(
             host_receipt(&connection, confirmed, request).unwrap(),
@@ -713,11 +783,65 @@ mod tests {
         );
 
         let cancelled = "cancelled-before-dispatch";
-        claim_host_receipt(&connection, cancelled, request).unwrap();
+        claim_host_receipt(
+            &connection,
+            cancelled,
+            request,
+            &IdentityBase::Initialize,
+            None,
+        )
+        .unwrap();
         finish_host_receipt(&connection, cancelled, &Err(SocialError::Cancelled), false).unwrap();
         assert_eq!(
             host_receipt(&connection, cancelled, request).unwrap(),
             HostReceipt::Missing
         );
+    }
+
+    #[test]
+    fn uncertain_receipt_records_only_a_matching_verified_base_order() {
+        let db = Connection::open_in_memory().unwrap();
+        publication::migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        migrate_receipt_ordering(&db).unwrap();
+        let keys = Keys::generate();
+        let base_event = state(&keys, Kind::Metadata, &[], "{}", Timestamp::from_secs(42));
+        let base = base(&base_event);
+
+        claim_host_receipt(&db, "ordered", "intent", &base, Some(&base_event)).unwrap();
+        assert_eq!(
+            host_receipt(&db, "ordered", "intent").unwrap(),
+            HostReceipt::Uncertain {
+                base_event_id: Some(base_event.id.to_hex()),
+                base_created_at: Some(42),
+            }
+        );
+        claim_host_receipt(&db, "unverified", "intent", &base, None).unwrap();
+        assert_eq!(
+            host_receipt(&db, "unverified", "intent").unwrap(),
+            HostReceipt::Uncertain {
+                base_event_id: None,
+                base_created_at: None,
+            }
+        );
+    }
+
+    #[test]
+    fn uncertain_receipt_observation_must_rank_after_the_persisted_base() {
+        let keys = Keys::generate();
+        let base_event = state(&keys, Kind::Metadata, &[], "{}", Timestamp::from_secs(42));
+        let older = state(&keys, Kind::Metadata, &[], "{}", Timestamp::from_secs(41));
+        let later = state(&keys, Kind::Metadata, &[], "{}", Timestamp::from_secs(43));
+        assert!(!ranks_after_base(
+            Some(&base_event.id.to_hex()),
+            Some(base_event.created_at.as_secs()),
+            &older,
+        ));
+        assert!(ranks_after_base(
+            Some(&base_event.id.to_hex()),
+            Some(base_event.created_at.as_secs()),
+            &later,
+        ));
+        assert!(!ranks_after_base(None, None, &later));
     }
 }

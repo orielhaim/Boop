@@ -34,9 +34,14 @@ pub(crate) fn expiration_cutoff(
     expiration: Option<NostrTimestamp>,
     now: NostrTimestamp,
 ) -> Option<Timestamp> {
-    let expiration = expiration.filter(|expiration| *expiration >= now)?;
+    event_expiration(expiration.filter(|expiration| *expiration >= now))
+}
+
+pub(crate) fn event_expiration(expiration: Option<NostrTimestamp>) -> Option<Timestamp> {
     // rust-nostr expires an event once the current protocol second is greater.
-    from_seconds(expiration.as_secs())?.checked_add(SECOND).ok()
+    from_seconds(expiration?.as_secs())?
+        .checked_add(SECOND)
+        .ok()
 }
 
 #[cfg(test)]
