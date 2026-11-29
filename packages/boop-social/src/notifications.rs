@@ -57,6 +57,15 @@ const NOTIFICATION_KINDS: &[NotificationKind] = &[
     NotificationKind::PollResponse,
 ];
 
+impl NotificationKind {
+    fn storage_index(self) -> u16 {
+        NOTIFICATION_KINDS
+            .iter()
+            .position(|kind| *kind == self)
+            .expect("known notification kind") as u16
+    }
+}
+
 #[derive(uniffi::Record)]
 pub struct HostNotification {
     pub account: String,
@@ -666,10 +675,7 @@ fn record(
     } else {
         event.id.to_hex()
     };
-    let index = NOTIFICATION_KINDS
-        .iter()
-        .position(|item| *item == kind)
-        .expect("known notification kind") as u16;
+    let index = kind.storage_index();
     let changed = store.private.execute(
         "INSERT INTO social_notifications(id,event_id,author,created_at,kind) VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(id) DO UPDATE SET event_id=excluded.event_id,created_at=excluded.created_at,
@@ -1352,11 +1358,12 @@ async fn deliver_one(
                 .private
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM social_notifications
-                 WHERE id=?1 AND event_id=?2 AND read=0 AND delivered IN (0,4)
-                   AND created_at>=?3 AND delivery_due<=?4)",
+                 WHERE id=?1 AND event_id=?2 AND kind=?3 AND read=0 AND delivered IN (0,4)
+                   AND created_at>=?4 AND delivery_due<=?5)",
                     (
                         &item.id,
                         &item.event_id,
+                        item.kind.storage_index(),
                         recheck_cutoff,
                         rechecked_at.as_second(),
                     ),

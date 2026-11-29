@@ -333,31 +333,68 @@ impl SocialSession {
     }
 }
 
+pub(crate) enum DiscoveryFallback<'a> {
+    None,
+    Read(&'a [String]),
+    Write(PublicKey),
+    Identity,
+}
+
 impl SocialSession {
     pub(crate) async fn discover(
         &self,
         network: &Network,
         authors: &[PublicKey],
         operation: &Operation,
-        fallback: Option<fn(&RelayConfig) -> bool>,
+        fallback: DiscoveryFallback<'_>,
     ) -> Result<(), SocialError> {
-        let (targets, cache_epoch, has_fallback) = self
+        let (targets, cache_epoch, configured_fallback, cached_write) = self
             .with_store(operation, |store| {
                 let configured = relays(&store.private)?;
+                let targets = discovery_targets(&store.private, authors, &configured)?;
+                let configured_fallback = match fallback {
+                    DiscoveryFallback::None => false,
+                    DiscoveryFallback::Read(hints) => {
+                        configured.iter().any(|relay| relay.read)
+                            || !canonical_candidates(hints, self.options.allow_loopback_relay)
+                                .is_empty()
+                    }
+                    DiscoveryFallback::Write(_) => configured.iter().any(|relay| relay.write),
+                    DiscoveryFallback::Identity => {
+                        configured.iter().any(|relay| relay.read || relay.write)
+                    }
+                };
+                let cached_write = if let DiscoveryFallback::Write(author) = fallback
+                    && !configured_fallback
+                    && !targets.is_empty()
+                {
+                    Some((author, Routing::load(store, &[author])?))
+                } else {
+                    None
+                };
                 Ok((
-                    discovery_targets(&store.private, authors, &configured)?,
+                    targets,
                     store.cache_epoch(),
-                    fallback.is_some_and(|matches| configured.iter().any(matches)),
+                    configured_fallback,
+                    cached_write,
                 ))
             })
             .await?;
+        let has_fallback = if let Some((author, routing)) = cached_write {
+            !operation
+                .wait(routing.write_routes(&author, &[], self.options.allow_loopback_relay))
+                .await?
+                .is_empty()
+        } else {
+            configured_fallback
+        };
         if !has_fallback {
             return self
                 .discover_batches(network, operation, targets, cache_epoch)
                 .await;
         }
         let child = operation
-            .reserve(Duration::from_millis(500))
+            .reserve(Duration::from_millis(500) + sync::SUBSCRIPTION_CLOSE_TIMEOUT)
             .limited_to(Duration::from_millis(750));
         let result = self
             .discover_batches(network, &child, targets, cache_epoch)

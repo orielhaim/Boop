@@ -381,11 +381,10 @@ impl SocialSession {
                             unavailable.state = crate::CoverageState::Interrupted;
                             return (None, vec![unavailable]);
                         };
-                        let connect = operation.limited_to(std::time::Duration::from_secs(2));
-                        let Ok(peer) = network.peer(&url, &connect).await else {
+                        let Ok(peer) = network.peer(&url, operation).await else {
                             return (None, vec![unavailable]);
                         };
-                        if peer.connect(&connect).await.is_err() {
+                        if peer.connect(operation).await.is_err() {
                             return (None, vec![unavailable]);
                         }
                         let incomplete =
@@ -500,8 +499,13 @@ impl SocialSession {
         network: &Network,
     ) -> Result<Vec<(String, Scope)>, SocialError> {
         let (authors, kinds, range) = query.parse()?;
-        self.discover(network, &authors, operation, Some(|relay| relay.read))
-            .await?;
+        self.discover(
+            network,
+            &authors,
+            operation,
+            routing::DiscoveryFallback::Read(&query.relay_hints),
+        )
+        .await?;
         let routing = self
             .with_store(operation, |store| routing::Routing::load(store, &authors))
             .await?;
@@ -891,10 +895,12 @@ impl Default for Response {
     }
 }
 
+pub(crate) const SUBSCRIPTION_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+
 async fn close(peer: &Peer, id: &SubscriptionId) {
     if !matches!(
         tokio::time::timeout(
-            Duration::from_millis(250),
+            SUBSCRIPTION_CLOSE_TIMEOUT,
             peer.relay.unsubscribe(id).into_future(),
         )
         .await,
@@ -1406,13 +1412,20 @@ pub(crate) async fn discover(
         .kind(Kind::RelayList)
         .limit(LIMIT);
     let response = req(peer, &filter, LIMIT, operation).await;
-    if response.state != CoverageState::Complete {
+    if !matches!(
+        response.state,
+        CoverageState::Complete | CoverageState::Partial
+    ) {
         return Err(SocialError::Relay);
     }
     for event in response.events {
         session.commit_event(event, operation).await?;
     }
-    Ok(())
+    if response.state == CoverageState::Complete {
+        Ok(())
+    } else {
+        Err(SocialError::Relay)
+    }
 }
 
 pub(crate) async fn identity_snapshot(
@@ -1458,6 +1471,27 @@ pub(crate) async fn live(
         ))
         .limit(LIMIT);
     live_filters(session, peer, relay_url, &[filter], since, operation).await
+}
+
+fn event_envelope_matches(text: &str, id: &SubscriptionId) -> bool {
+    let Some(fields) = text.trim_start().strip_prefix('[') else {
+        return false;
+    };
+    let mut kind = serde_json::Deserializer::from_str(fields).into_iter::<String>();
+    if kind.next().and_then(Result::ok).as_deref() != Some("EVENT") {
+        return false;
+    }
+    fields[kind.byte_offset()..]
+        .trim_start()
+        .strip_prefix(',')
+        .and_then(|fields| {
+            serde_json::Deserializer::from_str(fields)
+                .into_iter::<String>()
+                .next()
+        })
+        .is_some_and(|subscription| {
+            subscription.is_ok_and(|subscription| subscription == id.as_str())
+        })
 }
 
 pub(crate) async fn live_filters(
@@ -1539,6 +1573,9 @@ pub(crate) async fn live_filters(
                         Ok(RelayMessage::Closed {
                             subscription_id, ..
                         }) if *subscription_id == id => return Err(SocialError::Relay),
+                        Err(_) if !reached_eose && event_envelope_matches(&raw.text, &id) => {
+                            rejected_stored_event = true;
+                        }
                         _ => {}
                     },
                     Frame::Overflow => return Err(SocialError::Relay),

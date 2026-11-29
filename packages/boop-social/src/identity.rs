@@ -882,7 +882,7 @@ impl SocialSession {
             network,
             &[coordinate.public_key],
             operation,
-            Some(|relay| relay.read || relay.write),
+            routing::DiscoveryFallback::Identity,
         )
         .await?;
         let routes = self

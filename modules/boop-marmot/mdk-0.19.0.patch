@@ -2461,7 +2461,7 @@ index f3d3dab..3cbf263 100644
 +fn normalized_social_mute_value(name: &str, value: &str) -> Option<String> {
 +    match name {
 +        "t" => Some(social_fold(value).trim_start_matches('#').to_owned()),
-+        "word" => Some(social_fold(value.trim())),
++        "word" => Some(social_fold(value.trim()).trim().to_owned()),
 +        "e" => nostr::prelude::EventId::from_hex(value)
 +            .ok()
 +            .map(|event| event.to_hex()),
@@ -2481,7 +2481,7 @@ index f3d3dab..3cbf263 100644
  }
 
  fn event_is_newer(event: &NostrTransportEvent, current: &StoredBlockList) -> bool {
-@@ -401,6 +605,21 @@ mod tests {
+@@ -401,6 +605,68 @@ mod tests {
      use super::*;
      use nostr::prelude::FinalizeEvent;
      use transport_nostr_peeler::MarmotNostrSigner;
@@ -2498,6 +2498,53 @@ index f3d3dab..3cbf263 100644
 +        );
 +        assert!(social_mute_entry_count_allowed(511));
 +        assert!(!social_mute_entry_count_allowed(512));
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn social_mute_removal_matches_folded_foreign_entries() {
++        use nostr_relay_builder::{LocalRelay, RelayBuilder};
++
++        storage_sqlite::relax_storage_for_test_process();
++        let dir = tempfile::tempdir().unwrap();
++        let relay = LocalRelay::new(RelayBuilder::default());
++        relay.run().await.unwrap();
++        let app = MarmotApp::with_relay_and_config(
++            dir.path(),
++            relay.url().await.to_string(),
++            crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
++        );
++        app.account_home().create_account("alice").unwrap();
++        let keys = app.account_home().load_signing_keys("alice").unwrap();
++        let retained = ["ordinary", "two  spaces"];
++        let event = EventBuilder::new(Kind::MuteList, "")
++            .tags(
++                ["´mute", retained[0], retained[1]].map(|word| Tag::parse(["word", word]).unwrap()),
++            )
++            .finalize(&keys)
++            .unwrap();
++        app.ingest_block_list_event(NostrTransportEvent::from_nostr_event(&event).unwrap())
++            .await
++            .unwrap();
++        let runtime = app.runtime();
++        let id = event.id.to_hex();
++        assert_eq!(
++            runtime
++                .set_social_mute_entry("alice", "word", "\u{301}mute", false, false, Some(&id))
++                .await
++                .unwrap(),
++            Some(true)
++        );
++        let list = app
++            .account_storage("alice")
++            .unwrap()
++            .app_storage()
++            .stored_block_list()
++            .unwrap();
++        assert_eq!(
++            list.public_tags,
++            retained.map(|word| vec!["word".to_owned(), word.to_owned()])
++        );
++        runtime.shutdown().await;
 +    }
 +
      #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

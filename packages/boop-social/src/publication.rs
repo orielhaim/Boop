@@ -1055,7 +1055,7 @@ impl SocialSession {
                         &network,
                         &[signer.account],
                         &operation,
-                        Some(|relay| relay.write),
+                        routing::DiscoveryFallback::Write(signer.account),
                     )
                     .await?;
                 session

@@ -19,7 +19,7 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:nostr:)?(?:npub|nprofile|note|nevent|naddr)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+|#[\p{L}\p{M}\p{N}_]+|:[a-z0-9_-]+:",
+        r"(?i)(?:nostr:)?(?:npub|nprofile|note|nevent|naddr)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+|[#＃﹟][\p{L}\p{M}\p{N}_]+|:[a-z0-9_-]+:",
     )
     .expect("inline content pattern")
 });
@@ -334,7 +334,7 @@ fn entities(text: &str, emoji: &HashMap<String, String>, nodes: &mut Vec<Content
     let mut end = 0;
     for token in TOKEN.find_iter(text) {
         let token_text = token.as_str();
-        let node = if let Some(name) = token_text.strip_prefix('#') {
+        let node = if token_text.starts_with(HASHTAG_MARKERS) {
             if text[..token.start()]
                 .chars()
                 .next_back()
@@ -342,7 +342,7 @@ fn entities(text: &str, emoji: &HashMap<String, String>, nodes: &mut Vec<Content
             {
                 continue;
             }
-            normalize_hashtag(name).map(|name| ContentNode::Hashtag { name })
+            normalize_hashtag(token_text).map(|name| ContentNode::Hashtag { name })
         } else if let Some(shortcode) = token_text
             .strip_prefix(':')
             .and_then(|s| s.strip_suffix(':'))
@@ -531,6 +531,22 @@ mod tests {
         );
         assert_eq!(normalize_hashtag(&format!("#{name}a")), None);
         assert_eq!(normalize_hashtag(&format!("#İ{}", &name[..126])), None);
+    }
+
+    #[test]
+    fn document_recognizes_each_hashtag_marker_at_word_boundaries() {
+        let event = EventBuilder::new(Kind::TextNote, "#One ＃Two ﹟Three x#no x＃no x﹟no")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let names: Vec<_> = document(&event)
+            .nodes
+            .into_iter()
+            .filter_map(|node| match node {
+                ContentNode::Hashtag { name } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["one", "two", "three"]);
     }
 
     #[test]

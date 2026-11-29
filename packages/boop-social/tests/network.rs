@@ -2285,7 +2285,11 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
 enum History {
     Eose,
     Disconnect,
+    CloseBeforeEose,
     CloseAfterEose,
+    MalformedBeforeEose { current: bool },
+    WithholdEose,
+    SlowHandshake,
     Live(Arc<Event>),
     IgnoresSearch,
     Hold(Arc<tokio::sync::Notify>),
@@ -2330,6 +2334,9 @@ impl TestRelay {
                 connections.spawn(async move {
                     stopping
                         .run_until_cancelled(async move {
+                            if matches!(history, History::SlowHandshake) {
+                                tokio::time::sleep(Duration::from_millis(2200)).await;
+                            }
                             let Ok(mut socket) = accept_async(stream).await else {
                                 return;
                             };
@@ -2382,11 +2389,37 @@ impl TestRelay {
                                             }
                                         }
                                         match &history {
-                                            History::Eose | History::IgnoresSearch => {
+                                            History::Eose
+                                            | History::IgnoresSearch
+                                            | History::SlowHandshake => {
                                                 RelayMessage::eose((*subscription_id).clone())
                                             }
                                             History::Disconnect => return,
-                                            History::CloseAfterEose => {
+                                            History::WithholdEose => continue,
+                                            History::CloseBeforeEose => RelayMessage::closed(
+                                                (*subscription_id).clone(),
+                                                "fixture ended before EOSE",
+                                            ),
+                                            History::CloseAfterEose
+                                            | History::MalformedBeforeEose { .. } => {
+                                                if let History::MalformedBeforeEose { current } =
+                                                    history
+                                                {
+                                                    let id = if current {
+                                                        subscription_id.as_str()
+                                                    } else {
+                                                        "unrelated"
+                                                    };
+                                                    let malformed =
+                                                        format!(r#"["EVENT", "{id}", {{"#);
+                                                    if socket
+                                                        .send(Message::text(malformed))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
                                                 let eose =
                                                     RelayMessage::eose((*subscription_id).clone());
                                                 if socket
@@ -2839,44 +2872,60 @@ fn query(author: &Keys, since: u64, until: u64) -> SyncQuery {
 }
 
 #[rstest]
+#[case::configured(true)]
+#[case::hint_and_cached_declaration(false)]
 #[tokio::test]
-async fn slow_relay_discovery_leaves_time_for_configured_sync_and_publication(
+async fn slow_relay_discovery_leaves_time_for_sync_and_publication_fallbacks(
     #[future(awt)] account: TestAccount,
+    #[case] use_configured: bool,
 ) {
     let TestAccount {
-        engine, session, ..
+        engine,
+        session,
+        signer,
+        ..
     } = account;
     let author = Keys::generate();
     let now = Timestamp::now().as_secs();
-    let event = note(&author, now, "configured relay history");
-    let mut configured = TestRelay::run(History::Eose, vec![event.clone()], false).await;
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let discovery = TestRelay::run(History::Hold(entered.clone()), Vec::new(), false).await;
-    session
-        .clone()
-        .configure_relays(vec![
-            write_relay(&configured.url),
-            RelayConfig {
-                url: discovery.url.clone(),
-                read: false,
-                write: false,
-                discovery: true,
-            },
-        ])
-        .await
-        .unwrap();
+    let event = note(&author, now, "fallback relay history");
+    let mut destination = TestRelay::run(History::Eose, vec![event], false).await;
+    let mut discovery = TestRelay::run(History::WithholdEose, Vec::new(), false).await;
+    let mut relays = vec![RelayConfig {
+        url: discovery.url.clone(),
+        read: false,
+        write: false,
+        discovery: true,
+    }];
+    let mut scope = query(&author, now - 2, now);
+    if use_configured {
+        relays.push(write_relay(&destination.url));
+    } else {
+        scope.relay_hints.push(destination.url.clone());
+        let declaration = EventBuilder::new(Kind::RelayList, "")
+            .tag(Tag::parse(["r", destination.url.as_str(), "write"]).unwrap())
+            .finalize(&signer.0)
+            .unwrap();
+        session
+            .clone()
+            .ingest_event(declaration.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    session.clone().configure_relays(relays).await.unwrap();
 
     let coverage = session
         .clone()
-        .synchronize(query(&author, now - 2, now), SocialCancellation::new())
+        .synchronize(scope, SocialCancellation::new())
         .await
         .unwrap();
     assert_eq!(coverage.len(), 1);
     assert_eq!(coverage[0].state, CoverageState::Complete);
     assert_eq!(coverage[0].received, 1);
-    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+    let request = tokio::time::timeout(Duration::from_secs(1), discovery.requests.recv())
         .await
+        .unwrap()
         .unwrap();
+    assert_eq!(request.authors, Some([author.public_key()].into()));
 
     session
         .clone()
@@ -2889,14 +2938,55 @@ async fn slow_relay_discovery_leaves_time_for_configured_sync_and_publication(
         )
         .await
         .unwrap();
-    let sent = tokio::time::timeout(Duration::from_secs(5), configured.received.recv())
+    let request = tokio::time::timeout(Duration::from_secs(1), discovery.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.authors, Some([signer.0.public_key()].into()));
+    assert_eq!(request.kinds, Some([Kind::RelayList].into()));
+    let sent = tokio::time::timeout(Duration::from_secs(5), destination.received.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(sent.content, "article");
     engine.shutdown().await.unwrap();
     discovery.shutdown().await;
-    configured.shutdown().await;
+    destination.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn synchronize_accepts_a_handshake_after_the_first_address_budget(
+    #[with(6000)]
+    #[future(awt)]
+    account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let relay = TestRelay::run(
+        History::SlowHandshake,
+        vec![note(&author, now, "slow relay")],
+        false,
+    )
+    .await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let reports = session
+        .clone()
+        .synchronize(query(&author, now - 2, now), SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].state, CoverageState::Complete);
+    assert_eq!(reports[0].received, 1);
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -3165,13 +3255,16 @@ async fn subscription_commits_an_event_sent_after_eose_and_cancels(
 }
 
 #[rstest]
-#[case::disconnect_before_eose(History::Disconnect, false)]
-#[case::rejected_stored_event_at_eose(History::CloseAfterEose, true)]
+#[case::disconnect_before_eose(History::Disconnect, false, true)]
+#[case::rejected_stored_event_at_eose(History::CloseAfterEose, true, true)]
+#[case::malformed_stored_event_at_eose(History::MalformedBeforeEose { current: true }, false, true)]
+#[case::malformed_event_for_other_subscription(History::MalformedBeforeEose { current: false }, false, false)]
 #[tokio::test]
 async fn live_retries_the_unverified_stored_range(
     #[future(awt)] account: TestAccount,
     #[case] history: History,
     #[case] reject_event: bool,
+    #[case] same_cursor: bool,
 ) {
     let TestAccount {
         engine, session, ..
@@ -3209,7 +3302,11 @@ async fn live_retries_the_unverified_stored_range(
             .is_some()
     );
     assert_eq!(starts.0, Some(Timestamp::from_secs(now - 3600)));
-    assert_eq!(starts.1, starts.0);
+    if same_cursor {
+        assert_eq!(starts.1, starts.0);
+    } else {
+        assert!(starts.1 > starts.0);
+    }
     cancellation.cancel();
     assert!(matches!(
         subscription.await.unwrap(),
@@ -3289,9 +3386,12 @@ async fn negentropy_download_does_not_republish_cache_only_events(
 }
 
 #[rstest]
+#[case::complete(History::Eose)]
+#[case::partial(History::CloseBeforeEose)]
 #[tokio::test]
 async fn nip65_discovery_routes_authors_to_their_outbox_as_one_scope(
     #[future(awt)] account: TestAccount,
+    #[case] history: History,
 ) {
     let TestAccount {
         engine, session, ..
@@ -3321,7 +3421,7 @@ async fn nip65_discovery_routes_authors_to_their_outbox_as_one_scope(
                 .unwrap()
         })
         .collect();
-    let discovery = TestRelay::run(History::Eose, declarations, false).await;
+    let discovery = TestRelay::run(history, declarations, false).await;
     session
         .clone()
         .configure_relays(vec![RelayConfig {
