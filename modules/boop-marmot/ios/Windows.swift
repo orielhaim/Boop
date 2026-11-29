@@ -389,7 +389,7 @@ private func project(_ snapshot: ConversationWindowSnapshotFfi) -> Document {
     "messages": snapshot.messages.compactMap { message -> Document? in
       let row = message.timeline
       let system = row.groupSystem.flatMap { $0.provenance == .authenticatedGroupState ? $0 : nil }
-      guard system != nil || row.poll != nil || [9, 1111, 24881, 24883].contains(row.kind) else { return nil }
+      guard system != nil || row.poll != nil || [9, 1111, 24881, 24883, 24885, 24886, 24887, 24888].contains(row.kind) else { return nil }
       return [
         "id": row.messageIdHex,
         "token": bridgeValue(row.clientToken),
@@ -403,10 +403,10 @@ private func project(_ snapshot: ConversationWindowSnapshotFfi) -> Document {
         "thread": bridgeValue(row.thread.map { ["root": $0.rootMessageIdHex, "parent": $0.parentMessageIdHex] }),
         "replyPreview": bridgeValue(row.replyPreview.map { preview -> Document in
           ["id": preview.messageIdHex, "sender": preview.sender, "eventKind": Double(preview.kind),
-           "text": preview.kind == 24881 ? "" : preview.plaintext,
+           "text": [24881, 24885, 24886, 24887, 24888].contains(preview.kind) ? "" : preview.plaintext,
            "deleted": preview.deleted, "deletionSource": wireName(preview.deletionSource),
            "invalidationStatus": bridgeValue(preview.invalidationStatus),
-           "content": bridgeValue(preview.kind == 24881 ? nil : messageContent(preview.contentTokens)),
+           "content": bridgeValue([24881, 24885, 24886, 24887, 24888].contains(preview.kind) ? nil : messageContent(preview.contentTokens)),
            "expiresAt": bridgeValue(preview.retentionExpiresAt.map(Double.init)), "mentions": message.references.replyMentions]
         }),
         "mentions": message.references.mentions,

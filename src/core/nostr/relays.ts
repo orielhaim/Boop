@@ -38,9 +38,11 @@ export function isPublicRelayAddress(value: string) {
   // or request arbitrary ports. Explicitly configured relays are trusted separately.
   return (
     (!port || port === "443") &&
+    !hostname.startsWith("[") &&
+    !hostname.includes(":") &&
     hostname.includes(".") &&
     !/^[0-9.]+$/.test(hostname) &&
-    !/\.(?:localhost|local|internal|lan|test|invalid|example)\.?$/i.test(
+    !/\.(?:localhost|local|internal|lan|home|corp|arpa|onion|test|invalid|example)\.?$/i.test(
       hostname,
     )
   );

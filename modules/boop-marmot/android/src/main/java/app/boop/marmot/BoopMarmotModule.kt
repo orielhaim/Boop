@@ -1,5 +1,7 @@
 package app.boop.marmot
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ComponentCallbacks2
@@ -12,9 +14,11 @@ import android.graphics.BitmapFactory
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
+import android.os.Build
 import android.util.Size
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import dev.ipf.marmotkit.*
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.functions.Coroutine
@@ -45,6 +49,7 @@ class BoopMarmotModule : Module() {
   private data class Observation(val ticket: CompletableJob, val accountScoped: Boolean)
   private val observations = ConcurrentHashMap<String, Observation>()
   private val directoryWork = ConcurrentHashMap<Job, Boolean>()
+  private val scheduledReminders = ConcurrentHashMap<String, Job>()
   private data class HistoryCursor<T>(val scope: String, val cursor: T)
   private val accountAttachmentHistoryCursors = ConcurrentHashMap<String, HistoryCursor<AccountAttachmentCursor>>()
   private data class MediaVersion(val scope: String, val account: AccountAttachmentVersion? = null, val group: AttachmentHistoryVersion? = null)
@@ -746,7 +751,7 @@ class BoopMarmotModule : Module() {
     }
     AsyncFunction("sendSpecial") Coroutine { group: String, kind: Int, body: String, reply: String?, token: String ->
       withSession {
-        if (kind !in setOf(24881, 24883, 24884)) throw problem("InvalidApplicationEvent")
+        if (kind !in setOf(24881, 24883, 24884, 24885, 24886, 24887, 24888)) throw problem("InvalidApplicationEvent")
         val tags = reply?.let { target -> listOf(listOf("e", target, "", "reply")) } ?: emptyList()
         if (kind == 24884) {
           it.kit.sendCustomEvent(it.account, group, kind.toULong(), tags, body)
@@ -1321,6 +1326,37 @@ class BoopMarmotModule : Module() {
     }
     AsyncFunction("vote") Coroutine { group: String, message: String, selected: List<String> ->
       withSession { it.kit.castPollVote(it.account, group, message, selected); Unit }
+    }
+    AsyncFunction("scheduleLocalNotification") { id: String, title: String, body: String, triggerAtSec: Double ->
+      val context = appContext.reactContext ?: return@AsyncFunction Unit
+      val delayMs = ((triggerAtSec * 1000.0).toLong() - System.currentTimeMillis()).coerceAtLeast(1000L)
+      scheduledReminders[id]?.cancel()
+      scheduledReminders[id] = observer.launch {
+        delay(delayMs)
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return@launch
+        val channelId = "boop.reminders"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          val channel = NotificationChannel(channelId, "Boop Reminders", NotificationManager.IMPORTANCE_HIGH)
+          manager.createNotificationChannel(channel)
+        }
+        val notification = NotificationCompat.Builder(context, channelId)
+          .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+          .setContentTitle(title)
+          .setContentText(body)
+          .setPriority(NotificationCompat.PRIORITY_HIGH)
+          .setAutoCancel(true)
+          .build()
+        try {
+          manager.notify(id.hashCode(), notification)
+        } catch (_: SecurityException) {
+          // Notification permission not granted; in-app reminder remains active.
+        }
+      }
+      Unit
+    }
+    AsyncFunction("cancelLocalNotification") { id: String ->
+      scheduledReminders.remove(id)?.cancel()
+      Unit
     }
     defineDeviceCommands(this@BoopMarmotModule)
     OnDestroy {

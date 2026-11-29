@@ -102,12 +102,30 @@ export function presentChatPreview(preview: Preview): Presentation | undefined {
       icon: "location",
       label: "messages:marmot.locationPreview",
     };
-  if (preview.kind === 1068)
+  if (preview.kind === 1068 || preview.kind === 24885)
     return {
       kind: "activity",
       icon: "poll",
       label: "messages:chatPreview.poll",
-      detail: preview.text?.trim() || undefined,
+      detail: preview.kind === 1068 ? preview.text?.trim() || undefined : undefined,
+    };
+  if (preview.kind === 24886)
+    return {
+      kind: "activity",
+      icon: "taskList",
+      label: "messages:chatPreview.taskList",
+    };
+  if (preview.kind === 24887)
+    return {
+      kind: "activity",
+      icon: "person",
+      label: "messages:chatPreview.contact",
+    };
+  if (preview.kind === 24888)
+    return {
+      kind: "activity",
+      icon: "time",
+      label: "messages:chatPreview.timer",
     };
   if (preview.kind !== 9 && preview.kind !== 1111) return;
   if (preview.sticker)

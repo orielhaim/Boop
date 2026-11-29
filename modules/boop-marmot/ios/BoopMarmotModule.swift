@@ -3,6 +3,7 @@ import ExpoModulesCore
 import Foundation
 import ImageIO
 import UIKit
+import UserNotifications
 
 private let attachmentStallTimeout: TimeInterval = 180
 
@@ -621,7 +622,7 @@ public final class BoopMarmotModule: Module {
       }
     }
     AsyncFunction("sendSpecial") { (group: String, kind: UInt64, body: String, reply: String?, token: String) async throws -> String in
-      guard [24881, 24883, 24884].contains(kind) else { throw problem("InvalidApplicationEvent") }
+      guard [24881, 24883, 24884, 24885, 24886, 24887, 24888].contains(kind) else { throw problem("InvalidApplicationEvent") }
       return try await self.withAccount { kit, account in
         let tags = reply.map { [["e", $0, "", "reply"]] } ?? []
         if kind == 24884 {
@@ -1308,6 +1309,28 @@ public final class BoopMarmotModule: Module {
     }
     AsyncFunction("vote") { (group: String, message: String, selected: [String]) async throws in
       try await self.withAccount { _ = try await $0.castPollVote(accountRef: $1, groupIdHex: group, pollEventId: message, optionIds: selected) }
+    }
+    AsyncFunction("scheduleLocalNotification") { (id: String, title: String, body: String, triggerAtSec: Double) async throws in
+      let center = UNUserNotificationCenter.current()
+      let settings = await center.notificationSettings()
+      let authorized: Bool
+      if settings.authorizationStatus == .notDetermined {
+        authorized = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+      } else {
+        authorized = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+      }
+      guard authorized else { return }
+      let delay = max(1.0, triggerAtSec - Date().timeIntervalSince1970)
+      let content = UNMutableNotificationContent()
+      content.title = title
+      content.body = body
+      content.sound = .default
+      let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
+      let request = UNNotificationRequest(identifier: "boop.reminder.\(id)", content: content, trigger: trigger)
+      try await center.add(request)
+    }
+    AsyncFunction("cancelLocalNotification") { (id: String) in
+      UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["boop.reminder.\(id)"])
     }
     AsyncFunction("accountIsUnlinked") { (account: String) async throws -> Bool in
       try await protocolCall { try await self.runtime.accountIsUnlinked(account) }

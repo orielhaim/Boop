@@ -2,7 +2,7 @@ import { ScreenHeader } from "@/components/navigation/screen-header";
 import Constants from "expo-constants";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { View } from "react-native";
+import { Linking, View } from "react-native";
 import { useDialog } from "@/components/ui/dialog";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
 import { BoopLogo } from "@/components/ui/boop-logo";
@@ -35,6 +35,16 @@ export default function About() {
             config?.ios?.buildNumber ?? config?.android?.versionCode ?? 1,
           )}
           icon="settings"
+        />
+        <ListRow
+          title={t("settings:openSource")}
+          value="GitHub"
+          icon="language"
+          onPress={() => {
+            void Linking.openURL("https://github.com/orielhaim/Boop").catch(
+              () => undefined,
+            );
+          }}
         />
       </ListGroup>
 

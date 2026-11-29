@@ -2,7 +2,6 @@ import { ScreenHeader } from "@/components/navigation/screen-header";
 import { router } from "expo-router";
 import { useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import { Linking } from "react-native";
 import { useDialog } from "@/components/ui/dialog";
 import {
   ListGroup,
@@ -153,15 +152,7 @@ export default function Privacy() {
         <ListRow
           title={t("security:privacyPolicy")}
           icon="info"
-          onPress={() => {
-            void Linking.openURL("https://boop.orielhaim.com/privacy").catch(
-              () =>
-                void dialog.show({
-                  title: t("security:privacyPolicyOpenFailed"),
-                  tone: "error",
-                }),
-            );
-          }}
+          onPress={() => router.push("/settings/privacy-policy")}
         />
       </ListGroup>
     </Screen>
