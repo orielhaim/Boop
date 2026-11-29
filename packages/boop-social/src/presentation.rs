@@ -564,12 +564,32 @@ impl<'a> ReadView<'a> {
 
     pub(crate) fn is_pending(&self, note: &Note<'_>) -> bool {
         self.arrivals.is_some_and(|(arrivals, accepted, _, _)| {
-            note.key().is_some_and(|key| key.as_u64() > accepted) && !arrivals.is_history(note)
+            note.key().is_some_and(|key| {
+                key.as_u64() > accepted || arrivals.arrived_on_selected_relay(key)
+            }) && !arrivals.is_history(note)
+        })
+    }
+
+    pub(crate) fn relay_arrival_notes(
+        &self,
+    ) -> impl Iterator<Item = Result<Note<'_>, SocialError>> {
+        self.arrivals.into_iter().flat_map(|(arrivals, _, _, _)| {
+            arrivals.relay_arrival_keys().map(|key| {
+                self.db
+                    .get_note_by_key(&self.transaction, key)
+                    .map_err(crate::storage::public_error)
+            })
         })
     }
 
     pub(crate) fn allows_history(&self, note: &Note<'_>) -> bool {
         self.arrivals.is_some_and(|(_, _, _, reveal)| reveal) || !self.is_pending(note)
+    }
+
+    pub(crate) fn arrival_bounds(&self) -> (u64, u64) {
+        self.arrivals
+            .map(|(_, accepted, last, _)| (accepted, last))
+            .unwrap_or_default()
     }
 
     pub(crate) fn recent_pending_posts(

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -358,7 +358,8 @@ pub(crate) struct AccountStore {
     view_revision: AtomicU64,
     commit_sequence: u64,
     view_commits: VecDeque<NoteKey>,
-    queued_posts: Option<BTreeSet<EventId>>,
+    queued_posts: Option<BTreeMap<EventId, bool>>,
+    historical_posts: NoteKeys,
     pub(crate) window_boundaries: Vec<Weak<Mutex<WindowArrivals>>>,
     pub(crate) cache_generation: Arc<AtomicU64>,
     pub(crate) active_publication: Option<(String, Arc<crate::SocialCancellation>)>,
@@ -375,40 +376,82 @@ pub(crate) struct AccountStore {
 pub(crate) struct WindowArrivals {
     pub(crate) boundary: Option<u64>,
     pub(crate) request: Option<u64>,
-    history: Vec<u64>,
+    pub(crate) selected_relay: Option<String>,
+    pub(crate) accepted_batch: u64,
+    history: NoteKeys,
+    relay_arrivals: NoteKeys,
     // A response can arrive before its accepted notes become visible to a reader.
     staged: BTreeSet<EventId>,
 }
 
 impl WindowArrivals {
+    pub(crate) fn arrived_on_selected_relay(&self, key: NoteKey) -> bool {
+        self.relay_arrivals.contains(key)
+    }
+
+    pub(crate) fn relay_arrival_keys(&self) -> impl Iterator<Item = NoteKey> + '_ {
+        self.relay_arrivals.keys()
+    }
+
+    pub(crate) fn accept_relay_arrivals(&mut self, batch: u64) {
+        if self.accepted_batch != batch {
+            self.relay_arrivals = NoteKeys::default();
+            self.accepted_batch = batch;
+        }
+    }
+
     pub(crate) fn is_history(&self, note: &Note<'_>) -> bool {
-        let Some(key) = note.key().map(|key| key.as_u64() as usize) else {
-            return false;
-        };
-        self.history
-            .get(key / 64)
-            .is_some_and(|word| word & (1 << (key % 64)) != 0)
+        note.key().is_some_and(|key| self.history.contains(key))
             || (!self.staged.is_empty()
                 && self.staged.contains(&EventId::from_byte_array(*note.id())))
     }
 
-    fn mark(&mut self, key: NoteKey) -> bool {
-        let key = key.as_u64() as usize;
-        if self.history.len() <= key / 64 {
-            self.history.resize(key / 64 + 1, 0);
-        }
-        let bit = 1 << (key % 64);
-        let changed = self.history[key / 64] & bit == 0;
-        self.history[key / 64] |= bit;
-        changed
-    }
-
     pub(crate) fn set_boundary(&mut self, boundary: Option<u64>) {
         if self.boundary != boundary {
-            self.history.clear();
+            self.history = NoteKeys::default();
             self.staged.clear();
             self.boundary = boundary;
         }
+    }
+}
+
+#[derive(Default)]
+struct NoteKeys(Vec<u64>);
+
+impl NoteKeys {
+    fn keys(&self) -> impl Iterator<Item = NoteKey> + '_ {
+        self.0
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(word, mut bits)| {
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as u64;
+                    bits &= bits - 1;
+                    Some(NoteKey::new(word as u64 * 64 + bit))
+                })
+            })
+    }
+
+    fn contains(&self, key: NoteKey) -> bool {
+        let key = key.as_u64() as usize;
+        self.0
+            .get(key / 64)
+            .is_some_and(|word| word & (1 << (key % 64)) != 0)
+    }
+
+    fn mark(&mut self, key: NoteKey) -> bool {
+        let key = key.as_u64() as usize;
+        if self.0.len() <= key / 64 {
+            self.0.resize(key / 64 + 1, 0);
+        }
+        let bit = 1 << (key % 64);
+        let changed = self.0[key / 64] & bit == 0;
+        self.0[key / 64] |= bit;
+        changed
     }
 }
 
@@ -419,6 +462,73 @@ pub(crate) struct PageAdmission {
 }
 
 impl PageAdmission {
+    pub(crate) fn admit_cached(
+        &self,
+        store: &AccountStore,
+        relay: &str,
+        filter: &NostrFilter,
+        operation: &crate::runtime::Operation,
+    ) -> Result<(), SocialError> {
+        let Some(window) = self.window.upgrade() else {
+            return Ok(());
+        };
+        let mut window = window.lock().unwrap();
+        let Some(boundary) = window
+            .boundary
+            .filter(|_| window.request == Some(self.request))
+        else {
+            return Ok(());
+        };
+        let public = store.public()?;
+        let txn = Transaction::new(&public.db).map_err(public_error)?;
+        let mut indexed = filter.clone();
+        indexed.generic_tags.retain(|_, values| {
+            values
+                .iter()
+                .all(|value| value.len() <= crate::presentation::MAX_TAG_INDEX_BYTES)
+        });
+        let needs_verification = indexed != *filter;
+        let native = Filter::copy_from(&native_filter(&indexed)?)
+            .relays([relay])
+            .build();
+        let mut changed = false;
+        let mut scanned = 0usize;
+        public
+            .db
+            .try_fold(&txn, &[native], Ok(()), |_, note| {
+                scanned += 1;
+                if scanned.is_multiple_of(64)
+                    && let Err(error) = operation.check()
+                {
+                    return std::ops::ControlFlow::Break(Err(error));
+                }
+                let key = note.key().expect("transactional note key");
+                if (key.as_u64() > boundary || window.arrived_on_selected_relay(key))
+                    && store.arrived_through_history(&note)
+                {
+                    if needs_verification {
+                        match event_from_note(&note) {
+                            Ok(event)
+                                if filter.match_event(
+                                    &event,
+                                    nostr::prelude::MatchEventOptions::default(),
+                                ) => {}
+                            Ok(_) => return std::ops::ControlFlow::Continue(Ok(())),
+                            Err(error) => return std::ops::ControlFlow::Break(Err(error)),
+                        }
+                    }
+                    changed |= window.history.mark(key);
+                }
+                std::ops::ControlFlow::Continue(Ok(()))
+            })
+            .map_err(public_error)??;
+        drop(window);
+        if changed {
+            store.notify_views();
+        }
+        Ok(())
+    }
+
     fn enqueue(
         &self,
         public: &PublicStore,
@@ -441,7 +551,7 @@ impl PageAdmission {
             staged.retain(|id| {
                 if let Ok(key) = public.db.get_notekey_by_id(&txn, id.as_bytes()) {
                     if key.as_u64() > boundary {
-                        window.mark(key);
+                        window.history.mark(key);
                     }
                     false
                 } else {
@@ -496,6 +606,32 @@ pub(crate) enum ViewChanges {
 }
 
 impl AccountStore {
+    pub(crate) fn relay_observed(&self, id: EventId, relay: &str) -> Result<(), SocialError> {
+        let public = self.public()?;
+        let transaction = Transaction::new(&public.db).map_err(public_error)?;
+        let note = public
+            .db
+            .get_note_by_id(&transaction, id.as_bytes())
+            .map_err(public_error)?;
+        if u16::try_from(note.kind())
+            .is_ok_and(|kind| crate::presentation::POST_KINDS.contains(&kind))
+        {
+            let key = note.key().expect("transactional note key");
+            for window in self.window_boundaries.iter().filter_map(Weak::upgrade) {
+                let mut window = window.lock().unwrap();
+                if window.selected_relay.as_deref() == Some(relay)
+                    && window
+                        .boundary
+                        .is_some_and(|boundary| key.as_u64() <= boundary)
+                {
+                    window.relay_arrivals.mark(key);
+                }
+            }
+        }
+        self.notify_views();
+        Ok(())
+    }
+
     pub(crate) fn open(
         root: &Path,
         account: &str,
@@ -607,7 +743,8 @@ impl AccountStore {
             view_revision: AtomicU64::new(0),
             commit_sequence: 0,
             view_commits: VecDeque::new(),
-            queued_posts: Some(BTreeSet::new()),
+            queued_posts: Some(BTreeMap::new()),
+            historical_posts: NoteKeys::default(),
             window_boundaries: Vec::new(),
             cache_generation: Default::default(),
             reset_epoch: 0,
@@ -621,10 +758,28 @@ impl AccountStore {
         })
     }
 
-    pub(crate) fn committed_post(&mut self, id: EventId) {
-        if let Some(queued) = &mut self.queued_posts {
-            queued.remove(&id);
+    fn arrived_through_history(&self, note: &Note<'_>) -> bool {
+        note.key()
+            .is_some_and(|key| self.historical_posts.contains(key))
+            || self.queued_posts.as_ref().is_some_and(|queued| {
+                queued.get(&EventId::from_byte_array(*note.id())) == Some(&true)
+            })
+    }
+
+    pub(crate) fn committed_post(&mut self, id: EventId) -> Result<(), SocialError> {
+        if let Some(queued) = &mut self.queued_posts
+            && queued.remove(&id) == Some(true)
+        {
+            let public = self.public.as_ref().ok_or(SocialError::PublicStorage)?;
+            let txn = Transaction::new(&public.db).map_err(public_error)?;
+            self.historical_posts.mark(
+                public
+                    .db
+                    .get_notekey_by_id(&txn, id.as_bytes())
+                    .map_err(public_error)?,
+            );
         }
+        Ok(())
     }
 
     pub(crate) fn enqueue_event(
@@ -644,12 +799,20 @@ impl AccountStore {
                 public.enqueue_from(event, relay)
             };
         };
-        if queued.contains(&event.id) {
+        if queued.contains_key(&event.id) {
             return public.enqueue_from(event, relay);
         }
         if queued.len() >= MAX_UNCONFIRMED_POSTS {
             let txn = Transaction::new(&public.db).map_err(public_error)?;
-            queued.retain(|id| public.db.get_notekey_by_id(&txn, id.as_bytes()).is_err());
+            queued.retain(|id, historical| {
+                let Ok(key) = public.db.get_notekey_by_id(&txn, id.as_bytes()) else {
+                    return true;
+                };
+                if *historical {
+                    self.historical_posts.mark(key);
+                }
+                false
+            });
             if queued.len() >= MAX_UNCONFIRMED_POSTS {
                 if page.is_some() {
                     return Err(SocialError::CommitUnconfirmed);
@@ -666,7 +829,7 @@ impl AccountStore {
         } else {
             public.enqueue_from(event, relay)?;
         }
-        queued.insert(event.id);
+        queued.insert(event.id, page.is_some());
         Ok(())
     }
 
@@ -788,6 +951,7 @@ impl AccountStore {
                 .collect::<Vec<_>>();
             // Prune can skip a note when a native index write fails. Check the replacement
             // before preserving any coverage that depends on those notes.
+            let mut historical_posts = NoteKeys::default();
             let complete = source
                 .all(&before, &keep, |note| {
                     if operation.check().is_err() {
@@ -799,8 +963,16 @@ impl AccountStore {
                     if u16::try_from(note.kind())
                         .is_ok_and(|kind| crate::presentation::POST_KINDS.contains(&kind))
                     {
+                        if self.arrived_through_history(&note) {
+                            historical_posts.mark(new_key);
+                        }
                         let key = note.key().expect("transactional note").as_u64();
                         for (previous, next) in &mut boundaries {
+                            if previous
+                                .arrived_on_selected_relay(note.key().expect("transactional note"))
+                            {
+                                next.relay_arrivals.mark(new_key);
+                            }
                             if let Some(boundary) = previous.boundary {
                                 if key <= boundary {
                                     next.boundary =
@@ -808,7 +980,7 @@ impl AccountStore {
                                 } else if previous.is_history(&note) {
                                     // The new boundary is finalized after all notes have been visited.
                                     next.boundary.get_or_insert(0);
-                                    next.mark(new_key);
+                                    next.history.mark(new_key);
                                 }
                             }
                         }
@@ -820,19 +992,24 @@ impl AccountStore {
             if !complete {
                 return Err(SocialError::PublicStorage);
             }
-            Ok(handles
-                .iter()
-                .cloned()
-                .zip(boundaries.into_iter().map(|(previous, mut next)| {
-                    next.request = previous.request;
-                    if previous.boundary.is_some() {
-                        next.boundary.get_or_insert(0);
-                    }
-                    next
-                }))
-                .collect::<Vec<_>>())
+            Ok((
+                historical_posts,
+                handles
+                    .iter()
+                    .cloned()
+                    .zip(boundaries.into_iter().map(|(previous, mut next)| {
+                        next.request = previous.request;
+                        next.selected_relay.clone_from(&previous.selected_relay);
+                        next.accepted_batch = previous.accepted_batch;
+                        if previous.boundary.is_some() {
+                            next.boundary.get_or_insert(0);
+                        }
+                        next
+                    }))
+                    .collect::<Vec<_>>(),
+            ))
         })();
-        let boundaries = match copy {
+        let (historical_posts, boundaries) = match copy {
             Ok(copy) => copy,
             Err(error) => {
                 remove_directory(&pruned)?;
@@ -850,6 +1027,7 @@ impl AccountStore {
         })();
         match replace {
             Ok(public) => {
+                self.historical_posts = historical_posts;
                 for (handle, next) in boundaries {
                     let mut current = handle.lock().unwrap();
                     if current.request.is_some() {
@@ -890,7 +1068,8 @@ impl AccountStore {
             .ok_or(SocialError::Runtime)?;
         self.cache_generation.store(epoch, Ordering::Release);
         self.view_commits.clear();
-        self.queued_posts = Some(BTreeSet::new());
+        self.queued_posts = Some(BTreeMap::new());
+        self.historical_posts = NoteKeys::default();
         self.commit_sequence += 1;
         self.lists.0.clear();
         self.private_list_revision.fetch_add(1, Ordering::Release);

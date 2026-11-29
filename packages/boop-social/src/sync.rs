@@ -19,7 +19,7 @@ use crate::host::parse_account;
 use crate::protocol;
 use crate::relay::{Frame, Peer};
 use crate::runtime::Operation;
-use crate::storage::private_error;
+use crate::storage::{AccountStore, private_error};
 use crate::time;
 use crate::{RequestPriority, SocialError, SocialSession};
 
@@ -1354,6 +1354,29 @@ impl Scope {
     }
 }
 
+pub(crate) fn admit_history_checkpoint(
+    store: &AccountStore,
+    relay: &str,
+    scope: &Scope,
+    operation: &Operation,
+) -> Result<bool, SocialError> {
+    let Some(page) = &scope.page else {
+        return Ok(false);
+    };
+    let stored = read_progress(&store.private, relay, &scope.key())?;
+    let (Some(coverage_since), Some(through)) = (stored.coverage_since, stored.through) else {
+        return Ok(false);
+    };
+    let since = time::to_nostr(scope.range.since.max(coverage_since));
+    let until = Timestamp::from_secs(through.min(time::to_nostr(scope.range.until).as_secs()));
+    if since > until {
+        return Ok(false);
+    }
+    let filter = scope.filter.clone().since(since).until(until);
+    page.admit_cached(store, relay, &filter, operation)?;
+    Ok(since == time::to_nostr(scope.range.since) && until == time::to_nostr(scope.range.until))
+}
+
 pub(crate) async fn history(
     session: &SocialSession,
     peer: &Peer,
@@ -1433,13 +1456,13 @@ pub(crate) async fn history(
                 Err(_) => {
                     try_negentropy = false;
                     (
-                        req(peer, &filter.limit(LIMIT), LIMIT, operation).await,
+                        req(peer, &filter.clone().limit(LIMIT), LIMIT, operation).await,
                         false,
                     )
                 }
             },
             None => (
-                req(peer, &filter.limit(LIMIT), LIMIT, operation).await,
+                req(peer, &filter.clone().limit(LIMIT), LIMIT, operation).await,
                 false,
             ),
         };
@@ -1511,6 +1534,9 @@ pub(crate) async fn history(
                 .with_store(operation, |store| {
                     if store.cache_epoch() != cache_epoch {
                         return Err(SocialError::CommitUnconfirmed);
+                    }
+                    if complete && let Some(page) = &scope.page {
+                        page.admit_cached(store, relay_url, &filter, operation)?;
                     }
                     save_checkpoint(
                         &store.private,

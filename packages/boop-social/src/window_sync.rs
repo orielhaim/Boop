@@ -1281,6 +1281,18 @@ async fn read_history(
     let _gate = operation
         .wait(async { Ok(gate.lock_owned().await) })
         .await?;
+    if scope.page.is_some()
+        && session
+            .with_store(operation, |store| {
+                sync::admit_history_checkpoint(store, url, scope, operation)
+            })
+            .await?
+    {
+        return Ok(ReadProgress {
+            complete: true,
+            progressing: false,
+        });
+    }
     with_peer(network, url, operation, |peer| {
         Box::pin(async move {
             let (_, reports) = sync::history(session, &peer, url, scope, operation).await?;

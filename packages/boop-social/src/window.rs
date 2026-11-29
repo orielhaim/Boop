@@ -57,6 +57,8 @@ pub struct PendingContent {
     pub count: u32,
     /// The bounded scan could not establish an exact count.
     pub more: bool,
+    /// Eligibility may have changed. A reveal can revisit previously cached rows.
+    pub eligibility_changed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -217,6 +219,9 @@ struct State {
     delta: Option<Arc<WindowDelta>>,
     thread_layout: ThreadLayout,
     accepted: Option<u64>,
+    accepted_batch: u64,
+    accepted_filters: Arc<Vec<Filter>>,
+    accepted_moderation: u64,
     keys: Vec<Key>,
     navigation: Option<(u64, Option<EventId>, WindowNavigation)>,
     navigation_target: Option<String>,
@@ -697,6 +702,11 @@ impl SocialWindow {
     fn record_arrivals(&self, state: &State) {
         let mut arrivals = self.arrivals.lock().unwrap();
         arrivals.set_boundary(state.accepted);
+        arrivals.accept_relay_arrivals(state.accepted_batch);
+        arrivals.selected_relay = match &state.plan.network {
+            FeedNetwork::Selected(url) => Some(url.clone()),
+            _ => None,
+        };
         arrivals.request = Some(state.request);
     }
 
@@ -727,6 +737,8 @@ impl SocialWindow {
         let mut sync = state.sync;
         let mut history_lane = state.history_lane;
         let mut history_complete = state.history_complete;
+        let was_presented = state.accepted.is_some();
+        let reveal = matches!(command, Some(Command::Reveal(_)));
         if matches!(command, Some(Command::Refresh)) {
             request += 1;
             history_complete = false;
@@ -739,6 +751,7 @@ impl SocialWindow {
             if store.reset_epoch != state.reset_epoch {
                 state.thread_layout = ThreadLayout::default();
                 state.accepted = None;
+                state.accepted_batch += 1;
                 state.keys.clear();
                 state.seek_older = false;
                 history = latest_history();
@@ -787,10 +800,17 @@ impl SocialWindow {
             } else {
                 (read.with_distances(store.graph.distances()), None)
             };
-            let reveal = matches!(command, Some(Command::Reveal(_)));
+            if reveal {
+                state.accepted_batch += 1;
+            }
             let last_key = crate::storage::last_note_key(read.db, &read.transaction)?;
             let accepted = state.accepted.unwrap_or(last_key);
-            let read = read.with_arrivals(&arrivals, accepted, last_key, reveal);
+            let read = read.with_arrivals(
+                &arrivals,
+                accepted,
+                last_key,
+                reveal || state.accepted.is_none(),
+            );
             let graph_expiration = graph_data_expiration
                 .into_iter()
                 .chain(discovery.and_then(crate::graph::Discover::next_expiration))
@@ -933,6 +953,12 @@ impl SocialWindow {
                 }
             }
         }?;
+        let moderation = self.moderation_revision.load(Ordering::Acquire);
+        if reveal || !was_presented || state.reset_epoch != store.reset_epoch {
+            state.accepted_moderation = moderation;
+        } else {
+            info.pending.eligibility_changed |= state.accepted_moderation != moderation;
+        }
         let expiration = expiration
             .into_iter()
             .chain(store.moderation.next_expiration())
@@ -975,7 +1001,7 @@ impl SocialWindow {
         state.history_complete = history_complete;
         state.sync = info.sync;
         state.reset_epoch = store.reset_epoch;
-        state.visibility.moderation = self.moderation_revision.load(Ordering::Acquire);
+        state.visibility.moderation = moderation;
         state.visibility.private_list = store.private_list_revision.load(Ordering::Acquire);
         state.visibility.cache = store.cache_epoch();
         state.visibility.expiration = expiration;
@@ -1000,7 +1026,7 @@ impl SocialWindow {
         let page = |selection, count| query.page(read, operation, selection, count);
         let reveal = matches!(command, Some(Command::Reveal(_)));
         let mut anchor = state.snapshot.info.anchor.clone();
-        let pending_page = if state.accepted.is_some_and(|accepted| accepted < last_key) {
+        let pending_page = if state.accepted.is_some() {
             Some(query.pending(read, operation, PENDING_LIMIT, reveal)?)
         } else {
             None
@@ -1027,6 +1053,7 @@ impl SocialWindow {
             }
             if reveal || !rows.is_empty() {
                 state.accepted = Some(last_key);
+                state.accepted_filters = Arc::new(query.filters.clone());
             }
             rows
         } else {
@@ -1076,13 +1103,16 @@ impl SocialWindow {
         {
             anchor = None;
         }
-        let pending =
+        let mut pending =
             pending_page
                 .filter(|_| !reveal)
                 .map_or_else(PendingContent::default, |page| PendingContent {
                     count: page.matching as u32,
                     more: page.more,
+                    eligibility_changed: false,
                 });
+        pending.eligibility_changed =
+            state.accepted.is_some() && *state.accepted_filters != query.filters;
         Ok(FeedSlice {
             rows,
             previous_cached,
@@ -1409,6 +1439,9 @@ impl State {
             delta: None,
             thread_layout: ThreadLayout::default(),
             accepted: None,
+            accepted_batch: 0,
+            accepted_filters: Arc::default(),
+            accepted_moderation: 0,
             keys: Vec::new(),
             navigation: None,
             navigation_target: None,
@@ -1526,6 +1559,12 @@ async fn observe_store(
         ) {
             break;
         }
-        retry = projected.is_err();
+        retry = projected.is_err()
+            || window
+                .state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|state| state.thread_layout.pending_scan_incomplete());
     }
 }

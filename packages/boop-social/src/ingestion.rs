@@ -1,5 +1,5 @@
 use futures::StreamExt;
-use nostr::prelude::{Event, Kind};
+use nostr::prelude::{Event, Filter, Kind};
 use nostrdb::SubscriptionStream;
 
 use crate::runtime::Operation;
@@ -68,12 +68,12 @@ impl SocialSession {
                     }
                 }
                 if let Some(observed) = store.public()?.typed_event(id)? {
-                    store.committed_post(id);
+                    store.committed_post(id)?;
                     return Ok(Write::Committed(observed));
                 }
                 let stream = store.public()?.subscribe_event(id)?;
                 if let Some(observed) = store.public()?.typed_event(id)? {
-                    store.committed_post(id);
+                    store.committed_post(id)?;
                     return Ok(Write::Committed(observed));
                 }
                 store.collect_view_commits();
@@ -96,7 +96,7 @@ impl SocialSession {
                     .with_store(operation, |store| {
                         let observed = store.public()?.typed_event(id)?;
                         if observed.is_some() {
-                            store.committed_post(id);
+                            store.committed_post(id)?;
                         }
                         Ok(observed)
                     })
@@ -134,7 +134,7 @@ impl SocialSession {
                     seen = self
                         .with_store(operation, |store| {
                             if store.public()?.seen_on_relay(id, relay)? {
-                                store.notify_views();
+                                store.relay_observed(id, relay)?;
                                 return Ok(true);
                             }
                             Ok(false)
@@ -148,6 +148,20 @@ impl SocialSession {
                     return Err(SocialError::CommitUnconfirmed);
                 }
             }
+        }
+        if previously_observed && let Some((epoch, Some(page))) = history {
+            self.with_store(operation, |store| {
+                if store.cache_epoch() != epoch {
+                    return Err(SocialError::CommitUnconfirmed);
+                }
+                page.admit_cached(
+                    store,
+                    relay.expect("history has a relay"),
+                    &Filter::new().id(id),
+                    operation,
+                )
+            })
+            .await?;
         }
         Ok((committed, previously_observed))
     }

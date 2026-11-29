@@ -2397,9 +2397,12 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
         .set_activity(boop_social::WindowActivity::Focused, Vec::new())
         .unwrap();
     other.clone().load_next(pending.revision).await.unwrap();
-    let paged = wait_window(&other, |snapshot| snapshot.info.sync == WindowSync::Current).await;
-    assert_eq!(paged.info.pending.count, 1);
-    assert_eq!(paged.posts, pending.posts);
+    let paged = wait_window(&other, |snapshot| {
+        snapshot.posts.iter().any(|post| post.id == old.id.to_hex())
+    })
+    .await;
+    assert_eq!(paged.info.pending.count, 0);
+    assert_eq!(paged.posts, past.posts);
     if !selected {
         session
             .clone()
@@ -2410,8 +2413,8 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
         let waiting = wait_window(&other, |_| true).await;
         assert_eq!(paged.info.pending.count, 0);
         assert_eq!(paged.posts.len(), 2);
-        assert_eq!(waiting.info.pending.count, 1);
-        assert_eq!(waiting.posts.len(), 1);
+        assert_eq!(waiting.info.pending.count, 0);
+        assert_eq!(waiting.posts.len(), 2);
     }
     other.close_window();
     let profile = author
@@ -2439,6 +2442,137 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
     window.close_window();
     engine.shutdown().await.unwrap();
     relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn newly_followed_cached_posts_are_available_without_inflating_pending_counts(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let initial = note(&signer.0, now - 2, "already following");
+    let newly_eligible = note(&author, now - 1, "cached before the follow");
+    for event in [&initial, &newly_eligible] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let window = session
+        .clone()
+        .open_feed(FeedSource::Following, 10, SocialCancellation::new())
+        .await
+        .unwrap();
+    let showing = window.snapshot().unwrap();
+    assert_eq!(showing.posts.len(), 1);
+    let follow = EventBuilder::new(Kind::ContactList, "")
+        .tag(Tag::public_key(author.public_key()))
+        .finalize(&signer.0)
+        .unwrap();
+    session
+        .ingest_event(follow.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let changed = wait_window(&window, |snapshot| {
+        snapshot.info.pending.eligibility_changed
+    })
+    .await;
+    assert_eq!(changed.posts.len(), 1);
+    assert_eq!(changed.posts[0].id, showing.posts[0].id);
+    assert_eq!(changed.info.pending.count, 0);
+    window
+        .clone()
+        .jump_to_start(changed.revision)
+        .await
+        .unwrap();
+    let revealed = window.snapshot().unwrap();
+    assert_eq!(revealed.posts[0].id, newly_eligible.id.to_hex());
+    assert_eq!(revealed.info.pending, Default::default());
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_selected_relay_can_make_a_previously_cached_post_pending(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let old = note(&author, now - 2 * 86400, "already cached through relay A");
+    let initial = note(&author, now - 2, "presented from relay B");
+    let first = TestRelay::run(History::Eose, vec![old.clone()], false).await;
+    let second = TestRelay::run(History::Eose, vec![initial.clone(), old.clone()], false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&first.url)])
+        .await
+        .unwrap();
+    let range = (now - 3 * 86400, now - 86400);
+    session
+        .clone()
+        .synchronize(query(&author, range.0, range.1), SocialCancellation::new())
+        .await
+        .unwrap();
+    assert!(
+        session
+            .clone()
+            .cached_event_json(old.id.to_hex())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&second.url)])
+        .await
+        .unwrap();
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::Relay {
+                url: second.url.clone(),
+            },
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let showing = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .any(|post| post.id == initial.id.to_hex())
+    })
+    .await;
+    assert_eq!(showing.posts.len(), 1);
+    assert_eq!(showing.info.pending, Default::default());
+    session
+        .synchronize(query(&author, range.0, range.1), SocialCancellation::new())
+        .await
+        .unwrap();
+    let pending = wait_window(&window, |snapshot| snapshot.info.pending.count == 1).await;
+    assert_eq!(pending.posts, showing.posts);
+    let revealed = window
+        .clone()
+        .jump_to_start(pending.revision)
+        .await
+        .unwrap();
+    assert_eq!(revealed.target, Some(old.id.to_hex()));
+    assert_eq!(window.snapshot().unwrap().info.pending, Default::default());
+    engine.shutdown().await.unwrap();
+    first.shutdown().await;
+    second.shutdown().await;
 }
 
 #[rstest]

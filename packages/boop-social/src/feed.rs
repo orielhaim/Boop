@@ -502,7 +502,7 @@ impl FeedQuery {
                 }
             }
         } else if !self.filters.is_empty() {
-            for (index, note) in notes.enumerate() {
+            for (index, note) in notes.chain(read.relay_arrival_notes()).enumerate() {
                 if index.is_multiple_of(64) {
                     operation.check()?;
                 }

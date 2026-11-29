@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
 use nostr::prelude::{Event, EventId, Filter, Kind, MatchEventOptions, Timestamp};
@@ -90,6 +90,16 @@ pub(crate) struct ThreadLayout {
     retained: Vec<Position>,
     context: Option<ThreadContext>,
     supplemental: Vec<EventId>,
+    pending: PendingReplies,
+}
+
+#[derive(Clone, Default)]
+struct PendingReplies {
+    accepted: u64,
+    scanned: u64,
+    last: u64,
+    observed: BTreeMap<u64, EventId>,
+    capped: bool,
 }
 
 impl ThreadLayout {
@@ -99,6 +109,10 @@ impl ThreadLayout {
 
     pub(crate) fn anchor(&self) -> Option<String> {
         self.anchor.map(|id| id.to_hex())
+    }
+
+    pub(crate) fn pending_scan_incomplete(&self) -> bool {
+        self.pending.scanned < self.pending.last
     }
 
     pub(crate) fn waiting_for_page(&self) -> bool {
@@ -120,6 +134,7 @@ impl ThreadLayout {
         self.start = self.start.filter(|id| cached(*id));
         self.anchor = self.anchor.filter(|id| cached(*id));
         self.next_cached = false;
+        self.pending = PendingReplies::default();
     }
 }
 
@@ -166,7 +181,7 @@ pub(crate) fn project(
     let pending_ids = if matches!(&command, Some(ThreadCommand::Reveal(Some(_)))) {
         Vec::new()
     } else {
-        walk.pending_replies(revealing)?
+        walk.pending_replies(&mut layout.pending, revealing)?
     };
     let navigation_id = match &command {
         Some(ThreadCommand::Reveal(Some(id))) => Some(*id),
@@ -383,7 +398,10 @@ pub(crate) fn project(
     };
     let pending = crate::window::PendingContent {
         count: pending_ids.len().min(crate::window::PENDING_LIMIT) as u32,
-        more: pending_ids.len() > crate::window::PENDING_LIMIT || unresolved_context,
+        more: pending_ids.len() > crate::window::PENDING_LIMIT
+            || (!pending_ids.is_empty() && layout.pending_scan_incomplete())
+            || unresolved_context,
+        eligibility_changed: false,
     };
     if !projected.posts.is_empty() && !layout.accepted {
         layout.accepted = true;
@@ -686,11 +704,22 @@ impl<'a, 'db> Traversal<'a, 'db> {
         dedup_filters(filters)
     }
 
-    fn pending_replies(&mut self, reveal: bool) -> Result<Vec<EventId>, SocialError> {
-        let (notes, indexed) = self.read.recent_pending_posts();
+    fn pending_replies(
+        &mut self,
+        pending: &mut PendingReplies,
+        reveal: bool,
+    ) -> Result<Vec<EventId>, SocialError> {
+        const SCAN_BUDGET: u64 = 4096;
+        let (accepted, last) = self.read.arrival_bounds();
+        if pending.accepted != accepted {
+            *pending = PendingReplies {
+                accepted,
+                scanned: accepted,
+                ..PendingReplies::default()
+            };
+        }
+        pending.last = last;
         let now = crate::time::to_nostr(crate::time::now());
-        let mut chunk = Vec::with_capacity(64);
-        let mut pending = Vec::new();
         let mut traversal = Self {
             read: self.read,
             operation: self.operation,
@@ -701,111 +730,82 @@ impl<'a, 'db> Traversal<'a, 'db> {
             inconsistent: false,
             include_pending: true,
         };
-        if indexed {
-            let mut newest = None;
-            let mut position = traversal.first()?;
-            while let Some(current) = position {
-                self.operation.check()?;
-                let note = self
-                    .read
-                    .db
-                    .get_note_by_id(&self.read.transaction, current.id.as_bytes())
-                    .map_err(public_error)?;
-                if self.read.is_pending(&note)
-                    && newest.is_none_or(|(latest, _)| {
-                        note.key().expect("transactional note").as_u64() > latest
-                    })
-                {
-                    let event = event_from_note(&note)?;
-                    if self.read.permits_post(&event) && !event.is_expired_at(now) {
-                        chunk.push(event);
-                    }
-                    if chunk.len() >= 64 {
-                        self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
-                        if reveal {
-                            self.latest_committed(&mut pending, &mut newest)?;
-                        } else if pending.len() > crate::window::PENDING_LIMIT {
-                            break;
-                        }
-                    }
-                }
-                position = traversal.next(current)?;
-            }
-            if reveal {
-                self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
-                self.latest_committed(&mut pending, &mut newest)?;
-                pending.extend(newest.map(|(_, id)| id));
-            }
+        let mut chunk = Vec::with_capacity(64);
+        let through = last.min(pending.scanned.saturating_add(SCAN_BUDGET));
+        let range = if reveal && through < last {
+            last - SCAN_BUDGET + 1..=last
         } else {
-            for (index, note) in notes.enumerate() {
-                if index.is_multiple_of(64) {
-                    self.operation.check()?;
-                }
-                let event = event_from_note(&note?)?;
-                if !self.read.permits_post(&event) || event.is_expired_at(now) {
-                    continue;
-                }
-                let links = reply_references(&event);
-                if links.parent.is_none()
-                    || links.explicit_root
-                        && !links
-                            .root
-                            .as_ref()
-                            .is_some_and(|root| self.aliases.contains(&root.target))
-                {
-                    continue;
-                }
-                if traversal.position(event.id)?.is_some() {
-                    chunk.push(event);
-                    if chunk.len() >= 64 {
-                        self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
-                        if pending.len() > crate::window::PENDING_LIMIT {
-                            break;
-                        }
-                    }
-                }
+            pending.scanned + 1..=through
+        };
+        let previously_capped = pending.capped;
+        pending.capped = false;
+        let cached = std::mem::take(&mut pending.observed);
+        for (index, key) in cached.into_keys().chain(range).enumerate() {
+            if index.is_multiple_of(64) {
+                self.operation.check()?;
             }
-        }
-        self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
-        Ok(pending)
-    }
-
-    fn latest_committed(
-        &self,
-        compatible: &mut Vec<EventId>,
-        newest: &mut Option<(u64, EventId)>,
-    ) -> Result<(), SocialError> {
-        for id in compatible.drain(..) {
-            let key = self
+            let note = self
                 .read
                 .db
-                .get_notekey_by_id(&self.read.transaction, id.as_bytes())
-                .map_err(public_error)?
-                .as_u64();
-            if newest.is_none_or(|(latest, _)| key > latest) {
-                *newest = Some((key, id));
+                .get_note_by_key(&self.read.transaction, nostrdb::NoteKey::new(key))
+                .map_err(public_error)?;
+            if !matches!(note.kind(), 1 | 1111)
+                || note.tags().count() == 0
+                || !self.read.is_pending(&note)
+            {
+                continue;
+            }
+            let event = event_from_note(&note)?;
+            let links = reply_references(&event);
+            if links.parent.is_none()
+                || links.explicit_root
+                    && !links
+                        .root
+                        .as_ref()
+                        .is_some_and(|root| self.aliases.contains(&root.target))
+                || event.is_expired_at(now)
+                || !self.read.permits_post(&event)
+                || traversal.position(event.id)?.is_none()
+            {
+                continue;
+            }
+            chunk.push((key, event));
+            if chunk.len() == 64 {
+                self.collect_unwithdrawn(&mut chunk, pending)?;
             }
         }
-        Ok(())
+        self.collect_unwithdrawn(&mut chunk, pending)?;
+        if previously_capped && pending.observed.len() <= crate::window::PENDING_LIMIT {
+            pending.scanned = accepted;
+        } else {
+            pending.scanned = through;
+            pending.capped |= previously_capped;
+        }
+        if reveal && pending.observed.is_empty() && through < last {
+            return Err(SocialError::Busy);
+        }
+        Ok(pending.observed.values().rev().copied().collect())
     }
 
     fn collect_unwithdrawn(
         &self,
-        events: &mut Vec<Event>,
-        pending: &mut Vec<EventId>,
-        now: Timestamp,
+        events: &mut Vec<(u64, Event)>,
+        pending: &mut PendingReplies,
     ) -> Result<(), SocialError> {
         if events.is_empty() {
             return Ok(());
         }
-        let targets: Vec<_> = events.iter().collect();
+        let targets: Vec<_> = events.iter().map(|(_, event)| event).collect();
         let withdrawn = self.read.withdrawals(&targets)?;
-        pending.extend(
-            events
-                .drain(..)
-                .filter(|event| !withdrawn.contains(&event.id) && !event.is_expired_at(now))
-                .map(|event| event.id),
-        );
+        for (key, event) in events.drain(..) {
+            if !withdrawn.contains(&event.id) {
+                pending.observed.insert(key, event.id);
+                if pending.observed.len() > crate::window::PENDING_LIMIT + 1 {
+                    pending.observed.pop_first();
+                    pending.capped = true;
+                }
+            }
+        }
         Ok(())
     }
 
