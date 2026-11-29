@@ -9,6 +9,7 @@ import {
   createContext,
   useContext,
   useId,
+  useMemo,
   useState,
   useSyncExternalStore,
   type ReactNode,
@@ -40,10 +41,13 @@ import { resolveGlassMaterial, type GlassMaterialInput } from "./material";
 
 const moduleName = "LiquidGlassEngine";
 interface OpticsProps extends ViewProps {
+  touchMode?: ViewProps["pointerEvents"];
   sourceId?: string;
   captureEnabled?: boolean;
   sampleWindow?: boolean;
   refractContent?: boolean;
+  clipContent?: boolean;
+  contentPassthrough?: boolean;
   opaqueColor?: number;
   geometry?: number[];
   optics?: number[];
@@ -70,8 +74,9 @@ function getAndroidViews() {
   // Only retain successful registration so mounting a screen can recover.
   const module = requireOptionalNativeModule<{
     supportsRecordedBackdrop: boolean;
+    packingVersion: number;
   }>(moduleName);
-  if (module?.supportsRecordedBackdrop) {
+  if (module?.supportsRecordedBackdrop && module.packingVersion === 2) {
     androidViews = registerAndroidViews();
   }
   return androidViews;
@@ -97,17 +102,29 @@ export function getGlassCapabilities() {
       backend: "android-render-node",
       maxShapes: MAX_GLASS_SHAPES,
       customOptics: true,
+      gaussianFields: true,
+      anisotropicCorners: true,
+      foregroundRefraction: true,
+      foregroundFieldMask: true,
     } as const;
   if (systemGlass)
     return {
       backend: "ios-system",
       maxShapes: MAX_GLASS_SHAPES,
       customOptics: false,
+      gaussianFields: false,
+      anisotropicCorners: false,
+      foregroundRefraction: false,
+      foregroundFieldMask: false,
     } as const;
   return {
     backend: "opaque",
     maxShapes: MAX_GLASS_SHAPES,
     customOptics: false,
+    gaussianFields: false,
+    anisotropicCorners: false,
+    foregroundRefraction: false,
+    foregroundFieldMask: false,
   } as const;
 }
 
@@ -117,6 +134,30 @@ interface BackdropScope {
 }
 
 const BackdropContext = createContext<BackdropScope | null>(null);
+
+export function useGlassBackdropScope() {
+  return useContext(BackdropContext);
+}
+
+export function GlassBackdropScopeProvider({
+  scope,
+  children,
+}: {
+  scope: BackdropScope | null;
+  children: ReactNode;
+}) {
+  const parent = useGlassBackdropScope();
+  const value = useMemo(
+    () =>
+      scope && { ...scope, active: scope.active && (parent?.active ?? true) },
+    [scope, parent?.active],
+  );
+  return (
+    <BackdropContext.Provider value={value}>
+      {children}
+    </BackdropContext.Provider>
+  );
+}
 
 function subscribeToAppState(notify: () => void) {
   const subscription = AppState.addEventListener("change", notify);
@@ -149,13 +190,14 @@ export function GlassProvider({
     isForeground,
     isForeground,
   );
+  const scopedId = sourceId ?? id;
+  const enabled = active && foreground && (parent?.active ?? true);
+  const scope = useMemo(
+    () => ({ id: scopedId, active: enabled }),
+    [scopedId, enabled],
+  );
   return (
-    <BackdropContext.Provider
-      value={{
-        id: sourceId ?? id,
-        active: active && foreground && (parent?.active ?? true),
-      }}
-    >
+    <BackdropContext.Provider value={scope}>
       {children}
     </BackdropContext.Provider>
   );
@@ -203,6 +245,9 @@ export interface GlassContentLensProps extends ViewProps {
   /** Color behind the content, used to composite the separated color channels. */
   matteColor?: string;
   enabled?: boolean;
+  outsideField?: "preserve" | "clip";
+  /** Skip the optical pass when the caller already clips and positions the children. */
+  passthrough?: Readonly<Pick<SharedValue<boolean>, "get">>;
 }
 
 /** Refract the live pixels of a view subtree in place. Coordinates are local to this view. */
@@ -211,25 +256,32 @@ export function GlassContentLens({
   material = "lens",
   matteColor = "#ffffff",
   enabled = true,
+  outsideField = "preserve",
+  passthrough,
+  pointerEvents,
   ...props
 }: GlassContentLensProps) {
   const OpticsView = getAndroidViews()?.OpticsView;
   const active = useGlassSceneEnabled(enabled);
   const resolved = resolveGlassMaterial(material);
   const color = processColor(matteColor);
-  const animatedProps = useAnimatedProps(() => {
+  const animatedProps = useAnimatedProps<OpticsProps>(() => {
+    if (passthrough?.get()) return { contentPassthrough: true };
     const frame = scene.get();
     return {
+      contentPassthrough: false,
       geometry: packScene(frame),
       optics: packSceneOptics(frame, resolved),
     };
   });
-  if (!OpticsView) return <View {...props} />;
+  if (!OpticsView) return <View {...props} pointerEvents={pointerEvents} />;
   return (
     <OpticsView
       {...props}
+      touchMode={pointerEvents}
       captureEnabled={active}
       refractContent
+      clipContent={outsideField === "clip"}
       opaqueColor={typeof color === "number" ? color : undefined}
       animatedProps={animatedProps}
     />
@@ -271,6 +323,7 @@ export function GlassRenderer({
     return (
       <OpticsView
         {...fallback}
+        touchMode="none"
         sourceId={source?.id}
         captureEnabled={active}
         sampleWindow={backdrop === "window"}
@@ -362,7 +415,7 @@ function ShapeLayer({
 
 export interface GlassSurfaceProps extends ViewProps {
   ref?: Ref<ComponentRef<typeof View>>;
-  shape?: Pick<GlassScene["shapes"][number], "radius" | "kind">;
+  shape?: Pick<GlassScene["shapes"][number], "radius" | "radiusY" | "kind">;
   material?: GlassMaterialInput;
   opaqueColor?: string;
   enabled?: boolean;

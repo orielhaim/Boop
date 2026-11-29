@@ -26,7 +26,33 @@ export interface GlassMaterial {
   outerShadow: number;
   grain: number;
   opacity: number;
+  /** Blend from the quadratic profile (0) to a circular lens (1). */
+  lensProfile?: number;
+  outerRefraction?: number;
+  outerDepth?: number;
+  normalMix?: number;
+  blackLevel?: number;
+  whiteLevel?: number;
+  luminanceRollOff?: number;
+  faceFill?: GlassColor;
+  rimIntensity?: number;
+  outerRimIntensity?: number;
+  outerRimWidth?: number;
+  rimFalloff?: number;
+  rimAngle?: number;
+  vibrantHighlight?: number;
+  shadowRadius?: number;
+  shadowOffsetX?: number;
+  shadowOffsetY?: number;
+  lightRadius?: number;
+  surfaceLight?: number;
+  rimLight?: number;
+  /** Blend from inexpensive blur (0) to a five-by-five Gaussian (1). */
+  gaussianBlur?: number;
 }
+
+export const GLASS_MATERIAL_STRIDE = 46;
+const transparent: GlassColor = [0, 0, 0, 0];
 
 const clear: GlassMaterial = {
   blurRadius: 2,
@@ -100,7 +126,11 @@ export function interpolateGlassMaterial(
 ): GlassMaterial {
   "worklet";
   const t = Math.min(1, Math.max(0, progress));
+  if (t === 0) return a;
+  if (t === 1) return b;
   const mix = (from: number, to: number) => from + (to - from) * t;
+  const fillA = a.faceFill ?? transparent;
+  const fillB = b.faceFill ?? transparent;
   return {
     blurRadius: mix(a.blurRadius, b.blurRadius),
     refractionStrength: mix(a.refractionStrength, b.refractionStrength),
@@ -126,6 +156,32 @@ export function interpolateGlassMaterial(
     outerShadow: mix(a.outerShadow, b.outerShadow),
     grain: mix(a.grain, b.grain),
     opacity: mix(a.opacity, b.opacity),
+    lensProfile: mix(a.lensProfile ?? 0, b.lensProfile ?? 0),
+    outerRefraction: mix(a.outerRefraction ?? 0, b.outerRefraction ?? 0),
+    outerDepth: mix(a.outerDepth ?? 16, b.outerDepth ?? 16),
+    normalMix: mix(a.normalMix ?? 0, b.normalMix ?? 0),
+    blackLevel: mix(a.blackLevel ?? 0, b.blackLevel ?? 0),
+    whiteLevel: mix(a.whiteLevel ?? 1, b.whiteLevel ?? 1),
+    luminanceRollOff: mix(a.luminanceRollOff ?? 0, b.luminanceRollOff ?? 0),
+    faceFill: [
+      mix(fillA[0], fillB[0]),
+      mix(fillA[1], fillB[1]),
+      mix(fillA[2], fillB[2]),
+      mix(fillA[3], fillB[3]),
+    ],
+    rimIntensity: mix(a.rimIntensity ?? 0, b.rimIntensity ?? 0),
+    outerRimIntensity: mix(a.outerRimIntensity ?? 0, b.outerRimIntensity ?? 0),
+    outerRimWidth: mix(a.outerRimWidth ?? 0, b.outerRimWidth ?? 0),
+    rimFalloff: mix(a.rimFalloff ?? 2, b.rimFalloff ?? 2),
+    rimAngle: mix(a.rimAngle ?? 0, b.rimAngle ?? 0),
+    vibrantHighlight: mix(a.vibrantHighlight ?? 0, b.vibrantHighlight ?? 0),
+    shadowRadius: mix(a.shadowRadius ?? 14, b.shadowRadius ?? 14),
+    shadowOffsetX: mix(a.shadowOffsetX ?? 0, b.shadowOffsetX ?? 0),
+    shadowOffsetY: mix(a.shadowOffsetY ?? 0, b.shadowOffsetY ?? 0),
+    lightRadius: mix(a.lightRadius ?? 0, b.lightRadius ?? 0),
+    surfaceLight: mix(a.surfaceLight ?? 0, b.surfaceLight ?? 0),
+    rimLight: mix(a.rimLight ?? 0, b.rimLight ?? 0),
+    gaussianBlur: mix(a.gaussianBlur ?? 0, b.gaussianBlur ?? 0),
   };
 }
 
@@ -151,5 +207,26 @@ export function packMaterial(material: GlassMaterial): number[] {
     material.grain,
     material.opacity,
     ...material.tint,
+    material.lensProfile ?? 0,
+    material.outerRefraction ?? 0,
+    material.outerDepth ?? 16,
+    material.normalMix ?? 0,
+    material.blackLevel ?? 0,
+    material.whiteLevel ?? 1,
+    material.luminanceRollOff ?? 0,
+    material.gaussianBlur ?? 0,
+    ...(material.faceFill ?? transparent),
+    material.rimIntensity ?? 0,
+    material.rimFalloff ?? 2,
+    material.rimAngle ?? 0,
+    material.vibrantHighlight ?? 0,
+    material.shadowOffsetX ?? 0,
+    material.shadowOffsetY ?? 0,
+    material.shadowRadius ?? 14,
+    material.outerRimWidth ?? 0,
+    material.lightRadius ?? 0,
+    material.surfaceLight ?? 0,
+    material.rimLight ?? 0,
+    material.outerRimIntensity ?? 0,
   ];
 }

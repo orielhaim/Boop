@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { StyleSheet, View } from "react-native";
+import { StyleSheet, View, useWindowDimensions } from "react-native";
 import {
   Canvas,
   Fill,
@@ -18,12 +18,15 @@ import {
 } from "./components";
 import {
   MAX_GLASS_SHAPES,
+  GLASS_SCENE_HEADER,
+  GLASS_SHAPE_STRIDE,
   packScene,
   packSceneOptics,
   type GlassScene,
 } from "./geometry";
 import {
   resolveGlassMaterial,
+  GLASS_MATERIAL_STRIDE,
   type GlassColor,
   type GlassMaterial,
 } from "./material";
@@ -34,7 +37,7 @@ const clamp = (n: number, low: number, high: number) => {
   return Number.isFinite(n) ? Math.max(low, Math.min(high, n)) : low;
 };
 
-function materialUniforms(m: number[], i: number) {
+function materialUniforms(m: number[], i: number, pixelWidth: number) {
   "worklet";
   return {
     optics: [
@@ -61,7 +64,43 @@ function materialUniforms(m: number[], i: number) {
       clamp(m[i + 16], 0, 1),
       clamp(m[i + 4], 0, 0.6),
     ],
-    extras: [clamp(m[i + 5], -1, 1), 0.5, 14, clamp(m[i + 17], 0, 1)],
+    extras: [
+      clamp(m[i + 5], -1, 1),
+      pixelWidth * 0.75,
+      14,
+      clamp(m[i + 17], 0, 1),
+    ],
+    lens: [
+      clamp(m[i + 22], 0, 1),
+      clamp(m[i + 23], -60, 60),
+      clamp(m[i + 24], 0.01, 80),
+      clamp(m[i + 25], 0, 1),
+    ],
+    tone: [
+      clamp(m[i + 26], 0, 1),
+      clamp(m[i + 27], 0, 2),
+      clamp(m[i + 28], 0, 1),
+      clamp(m[i + 29], 0, 1),
+    ],
+    faceFill: m.slice(i + 30, i + 34).map((value) => clamp(value, 0, 1)),
+    rimControls: [
+      clamp(m[i + 34], 0, 1),
+      clamp(m[i + 35], 0.1, 12),
+      m[i + 36],
+      clamp(m[i + 37], 0, 1),
+    ],
+    shadowControls: [
+      clamp(m[i + 38], -60, 60),
+      clamp(m[i + 39], -60, 60),
+      clamp(m[i + 40], 0, 80),
+      clamp(m[i + 41], 0, 16),
+    ],
+    touchControls: [
+      clamp(m[i + 42], 0, 160),
+      clamp(m[i + 43], 0, 1),
+      clamp(m[i + 44], 0, 1),
+      clamp(m[i + 45], 0, 1),
+    ],
     tint: [
       clamp(m[i + 18], 0, 1),
       clamp(m[i + 19], 0, 1),
@@ -75,15 +114,17 @@ function uniformsFor(
   frame: GlassScene,
   material: GlassMaterial,
   fallback: GlassColor,
+  pixelWidth: number,
 ): Uniforms {
   "worklet";
   const packed = packScene(frame);
-  const shapeCount = (packed.length - 7) / 10;
+  const shapeCount = (packed.length - GLASS_SCENE_HEADER) / GLASS_SHAPE_STRIDE;
   const shapeRect = new Array<number>(MAX_GLASS_SHAPES * 4).fill(0);
   const shapeRadii = new Array<number>(MAX_GLASS_SHAPES * 4).fill(0);
+  const shapeRadiiY = new Array<number>(MAX_GLASS_SHAPES * 4).fill(0);
   const shapeTransform = new Array<number>(MAX_GLASS_SHAPES * 4).fill(0);
   for (let i = 0; i < shapeCount; i++) {
-    const offset = 7 + i * 10;
+    const offset = GLASS_SCENE_HEADER + i * GLASS_SHAPE_STRIDE;
     const w = packed[offset + 2] / 2;
     const h = packed[offset + 3] / 2;
     const angle = packed[offset + 8];
@@ -93,22 +134,35 @@ function uniformsFor(
     shapeRect[slot + 2] = w;
     shapeRect[slot + 3] = h;
     for (let corner = 0; corner < 4; corner++) {
-      shapeRadii[slot + corner] = clamp(
-        packed[offset + 4 + corner],
-        0,
-        Math.min(w, h),
-      );
+      shapeRadii[slot + corner] = clamp(packed[offset + 4 + corner], 0, w);
+      shapeRadiiY[slot + corner] = clamp(packed[offset + 10 + corner], 0, h);
     }
     shapeTransform[slot] = Math.cos(angle);
     shapeTransform[slot + 1] = Math.sin(angle);
     shapeTransform[slot + 2] = packed[offset + 9];
   }
   const packedOptics = packSceneOptics(frame, material);
-  const usesShapeMaterials = packedOptics.length > 22;
-  const mats = new Array<number>(MAX_GLASS_SHAPES * 24).fill(0);
+  const usesShapeMaterials = packedOptics.length > GLASS_MATERIAL_STRIDE;
+  const mats = new Array<number>(MAX_GLASS_SHAPES * 48).fill(0);
   for (let i = 0; usesShapeMaterials && i < shapeCount; i++) {
-    const { optics, colorControls, lighting, finish, extras, tint } =
-      materialUniforms(packedOptics, (i + 1) * 22);
+    const {
+      optics,
+      colorControls,
+      lighting,
+      finish,
+      extras,
+      tint,
+      lens,
+      tone,
+      faceFill,
+      rimControls,
+      shadowControls,
+      touchControls,
+    } = materialUniforms(
+      packedOptics,
+      (i + 1) * GLASS_MATERIAL_STRIDE,
+      pixelWidth,
+    );
     const values = [
       ...optics,
       ...colorControls,
@@ -116,20 +170,31 @@ function uniformsFor(
       ...finish,
       ...extras,
       ...tint,
+      ...lens,
+      ...tone,
+      ...faceFill,
+      ...rimControls,
+      ...shadowControls,
+      ...touchControls,
     ];
-    for (let j = 0; j < values.length; j++) mats[i * 24 + j] = values[j];
+    for (let j = 0; j < values.length; j++) mats[i * 48 + j] = values[j];
   }
   return {
     shapeRect,
     shapeRadii,
+    shapeRadiiY,
     shapeTransform,
     shapeCount,
+    fieldSigma: clamp(packed[7], 0, 24),
+    materialRadius: clamp(packed[8], 0, 80),
     mergeRadius: clamp(packed[0], 0, 80),
-    ...materialUniforms(packedOptics, 0),
+    ...materialUniforms(packedOptics, 0, pixelWidth),
     usesShapeMaterials: Number(usesShapeMaterials),
     shapeMaterials: mats,
     fallback,
     refractContent: 0,
+    clipContent: 0,
+    preblurred: 0,
     lightA: [packed[1], packed[2], clamp(packed[3], 0, 2)],
     lightB: [packed[4], packed[5], clamp(packed[6], 0, 2)],
   };
@@ -161,6 +226,7 @@ export function SkiaGlass({
   shapeCount = MAX_GLASS_SHAPES,
 }: SkiaGlassProps) {
   const active = useGlassSceneEnabled(enabled);
+  const { scale } = useWindowDimensions();
   const effect = useMemo(() => {
     try {
       return Skia.RuntimeEffect.Make(shader ?? glassShader);
@@ -170,7 +236,7 @@ export function SkiaGlass({
   }, [shader]);
   const resolved = resolveGlassMaterial(material);
   const uniforms = useDerivedValue(() =>
-    uniformsFor(scene.get(), resolved, fallback),
+    uniformsFor(scene.get(), resolved, fallback, 1 / scale),
   );
   if (!active || !effect || !image) {
     const opaque = `rgb(${fallback

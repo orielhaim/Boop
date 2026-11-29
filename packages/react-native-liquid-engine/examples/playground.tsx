@@ -15,6 +15,7 @@ import { scheduleOnRN } from "react-native-worklets";
 import { Skia, rect } from "react-native-skia";
 import {
   GlassBackdrop,
+  GlassContentLens,
   GlassProvider,
   GlassRenderer,
   getGlassCapabilities,
@@ -40,6 +41,10 @@ const defaultLabels = {
   theme: "Dark background",
   decrease: "Decrease",
   increase: "Increase",
+  gaussian: "Gaussian field",
+  portal: "Foreground lens",
+  curvedLens: "Curved refraction",
+  outerLens: "Outer refraction",
 };
 
 export type GlassPlaygroundLabels = typeof defaultLabels;
@@ -74,6 +79,10 @@ export function GlassPlayground({
   const [moving, setMoving] = useState(false);
   const [stress, setStress] = useState(false);
   const [skia, setSkia] = useState(false);
+  const [gaussian, setGaussian] = useState(false);
+  const [portal, setPortal] = useState(false);
+  const [curved, setCurved] = useState(false);
+  const [outer, setOuter] = useState(0);
   const [sampling, setSampling] = useState(false);
   const [fps, setFps] = useState(0);
   const firstFrame = useSharedValue(0);
@@ -131,6 +140,7 @@ export function GlassPlayground({
         width: shapeWidth,
         height: 76,
         radius: [40, 22, 40, 22],
+        radiusY: geometry === 2 ? [18, 32, 18, 32] : undefined,
         kind:
           geometry === 1
             ? "ellipse"
@@ -176,15 +186,34 @@ export function GlassPlayground({
         { x, y: 180, intensity: light * 0.5 },
       ],
       mergeSmoothness: merge,
+      fieldSmoothing: gaussian ? merge * 0.25 : 0,
       material: {
         ...material,
         blurRadius: blur + mix.get() * 8,
         refractionDepth: depth,
         refractionStrength: refraction,
         chromaticAberration: dispersion,
+        lensProfile: Number(curved),
+        outerRefraction: outer,
+        normalMix: curved ? 0.2 : 0,
+        gaussianBlur: Number(gaussian),
+        lightRadius: 52,
+        surfaceLight: 0.16,
+        rimLight: 0.3,
       },
     };
   });
+  const foreground = useDerivedValue<GlassScene>(() => ({
+    ...scene.get(),
+    material: {
+      ...glassMaterials.lens,
+      blurRadius: mix.get() * 4,
+      lensProfile: Number(curved),
+      magnification: 0.17,
+      thickness: 14,
+      outerRefraction: outer,
+    },
+  }));
 
   const gesture = useMemo(
     () =>
@@ -334,6 +363,24 @@ export function GlassPlayground({
               opaqueColor={dark ? "#31415b" : "#edf2fa"}
             />
           )}
+          {portal && !skia && (
+            <GlassContentLens
+              scene={foreground}
+              outsideField="clip"
+              enabled={!reduceTransparency}
+              pointerEvents="none"
+              style={StyleSheet.absoluteFill}
+            >
+              <View style={styles.portalLines}>
+                {Array.from({ length: 7 }, (_, index) => (
+                  <View
+                    key={index}
+                    style={[styles.portalLine, { backgroundColor: ink }]}
+                  />
+                ))}
+              </View>
+            </GlassContentLens>
+          )}
         </View>
       </GlassProvider>
       <Text style={{ color: ink }}>
@@ -347,6 +394,9 @@ export function GlassPlayground({
         {copy(labels.stress, stress, setStress)}
         {copy(labels.backend, skia, setSkia)}
         {copy(labels.frames, sampling, toggleMonitor)}
+        {copy(labels.gaussian, gaussian, setGaussian)}
+        {copy(labels.portal, portal, setPortal)}
+        {copy(labels.curvedLens, curved, setCurved)}
         <Pressable
           accessibilityRole="button"
           style={styles.action}
@@ -364,6 +414,7 @@ export function GlassPlayground({
       </View>
       {adjust(labels.blur, blur, setBlur, 2, 24)}
       {adjust(labels.refraction, refraction, setRefraction, 0.2, 2)}
+      {adjust(labels.outerLens, outer, setOuter, 4, 40)}
       {adjust(labels.depth, depth, setDepth, 2, 40)}
       {adjust(labels.merge, merge, setMerge, 4, 60)}
       {adjust(labels.dispersion, dispersion, setDispersion, 0.05, 0.6)}
@@ -383,6 +434,8 @@ const styles = StyleSheet.create({
     height: 92,
   },
   pattern: { flexDirection: "row" },
+  portalLines: { flex: 1, justifyContent: "space-evenly" },
+  portalLine: { height: 2, opacity: 0.75 },
   setting: { flexDirection: "row", alignItems: "center", gap: 4 },
   parameter: { flex: 1, fontVariant: ["tabular-nums"] },
   step: {

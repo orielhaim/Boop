@@ -1,6 +1,7 @@
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { Slider } from "@expo/ui/community/slider";
 import { LinearGradient } from "expo-linear-gradient";
+import { useIsFocused } from "expo-router";
 import { lazy, Suspense, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
@@ -11,6 +12,10 @@ import {
 } from "@/components/messages/appearance";
 import { SettingsDescription, ListGroup } from "@/components/ui/list-group";
 import { SettingsMenuRow } from "@/components/settings/menu-row";
+import {
+  GlassBackdropLayer,
+  GlassBackdropProvider,
+} from "@/components/glassyui/lib/glass-backdrop";
 import { ThemePreference } from "@/components/settings/theme-preference";
 import { Ink, Screen } from "@/components/ui/kit";
 import {
@@ -37,6 +42,17 @@ const DesignLab = __DEV__
   : null;
 
 export default function AppearanceSettings() {
+  const focused = useIsFocused();
+  return (
+    <GlassBackdropProvider active={focused}>
+      <GlassBackdropLayer style={styles.source}>
+        <AppearanceSettingsContent />
+      </GlassBackdropLayer>
+    </GlassBackdropProvider>
+  );
+}
+
+function AppearanceSettingsContent() {
   const { t, i18n } = useTranslation(namespaces);
   const { colors, theme } = useTheme();
   const { chatPreferences, db } = useLocal();
@@ -66,6 +82,7 @@ export default function AppearanceSettings() {
       <ThemePreference />
       <ListGroup>
         <SettingsMenuRow
+          glass
           title={t("settings:favoritesDisplay")}
           value={favoritesDisplay}
           options={favoritesDisplays.map((value) => ({
@@ -160,6 +177,7 @@ export default function AppearanceSettings() {
 }
 
 const styles = StyleSheet.create({
+  source: { flex: 1 },
   preview: {
     borderRadius: 18,
     borderWidth: StyleSheet.hairlineWidth,

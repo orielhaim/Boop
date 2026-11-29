@@ -7,17 +7,25 @@ export const STRIP_INSET = 4;
 export const AVATAR_SIZE = 46;
 export const AVATAR_INSET = (EXPANDED_HEIGHT - AVATAR_SIZE) / 2;
 export const MAX_DOCK_WIDTH = 560;
-export const MORPH_SPRING = { damping: 20, mass: 0.9, stiffness: 260 };
+export const MORPH_SPRING = {
+  damping: 24,
+  mass: 0.9,
+  stiffness: 260,
+  overshootClamping: true,
+};
 
 export function dockLensIntensity(
-  position: number,
-  target: number,
+  travel: number,
   pressure: number,
+  visibility: number,
 ) {
   "worklet";
-  const distance = Math.abs(position - target);
-  const surface = Math.min(1, Math.max(pressure, distance * 2));
-  return { surface, content: Math.min(surface, 0.28 + distance * 1.4) };
+  const pulse = Math.min(1, Math.max(0, travel));
+  const press = Math.min(1, Math.max(0, pressure));
+  return {
+    surface: Math.max(press, pulse) * visibility,
+    content: Math.max(0.28 * press, 0.72 * pulse) * visibility,
+  };
 }
 
 export function resolveDockFrame(
@@ -29,7 +37,7 @@ export function resolveDockFrame(
   "worklet";
   const focus = Math.min(Math.max(expanded, 0), 1);
   const scroll = Math.min(Math.max(minimized, 0), 1) * (1 - focus);
-  const progress = Math.max(focus, scroll);
+  const progress = focus + scroll;
   const height =
     EXPANDED_HEIGHT - (EXPANDED_HEIGHT - MINIMIZED_HEIGHT) * scroll;
   const top = (EXPANDED_HEIGHT - height) / 2;
@@ -58,5 +66,12 @@ export function resolveDockFrame(
     height,
     radius: height / 2,
   };
-  return { nav, profile, focus, progress, scroll };
+  const avatarInset = (height - AVATAR_SIZE) / 2;
+  const avatar = {
+    x:
+      profile.x +
+      (rtl ? profile.width - AVATAR_SIZE - avatarInset : avatarInset),
+    y: profile.y + avatarInset,
+  };
+  return { nav, profile, avatar, focus, progress, scroll };
 }

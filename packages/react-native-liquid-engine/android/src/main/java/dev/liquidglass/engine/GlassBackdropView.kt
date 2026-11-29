@@ -31,6 +31,7 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
     }
   private var sourceRoot: View? = null
   internal val recording = if (Build.VERSION.SDK_INT >= 33) RenderNode("Glass source") else null
+  private var childrenRecording: RenderNode? = null
   private val consumers = LinkedHashSet<GlassOpticsView>()
 
   fun acquire(consumer: GlassOpticsView) {
@@ -40,7 +41,7 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
   fun release(consumer: GlassOpticsView) {
     if (consumers.remove(consumer) && consumers.isEmpty()) {
       // Remove the discarded node from this view's own display list, too.
-      recording?.discardDisplayList()
+      discardRecording()
       invalidate()
     }
   }
@@ -74,21 +75,33 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
     val node = recording
     if (node == null || !canvas.isHardwareAccelerated || width <= 0 || height <= 0 ||
         consumers.isEmpty() || !allowsGlass(modules)) {
-      node?.discardDisplayList()
+      discardRecording()
       super.dispatchDraw(canvas)
       return
     }
 
+    val children = childrenRecording ?: RenderNode("Glass source children").also {
+      // The real parent retains responsibility for clipping the visible children.
+      it.setClipToBounds(false)
+      childrenRecording = it
+    }
+    children.setPosition(0, 0, width, height)
+    val content = children.beginRecording()
+    try {
+      super.dispatchDraw(content)
+    } finally {
+      children.endRecording()
+    }
     node.setPosition(0, 0, width, height)
     val target = node.beginRecording()
     try {
       // The view background is otherwise drawn outside dispatchDraw.
       background?.draw(target)
-      super.dispatchDraw(target)
+      target.drawRenderNode(children)
     } finally {
       node.endRecording()
     }
-    super.dispatchDraw(canvas)
+    canvas.drawRenderNode(children)
     val save = canvas.save()
     canvas.clipRect(0, 0, 0, 0)
     canvas.drawRenderNode(node)
@@ -98,10 +111,16 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
 
   override fun onDetachedFromWindow() {
     unregister()
-    recording?.discardDisplayList()
+    discardRecording()
     for (consumer in consumers) consumer.sourceRecorded()
     consumers.clear()
     super.onDetachedFromWindow()
+  }
+
+  private fun discardRecording() {
+    recording?.discardDisplayList()
+    childrenRecording?.discardDisplayList()
+    childrenRecording = null
   }
 }
 

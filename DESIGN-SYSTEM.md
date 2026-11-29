@@ -8,6 +8,8 @@ Use `Ink` for text, the Phosphor `Icon` registry for actions, `CategoryIcon` for
 
 Keep an optical glass layer separate from the GlassyUI backdrop it samples. Place the backdrop behind the renderer in the same window and scope it to the focused route. Use the opaque material when Reduce Transparency is enabled or sampling is unavailable or prohibited. Keep the older blur target for scrim and media layers that intentionally use blur alone. The theme switcher captures the outgoing frame before committing the new palette. Preserve capture authorization and release the snapshot after the transition.
 
+Use `GlassMenu.Trigger` and `GlassMenu.Content` for an anchored action or selection menu. Pass `items` for a data-driven menu or use the compound item, group, checkbox, and radio parts. `morphPreview` accepts the trigger's visual content for refraction during the transition. Mount an anchored overlay host in the same native window as the trigger and provide a route-authorized backdrop when the menu needs live optics.
+
 Use verified local avatar bytes or the stable identity gradient. Rendering an avatar does not authorize fetching it.
 
 ## Dialogs and switches

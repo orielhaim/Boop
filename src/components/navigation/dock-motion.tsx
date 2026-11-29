@@ -1,9 +1,19 @@
-import { createContext, type ReactNode, useContext, useMemo } from "react";
+import { useIsFocused } from "expo-router";
 import {
+  createContext,
+  type ReactNode,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+} from "react";
+import {
+  Easing,
   ReduceMotion,
   useAnimatedScrollHandler,
   useSharedValue,
   withSpring,
+  withSequence,
+  withTiming,
   type SharedValue,
 } from "react-native-reanimated";
 import { useTheme } from "@/theme";
@@ -17,6 +27,8 @@ type DockMotion = {
   pageIntent: SharedValue<string | undefined>;
   slideTarget: SharedValue<number>;
   slideIndex: SharedValue<number>;
+  lensTravel: SharedValue<number>;
+  profileExpanded: SharedValue<boolean>;
   dragging: SharedValue<boolean>;
   dragVelocity: SharedValue<number>;
 };
@@ -31,6 +43,8 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
   const pageIntent = useSharedValue<string | undefined>(undefined);
   const slideTarget = useSharedValue(0);
   const slideIndex = useSharedValue(0);
+  const lensTravel = useSharedValue(0);
+  const profileExpanded = useSharedValue(false);
   const dragging = useSharedValue(false);
   const dragVelocity = useSharedValue(0);
   const motion = useMemo(
@@ -42,6 +56,8 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
       pageIntent,
       slideTarget,
       slideIndex,
+      lensTravel,
+      profileExpanded,
       dragging,
       dragVelocity,
     }),
@@ -49,7 +65,9 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
       dragging,
       dragVelocity,
       minimized,
+      lensTravel,
       pageIntent,
+      profileExpanded,
       profileProgress,
       selectedIndex,
       slideIndex,
@@ -80,14 +98,28 @@ export function useTabBarMinimized() {
 export const LENS_SPRING = { damping: 20, mass: 0.7, stiffness: 320 };
 
 export function animateDockSelection(
-  motion: Pick<DockMotion, "slideTarget" | "slideIndex">,
+  motion: Pick<DockMotion, "slideTarget" | "slideIndex" | "lensTravel">,
   index: number,
   reduceMotion: boolean,
   velocity?: number,
 ) {
   "worklet";
-  if (velocity === undefined && motion.slideTarget.get() === index) return;
+  if (
+    !reduceMotion &&
+    velocity === undefined &&
+    motion.slideTarget.get() === index
+  )
+    return;
+  const moving = Math.abs(motion.slideIndex.get() - index) > 0.01;
   motion.slideTarget.set(index);
+  motion.lensTravel.set(
+    !reduceMotion && moving
+      ? withSequence(
+          withTiming(1, { duration: 70, easing: Easing.out(Easing.quad) }),
+          withTiming(0, { duration: 220, easing: Easing.inOut(Easing.quad) }),
+        )
+      : 0,
+  );
   motion.slideIndex.set(
     reduceMotion
       ? index
@@ -127,15 +159,30 @@ export function useMinimizeOnScroll() {
   };
   const { reduceMotion } = useTheme();
   const previousY = useSharedValue(0);
+  const focused = useIsFocused();
+  const hasScrollSample = useSharedValue(false);
+  useLayoutEffect(() => {
+    hasScrollSample.set(false);
+  }, [focused, hasScrollSample]);
 
   return useAnimatedScrollHandler({
     onScroll: (event) => {
-      if (!hasDock) return;
+      if (
+        !hasDock ||
+        !focused ||
+        contextMotion?.profileExpanded.get() ||
+        (contextMotion?.profileProgress.get() ?? 0) > 0
+      )
+        return;
       const maxY = Math.max(
         event.contentSize.height - event.layoutMeasurement.height,
         0,
       );
       const y = Math.min(Math.max(event.contentOffset.y, 0), maxY);
+      if (!hasScrollSample.get()) {
+        previousY.set(y);
+        hasScrollSample.set(true);
+      }
       const dy = y - previousY.get();
       previousY.set(y);
 

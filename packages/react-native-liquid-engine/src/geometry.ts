@@ -1,6 +1,8 @@
 import { packMaterial, type GlassMaterial } from "./material";
 
 export const MAX_GLASS_SHAPES = 8;
+export const GLASS_SCENE_HEADER = 9;
+export const GLASS_SHAPE_STRIDE = 14;
 
 export type GlassCorners = readonly [
   topLeft: number,
@@ -15,6 +17,7 @@ export interface GlassShape {
   width: number;
   height: number;
   radius: number | GlassCorners;
+  radiusY?: number | GlassCorners;
   rotation?: number;
   kind?: "roundedRect" | "ellipse" | "continuous";
   /** Overrides this shape's share of the optical field where shapes meet. */
@@ -30,17 +33,26 @@ export interface GlassLight {
 export interface GlassScene {
   shapes: readonly GlassShape[];
   mergeSmoothness?: number;
+  /** Gaussian standard deviation in layout points. Zero keeps the analytical field. */
+  fieldSmoothing?: number;
+  /** Optical mixing width independent of the geometric union. */
+  materialSmoothness?: number;
   light?: GlassLight;
   lights?: readonly GlassLight[];
   material?: GlassMaterial;
 }
 
-export function shapeCorners(shape: GlassShape): GlassCorners {
+export function shapeCorners(
+  shape: GlassShape,
+  vertical = false,
+): GlassCorners {
   "worklet";
   const radius =
     shape.kind === "ellipse"
       ? Math.min(shape.width, shape.height) / 2
-      : shape.radius;
+      : vertical
+        ? (shape.radiusY ?? shape.radius)
+        : shape.radius;
   return typeof radius === "number" ? [radius, radius, radius, radius] : radius;
 }
 
@@ -69,19 +81,41 @@ export function packScene(scene: GlassScene): number[] {
     second.x,
     second.y,
     second.intensity ?? 1,
+    scene.fieldSmoothing ?? 0,
+    scene.materialSmoothness ?? scene.mergeSmoothness ?? 0,
   ];
-  for (let i = 0; i < Math.min(scene.shapes.length, MAX_GLASS_SHAPES); i++) {
+  const count = Math.min(scene.shapes.length, MAX_GLASS_SHAPES);
+  for (let i = 0; i < count; i++) {
     const shape = scene.shapes[i];
     if (!shape || !hasArea(shape)) continue;
+    const maximumCircularRadius = Math.min(shape.width, shape.height) / 2;
+    const ellipse = shape.kind === "ellipse";
+    const radiusX = ellipse ? maximumCircularRadius : shape.radius;
+    const radiusY = ellipse ? radiusX : (shape.radiusY ?? radiusX);
+    const offset = props.length;
     props.push(
       shape.x,
       shape.y,
       shape.width,
       shape.height,
-      ...shapeCorners(shape),
+      0,
+      0,
+      0,
+      0,
       shape.rotation ?? 0,
-      shape.kind === "ellipse" ? 1 : shape.kind === "continuous" ? 2 : 0,
+      ellipse ? 1 : shape.kind === "continuous" ? 2 : 0,
+      0,
+      0,
+      0,
+      0,
     );
+    for (let corner = 0; corner < 4; corner++) {
+      const x = typeof radiusX === "number" ? radiusX : radiusX[corner];
+      const y = typeof radiusY === "number" ? radiusY : radiusY[corner];
+      const horizontal = x === y ? Math.min(x, maximumCircularRadius) : x;
+      props[offset + 4 + corner] = horizontal;
+      props[offset + 10 + corner] = x === y ? horizontal : y;
+    }
   }
   return props;
 }
@@ -92,15 +126,23 @@ export function packSceneOptics(
 ): number[] {
   "worklet";
   const material = scene.material ?? fallback;
-  const optics = packMaterial(material);
-  const shapes = scene.shapes.slice(0, MAX_GLASS_SHAPES);
-  if (shapes.some((shape) => shape?.material)) {
-    for (const shape of shapes) {
-      if (shape && hasArea(shape))
-        optics.push(...packMaterial({ ...material, ...shape.material }));
+  const base = packMaterial(material);
+  const { shapes } = scene;
+  const count = Math.min(shapes.length, MAX_GLASS_SHAPES);
+  for (let i = 0; i < count; i++) {
+    if (!shapes[i]?.material) continue;
+    const optics = base.slice();
+    for (let j = 0; j < count; j++) {
+      const shape = shapes[j];
+      if (!shape || !hasArea(shape)) continue;
+      const values = shape.material
+        ? packMaterial({ ...material, ...shape.material })
+        : base;
+      optics.push(...values);
     }
+    return optics;
   }
-  return optics;
+  return base;
 }
 
 /** The smoothing radius is in points. Two disjoint equal contours join below radius / 2. */

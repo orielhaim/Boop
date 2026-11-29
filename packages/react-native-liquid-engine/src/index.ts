@@ -1,10 +1,12 @@
 export {
   getGlassCapabilities,
   GlassBackdrop,
+  GlassBackdropScopeProvider,
   GlassContentLens,
   GlassProvider,
   GlassRenderer,
   GlassSurface,
+  useGlassBackdropScope,
 } from "./components";
 export type {
   GlassContentLensProps,
@@ -29,3 +31,15 @@ export type {
   GlassMaterialInput,
   GlassPreset,
 } from "./material";
+export {
+  createGlassMorphScene,
+  rubberBandGlassOffset,
+  sampleGlassSpring,
+} from "./motion";
+export type {
+  GlassMorphFrame,
+  GlassMorphOptions,
+  GlassMorphOrigin,
+  GlassMorphProgress,
+} from "./motion";
+export type { GlassSpringState } from "./motion";

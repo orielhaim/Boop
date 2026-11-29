@@ -1,9 +1,23 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { StyleSheet } from "react-native-unistyles";
 import { GlassAvatar } from "@/components/glassyui/glass-avatar";
-import { GlassEngineLab } from "@/components/glassyui/glass-engine-lab";
+import {
+  GlassEngineLab,
+  GlassMenuLab,
+} from "@/components/glassyui/glass-engine-lab";
+import {
+  AnchoredOverlayBackground,
+  AnchoredOverlayHost,
+  AnchoredOverlayProvider,
+  useAnchoredOverlay,
+} from "@/components/glassyui/lib/anchored-overlay";
+import {
+  GlassBackdropLayer,
+  GlassBackdropProvider,
+} from "@/components/glassyui/lib/glass-backdrop";
 import {
   ListGroup,
   ListRow,
@@ -41,98 +55,150 @@ export default function DesignLabEntry() {
 function DesignLab({ close }: { close: () => void }) {
   const { t, i18n } = useTranslation(["settings", "common"]);
   const [rtl, setRtl] = useState(i18n.dir() === "rtl");
+  const closeOverlay = useRef<(() => boolean) | null>(null);
   return (
-    <DialogModal onRequestClose={close} animationType="none">
-      <Screen compact topInset>
-        <View style={styles.header}>
-          <Ink kind="screenTitle" accessibilityRole="header">
-            {t("settings:designLab")}
-          </Ink>
-          <IconButton label={t("common:close")} icon="close" onPress={close} />
-        </View>
-        <View style={[styles.catalog, { direction: rtl ? "rtl" : "ltr" }]}>
-          <ListGroup>
-            <PreferenceToggle
-              title="RTL"
-              value={rtl}
-              onChange={setRtl}
-              rtl={rtl}
-            />
-          </ListGroup>
-          <Section>{t("settings:designLabGlass")}</Section>
-          <GlassEngineLab />
-          <InteractionDemo rtl={rtl} />
-          <CountBadgeDemo />
-          {(["light", "dark"] satisfies ThemeName[]).map((theme) => (
-            <View key={theme} style={styles.catalog}>
-              <Section>{t(`settings:${theme}`)}</Section>
-              <View style={styles.tiles}>
-                {Object.entries(themes[theme].colors).map(([name, color]) => (
-                  <View key={name} style={styles.tile}>
-                    <View style={[styles.swatch, { backgroundColor: color }]} />
-                    <Ink kind="meta">{name}</Ink>
-                    <Ink kind="meta" muted>
-                      {color}
+    <DialogModal
+      onRequestClose={() => {
+        if (!closeOverlay.current?.()) close();
+      }}
+      animationType="none"
+    >
+      <GestureHandlerRootView style={{ flex: 1 }}>
+        <GlassBackdropProvider>
+          <AnchoredOverlayProvider>
+            <AnchoredOverlayBackground style={{ flex: 1 }}>
+              <GlassBackdropLayer style={{ flex: 1 }}>
+                <Screen compact topInset>
+                  <View style={styles.header}>
+                    <Ink kind="screenTitle" accessibilityRole="header">
+                      {t("settings:designLab")}
                     </Ink>
+                    <IconButton
+                      label={t("common:close")}
+                      icon="close"
+                      onPress={close}
+                    />
                   </View>
-                ))}
-              </View>
-            </View>
-          ))}
-          <Section>{t("settings:designLabType")}</Section>
-          {Object.keys(themes.light.type)
-            .filter(isTypeRole)
-            .map((role) => (
-              <Ink key={role} kind={role}>
-                {role}
-              </Ink>
-            ))}
-          <Section>{t("settings:designLabIcons")}</Section>
-          <View style={styles.tiles}>
-            {settingsCategories.map((category) => (
-              <CategoryIcon key={category} category={category} />
-            ))}
-          </View>
-          <View style={styles.tiles}>
-            {iconNames.map((name) => (
-              <View key={name} style={styles.tile}>
-                <Icon name={name} />
-                <Ink kind="meta">{name}</Ink>
-              </View>
-            ))}
-          </View>
-          <View style={styles.tiles}>
-            {(["sm", "md", "lg", "xl"] as const).map((size) => (
-              <GlassAvatar
-                key={size}
-                name="Boop"
-                identityKey={size}
-                size={size}
-              />
-            ))}
-          </View>
-          <ListGroup title={t("settings:designLabControls")}>
-            <ListRow title={t("settings:appearance")} onPress={() => {}} />
-            <ListRow
-              title={t("settings:privacy")}
-              disabled
-              onPress={() => {}}
-            />
-          </ListGroup>
-          <Search placeholder={t("settings:designLabControls")} />
-          <Search placeholder={t("settings:designLabControls")} invalid />
-          <Empty
-            icon="info"
-            title={t("settings:designLab")}
-            detail={t("settings:designLabControls")}
-          />
-          <Action variant="soft" onPress={close}>
-            {t("common:close")}
-          </Action>
-        </View>
-      </Screen>
+                  <View
+                    style={[styles.catalog, { direction: rtl ? "rtl" : "ltr" }]}
+                  >
+                    <ListGroup>
+                      <PreferenceToggle
+                        title="RTL"
+                        value={rtl}
+                        onChange={setRtl}
+                        rtl={rtl}
+                      />
+                    </ListGroup>
+                    <Section>{t("settings:designLabGlass")}</Section>
+                    <GlassMenuLab direction={rtl ? "rtl" : "ltr"} />
+                    <GlassEngineLab />
+                    <InteractionDemo rtl={rtl} />
+                    <CountBadgeDemo />
+                    {(["light", "dark"] satisfies ThemeName[]).map((theme) => (
+                      <View key={theme} style={styles.catalog}>
+                        <Section>{t(`settings:${theme}`)}</Section>
+                        <View style={styles.tiles}>
+                          {Object.entries(themes[theme].colors).map(
+                            ([name, color]) => (
+                              <View key={name} style={styles.tile}>
+                                <View
+                                  style={[
+                                    styles.swatch,
+                                    { backgroundColor: color },
+                                  ]}
+                                />
+                                <Ink kind="meta">{name}</Ink>
+                                <Ink kind="meta" muted>
+                                  {color}
+                                </Ink>
+                              </View>
+                            ),
+                          )}
+                        </View>
+                      </View>
+                    ))}
+                    <Section>{t("settings:designLabType")}</Section>
+                    {Object.keys(themes.light.type)
+                      .filter(isTypeRole)
+                      .map((role) => (
+                        <Ink key={role} kind={role}>
+                          {role}
+                        </Ink>
+                      ))}
+                    <Section>{t("settings:designLabIcons")}</Section>
+                    <View style={styles.tiles}>
+                      {settingsCategories.map((category) => (
+                        <CategoryIcon key={category} category={category} />
+                      ))}
+                    </View>
+                    <View style={styles.tiles}>
+                      {iconNames.map((name) => (
+                        <View key={name} style={styles.tile}>
+                          <Icon name={name} />
+                          <Ink kind="meta">{name}</Ink>
+                        </View>
+                      ))}
+                    </View>
+                    <View style={styles.tiles}>
+                      {(["sm", "md", "lg", "xl"] as const).map((size) => (
+                        <GlassAvatar
+                          key={size}
+                          name="Boop"
+                          identityKey={size}
+                          size={size}
+                        />
+                      ))}
+                    </View>
+                    <ListGroup title={t("settings:designLabControls")}>
+                      <ListRow
+                        title={t("settings:appearance")}
+                        onPress={() => {}}
+                      />
+                      <ListRow
+                        title={t("settings:privacy")}
+                        disabled
+                        onPress={() => {}}
+                      />
+                    </ListGroup>
+                    <Search placeholder={t("settings:designLabControls")} />
+                    <Search
+                      placeholder={t("settings:designLabControls")}
+                      invalid
+                    />
+                    <Empty
+                      icon="info"
+                      title={t("settings:designLab")}
+                      detail={t("settings:designLabControls")}
+                    />
+                    <Action variant="soft" onPress={close}>
+                      {t("common:close")}
+                    </Action>
+                  </View>
+                </Screen>
+              </GlassBackdropLayer>
+            </AnchoredOverlayBackground>
+            <DesignLabOverlayHost onBackRef={closeOverlay} />
+          </AnchoredOverlayProvider>
+        </GlassBackdropProvider>
+      </GestureHandlerRootView>
     </DialogModal>
   );
+}
+
+function DesignLabOverlayHost({
+  onBackRef,
+}: {
+  onBackRef: RefObject<(() => boolean) | null>;
+}) {
+  const { requestClose } = useAnchoredOverlay();
+  useLayoutEffect(() => {
+    onBackRef.current = requestClose;
+    return () => {
+      onBackRef.current = null;
+    };
+  }, [onBackRef, requestClose]);
+  return <AnchoredOverlayHost />;
 }
 
 function InteractionDemo({ rtl }: { rtl: boolean }) {

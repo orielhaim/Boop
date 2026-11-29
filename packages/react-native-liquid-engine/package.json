@@ -6,6 +6,7 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./motion": "./src/motion.ts",
     "./skia": "./src/skia.tsx",
     "./playground": "./examples/playground.tsx"
   },
