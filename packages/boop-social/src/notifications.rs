@@ -9,12 +9,12 @@ use rusqlite::Connection;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::moderation::operation;
 use crate::presentation::{
     ReadView, Reference, Target, post_kind, quote_reference, reply_references, repost_reference,
     resolution_filters,
 };
 use crate::relay::Network;
+use crate::runtime::Operation;
 use crate::storage::{AccountStore, private_error};
 use crate::sync::{self, History, Scope};
 use crate::{CoverageState, RequestPriority, SocialCancellation, SocialError, SocialSession};
@@ -29,7 +29,7 @@ const MAX_ROWS: u32 = 2048;
 const MAX_PENDING_TARGETS: usize = 192;
 const MAX_PENDING_TARGETS_BATCH: usize = 48;
 const MAX_PENDING_SOURCES_BATCH: usize = 48;
-const MAX_CONTENT_MENTION_SCAN: usize = 16_384;
+const MAX_INBOX_RECOVERY_SCAN: usize = 16_384;
 const INBOX_SCOPES: [&str; 3] = [
     "notifications:p",
     "notifications:P",
@@ -157,12 +157,13 @@ fn kind(
                 Some(target) => Ok(reference.is_none_or(|reference| reference.matches(&target))
                     && target.pubkey == viewer
                     && post_kind(target.kind)
+                    && !target.is_expired()
                     && (event.kind != Kind::PollResponse
-                        || (target.kind == Kind::Poll
-                            && event
-                                .tags
-                                .iter()
-                                .any(|tag| tag.kind() == "response" && tag.content().is_some())))
+                        || crate::polls::parse(&target).is_some_and(|poll| {
+                            crate::polls::selections(&target, &poll, event)
+                                .next()
+                                .is_some()
+                        }))
                     && read.withdrawals(&[&target])?.is_empty()),
                 None => Ok(false),
             }
@@ -181,8 +182,8 @@ fn kind(
         return Ok(verifies_target(&reference.target, Some(&reference))?
             .then_some(NotificationKind::Repost));
     }
-    if matches!(event.kind.as_u16(), 7 | 1018) {
-        let tag = event.tags.event_ids().last();
+    if matches!(event.kind, Kind::Reaction | Kind::PollResponse) {
+        let tag = notification_target_id(event);
         return Ok(match tag {
             Some(id) if verifies_target(&Target::Event(id), None)? => {
                 Some(if event.kind == Kind::Reaction {
@@ -205,18 +206,21 @@ fn kind(
             return Ok(Some(NotificationKind::Quote));
         }
     }
-    let explicit_mention =
-        crate::content::inline_references(&event.content).any(|reference| match reference {
-            Nip19::Pubkey(key) => key == viewer,
-            Nip19::Profile(profile) => profile.public_key == viewer,
-            _ => false,
-        });
+    let explicit_mention = mentions_viewer(&event.content, viewer);
     Ok((explicit_mention
         || (addressed
             && reply.root.is_none()
             && reply.parent.is_none()
             && !event.tags.iter().any(|tag| tag.kind() == "q")))
     .then_some(NotificationKind::Mention))
+}
+
+fn mentions_viewer(content: &str, viewer: PublicKey) -> bool {
+    crate::content::inline_references(content).any(|reference| match reference {
+        Nip19::Pubkey(key) => key == viewer,
+        Nip19::Profile(profile) => profile.public_key == viewer,
+        _ => false,
+    })
 }
 
 fn unresolved_references(
@@ -228,9 +232,7 @@ fn unresolved_references(
     if let Some(reference) = repost_reference(event) {
         targets.insert(reference.target);
     }
-    if matches!(event.kind.as_u16(), 7 | 1018)
-        && let Some(id) = event.tags.event_ids().last()
-    {
+    if let Some(id) = notification_target_id(event) {
         targets.insert(Target::Event(id));
     }
     let reply = reply_references(event);
@@ -274,6 +276,14 @@ fn unresolved_references(
         }
     }
     Ok(unresolved)
+}
+
+fn notification_target_id(event: &Event) -> Option<EventId> {
+    match event.kind {
+        Kind::Reaction => event.tags.event_ids().last(),
+        Kind::PollResponse => crate::polls::response_target(event),
+        _ => None,
+    }
 }
 
 fn target_storage(target: &Target) -> Option<(u8, String)> {
@@ -656,7 +666,7 @@ fn record(
         .expect("known notification kind") as u16;
     let changed = store.private.execute(
         "INSERT INTO social_notifications(id,event_id,author,created_at,kind) VALUES(?1,?2,?3,?4,?5)
-         ON CONFLICT(id) DO UPDATE SET event_id=excluded.event_id
+         ON CONFLICT(id) DO UPDATE SET event_id=excluded.event_id,created_at=excluded.created_at
              WHERE excluded.kind=5 AND excluded.event_id != social_notifications.event_id",
         (id, event.id.to_hex(), event.pubkey.to_hex(), event.created_at.as_secs() as i64, index),
     ).map_err(|_| SocialError::PrivateStorage)?;
@@ -721,10 +731,11 @@ fn prune_pending(
     Ok(changed)
 }
 
-pub(crate) fn committed(
+fn committed(
     store: &AccountStore,
     viewer: PublicKey,
     event: &Event,
+    operation: &crate::runtime::Operation,
 ) -> Result<(), SocialError> {
     let mut changed = false;
     // Resolve activity which arrived before its locally authored target.
@@ -753,7 +764,7 @@ pub(crate) fn committed(
             .map(|filter| filter.since(since))
             .collect()
         };
-        changed |= record_matching(store, viewer, &filters)?;
+        changed |= record_matching(store, viewer, &filters, operation)?;
     } else if event.pubkey != viewer && LIVE_KINDS.contains(&event.kind.as_u16()) {
         let read = ReadView::new(&store.public()?.db, &store.private, viewer, false)?;
         changed = record(store, viewer, event, &read)?;
@@ -791,53 +802,15 @@ fn record_matching(
     store: &AccountStore,
     viewer: PublicKey,
     filters: &[Filter],
+    operation: &crate::runtime::Operation,
 ) -> Result<bool, SocialError> {
     let read = ReadView::new(&store.public()?.db, &store.private, viewer, false)?;
     let filters = filters
         .iter()
-        .map(crate::presentation::native_filter)
-        .collect::<Result<Vec<_>, _>>()?;
-    let writes = store
-        .private
-        .unchecked_transaction()
-        .map_err(private_error)?;
-    let changed = read
-        .db
-        .try_fold(&read.transaction, &filters, Ok(false), |state, note| {
-            match crate::presentation::event_from_note(&note)
-                .and_then(|event| record(store, viewer, &event, &read))
-            {
-                Ok(updated) => ControlFlow::Continue(Ok(updated || state.unwrap_or(false))),
-                Err(error) => ControlFlow::Break(Err(error)),
-            }
+        .map(|filter| {
+            crate::storage::native_filter(&filter.clone().limit(MAX_INBOX_RECOVERY_SCAN + 1))
         })
-        .map_err(crate::storage::public_error)??;
-    prune(store, viewer)?;
-    writes.commit().map_err(private_error)?;
-    Ok(changed)
-}
-
-fn scan(store: &AccountStore, viewer: PublicKey) -> Result<(), SocialError> {
-    let changed = record_matching(store, viewer, &incoming(viewer))?;
-    if changed {
-        store.notify_notifications();
-    }
-    Ok(())
-}
-
-fn scan_cached_content_mentions(
-    store: &AccountStore,
-    viewer: PublicKey,
-    operation: &crate::runtime::Operation,
-) -> Result<(), SocialError> {
-    let read = ReadView::new(&store.public()?.db, &store.private, viewer, false)?;
-    let since = crate::time::to_nostr(crate::time::shift(crate::time::now(), -RETAIN));
-    let filter = crate::presentation::native_filter(
-        &Filter::new()
-            .kinds(LIVE_KINDS.iter().copied().map(Kind::from))
-            .since(since)
-            .limit(MAX_CONTENT_MENTION_SCAN + 1),
-    )?;
+        .collect::<Result<Vec<_>, _>>()?;
     let writes = store
         .private
         .unchecked_transaction()
@@ -845,9 +818,9 @@ fn scan_cached_content_mentions(
     let mut scanned = 0usize;
     let mut changed = read
         .db
-        .try_fold(&read.transaction, &[filter], Ok(false), |state, note| {
+        .try_fold(&read.transaction, &filters, Ok(false), |state, note| {
             scanned += 1;
-            if scanned > MAX_CONTENT_MENTION_SCAN {
+            if scanned > MAX_INBOX_RECOVERY_SCAN {
                 return ControlFlow::Break(Ok(state.unwrap_or(false)));
             }
             if scanned.is_multiple_of(64)
@@ -855,44 +828,49 @@ fn scan_cached_content_mentions(
             {
                 return ControlFlow::Break(Err(error));
             }
-            if note.pubkey() == viewer.as_bytes() {
-                return ControlFlow::Continue(Ok(state.unwrap_or(false)));
+            if note.pubkey() == viewer.as_bytes()
+                || (note.tags().count() == 0 && !mentions_viewer(note.content(), viewer))
+            {
+                return ControlFlow::Continue(state);
             }
-            let mentions_viewer = crate::content::inline_references(note.content()).any(
-                |reference| match reference {
-                    Nip19::Pubkey(key) => key == viewer,
-                    Nip19::Profile(profile) => profile.public_key == viewer,
-                    _ => false,
-                },
-            );
-            if !mentions_viewer {
-                return ControlFlow::Continue(Ok(state.unwrap_or(false)));
-            }
-            let event = match crate::presentation::event_from_note(&note) {
-                Ok(event) => event,
-                Err(error) => return ControlFlow::Break(Err(error)),
-            };
-            match record(store, viewer, &event, &read) {
+            match crate::storage::event_from_note(&note)
+                .and_then(|event| record(store, viewer, &event, &read))
+            {
                 Ok(updated) => ControlFlow::Continue(Ok(updated || state.unwrap_or(false))),
                 Err(error) => ControlFlow::Break(Err(error)),
             }
         })
         .map_err(crate::storage::public_error)??;
-    prune(store, viewer)?;
-    writes.commit().map_err(private_error)?;
-    if scanned > MAX_CONTENT_MENTION_SCAN {
+    if scanned > MAX_INBOX_RECOVERY_SCAN {
         changed |= store
             .private
             .execute(
                 "UPDATE social_notification_resolution_state
-                 SET incomplete_until=max(incomplete_until,?1) WHERE id=1",
+                 SET incomplete_until=?1 WHERE id=1 AND incomplete_until<?1",
                 [crate::time::shift(crate::time::now(), RETAIN).as_second()],
             )
             .map_err(private_error)?
             != 0;
     }
-    if changed {
-        store.notify_notifications();
+    prune(store, viewer)?;
+    writes.commit().map_err(private_error)?;
+    Ok(changed)
+}
+
+fn reconcile_cached_notifications(
+    store: &AccountStore,
+    viewer: PublicKey,
+    operation: &crate::runtime::Operation,
+) -> Result<(), SocialError> {
+    operation.check()?;
+    let since = crate::time::to_nostr(crate::time::shift(crate::time::now(), -RETAIN));
+    let recent = Filter::new()
+        .kinds(LIVE_KINDS.iter().copied().map(Kind::from))
+        .since(since);
+    for filters in [&incoming(viewer)[..], &[recent]] {
+        if record_matching(store, viewer, filters, operation)? {
+            store.notify_notifications();
+        }
     }
     Ok(())
 }
@@ -928,13 +906,17 @@ fn available(
     let read = ReadView::new(&store.public()?.db, &store.private, viewer, false)?;
     let id = EventId::from_hex(&item.event_id).map_err(|_| SocialError::PrivateStorage)?;
     let missing = if let Some(event) = read.event(id)? {
-        if !store
-            .moderation
-            .decision(&event, store.graph.distances())
-            .visible()
-            || !read.withdrawals(&[&event])?.is_empty()
-        {
+        let visibility = store.moderation.decision(&event, store.graph.distances());
+        if !read.withdrawals(&[&event])?.is_empty() {
             return Ok(Availability::Suppressed);
+        }
+        match visibility {
+            crate::PostVisibility::DistanceUnavailable
+            | crate::PostVisibility::ModerationUnavailable => {
+                return Ok(Availability::Unavailable);
+            }
+            state if !state.visible() => return Ok(Availability::Suppressed),
+            _ => {}
         }
         if kind(&event, viewer, &read)? == Some(item.kind) {
             return Ok(Availability::Eligible);
@@ -962,12 +944,12 @@ pub(crate) async fn observe_inbox(
     };
     let viewer = signer.account;
     let (mut changes, mut notifications, has_pending, mut commits) = loop {
-        let setup = operation(&stop, None);
+        let setup = Operation::background(&stop, None);
         match session
             .with_store(&setup, |store| {
                 let changes = store.changes.subscribe();
                 let commits = store.collect_view_commits();
-                scan(store, viewer)?;
+                reconcile_cached_notifications(store, viewer, &setup)?;
                 Ok((
                     changes,
                     store.notification_revision.subscribe(),
@@ -996,7 +978,7 @@ pub(crate) async fn observe_inbox(
     let mut recover_commits = false;
     let mut projection_expiration = None;
     loop {
-        let op = operation(&stop, Some(session.options.deadline()));
+        let op = Operation::background(&stop, Some(session.options.deadline()));
         if recover_commits {
             let result = session
                 .with_store(&op, |store| {
@@ -1011,11 +993,10 @@ pub(crate) async fn observe_inbox(
                     if let Some(events) = events {
                         for event in events {
                             op.check()?;
-                            committed(store, viewer, &event)?;
+                            committed(store, viewer, &event, &op)?;
                         }
                     } else {
-                        scan(store, viewer)?;
-                        scan_cached_content_mentions(store, viewer, &op)?;
+                        reconcile_cached_notifications(store, viewer, &op)?;
                     }
                     Ok(next)
                 })
@@ -1117,7 +1098,7 @@ pub(crate) async fn observe_inbox(
                 );
             }
             scope = Some(next);
-            let pending_op = operation(&stop, None);
+            let pending_op = Operation::background(&stop, None);
             let pending = session
                 .with_store(&pending_op, |store| pending_count(&store.private))
                 .await
@@ -1173,7 +1154,7 @@ pub(crate) async fn observe_inbox(
             }
             updated = notifications.changed() => {
                 if updated.is_err() { break; }
-                let pending_op = operation(&stop, None);
+                let pending_op = Operation::background(&stop, None);
                 let pending = session
                     .with_store(&pending_op, |store| pending_count(&store.private))
                     .await
@@ -1206,7 +1187,8 @@ pub(crate) async fn observe_inbox(
                 let mut next_cursor = resolution_cursor;
                 if let Some((_, urls)) = &scope {
                     if urls.is_empty() {
-                        let pending_op = operation(&stop, Some(session.options.deadline()));
+                        let pending_op =
+                            Operation::background(&stop, Some(session.options.deadline()));
                         if let Ok((processed, next, _)) = session.with_store(&pending_op, |store| {
                             let pruned = prune_pending(store, viewer, true)?;
                             let (reprocessed, next, pending) = reprocess_cached_pending(store, viewer, resolution_cursor.2)?;
@@ -1237,7 +1219,7 @@ pub(crate) async fn observe_inbox(
                     last_resolution_attempt = Some(Instant::now());
                     resolution_cursor = next_cursor;
                 }
-                let pending_op = operation(&stop, None);
+                let pending_op = Operation::background(&stop, None);
                 let pending = session
                     .with_store(&pending_op, |store| pending_count(&store.private))
                     .await
@@ -1473,7 +1455,7 @@ async fn catch_up(
         );
         let mut complete = true;
         for (filter, name) in [addressed, root, authored].into_iter().zip(INBOX_SCOPES) {
-            let op = operation(&stop, Some(session.options.deadline()));
+            let op = Operation::background(&stop, Some(session.options.deadline()));
             let result = async {
                 let _slot = network.slot(RequestPriority::Normal, &op).await?;
                 let peer = network.peer(&url, &op).await?;
@@ -1519,7 +1501,7 @@ async fn resolve_pending_targets(
     viewer: PublicKey,
     cursor: (usize, usize, usize),
 ) -> (bool, (usize, usize, usize)) {
-    let op = operation(&stop, Some(session.options.deadline()));
+    let op = Operation::background(&stop, Some(session.options.deadline()));
     let (targets, next_cursor, has_candidates) = match session
         .with_store(&op, |store| {
             let configured: bool = store
@@ -1947,6 +1929,68 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn repeated_follow_updates_activity_time_without_resetting_read_or_delivery() {
+        let directory = tempfile::tempdir().unwrap();
+        let viewer = Keys::generate();
+        let author = Keys::generate();
+        let account = AccountStore::open(
+            directory.path(),
+            &viewer.public_key().to_hex(),
+            Zeroizing::new(vec![59; 32]),
+            16,
+        )
+        .unwrap();
+        let now = Timestamp::now();
+        let first = EventBuilder::new(Kind::ContactList, "")
+            .tag(Tag::public_key(viewer.public_key()))
+            .custom_created_at(Timestamp::from_secs(now.as_secs() - 1))
+            .finalize(&author)
+            .unwrap();
+        store(account.public().unwrap(), &first).await;
+        let read = ReadView::new(
+            &account.public().unwrap().db,
+            &account.private,
+            viewer.public_key(),
+            false,
+        )
+        .unwrap();
+        record(&account, viewer.public_key(), &first, &read).unwrap();
+        drop(read);
+        account
+            .private
+            .execute(
+                "UPDATE social_notifications SET read=1,delivered=1 WHERE id=?1",
+                [author.public_key().to_hex()],
+            )
+            .unwrap();
+
+        let latest = EventBuilder::new(Kind::ContactList, "")
+            .tag(Tag::public_key(viewer.public_key()))
+            .custom_created_at(now)
+            .finalize(&author)
+            .unwrap();
+        store(account.public().unwrap(), &latest).await;
+        let read = ReadView::new(
+            &account.public().unwrap().db,
+            &account.private,
+            viewer.public_key(),
+            false,
+        )
+        .unwrap();
+        record(&account, viewer.public_key(), &latest, &read).unwrap();
+
+        let row: (String, i64, i64, i64) = account
+            .private
+            .query_row(
+                "SELECT event_id,created_at,read,delivered FROM social_notifications WHERE id=?1",
+                [author.public_key().to_hex()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (latest.id.to_hex(), now.as_secs() as i64, 1, 1));
+    }
+
     #[test]
     fn delivery_wakes_for_overdue_rows_and_waits_for_missing_references() {
         let db = Connection::open_in_memory().unwrap();
@@ -2007,7 +2051,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn content_only_mentions_are_recovered_from_the_bounded_cache_scan() {
+    async fn content_mentions_and_unaddressed_reactions_recover_from_the_same_cache_scan() {
         let directory = tempfile::tempdir().unwrap();
         let viewer = Keys::generate();
         let author = Keys::generate();
@@ -2027,19 +2071,37 @@ mod tests {
         )
         .finalize(&author)
         .unwrap();
-        store(account.public().unwrap(), &event).await;
-        let operation = crate::moderation::operation(&CancellationToken::new(), None);
-
-        scan_cached_content_mentions(&account, viewer.public_key(), &operation).unwrap();
-
-        let row: (String, String) = account
-            .private
-            .query_row(
-                "SELECT event_id,author FROM social_notifications WHERE kind=0",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let target = EventBuilder::new(Kind::TextNote, "Local target")
+            .finalize(&viewer)
             .unwrap();
-        assert_eq!(row, (event.id.to_hex(), author.public_key().to_hex()));
+        let reaction = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(target.id))
+            .finalize(&author)
+            .unwrap();
+        for event in [&event, &target, &reaction] {
+            store(account.public().unwrap(), event).await;
+        }
+        let operation = Operation::background(&CancellationToken::new(), None);
+
+        reconcile_cached_notifications(&account, viewer.public_key(), &operation).unwrap();
+
+        let mut query = account
+            .private
+            .prepare("SELECT event_id,author FROM social_notifications ORDER BY kind")
+            .unwrap();
+        let rows = query
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (event.id.to_hex(), author.public_key().to_hex()),
+                (reaction.id.to_hex(), author.public_key().to_hex()),
+            ]
+        );
     }
 }

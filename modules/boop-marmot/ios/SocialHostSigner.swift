@@ -280,6 +280,7 @@ actor SocialNativeOwner {
   ) async throws -> SocialSession {
     await transitionGate.acquire()
     do {
+      try Task.checkCancellation()
       try await retireCurrent()
       if foregroundGeneration >= self.foregroundGeneration {
         self.foregroundGeneration = foregroundGeneration

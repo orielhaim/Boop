@@ -45,7 +45,6 @@ pub struct WindowInfo {
     pub anchor: Option<String>,
     pub newer_available: bool,
     pub older_cached: bool,
-    pub search_limited: bool,
     pub sync: WindowSync,
     pub thread: Option<ThreadContext>,
 }
@@ -81,10 +80,13 @@ enum WindowSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
     pub(crate) filters: Vec<Filter>,
+    pub(crate) local_filters: Vec<Filter>,
     pub(crate) authority: Option<Filter>,
     pub(crate) network: FeedNetwork,
+    pub(crate) route_related: bool,
     pub(crate) missing: Vec<Filter>,
     pub(crate) related: Vec<Filter>,
+    pub(crate) poll_votes: Vec<crate::polls::VoteScope>,
     pub(crate) hints: Vec<String>,
 }
 
@@ -92,10 +94,13 @@ impl Default for Plan {
     fn default() -> Self {
         Self {
             filters: Vec::new(),
+            local_filters: Vec::new(),
             authority: None,
             network: FeedNetwork::Local,
+            route_related: true,
             missing: Vec::new(),
             related: Vec::new(),
+            poll_votes: Vec::new(),
             hints: Vec::new(),
         }
     }
@@ -116,9 +121,11 @@ impl Plan {
         let possible = self
             .filters
             .iter()
+            .chain(&self.local_filters)
             .chain(&self.authority)
             .chain(&self.missing)
             .chain(&self.related)
+            .chain(self.poll_votes.iter().map(|scope| &scope.filter))
             .filter(|filter| {
                 filter
                     .kinds
@@ -135,7 +142,7 @@ impl Plan {
             if filter.search.is_some() {
                 return true;
             }
-            let event = event.get_or_insert_with(|| crate::presentation::event_from_note(note));
+            let event = event.get_or_insert_with(|| crate::storage::event_from_note(note));
             if !event
                 .as_ref()
                 .is_ok_and(|event| !filter.match_event(event, MatchEventOptions::default()))
@@ -144,6 +151,17 @@ impl Plan {
             }
         }
         false
+    }
+}
+
+fn private_list_coordinate(
+    source: &Source,
+    viewer: PublicKey,
+) -> Option<&nostr::prelude::Coordinate> {
+    match source {
+        Source::PrivateBookmarks(coordinate) if coordinate.public_key == viewer => Some(coordinate),
+        Source::FollowSet(coordinate) if coordinate.public_key == viewer => Some(coordinate),
+        _ => None,
     }
 }
 
@@ -167,13 +185,26 @@ struct State {
     history_lane: WindowHistoryLane,
     history_complete: bool,
     seek_older: bool,
-    next_expiration: Option<Timestamp>,
     sync: WindowSync,
-    cache_epoch: u64,
     reset_epoch: u64,
-    moderation_revision: u64,
-    private_list_revision: u64,
+    visibility: VisibilityRevision,
     view_revision: ViewRevision,
+}
+
+#[derive(Clone, Default)]
+struct VisibilityRevision {
+    moderation: u64,
+    private_list: u64,
+    cache: u64,
+    expiration: Option<Timestamp>,
+    graph: Option<GraphPolicyRevision>,
+}
+
+#[derive(Clone)]
+struct GraphPolicyRevision {
+    observed: u64,
+    current: Arc<AtomicU64>,
+    expiration: Option<Timestamp>,
 }
 
 #[derive(uniffi::Object)]
@@ -236,11 +267,11 @@ impl SocialWindow {
         let (snapshot, visibility) = {
             let guard = self.state.lock().unwrap();
             let state = guard.as_ref().ok_or(SocialError::Closed)?;
-            (state.snapshot.clone(), state.visibility())
+            (state.snapshot.clone(), state.visibility.clone())
         };
         let snapshot = (*snapshot).clone();
         self.check()?;
-        self.check_visibility(visibility)?;
+        self.check_visibility(&visibility)?;
         Ok(snapshot)
     }
 
@@ -262,10 +293,10 @@ impl SocialWindow {
                         (
                             state.snapshot.clone(),
                             state.delta.clone(),
-                            state.visibility(),
+                            state.visibility.clone(),
                         )
                     };
-                    if after != snapshot.revision && self.check_visibility(visibility).is_ok() {
+                    if after != snapshot.revision && self.check_visibility(&visibility).is_ok() {
                         let update = match delta {
                             Some(delta)
                                 if after.generation == delta.revision.generation
@@ -279,7 +310,7 @@ impl SocialWindow {
                                 snapshot: (*snapshot).clone(),
                             },
                         };
-                        if self.check_visibility(visibility).is_ok() {
+                        if self.check_visibility(&visibility).is_ok() {
                             return Ok(update);
                         }
                     }
@@ -368,7 +399,9 @@ impl SocialWindow {
                 cancellation,
                 move |session, operation, network| async move {
                     session.ensure_blocks(&operation).await?;
-                    if let WindowSource::Feed(Source::PrivateBookmarks(coordinate)) = &source {
+                    if let WindowSource::Feed(feed) = &source
+                        && let Some(coordinate) = private_list_coordinate(feed, viewer)
+                    {
                         session.load_private_list(coordinate, &operation).await?;
                     }
                     let permit = session
@@ -387,7 +420,7 @@ impl SocialWindow {
                             Ok((
                                 store.changes.subscribe(),
                                 store.moderation_revision.clone(),
-                                matches!(&source, WindowSource::Feed(Source::PrivateBookmarks(_)))
+                                matches!(&source, WindowSource::Feed(feed) if private_list_coordinate(feed, viewer).is_some())
                                     .then(|| store.private_list_revision.clone()),
                             ))
                         })
@@ -467,8 +500,8 @@ impl SocialWindow {
                     self.check()?;
                     if matches!(command, Command::Refresh) {
                         session.ensure_blocks(&operation).await?;
-                        if let WindowSource::Feed(Source::PrivateBookmarks(coordinate)) =
-                            &self.source
+                        if let WindowSource::Feed(feed) = &self.source
+                            && let Some(coordinate) = private_list_coordinate(feed, self.viewer)
                         {
                             session.load_private_list(coordinate, &operation).await?;
                         }
@@ -527,7 +560,7 @@ impl SocialWindow {
                 history_complete = false;
                 request += 1;
                 sync = WindowSync::Syncing;
-            } else if store.cache_epoch() != state.cache_epoch {
+            } else if store.cache_epoch() != state.visibility.cache {
                 request += 1;
                 history_complete = false;
                 sync = WindowSync::Syncing;
@@ -542,11 +575,35 @@ impl SocialWindow {
                 self.session.options.allow_loopback_relay,
             )?
             .with_state(&store.moderation, &store.lists);
-            let graph = store
+            store
                 .graph
-                .discover(&read, graph_revision, self.viewer, operation)?;
-            let graph_expiration = graph.next_expiration();
-            let read = read.with_distances(Some(&graph.distances));
+                .refresh(&read, graph_revision, self.viewer, operation)?;
+            let graph_data_expiration = store.graph.next_expiration();
+            state.visibility.graph =
+                store
+                    .moderation
+                    .max_social_distance()
+                    .map(|_| GraphPolicyRevision {
+                        observed: graph_revision.1,
+                        current: public.graph_revision_signal(),
+                        expiration: graph_data_expiration,
+                    });
+            let (read, discovery) = if discover_source {
+                let graph = store.graph.discover(
+                    &read,
+                    graph_revision,
+                    self.viewer,
+                    &store.moderation,
+                    operation,
+                )?;
+                (read.with_distances(Some(&graph.distances)), Some(graph))
+            } else {
+                (read.with_distances(store.graph.distances()), None)
+            };
+            let graph_expiration = graph_data_expiration
+                .into_iter()
+                .chain(discovery.and_then(crate::graph::Discover::next_expiration))
+                .min();
             match &self.source {
                 WindowSource::Thread(target) => {
                     if !matches!(command, None | Some(Command::Refresh)) {
@@ -556,6 +613,7 @@ impl SocialWindow {
                     let plan = Plan {
                         related: projection.related,
                         missing: projection.missing,
+                        poll_votes: projection.poll_votes,
                         hints: projection.hints,
                         network: FeedNetwork::Configured,
                         ..Plan::default()
@@ -567,7 +625,6 @@ impl SocialWindow {
                             anchor: None,
                             newer_available: false,
                             older_cached: false,
-                            search_limited: false,
                             sync,
                             thread: Some(projection.view.context),
                         },
@@ -580,14 +637,13 @@ impl SocialWindow {
                     ))
                 }
                 WindowSource::Feed(source) => {
-                    let query =
-                        source.query(&read, self.viewer, discover_source.then_some(graph))?;
-                    let search_limited = std::cell::Cell::new(false);
+                    let query = source.query(&read, self.viewer, discovery)?;
                     let page = |upper, lower, count, nearest_lower| {
-                        let page =
-                            query.page(&read, operation, upper, lower, count, nearest_lower)?;
-                        search_limited.set(search_limited.get() || page.search_limited);
-                        Ok::<_, SocialError>(page.rows)
+                        Ok::<_, SocialError>(
+                            query
+                                .page(&read, operation, upper, lower, count, nearest_lower)?
+                                .rows,
+                        )
                     };
                     match &command {
                         Some(Command::Anchor(id)) => {
@@ -689,17 +745,22 @@ impl SocialWindow {
                     let projection = read.posts(&events)?;
                     let FeedQuery {
                         filters,
+                        network_filters,
+                        has_private_members,
                         authority,
                         network,
                         next_expiration,
                         graph_inputs,
                     } = query;
                     let plan = Plan {
-                        filters,
+                        filters: network_filters,
+                        local_filters: filters,
                         authority,
                         network,
+                        route_related: !has_private_members,
                         missing: projection.missing,
                         related: graph_inputs.into_iter().chain(projection.related).collect(),
+                        poll_votes: projection.poll_votes,
                         hints: projection.hints,
                     };
                     let sync = if plan.network == FeedNetwork::Local {
@@ -714,7 +775,6 @@ impl SocialWindow {
                             anchor: layout.anchor.map(|key| key.id.to_hex()),
                             newer_available,
                             older_cached,
-                            search_limited: search_limited.get(),
                             sync,
                             thread: None,
                         },
@@ -745,6 +805,13 @@ impl SocialWindow {
             if plan.network != FeedNetwork::Local {
                 info.sync = WindowSync::Syncing;
             }
+        } else if info.sync == WindowSync::Current
+            && (state.plan.missing != plan.missing
+                || state.plan.related != plan.related
+                || state.plan.poll_votes != plan.poll_votes
+                || state.plan.route_related != plan.route_related)
+        {
+            info.sync = WindowSync::Syncing;
         }
         state.layout = layout;
         state.seek_older = seek_older;
@@ -752,12 +819,12 @@ impl SocialWindow {
         state.history = history;
         state.history_lane = history_lane;
         state.history_complete = history_complete;
-        state.next_expiration = expiration;
         state.sync = info.sync;
-        state.cache_epoch = store.cache_epoch();
         state.reset_epoch = store.reset_epoch;
-        state.moderation_revision = self.moderation_revision.load(Ordering::Acquire);
-        state.private_list_revision = store.private_list_revision.load(Ordering::Acquire);
+        state.visibility.moderation = self.moderation_revision.load(Ordering::Acquire);
+        state.visibility.private_list = store.private_list_revision.load(Ordering::Acquire);
+        state.visibility.cache = store.cache_epoch();
+        state.visibility.expiration = expiration;
         state.request = request;
         if *state.plan != plan {
             state.plan = Arc::new(plan);
@@ -782,8 +849,8 @@ impl SocialWindow {
         self.check()?;
         let previous = guard.as_ref().ok_or(SocialError::Closed)?;
         let revision = state.snapshot.revision;
-        let changed =
-            previous.snapshot.revision != revision || previous.visibility() != state.visibility();
+        let changed = previous.snapshot.revision != revision
+            || previous.visibility.revisions() != state.visibility.revisions();
         let network_changed =
             previous.request != state.request || !Arc::ptr_eq(&previous.plan, &state.plan);
         *guard = Some(state);
@@ -797,16 +864,22 @@ impl SocialWindow {
         Ok(revision)
     }
 
-    fn check_visibility(
-        &self,
-        (moderation, list, expiration): (u64, u64, Option<jiff::Timestamp>),
-    ) -> Result<(), SocialError> {
-        if moderation != self.moderation_revision.load(Ordering::Acquire) {
+    fn check_visibility(&self, revision: &VisibilityRevision) -> Result<(), SocialError> {
+        if !self.session.cache_epoch_matches(revision.cache) {
+            return Err(SocialError::CommitUnconfirmed);
+        }
+        let now = crate::time::now();
+        if revision.moderation != self.moderation_revision.load(Ordering::Acquire)
+            || revision.graph.as_ref().is_some_and(|graph| {
+                graph.observed != graph.current.load(Ordering::Acquire)
+                    || graph.expiration.is_some_and(|at| at <= now)
+            })
+        {
             return Err(SocialError::ModerationUnavailable);
         }
-        if self.private_list_revision.as_ref().is_some_and(|revision| {
-            list != revision.load(Ordering::Acquire)
-                || expiration.is_some_and(|at| at <= crate::time::now())
+        if self.private_list_revision.as_ref().is_some_and(|current| {
+            revision.private_list != current.load(Ordering::Acquire)
+                || revision.expiration.is_some_and(|at| at <= now)
         }) {
             return Err(SocialError::IdentityUnavailable);
         }
@@ -885,7 +958,7 @@ impl SocialWindow {
                 let mut state = self.working_state()?;
                 if state.request == request
                     && *state.plan == *plan
-                    && state.cache_epoch == store.cache_epoch()
+                    && state.visibility.cache == store.cache_epoch()
                 {
                     state.history_complete = history_complete;
                     state.sync = sync;
@@ -903,7 +976,19 @@ impl SocialWindow {
 
     fn expires_at(&self) -> Option<Timestamp> {
         let state = self.state.lock().unwrap();
-        state.as_ref()?.next_expiration
+        state.as_ref()?.visibility.expiration
+    }
+}
+
+impl VisibilityRevision {
+    fn revisions(&self) -> (u64, u64, u64, Option<u64>, Option<Timestamp>) {
+        (
+            self.moderation,
+            self.private_list,
+            self.cache,
+            self.graph.as_ref().map(|graph| graph.observed),
+            self.expiration,
+        )
     }
 }
 
@@ -916,14 +1001,6 @@ fn latest_history() -> History {
 }
 
 impl State {
-    fn visibility(&self) -> (u64, u64, Option<jiff::Timestamp>) {
-        (
-            self.moderation_revision,
-            self.private_list_revision,
-            self.next_expiration,
-        )
-    }
-
     fn new(page: usize) -> Result<Self, SocialError> {
         let generation = {
             let mut next = NEXT_GENERATION.lock().unwrap();
@@ -941,7 +1018,6 @@ impl State {
                     anchor: None,
                     newer_available: false,
                     older_cached: false,
-                    search_limited: false,
                     sync: WindowSync::Syncing,
                     thread: None,
                 },
@@ -961,12 +1037,9 @@ impl State {
             history_lane: WindowHistoryLane::Latest,
             history_complete: false,
             seek_older: false,
-            next_expiration: None,
             sync: WindowSync::Syncing,
-            cache_epoch: 0,
             reset_epoch: 0,
-            moderation_revision: 0,
-            private_list_revision: 0,
+            visibility: VisibilityRevision::default(),
             view_revision: ViewRevision::default(),
         })
     }
@@ -1039,7 +1112,9 @@ async fn observe_store(
                 }
             }
             window.session.ensure_blocks(&operation).await?;
-            if let WindowSource::Feed(Source::PrivateBookmarks(coordinate)) = &window.source {
+            if let WindowSource::Feed(feed) = &window.source
+                && let Some(coordinate) = private_list_coordinate(feed, window.viewer)
+            {
                 window
                     .session
                     .load_private_list(coordinate, &operation)

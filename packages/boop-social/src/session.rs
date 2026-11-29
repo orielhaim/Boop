@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use nostr::event::AsyncSignEvent;
 use nostr::prelude::{Coordinate, Event, EventId, Kind, Timestamp, UnsignedEvent};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -15,14 +15,13 @@ use crate::host::AccountSigner;
 use crate::protocol;
 use crate::relay::Network;
 use crate::runtime::{Operation, spawn};
-use crate::storage::{AccountStore, admit_event};
+use crate::storage::AccountStore;
 use crate::{SessionPolicy, SocialCancellation, SocialError, SocialOptions};
 
 #[derive(uniffi::Object)]
 pub struct SocialSession {
     pub(crate) signer: Mutex<Option<Arc<AccountSigner>>>,
     pub(crate) store: Arc<AsyncMutex<Option<AccountStore>>>,
-    pub(crate) cache_readers: Arc<RwLock<()>>,
     pub(crate) cache_generation: Arc<AtomicU64>,
     pub(crate) account: String,
     pub(crate) generation: u64,
@@ -150,7 +149,7 @@ impl SocialSession {
     ) -> Result<String, SocialError> {
         self.run(cancellation, |session, operation, _network| async move {
             session
-                .commit_event(admit_event(&event_json)?, &operation)
+                .commit_event(protocol::admit(&event_json)?, &operation)
                 .await
                 .map(|(event, _)| event.as_json())
         })
@@ -233,9 +232,6 @@ impl SocialSession {
         operation: &Operation,
         action: impl FnOnce(&mut AccountStore, &Operation) -> Result<(), SocialError> + Send + 'static,
     ) -> Result<(), SocialError> {
-        let cache = operation
-            .wait(async { Ok(self.cache_readers.clone().write_owned().await) })
-            .await?;
         let ingestion = operation
             .wait(async { Ok(self.ingestion.clone().lock_owned().await) })
             .await?;
@@ -244,7 +240,6 @@ impl SocialSession {
             .await?;
         let work = operation.clone();
         let task = tokio::task::spawn_blocking(move || {
-            let _cache = cache;
             let _ingestion = ingestion;
             work.check()?;
             let store = guard.as_mut().ok_or(SocialError::Retired)?;
@@ -278,7 +273,6 @@ impl SocialSession {
             .await
             .expect("session semaphore is never closed");
         drop(self.signer.lock().unwrap().take());
-        let _cache = self.cache_readers.write().await;
         let store = self.store.lock().await.take();
         if store.is_some() {
             let _ = tokio::task::spawn_blocking(move || drop(store)).await;
@@ -394,7 +388,7 @@ impl SocialSession {
             content,
         );
         let event = operation.wait(signer.sign_event_async(unsigned)).await?;
-        admit_event(&event.as_json())?;
+        protocol::validate(&event)?;
         Ok((signer, event))
     }
 }
@@ -432,7 +426,6 @@ mod tests {
             signer: Mutex::new(None),
             cache_generation: store.cache_generation.clone(),
             store: Arc::new(AsyncMutex::new(Some(store))),
-            cache_readers: Default::default(),
             runtime: runtime.handle().clone(),
             options: SocialOptions {
                 storage_root: root.path().to_str().unwrap().to_owned(),

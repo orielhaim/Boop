@@ -8,7 +8,8 @@ use std::time::Duration;
 use bitcoin_hashes::sha256;
 use nostr::nips::nip94::Nip94Tag;
 use nostr::prelude::{
-    AsyncGetPublicKey, AsyncSignEvent, Coordinate, Event, Kind, PublicKey, Tag, UnsignedEvent,
+    AsyncGetPublicKey, AsyncSignEvent, Coordinate, Event, Kind, Metadata, PublicKey, Tag,
+    UnsignedEvent,
 };
 use nostr_blossom::prelude::{
     BlossomClient, BlossomUri, DownloadOptions, Error as BlossomError,
@@ -429,9 +430,6 @@ pub(crate) fn attachments(event: &Event) -> Vec<MediaAttachment> {
     if matches!(event.kind, Kind::Repost | Kind::GenericRepost) {
         return Vec::new();
     }
-    if event.kind == Kind::Metadata {
-        return profile_attachments(event);
-    }
     let links = inline_urls(&event.content);
     let dedicated = matches!(event.kind.as_u16(), 20..=22 | 34235 | 34236);
     let candidates: Vec<_> = imeta_fields(event)
@@ -460,13 +458,10 @@ pub(crate) fn attachments(event: &Event) -> Vec<MediaAttachment> {
     attachments
 }
 
-fn profile_attachments(event: &Event) -> Vec<MediaAttachment> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.content) else {
-        return Vec::new();
-    };
-    let links: HashSet<_> = ["picture", "banner"]
+pub(crate) fn profile_attachments(event: &Event, metadata: &Metadata) -> Vec<MediaAttachment> {
+    let links: HashSet<_> = [metadata.picture.as_deref(), metadata.banner.as_deref()]
         .into_iter()
-        .filter_map(|field| value.get(field)?.as_str())
+        .flatten()
         .filter_map(safe_public_url)
         .collect();
     attachment_tags(event, |url| links.contains(url))

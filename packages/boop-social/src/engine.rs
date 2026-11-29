@@ -89,7 +89,6 @@ impl SocialEngine {
                 }))),
                 cache_generation: store.cache_generation.clone(),
                 store: Arc::new(AsyncMutex::new(Some(store))),
-                cache_readers: Default::default(),
                 runtime: self.handle.clone(),
                 options: self.options.clone(),
                 authorization: Mutex::default(),

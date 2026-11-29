@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boop_social::{
-    HostSigner, Publication, RelayConfig, SessionPolicy, SocialEngine, SocialOptions, SocialSession,
+    DraftContent, HostSigner, PostComposition, Publication, RelayConfig, SessionPolicy,
+    SocialEngine, SocialOptions, SocialSession,
 };
 use rstest::fixture;
 use tempfile::TempDir;
@@ -14,6 +15,18 @@ pub const ENABLED: SessionPolicy = SessionPolicy {
 };
 
 pub const STORAGE_KEY: [u8; 32] = [0x5a; 32];
+
+pub fn text_post(text: &str) -> DraftContent {
+    DraftContent::Post {
+        post: PostComposition {
+            text: text.into(),
+            hashtags: Vec::new(),
+            mentioned_authors: Vec::new(),
+            sensitive: false,
+            attachments: Vec::new(),
+        },
+    }
+}
 
 #[fixture]
 pub fn root() -> TempDir {

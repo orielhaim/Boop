@@ -42,6 +42,7 @@ pub struct ThreadReply {
 pub(crate) struct ThreadProjection {
     pub(crate) view: ThreadView,
     pub(crate) related: Vec<Filter>,
+    pub(crate) poll_votes: Vec<crate::polls::VoteScope>,
     pub(crate) missing: Vec<Filter>,
     pub(crate) hints: Vec<String>,
     pub(crate) next_expiration: Option<jiff::Timestamp>,
@@ -123,6 +124,7 @@ pub(crate) fn build(
             },
         },
         related: dedup_filters(context.related),
+        poll_votes: projected.poll_votes,
         missing: dedup_filters(context.missing),
         hints: context.hints,
         next_expiration: projected.next_expiration,

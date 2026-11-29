@@ -3,11 +3,37 @@ use std::sync::Arc;
 
 use nostr::nips::nip88::{Nip88Tag, Poll, PollOption, PollResponse, PollType};
 use nostr::prelude::{
-    Event, EventId, FinalizeUnsignedEvent, IntoEventBuilder, Kind, PublicKey, RelayUrl, Tag,
-    Timestamp,
+    Event, EventId, Filter, FinalizeUnsignedEvent, IntoEventBuilder, Kind, PublicKey, RelayUrl,
+    Tag, Timestamp,
 };
 
 use crate::{PostVisibility, Publication, SocialCancellation, SocialError, SocialSession};
+
+const MAX_RELAYS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VoteScope {
+    pub(crate) filter: Filter,
+    pub(crate) relays: Vec<RelayUrl>,
+    all_relays_parsed: bool,
+}
+
+impl VoteScope {
+    pub(crate) fn routes(&self, allow_loopback: bool) -> (BTreeSet<String>, bool) {
+        let mut all_admitted = self.all_relays_parsed;
+        let mut urls = BTreeSet::new();
+        for relay in &self.relays {
+            match crate::relay::canonical_url(relay.as_str(), allow_loopback) {
+                Ok(url) if urls.contains(&url) || urls.len() < MAX_RELAYS => {
+                    urls.insert(url);
+                }
+                _ => all_admitted = false,
+            }
+        }
+        let complete = all_admitted && !urls.is_empty();
+        (urls, complete)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PollChoice {
@@ -45,63 +71,129 @@ fn valid_option(id: &str, label: &str) -> bool {
         && crate::lists::safe_text(label, 300)
 }
 
-fn parse(event: &Event) -> Option<Poll> {
+pub(crate) fn parse(event: &Event) -> Option<Poll> {
     if event.kind != Kind::Poll {
         return None;
     }
     let mut poll = Poll::from_event(event).ok()?;
+    for tag in event.tags.iter() {
+        match tag.kind() {
+            "endsAt"
+                if !matches!(
+                    Nip88Tag::try_from(tag),
+                    Ok(Nip88Tag::PollEndsAt(end)) if Some(end) == poll.ends_at
+                ) =>
+            {
+                return None;
+            }
+            "polltype"
+                if !matches!(
+                    Nip88Tag::try_from(tag),
+                    Ok(Nip88Tag::PollType(kind)) if kind == poll.r#type
+                ) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
     let mut ids = BTreeSet::new();
     poll.options
         .retain(|choice| valid_option(&choice.id, &choice.text) && ids.insert(choice.id.clone()));
-    poll.options.truncate(32);
-    (poll.options.len() >= 2).then_some(poll)
+    let valid_bounds = poll.ends_at.is_none_or(|end| end >= event.created_at);
+    (valid_bounds && poll.options.len() >= 2).then_some(poll)
+}
+
+pub(crate) fn vote_scope(event: &Event, poll: &Poll) -> VoteScope {
+    let mut filter = Filter::new()
+        .kind(Kind::PollResponse)
+        .event(event.id)
+        .since(event.created_at);
+    if let Some(ends) = poll.ends_at {
+        filter = filter.until(ends);
+    }
+    VoteScope {
+        filter,
+        relays: poll.relays.clone(),
+        all_relays_parsed: event
+            .tags
+            .iter()
+            .filter(|tag| tag.kind() == "relay")
+            .count()
+            == poll.relays.len(),
+    }
+}
+
+pub(crate) fn response_target(response: &Event) -> Option<EventId> {
+    if response.kind != Kind::PollResponse {
+        return None;
+    }
+    let mut references = response.tags.iter().filter(|tag| tag.kind() == "e");
+    let id = EventId::from_hex(references.next()?.content()?).ok()?;
+    references.next().is_none().then_some(id)
+}
+
+pub(crate) fn selections<'a>(
+    event: &Event,
+    poll: &'a Poll,
+    response: &'a Event,
+) -> impl Iterator<Item = String> + 'a {
+    let limit = if response.created_at < event.created_at
+        || poll.ends_at.is_some_and(|ends| response.created_at > ends)
+    {
+        0
+    } else if poll.r#type == PollType::SingleChoice {
+        1
+    } else {
+        usize::MAX
+    };
+    response
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == "response")
+        .take(limit)
+        .filter_map(|tag| match Nip88Tag::try_from(tag).ok()? {
+            Nip88Tag::PollResponse(choice)
+                if poll.options.iter().any(|option| option.id == choice) =>
+            {
+                Some(choice)
+            }
+            _ => None,
+        })
 }
 
 pub(crate) fn project(
     event: &Event,
+    poll: Poll,
     responses: &[&Event],
     viewer: PublicKey,
     visibility: impl Fn(&Event) -> PostVisibility,
     scan_limited: bool,
-) -> Option<PollView> {
-    let poll = parse(event)?;
-    let mut votes: BTreeMap<PublicKey, &Event> = BTreeMap::new();
-    for response in responses.iter().copied().filter(|response| {
-        response.created_at >= event.created_at
-            && poll.ends_at.is_none_or(|ends| response.created_at <= ends)
-            && visibility(response).visible()
-    }) {
-        if votes
-            .get(&response.pubkey)
-            .is_none_or(|old| crate::protocol::wins(response, old))
+) -> PollView {
+    let multiple = poll.r#type == PollType::MultipleChoice;
+    let mut votes: BTreeMap<PublicKey, (&Event, BTreeSet<String>)> = BTreeMap::new();
+    for &response in responses {
+        if !visibility(response).visible()
+            || votes
+                .get(&response.pubkey)
+                .is_some_and(|(old, _)| !crate::protocol::wins(response, old))
         {
-            votes.insert(response.pubkey, response);
+            continue;
+        }
+        let selections: BTreeSet<_> = selections(event, &poll, response).collect();
+        if !selections.is_empty() {
+            votes.insert(response.pubkey, (response, selections));
         }
     }
-    let multiple = poll.r#type == PollType::MultipleChoice;
     let mut summary: BTreeMap<String, (u32, bool)> = BTreeMap::new();
-    for (author, response) in votes {
-        let mut seen = BTreeSet::new();
-        let selections = response
-            .tags
-            .iter()
-            .filter_map(|tag| match Nip88Tag::try_from(tag).ok()? {
-                Nip88Tag::PollResponse(choice) => Some(choice),
-                _ => None,
-            })
-            .take(if multiple { response.tags.len() } else { 1 })
-            .filter(|choice| {
-                poll.options.iter().any(|option| option.id == *choice)
-                    && seen.insert(choice.clone())
-            })
-            .take(32);
+    for (author, (_, selections)) in votes {
         for choice in selections {
             let entry = summary.entry(choice).or_default();
             entry.0 += 1;
             entry.1 |= author == viewer;
         }
     }
-    Some(PollView {
+    PollView {
         multiple,
         ends_at: poll.ends_at.map(|ends| ends.as_secs()),
         choices: poll
@@ -120,7 +212,7 @@ pub(crate) fn project(
             })
             .collect(),
         scan_limited,
-    })
+    }
 }
 
 #[uniffi::export]
@@ -133,7 +225,7 @@ impl SocialSession {
     ) -> Result<Publication, SocialError> {
         if !crate::lists::safe_text(&draft.question, 2048)
             || !(2..=32).contains(&draft.choices.len())
-            || !(1..=8).contains(&draft.relays.len())
+            || !(1..=MAX_RELAYS).contains(&draft.relays.len())
             || draft
                 .choices
                 .iter()
@@ -227,14 +319,12 @@ impl SocialSession {
             {
                 return Ok(existing);
             }
+            session.ensure_blocks(&op).await?;
+            let account = session.account_signer()?.account;
             let event = session
                 .with_store(&op, |store| {
-                    let public = store.public()?;
-                    let event = public.typed_event(id)?.ok_or(SocialError::InvalidEvent)?;
-                    if event.is_expired() || store.withdrawn(&event)? {
-                        return Err(SocialError::InvalidEvent);
-                    }
-                    Ok(event)
+                    let read = crate::compose::interaction_view(store, account, &op)?;
+                    crate::compose::read_target(&read, &crate::presentation::Target::Event(id))
                 })
                 .await?;
             let poll = parse(&event).ok_or(SocialError::InvalidEvent)?;
@@ -256,11 +346,10 @@ impl SocialSession {
                 },
                 _ => return Err(SocialError::InvalidEvent),
             };
-            let signer = session.account_signer()?;
             let mut unsigned = response
                 .into_event_builder()
                 .tag(Tag::public_key(event.pubkey))
-                .finalize_unsigned(signer.account);
+                .finalize_unsigned(account);
             if unsigned.created_at < event.created_at
                 || poll.ends_at.is_some_and(|ends| unsigned.created_at > ends)
             {
@@ -268,17 +357,7 @@ impl SocialSession {
             }
             unsigned.ensure_id();
             crate::protocol::validate_unsigned(&unsigned)?;
-            let mut seen = BTreeSet::new();
-            let urls = poll
-                .relays
-                .iter()
-                .filter_map(|url| {
-                    crate::relay::canonical_url(url.as_str(), session.options.allow_loopback_relay)
-                        .ok()
-                })
-                .filter(|url| seen.insert(url.clone()))
-                .take(8)
-                .collect();
+            let (urls, _) = vote_scope(&event, &poll).routes(session.options.allow_loopback_relay);
             session
                 .enqueue_to(&op, &token, &request, &unsigned, urls)
                 .await

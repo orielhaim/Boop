@@ -62,6 +62,15 @@ pub(crate) struct Operation {
 }
 
 impl Operation {
+    pub(crate) fn background(policy: &CancellationToken, duration: Option<Duration>) -> Self {
+        Self::new(
+            policy.clone(),
+            SocialCancellation::new(),
+            CancellationToken::new(),
+            duration,
+        )
+    }
+
     pub(crate) fn policy_token(&self) -> &CancellationToken {
         &self.policy
     }
@@ -153,6 +162,17 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn background_operations_inherit_their_policy_cancellation() {
+        let policy = CancellationToken::new();
+        let operation = Operation::background(&policy, None);
+        assert!(operation.check().is_ok());
+
+        policy.cancel();
+
+        assert!(matches!(operation.check(), Err(SocialError::Cancelled)));
+    }
 
     #[rstest]
     #[case::original_deadline(15, 0, 10)]

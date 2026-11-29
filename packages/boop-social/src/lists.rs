@@ -4,7 +4,9 @@ use std::sync::Arc;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bitcoin_hashes::sha256;
 use nostr::nips::nip51::Nip51Tag;
-use nostr::prelude::{Coordinate, Event, EventId, Filter, Kind, PublicKey, Tag, UnsignedEvent};
+use nostr::prelude::{
+    Coordinate, Event, EventId, Filter, Kind, PublicKey, Tag, Timestamp, UnsignedEvent,
+};
 use rusqlite::{Connection, OptionalExtension};
 use zeroize::Zeroizing;
 
@@ -85,11 +87,6 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
     .map_err(crate::storage::private_error)
 }
 
-fn withdrawal_keys(event: &Event) -> impl Iterator<Item = String> {
-    std::iter::once(event.id.to_hex())
-        .chain(crate::protocol::coordinate(event).map(|coordinate| coordinate.to_string()))
-}
-
 pub(crate) fn own_withdrawals(
     db: &Connection,
     viewer: PublicKey,
@@ -107,12 +104,14 @@ pub(crate) fn own_withdrawals(
         .prepare_cached("SELECT through FROM own_withdrawals WHERE target=?1")
         .map_err(crate::storage::private_error)?;
     for event in own_targets {
-        for key in withdrawal_keys(event) {
+        for target in crate::protocol::WithdrawalTarget::for_event(event) {
             let through: Option<i64> = statement
-                .query_row([key], |row| row.get(0))
+                .query_row([target.key()], |row| row.get(0))
                 .optional()
                 .map_err(crate::storage::private_error)?;
-            if through.is_some_and(|through| through >= event.created_at.as_secs() as i64) {
+            if through.is_some_and(|through| {
+                target.applies_through(Timestamp::from_secs(through as u64), event.created_at)
+            }) {
                 withdrawn.insert(event.id);
                 break;
             }
@@ -247,28 +246,15 @@ pub(crate) fn retain_identity_event(
              ON CONFLICT(target) DO UPDATE SET through=excluded.through WHERE excluded.through>through",
         ).map_err(crate::storage::private_error)?;
         let mut changed = false;
-        for tag in event.tags.iter() {
-            let [name, value, ..] = tag.as_slice() else {
-                continue;
-            };
-            let target = match name.as_str() {
-                "e" => EventId::from_hex(value).ok().map(|id| id.to_hex()),
-                "a" => Coordinate::parse(value)
-                    .ok()
-                    .filter(|address| {
-                        address.public_key == viewer
-                            && (address.kind.is_addressable()
-                                || address.kind.is_replaceable() && address.identifier.is_empty())
-                    })
-                    .map(|address| address.to_string()),
-                _ => None,
-            };
-            if let Some(target) = target {
-                changed |= statement
-                    .execute((target, event.created_at.as_secs() as i64))
-                    .map_err(crate::storage::private_error)?
-                    != 0;
-            }
+        for target in event
+            .tags
+            .iter()
+            .filter_map(|tag| crate::protocol::WithdrawalTarget::parse(tag, viewer))
+        {
+            changed |= statement
+                .execute((target.key(), event.created_at.as_secs() as i64))
+                .map_err(crate::storage::private_error)?
+                != 0;
         }
         if changed {
             let bytes: i64 = db
@@ -360,16 +346,12 @@ impl ListEntry {
                     .map_err(|_| SocialError::InvalidEvent)?
             }
             Self::Hashtag { hashtag } if matches!(kind, Mutes | Interests | InterestSet) => {
-                let value = crate::moderation::fold(hashtag)
-                    .trim_start_matches('#')
-                    .to_owned();
-                if !safe_text(&value, 180) || value.chars().any(char::is_whitespace) {
-                    return Err(SocialError::InvalidEvent);
-                }
+                let value =
+                    crate::content::normalize_hashtag(hashtag).ok_or(SocialError::InvalidEvent)?;
                 Nip51Tag::Hashtag(value).into()
             }
             Self::Word { word } if kind == Mutes => {
-                let value = crate::moderation::fold(word.trim());
+                let value = crate::content::unicode_fold(word.trim());
                 if !safe_text(&value, 180) {
                     return Err(SocialError::InvalidEvent);
                 }

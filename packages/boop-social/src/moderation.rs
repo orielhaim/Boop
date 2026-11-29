@@ -9,7 +9,6 @@ use nostr::prelude::{Coordinate, Event, EventId, Kind, PublicKey, Tag, Timestamp
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::presentation::{PostVisibility, Target, reply_references};
@@ -92,10 +91,12 @@ impl Mutes {
                     .extend(crate::host::parse_account(&value.to_ascii_lowercase()).ok()),
                 "e" => self.events.extend(EventId::from_hex(value).ok()),
                 "t" if crate::lists::safe_text(value, 180) => {
-                    self.hashtags.insert(fold(value));
+                    if let Some(hashtag) = crate::content::normalize_hashtag(value) {
+                        self.hashtags.insert(hashtag);
+                    }
                 }
                 "word" if crate::lists::safe_text(value, 180) => {
-                    self.words.insert(fold(value));
+                    self.words.insert(crate::content::unicode_fold(value));
                 }
                 _ => {}
             }
@@ -115,19 +116,14 @@ impl Mutes {
                 return true;
             }
         }
-        if !self.hashtags.is_empty() && event.tags.iter().any(|tag| {
-            matches!(tag.as_slice(), [name, value, ..] if name == "t" && self.hashtags.contains(&fold(value)))
-        }) {
-            return true;
-        }
-        (!self.words.is_empty() || !self.hashtags.is_empty()) && {
-            let content = fold(&event.content);
+        let word_match = if !self.words.is_empty() {
+            let content = crate::content::unicode_fold(&event.content);
             let boundaries_set: HashSet<_> = content
                 .split_word_bound_indices()
                 .map(|(index, _)| index)
                 .chain([content.len()])
                 .collect();
-            let word_match = if let Some(matcher) = &self.words_matcher {
+            if let Some(matcher) = &self.words_matcher {
                 matcher.find_overlapping_iter(&content).any(|matched| {
                     boundaries_set.contains(&matched.start())
                         && boundaries_set.contains(&matched.end())
@@ -139,26 +135,23 @@ impl Mutes {
                             && boundaries_set.contains(&(index + value.len()))
                     })
                 })
-            };
-            word_match
-                || content.split('#').skip(1).any(|tail| {
-                    let end = tail
-                        .find(|ch: char| {
-                            ch.is_whitespace()
-                                || (!ch.is_alphanumeric()
-                                    && ch != '_'
-                                    && !unicode_normalization::char::is_combining_mark(ch))
-                        })
-                        .unwrap_or(tail.len());
-                    self.hashtags.contains(&tail[..end])
-                })
+            }
+        } else {
+            false
+        };
+        if word_match {
+            return true;
         }
+        if self.hashtags.is_empty() {
+            return false;
+        }
+        event.tags.iter().any(|tag| {
+            matches!(tag.as_slice(), [name, value, ..] if name == "t"
+                && crate::content::normalize_hashtag(value).is_some_and(|hashtag| self.hashtags.contains(&hashtag)))
+        }) || crate::content::hashtags_in_text(&event.content)
+            .iter()
+            .any(|hashtag| self.hashtags.contains(hashtag))
     }
-}
-
-pub(crate) fn fold(text: &str) -> String {
-    use caseless::Caseless;
-    text.nfkc().default_case_fold().nfc().collect()
 }
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
@@ -220,21 +213,15 @@ impl Moderation {
             .iter()
             .map(|id| EventId::from_hex(id).map_err(|_| SocialError::InvalidEvent))
             .collect::<Result<_, _>>()?;
-        for value in settings
-            .muted_words
-            .iter_mut()
-            .chain(&mut settings.muted_hashtags)
-        {
-            *value = fold(value.trim());
+        for value in &mut settings.muted_words {
+            *value = crate::content::unicode_fold(value.trim());
             if !crate::lists::safe_text(value, 180) {
                 return Err(SocialError::InvalidConfiguration);
             }
         }
         for value in &mut settings.muted_hashtags {
-            *value = value.trim_start_matches('#').to_owned();
-            if value.is_empty() || value.chars().any(char::is_whitespace) {
-                return Err(SocialError::InvalidConfiguration);
-            }
+            *value = crate::content::normalize_hashtag(value.trim())
+                .ok_or(SocialError::InvalidConfiguration)?;
         }
         self.local = Mutes {
             authors,
@@ -349,12 +336,12 @@ impl Moderation {
         if self.settings.excluded_kinds.contains(&event.kind.as_u16()) {
             return PostVisibility::Filtered;
         }
-        if let Some(maximum) = self.max_social_distance()
-            && distances
-                .and_then(|distances| distances.get(&event.pubkey))
-                .is_none_or(|distance| *distance > maximum)
-        {
-            return PostVisibility::Filtered;
+        if let Some(maximum) = self.max_social_distance() {
+            match distances.and_then(|distances| distances.get(&event.pubkey)) {
+                Some(distance) if *distance > maximum => return PostVisibility::Filtered,
+                Some(_) => {}
+                None => return PostVisibility::DistanceUnavailable,
+            }
         }
         if self.local.events.contains(&event.id) {
             return PostVisibility::Hidden;
@@ -386,6 +373,17 @@ impl Moderation {
     pub(crate) fn author_muted(&self, author: PublicKey) -> bool {
         self.local.authors.contains(&author) || self.published.authors.contains(&author)
     }
+
+    /// Discovery is public and independent of feed policy, so suppress explicit blocks and
+    /// author mutes before ranking candidates into the bounded result window.
+    pub(crate) fn discovery_allowed(&self, author: PublicKey) -> bool {
+        self.ready()
+            && !self
+                .blocks
+                .as_ref()
+                .is_none_or(|blocks| blocks.contains(&author))
+            && !self.author_muted(author)
+    }
 }
 
 pub(crate) fn refresh_distance(
@@ -398,15 +396,6 @@ pub(crate) fn refresh_distance(
         store.refresh_graph(op)?;
     }
     Ok(())
-}
-
-pub(crate) fn operation(stop: &CancellationToken, budget: Option<Duration>) -> Operation {
-    Operation::new(
-        stop.clone(),
-        SocialCancellation::new(),
-        CancellationToken::new(),
-        budget,
-    )
 }
 
 impl SocialSession {
@@ -470,7 +459,7 @@ pub(crate) async fn observe_blocks(session: &SocialSession, stop: CancellationTo
     };
     let mut previous = None;
     while !stop.is_cancelled() {
-        let op = operation(&stop, None);
+        let op = Operation::background(&stop, None);
         let result = if let Some(revision) = previous {
             op.wait(async {
                 Ok(signer
@@ -631,8 +620,41 @@ mod tests {
 
     #[test]
     fn fold_uses_full_unicode_case_folding() {
-        assert_eq!(fold("Straße"), "strasse");
-        assert_eq!(fold("Σς"), "σσ");
+        assert_eq!(crate::content::unicode_fold("Straße"), "strasse");
+        assert_eq!(crate::content::unicode_fold("Σς"), "σσ");
+    }
+
+    #[test]
+    fn hashtag_mutes_share_unicode_normalization_for_settings_tags_and_content() {
+        let keys = Keys::generate();
+        let event = EventBuilder::new(
+            Kind::TextNote,
+            "a #Straße mention, **#STRASSE**, `#Ｓｔｒａｓｓｅ`, https://example.test/#strasse",
+        )
+        .tag(Tag::parse(["t", "ＳＴＲＡＳＳＥ"]).unwrap())
+        .finalize(&keys)
+        .unwrap();
+        let mut moderation = Moderation {
+            blocks: Some(HashSet::new()),
+            mutes_ready: true,
+            ..Moderation::default()
+        };
+        moderation
+            .apply(ModerationSettings {
+                muted_hashtags: vec!["#Ｓｔｒａｓｓｅ".into()],
+                ..ModerationSettings::default()
+            })
+            .unwrap();
+
+        assert_eq!(moderation.settings.muted_hashtags, ["strasse"]);
+        assert!(moderation.local.matches(&event));
+        assert_eq!(
+            crate::content::hashtags_in_text(
+                "plain #Straße `#ＳＴＲＡＳＳＥ` https://e.test/#strasse"
+            ),
+            ["strasse", "strasse", "strasse"]
+        );
+        assert_eq!(moderation.decision(&event, None), PostVisibility::Muted);
     }
 
     #[test]
@@ -684,6 +706,67 @@ mod tests {
             .unwrap();
         assert!(moderation.ready());
         assert_eq!(moderation.next_expiration(), None);
+    }
+
+    #[test]
+    fn discovery_excludes_blocks_and_private_author_mutes() {
+        let blocked = Keys::generate().public_key();
+        let private_muted = Keys::generate().public_key();
+        let mut moderation = Moderation::default();
+        moderation
+            .update_host(crate::HostModerationSnapshot {
+                revision: 1,
+                blocked: vec![blocked.to_hex()],
+                mute_list: Some(crate::HostMuteList {
+                    event_id: None,
+                    created_at: None,
+                    public_tags: Vec::new(),
+                    private_tags: vec![vec!["p".into(), private_muted.to_hex()]],
+                }),
+            })
+            .unwrap();
+
+        assert!(!moderation.discovery_allowed(blocked));
+        assert!(!moderation.discovery_allowed(private_muted));
+        assert!(moderation.discovery_allowed(Keys::generate().public_key()));
+    }
+
+    #[test]
+    fn unknown_social_distance_fails_closed_when_a_distance_limit_is_set() {
+        let author = Keys::generate().public_key();
+        let event = Event::new(
+            EventId::from_byte_array([0; 32]),
+            author,
+            Timestamp::from_secs(1),
+            Kind::TextNote,
+            Vec::new(),
+            "post",
+            Signature::from_byte_array([0; 64]),
+        );
+        let mut moderation = Moderation {
+            blocks: Some(HashSet::new()),
+            mutes_ready: true,
+            ..Moderation::default()
+        };
+        moderation
+            .apply(ModerationSettings {
+                max_social_distance: Some(1),
+                ..ModerationSettings::default()
+            })
+            .unwrap();
+
+        assert_eq!(
+            moderation.decision(&event, None),
+            PostVisibility::DistanceUnavailable
+        );
+        assert_eq!(
+            moderation.decision(&event, Some(&BTreeMap::from([(author, 1)]))),
+            PostVisibility::Visible
+        );
+        assert_eq!(
+            moderation.decision(&event, Some(&BTreeMap::from([(author, 2)]))),
+            PostVisibility::Filtered
+        );
     }
 
     fn host_snapshot(

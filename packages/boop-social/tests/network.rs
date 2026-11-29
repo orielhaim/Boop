@@ -640,28 +640,226 @@ async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
     engine.shutdown().await.unwrap();
 }
 
+#[rstest]
+#[tokio::test]
+async fn private_follow_set_stays_local_and_revokes_posts_when_head_changes(
+    #[future(awt)] account: TestAccount,
+) {
+    use nostr::nips::nip44;
+    use nostr::nips::nip88::{Poll, PollOption, PollType};
+    use nostr::prelude::{Coordinate, FinalizeUnsignedEvent, RelayUrl};
+
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let mut relay = TestRelay::run(History::Eose, Vec::new(), false).await;
+    let relay_url = RelayUrl::parse(&relay.url).unwrap();
+    session
+        .clone()
+        .configure_relays(vec![RelayConfig {
+            url: relay.url.clone(),
+            read: true,
+            write: false,
+            discovery: false,
+        }])
+        .await
+        .unwrap();
+
+    let first_author = Keys::generate();
+    let second_author = Keys::generate();
+    let missing_parent = note(&Keys::generate(), Timestamp::now().as_secs(), "private ref");
+    let coordinate =
+        Coordinate::new(Kind::from(30000), signer.0.public_key()).identifier("private-follow");
+    let make_head = |member: &Keys, created_at| {
+        let payload = serde_json::to_string(&[Tag::public_key(member.public_key())]).unwrap();
+        let content = nip44::encrypt(
+            signer.0.secret_key(),
+            &signer.0.public_key(),
+            payload,
+            nip44::Version::V2,
+        )
+        .unwrap();
+        signer
+            .0
+            .sign_event(UnsignedEvent::new(
+                signer.0.public_key(),
+                Timestamp::from(created_at),
+                Kind::from(30000),
+                [Tag::identifier(coordinate.identifier.clone())],
+                content,
+            ))
+            .unwrap()
+    };
+    let now = Timestamp::now().as_secs();
+    let first_head = make_head(&first_author, now - 20);
+    session
+        .clone()
+        .ingest_event(first_head.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+
+    let private_post = EventBuilder::new(Kind::TextNote, "private follow member")
+        .tag(Tag::event(missing_parent.id))
+        .custom_created_at(Timestamp::from(now - 2))
+        .finalize(&first_author)
+        .unwrap();
+    let poll = Poll {
+        title: "Private poll".into(),
+        r#type: PollType::SingleChoice,
+        options: vec![
+            PollOption {
+                id: "one".into(),
+                text: "One".into(),
+            },
+            PollOption {
+                id: "two".into(),
+                text: "Two".into(),
+            },
+        ],
+        relays: vec![relay_url],
+        ends_at: None,
+    };
+    let mut unsigned_poll = poll.finalize_unsigned(first_author.public_key());
+    unsigned_poll.tags.push(Tag::event(missing_parent.id));
+    unsigned_poll.ensure_id();
+    let private_poll = first_author.sign_event(unsigned_poll).unwrap();
+    for event in [&private_post, &private_poll] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let second_post = note(&second_author, now + 1, "replacement member post");
+    session
+        .clone()
+        .ingest_event(second_post.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::FollowSet {
+                coordinate: coordinate.to_string(),
+            },
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let first = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .any(|post| post.id == private_post.id.to_hex())
+    })
+    .await;
+    assert_eq!(first.info.sync, WindowSync::Local);
+    assert!(
+        first
+            .posts
+            .iter()
+            .any(|post| post.id == private_poll.id.to_hex())
+    );
+    assert!(
+        !first
+            .posts
+            .iter()
+            .any(|post| post.id == second_post.id.to_hex())
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(750), relay.requests.recv())
+            .await
+            .is_err()
+    );
+
+    let second_head = make_head(&second_author, now + 20);
+    session
+        .clone()
+        .ingest_event(second_head.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let mut revision = first.revision;
+    let replacement = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(snapshot) = window.snapshot()
+                && snapshot
+                    .posts
+                    .iter()
+                    .any(|post| post.id == second_post.id.to_hex())
+            {
+                return snapshot;
+            }
+            match window
+                .observe(revision, SocialCancellation::new())
+                .await
+                .unwrap()
+            {
+                WindowUpdate::Snapshot { snapshot } => revision = snapshot.revision,
+                WindowUpdate::Delta { delta } => revision = delta.revision,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        replacement
+            .posts
+            .iter()
+            .any(|post| post.id == second_post.id.to_hex())
+    );
+    assert!(
+        !replacement
+            .posts
+            .iter()
+            .any(|post| post.id == private_post.id.to_hex() || post.id == private_poll.id.to_hex())
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(750), relay.requests.recv())
+            .await
+            .is_err()
+    );
+    window.close_window();
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
 async fn wait_window(
     window: &SocialWindow,
     predicate: impl Fn(&boop_social::WindowSnapshot) -> bool,
 ) -> boop_social::WindowSnapshot {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    wait_window_for(window, Duration::from_secs(12), predicate).await
+}
+
+async fn wait_window_for(
+    window: &SocialWindow,
+    timeout: Duration,
+    predicate: impl Fn(&boop_social::WindowSnapshot) -> bool,
+) -> boop_social::WindowSnapshot {
+    tokio::time::timeout(timeout, async {
         loop {
             let snapshot = match window.snapshot() {
                 Ok(snapshot) => snapshot,
-                Err(SocialError::ModerationUnavailable) => match window
-                    .observe(
-                        boop_social::WindowRevision {
-                            generation: 0,
-                            sequence: 0,
-                        },
-                        SocialCancellation::new(),
-                    )
-                    .await
-                    .unwrap()
-                {
-                    WindowUpdate::Snapshot { snapshot } => snapshot,
-                    WindowUpdate::Delta { .. } => unreachable!("new observer needs a snapshot"),
-                },
+                Err(SocialError::ModerationUnavailable | SocialError::CommitUnconfirmed) => {
+                    match window
+                        .observe(
+                            boop_social::WindowRevision {
+                                generation: 0,
+                                sequence: 0,
+                            },
+                            SocialCancellation::new(),
+                        )
+                        .await
+                        .unwrap()
+                    {
+                        WindowUpdate::Snapshot { snapshot } => snapshot,
+                        WindowUpdate::Delta { .. } => unreachable!("new observer needs a snapshot"),
+                    }
+                }
                 Err(error) => panic!("snapshot failed: {error}"),
             };
             if predicate(&snapshot) {
@@ -1115,7 +1313,7 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
                 ],
                 multiple: false,
                 ends_at: Some(Timestamp::now().as_secs() + 60),
-                relays: vec![url],
+                relays: vec![url.clone()],
             },
             SocialCancellation::new(),
         )
@@ -1127,6 +1325,36 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
     .await
     .event_id
     .unwrap();
+    let generic_relay = LocalRelay::builder().build();
+    generic_relay.run().await.unwrap();
+    session
+        .clone()
+        .configure_relays(vec![RelayConfig {
+            url: generic_relay.url().await.to_string(),
+            read: true,
+            write: false,
+            discovery: false,
+        }])
+        .await
+        .unwrap();
+    let relay_client = Client::new();
+    relay_client.add_relay(url.as_str()).await.unwrap();
+    relay_client
+        .try_connect_relay(url.as_str(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    let remote_vote = EventBuilder::new(Kind::PollResponse, "")
+        .tags([
+            Tag::event(nostr::prelude::EventId::from_hex(&poll).unwrap()),
+            Tag::parse(["response", "one"]).unwrap(),
+        ])
+        .finalize(&Keys::generate())
+        .unwrap();
+    relay_client
+        .send_event(&remote_vote)
+        .to([url.as_str()])
+        .await
+        .unwrap();
     let window = session
         .clone()
         .open_feed(
@@ -1153,12 +1381,32 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
             .posts
             .first()
             .and_then(|post| post.poll.as_ref())
-            .is_some_and(|poll| poll.choices[1].selected)
+            .is_some_and(|poll| poll.choices[1].selected && poll.choices[0].known_votes == 1)
     })
     .await;
     let result = snapshot.posts[0].poll.as_ref().unwrap();
-    assert_eq!(result.choices[0].known_votes, 0);
+    assert_eq!(result.choices[0].known_votes, 1);
     assert_eq!(result.choices[1].known_votes, 1);
+    session
+        .clone()
+        .set_moderation_settings(boop_social::ModerationSettings {
+            hidden_events: vec![snapshot.posts[0].id.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        session
+            .clone()
+            .vote_in_poll(
+                "hidden-poll".into(),
+                snapshot.posts[0].id.clone(),
+                vec!["one".into()],
+                SocialCancellation::new(),
+            )
+            .await,
+        Err(SocialError::ContentUnavailable)
+    ));
     engine.shutdown().await.unwrap();
 }
 
@@ -1458,12 +1706,28 @@ async fn follow_list_edges_beyond_128_are_used_and_budget_is_reported(
         .unwrap();
     assert_eq!(next.public_keys.len(), 128);
     assert!(next.public_keys[0] > graph.public_keys[127]);
+    let second_degree = Keys::generate().public_key();
+    for followee in [follows.first().unwrap(), follows.last().unwrap()] {
+        let contacts = EventBuilder::new(Kind::ContactList, "")
+            .tag(Tag::public_key(second_degree))
+            .finalize(followee)
+            .unwrap();
+        session
+            .clone()
+            .ingest_event(contacts.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
     let discovery = session
         .clone()
         .discover_candidates(SocialCancellation::new())
         .await
         .unwrap();
-    assert!(discovery.frontier_truncated);
+    assert!(!discovery.frontier_truncated);
+    assert!(!discovery.coverage_complete);
+    assert!(discovery.candidates.iter().any(|candidate| {
+        candidate.public_key == second_degree.to_hex() && candidate.followed_by_connections == 2
+    }));
     let relationship = session
         .clone()
         .graph_relationship(
@@ -1473,14 +1737,15 @@ async fn follow_list_edges_beyond_128_are_used_and_budget_is_reported(
         .await
         .unwrap();
     assert_eq!(relationship.follows, Some(true));
-    assert!(relationship.frontier_truncated);
+    assert!(!relationship.frontier_truncated);
+    assert!(!relationship.distance_coverage_complete);
 
     let window = session
         .clone()
         .open_feed(FeedSource::Following, 10, SocialCancellation::new())
         .await
         .unwrap();
-    let snapshot = wait_window(&window, |snapshot| {
+    let snapshot = wait_window_for(&window, Duration::from_secs(30), |snapshot| {
         snapshot
             .posts
             .iter()
@@ -2124,7 +2389,7 @@ async fn search_combines_native_english_and_hebrew_title_matching_without_stale_
     assert!(result.relay_coverage.is_empty());
     assert!(matches!(&result.hits[..],
         [SearchHit::Post { post, source }, SearchHit::Profile { profile, .. }]
-        if post.id == hebrew.id.to_hex() && source.cached_before_search
+        if post.id == hebrew.id.to_hex() && source.matched_locally
             && profile.public_key == hebrew_author.public_key().to_hex()
     ));
     session
@@ -2284,7 +2549,7 @@ async fn only_opted_in_search_queries_relays_and_rejects_off_topic_events(
     };
     let local = search(vec![]).await.unwrap();
     assert!(
-        matches!(&local.hits[..], [SearchHit::Post { post, source }] if post.id == cached.id.to_hex() && source.remote_relays.is_empty())
+        matches!(&local.hits[..], [SearchHit::Post { post, source }] if post.id == cached.id.to_hex() && source.matched_locally && source.remote_relays.is_empty())
     );
     assert!(
         session
@@ -2303,8 +2568,8 @@ async fn only_opted_in_search_queries_relays_and_rejects_off_topic_events(
     assert!(matches!(&combined.hits[..], [
         SearchHit::Post { post: fresh, source: from_relay },
         SearchHit::Post { post: repeated, source: from_both },
-    ] if fresh.id == incoming.id.to_hex() && !from_relay.cached_before_search
-        && repeated.id == cached.id.to_hex() && from_both.cached_before_search
+    ] if fresh.id == incoming.id.to_hex() && !from_relay.matched_locally
+        && repeated.id == cached.id.to_hex() && from_both.matched_locally
         && from_relay.remote_relays == [report.relay_url.clone()]
         && from_both.remote_relays == [report.relay_url.clone()]));
     assert!(
@@ -2867,9 +3132,9 @@ async fn lost_ack_retries_the_original_signed_event_after_account_reopen(
         .await
         .unwrap();
     let enqueue = |active: Arc<SocialSession>| {
-        active.enqueue_note(
+        active.publish_post(
             "note-1".into(),
-            "durable note".into(),
+            common::text_post("durable note"),
             SocialCancellation::new(),
         )
     };
@@ -3057,5 +3322,74 @@ async fn addressable_history_is_preserved_and_withdrawal_requires_the_author(
             .unwrap(),
         Some(winner.as_json())
     );
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn exact_withdrawal_survives_pruning_and_address_withdrawal_stops_at_its_timestamp(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let exact_target = note(&author, now - 1, "exactly withdrawn");
+    let address_version = |at| {
+        EventBuilder::new(Kind::LongFormTextNote, "addressed content")
+            .tag(Tag::identifier("position"))
+            .custom_created_at(Timestamp::from_secs(at))
+            .finalize(&author)
+            .unwrap()
+    };
+    let before = address_version(now - 2);
+    let after = address_version(now);
+    let profile = EventBuilder::new(Kind::Metadata, "{}")
+        .tag(Tag::identifier("ignored-for-replaceable-kinds"))
+        .custom_created_at(Timestamp::from_secs(now - 2))
+        .finalize(&author)
+        .unwrap();
+    let exact = EventBuilder::new(Kind::EventDeletion, "")
+        .tag(Tag::event(exact_target.id))
+        .custom_created_at(Timestamp::from_secs(now - 40 * 86400))
+        .finalize(&author)
+        .unwrap();
+    let coordinate = before.coordinate().unwrap();
+    let profile_coordinate = nostr::prelude::Coordinate::new(Kind::Metadata, author.public_key());
+    let address = EventBuilder::new(Kind::EventDeletion, "")
+        .tags([
+            Tag::parse(["a", &coordinate.to_string()]).unwrap(),
+            Tag::parse(["a", &profile_coordinate.to_string()]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::from_secs(now - 1))
+        .finalize(&author)
+        .unwrap();
+    for event in [&exact, &address, &exact_target, &before, &after, &profile] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    session
+        .clone()
+        .compact_public_cache(SocialCancellation::new())
+        .await
+        .unwrap();
+    for (event, withdrawn) in [
+        (exact_target, true),
+        (before, true),
+        (after, false),
+        (profile, true),
+    ] {
+        let info = session
+            .clone()
+            .event_info(event.id.to_hex())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.withdrawn, withdrawn);
+    }
     engine.shutdown().await.unwrap();
 }

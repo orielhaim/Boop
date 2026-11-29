@@ -5,15 +5,14 @@ use nostr::prelude::{Coordinate, Event, EventId, Filter, Kind, PublicKey, Tag, T
 use nostrdb::Note;
 
 use crate::host::parse_account;
-use crate::presentation::{POST_KINDS, ReadView, event_from_note, native_filter};
+use crate::presentation::{POST_KINDS, ReadView};
 use crate::protocol;
 use crate::runtime::Operation;
-use crate::storage::public_error;
+use crate::storage::{event_from_note, native_filter, public_error};
 use crate::{SocialError, relay};
 
 const LOCAL_AUTHORS: usize = 12;
 const BOOKMARK_BATCH: usize = 48;
-const NDB_SEARCH_LIMIT: usize = 128;
 
 #[derive(Clone, Debug, uniffi::Enum)]
 pub enum FeedSource {
@@ -25,7 +24,6 @@ pub enum FeedSource {
     Bookmarks { identifier: Option<String> },
     PrivateBookmarks { identifier: Option<String> },
     Relay { url: String },
-    Search { query: String },
 }
 
 pub(crate) enum Source {
@@ -37,11 +35,12 @@ pub(crate) enum Source {
     Bookmarks(Coordinate),
     PrivateBookmarks(Coordinate),
     Relay(String),
-    Search(String),
 }
 
 pub(crate) struct FeedQuery {
     pub(crate) filters: Vec<Filter>,
+    pub(crate) network_filters: Vec<Filter>,
+    pub(crate) has_private_members: bool,
     pub(crate) authority: Option<Filter>,
     pub(crate) graph_inputs: Vec<Filter>,
     pub(crate) network: FeedNetwork,
@@ -62,18 +61,6 @@ impl Source {
         viewer: PublicKey,
         loopback: bool,
     ) -> Result<Self, SocialError> {
-        let text = |text: String, max| {
-            let text = text.trim();
-            if text.is_empty()
-                || text.len() > max
-                || text.chars().any(char::is_control)
-                || crate::content::contains_secret_identifier(text)
-            {
-                Err(SocialError::InvalidConfiguration)
-            } else {
-                Ok(text.to_owned())
-            }
-        };
         let bookmark_coordinate = |identifier: Option<String>| {
             let kind = Kind::from(if identifier.is_some() { 30003 } else { 10003 });
             let identifier = identifier.unwrap_or_default();
@@ -105,7 +92,8 @@ impl Source {
                 Self::FollowSet(address)
             }
             FeedSource::Hashtag { hashtag } => Self::Hashtag(
-                crate::content::hashtag(&hashtag).ok_or(SocialError::InvalidConfiguration)?,
+                crate::content::normalize_hashtag(&hashtag)
+                    .ok_or(SocialError::InvalidConfiguration)?,
             ),
             FeedSource::Bookmarks { identifier } => {
                 Self::Bookmarks(bookmark_coordinate(identifier)?)
@@ -123,7 +111,6 @@ impl Source {
                 }
                 Self::Relay(url)
             }
-            FeedSource::Search { query } => Self::Search(text(query, 128)?),
         })
     }
 
@@ -138,6 +125,8 @@ impl Source {
         let mut graph_inputs = Vec::new();
         let mut network = FeedNetwork::Configured;
         let mut next_expiration = None;
+        let mut network_filters = None;
+        let mut has_private_members = false;
         let now = crate::time::to_nostr(crate::time::now());
         let mut list = |address: &Coordinate, private| -> Result<Option<Event>, SocialError> {
             let event = if private {
@@ -163,20 +152,36 @@ impl Source {
                     Self::FollowSet(address) => address,
                     _ => &follows,
                 };
-                let filter = protocol::replacement_filter(address);
+                let private_follow_set =
+                    matches!(self, Self::FollowSet(_)) && address.public_key == viewer;
+                if !private_follow_set {
+                    authority = Some(protocol::replacement_filter(address));
+                }
                 let mut authors = BTreeSet::new();
+                let mut public_authors = BTreeSet::new();
                 if matches!(self, Self::Following) {
                     authors.insert(viewer);
+                    public_authors.insert(viewer);
                 }
-                if let Some(event) = list(address, false)? {
-                    authors.extend(event.tags.public_keys().filter(|key| key.xonly().is_ok()));
+                if let Some(event) = list(address, private_follow_set)? {
+                    let private_tags = if private_follow_set {
+                        Some(
+                            read.private_list(address, event.id)
+                                .ok_or(SocialError::IdentityUnavailable)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let (listed_public, listed_private) = follow_set_authors(&event, private_tags);
+                    has_private_members = !listed_private.is_empty();
+                    authors.extend(listed_public.iter().copied());
+                    authors.extend(listed_private);
+                    public_authors.extend(listed_public);
                 }
-                authority = Some(filter);
-                let authors: Vec<_> = authors.into_iter().collect();
-                authors
-                    .chunks(LOCAL_AUTHORS)
-                    .map(|keys| base().authors(keys.iter().copied()))
-                    .collect()
+                let public_filters = author_filters(public_authors, &base);
+                let all_filters = author_filters(authors, &base);
+                network_filters = Some(public_filters);
+                all_filters
             }
             Self::Profile(key) => vec![base().author(*key)],
             Self::Discover => {
@@ -211,18 +216,101 @@ impl Source {
                 network = FeedNetwork::Selected(url.clone());
                 vec![base()]
             }
-            Self::Search(query) => {
-                network = FeedNetwork::Local;
-                vec![base().search(query.clone())]
-            }
         };
+        let network_filters = network_filters.unwrap_or_else(|| filters.clone());
+        if matches!(self, Self::Following | Self::FollowSet(_)) {
+            network = if network_filters.is_empty() {
+                FeedNetwork::Local
+            } else {
+                FeedNetwork::Configured
+            };
+        }
         Ok(FeedQuery {
             filters,
+            network_filters,
+            has_private_members,
             authority,
             graph_inputs,
             network,
             next_expiration,
         })
+    }
+}
+
+fn follow_set_authors(
+    event: &Event,
+    private_tags: Option<&[Tag]>,
+) -> (BTreeSet<PublicKey>, BTreeSet<PublicKey>) {
+    let public = event
+        .tags
+        .public_keys()
+        .filter(|key| key.xonly().is_ok())
+        .collect();
+    let private = private_tags
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| {
+            crate::lists::ListEntry::from_tag(tag, crate::lists::ListKind::FollowSet).and_then(
+                |entry| match entry {
+                    crate::lists::ListEntry::Author { public_key } => {
+                        parse_account(&public_key).ok()
+                    }
+                    _ => None,
+                },
+            )
+        })
+        .collect();
+    (public, private)
+}
+
+fn author_filters(authors: BTreeSet<PublicKey>, base: &impl Fn() -> Filter) -> Vec<Filter> {
+    authors
+        .into_iter()
+        .collect::<Vec<_>>()
+        .chunks(LOCAL_AUTHORS)
+        .map(|keys| base().authors(keys.iter().copied()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys};
+
+    #[test]
+    fn private_follow_members_stay_out_of_network_filters() {
+        let public_member = Keys::generate().public_key();
+        let private_member = Keys::generate().public_key();
+        let owner = Keys::generate();
+        let event = EventBuilder::new(Kind::from(30000), "")
+            .tag(Tag::public_key(public_member))
+            .finalize(&owner)
+            .unwrap();
+        let private_tags = [crate::lists::ListEntry::Author {
+            public_key: private_member.to_hex(),
+        }
+        .tag(crate::lists::ListKind::FollowSet)
+        .unwrap()];
+        let (public, private) = follow_set_authors(&event, Some(&private_tags));
+        let all = public.union(&private).copied().collect();
+        let base = || Filter::new().kind(Kind::TextNote);
+        let local_filters = author_filters(all, &base);
+        let network_filters = author_filters(public, &base);
+
+        let all_local = local_filters
+            .iter()
+            .flat_map(|filter| filter.authors.iter().flatten())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let all_network = network_filters
+            .iter()
+            .flat_map(|filter| filter.authors.iter().flatten())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert!(all_local.contains(&public_member));
+        assert!(all_local.contains(&private_member));
+        assert!(all_network.contains(&public_member));
+        assert!(!all_network.contains(&private_member));
     }
 }
 
@@ -283,7 +371,6 @@ pub(crate) struct Key {
 
 pub(crate) struct Page {
     pub(crate) rows: Vec<(Key, Event)>,
-    pub(crate) search_limited: bool,
 }
 
 impl Key {
@@ -308,7 +395,6 @@ impl FeedQuery {
         let mut chosen: BTreeMap<Key, Event> = BTreeMap::new();
         let mut heads = BTreeMap::new();
         let mut scanned = 0usize;
-        let mut search_limited = false;
         for filter in &self.filters {
             let mut filter = filter.clone();
             if let Some(upper) = upper {
@@ -317,8 +403,7 @@ impl FeedQuery {
             if let Some(lower) = lower {
                 filter = filter.since(Timestamp::from_secs(lower.time));
             }
-            let time_ordered = filter.ids.is_none() && filter.search.is_none();
-            let before = scanned;
+            let time_ordered = filter.ids.is_none();
             let native = native_filter(&filter)?;
             let native = if let FeedNetwork::Selected(url) = &self.network {
                 nostrdb::Filter::copy_from(&native)
@@ -393,12 +478,8 @@ impl FeedQuery {
                     ControlFlow::Continue(Ok(()))
                 })
                 .map_err(public_error)??;
-            search_limited |= filter.search.is_some() && scanned - before >= NDB_SEARCH_LIMIT;
         }
         let rows = chosen.into_iter().rev().collect();
-        Ok(Page {
-            rows,
-            search_limited,
-        })
+        Ok(Page { rows })
     }
 }

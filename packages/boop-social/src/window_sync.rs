@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use futures::future::{BoxFuture, join_all};
 use jiff::{SignedDuration, Timestamp};
-use nostr::prelude::{Filter, PublicKey};
+use nostr::prelude::{Filter, Kind, PublicKey};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -15,9 +15,7 @@ use crate::runtime::Operation;
 use crate::sync::{self, History, Scope};
 use crate::time;
 use crate::window::Plan;
-use crate::{
-    CoverageState, SocialCancellation, SocialError, SocialSession, SocialWindow, WindowSync,
-};
+use crate::{CoverageState, SocialError, SocialSession, SocialWindow, WindowSync};
 
 const MAX_HISTORY_ROUTES: usize = 24;
 const MAX_LIVE_ROUTES: usize = 2;
@@ -66,7 +64,7 @@ pub(crate) async fn run(
         else {
             break;
         };
-        let operation = operation(&stop, Some(session.options.deadline()));
+        let operation = Operation::background(&stop, Some(session.options.deadline()));
         if plan.network == FeedNetwork::Local {
             state.live = None;
         } else {
@@ -241,6 +239,7 @@ async fn update(
         }
         incomplete |= !range_complete;
     }
+    let related_count = routes.related.values().map(Vec::len).sum::<usize>();
     incomplete |= !sync_related(
         session,
         network,
@@ -249,6 +248,7 @@ async fn update(
         &mut state.related_attempts,
     )
     .await;
+    state.more_unattempted |= state.related_attempts.len() < related_count;
     if session
         .with_store(operation, |store| Ok(store.cache_epoch()))
         .await?
@@ -317,6 +317,7 @@ async fn route(
         .chain(
             plan.related
                 .iter()
+                .filter(|_| plan.route_related)
                 .filter_map(|filter| filter.authors.as_ref())
                 .flatten()
                 .copied(),
@@ -355,7 +356,7 @@ async fn route(
         .read_routes(&authors, &fallback, session.options.allow_loopback_relay)
         .await?;
     let routed: std::collections::HashSet<_> = read.values().flatten().copied().collect();
-    let unrouted = !matches!(plan.network, FeedNetwork::Selected(_))
+    let mut unrouted = !matches!(plan.network, FeedNetwork::Selected(_))
         && authors.iter().any(|author| !routed.contains(author));
     let mut feed = Routes::new();
     if plan.network != FeedNetwork::PublicReferences {
@@ -374,7 +375,7 @@ async fn route(
         FeedNetwork::Selected(url) => vec![url.clone()],
         _ => fallback,
     };
-    for filter in plan
+    let derived = plan
         .missing
         .iter()
         .chain(if plan.network == FeedNetwork::PublicReferences {
@@ -382,8 +383,8 @@ async fn route(
         } else {
             &[]
         })
-        .chain(&plan.related)
-    {
+        .chain(&plan.related);
+    for filter in derived.filter(|_| plan.route_related) {
         if filter.authors.is_some() && !matches!(plan.network, FeedNetwork::Selected(_)) {
             route_filter(&mut related, filter, &fallback, &read);
         } else {
@@ -397,9 +398,20 @@ async fn route(
             }
         }
     }
+    for scope in plan.poll_votes.iter().filter(|_| plan.route_related) {
+        let (urls, complete) = scope.routes(session.options.allow_loopback_relay);
+        unrouted |= !complete;
+        for url in urls {
+            add(&mut related, &url, scope.filter.clone());
+        }
+    }
     let mut live = Routes::new();
+    let now = time::to_nostr(time::now());
     for (url, filters) in feed.iter().chain(&related) {
-        for filter in filters.iter().filter(|filter| filter.ids.is_none()) {
+        for filter in filters
+            .iter()
+            .filter(|filter| filter.ids.is_none() && filter.until.is_none_or(|until| until >= now))
+        {
             let is_feed = feed
                 .get(url)
                 .is_some_and(|filters| filters.contains(filter));
@@ -487,18 +499,7 @@ async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> bool {
             scope.relay_specific = selected;
             scope = scope.stable_window(lane);
             let url = &key.0;
-            let result = with_peer(network, url, operation, |peer| {
-                Box::pin(async move {
-                    let (_, reports) =
-                        sync::history(session, &peer, url, &scope, operation).await?;
-                    Ok(reports.last().is_some_and(|last| {
-                        last.state == CoverageState::Complete
-                            && last.until == time::to_nostr(history.until).as_secs()
-                            && last.complete_through == Some(last.until)
-                    }))
-                })
-            })
-            .await;
+            let result = read_history(session, network, url, &scope, operation).await;
             (key, result.unwrap_or(false))
         },
     ))
@@ -543,7 +544,10 @@ async fn sync_related(
             })
             .collect();
         available.sort_by_key(|(key, _)| attempted.get(key).map(|(at, _)| *at));
-        let (exact, broad): (Vec<_>, Vec<_>) = available
+        let (votes, generic): (Vec<_>, Vec<_>) = available
+            .into_iter()
+            .partition(|(_, filter)| is_vote_scope(filter));
+        let (exact, broad): (Vec<_>, Vec<_>) = generic
             .into_iter()
             .partition(|(_, filter)| filter.ids.is_some());
         batches.extend(
@@ -552,19 +556,43 @@ async fn sync_related(
                 .chain(broad.chunks(RELATED_BATCH))
                 .map(|batch| (url.clone(), batch.to_vec())),
         );
+        batches.extend(votes.into_iter().map(|work| (url.clone(), vec![work])));
     }
     batches.sort_by_key(|(_, batch)| attempted.get(&batch[0].0).map(|(at, _)| *at));
     let reports = join_all(batches.into_iter().take(MAX_RELATED_BATCHES).map(
         |(url, batch)| async move {
             let (keys, filters): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
             let url = url.as_str();
-            let result = with_peer(network, url, operation, |peer| {
-                Box::pin(
-                    async move { sync::related(session, &peer, url, &filters, operation).await },
-                )
-            })
-            .await;
-            (keys, matches!(result, Ok(CoverageState::Complete)))
+            let complete = if let [filter] = filters.as_slice()
+                && is_vote_scope(filter)
+            {
+                let now = time::now();
+                let since = filter
+                    .since
+                    .and_then(|time| time::from_seconds(time.as_secs()));
+                let until = filter
+                    .until
+                    .and_then(|end| time::from_seconds(end.as_secs()))
+                    .map_or(now, |end| end.min(now));
+                if let Some(since) = since.filter(|since| *since <= until) {
+                    let scope = Scope::new(filter.clone(), History { since, until })
+                        .stable_window(sync::WindowHistoryLane::Latest);
+                    read_history(session, network, url, &scope, operation)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            } else {
+                let result = with_peer(network, url, operation, |peer| {
+                    Box::pin(async move {
+                        sync::related(session, &peer, url, &filters, operation).await
+                    })
+                })
+                .await;
+                matches!(result, Ok(CoverageState::Complete))
+            };
+            (keys, complete)
         },
     ))
     .await;
@@ -581,6 +609,33 @@ async fn sync_related(
         .filter(|key| attempted.get(key).is_some_and(|(_, complete)| *complete))
         .count()
         == expected
+}
+
+fn is_vote_scope(filter: &Filter) -> bool {
+    filter
+        .kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.len() == 1 && kinds.contains(&Kind::PollResponse))
+}
+
+async fn read_history(
+    session: &SocialSession,
+    network: &Network,
+    url: &str,
+    scope: &Scope,
+    operation: &Operation,
+) -> Result<bool, SocialError> {
+    with_peer(network, url, operation, |peer| {
+        Box::pin(async move {
+            let (_, reports) = sync::history(session, &peer, url, scope, operation).await?;
+            Ok(reports.last().is_some_and(|last| {
+                last.state == CoverageState::Complete
+                    && last.until == time::to_nostr(scope.range.until).as_secs()
+                    && last.complete_through == Some(last.until)
+            }))
+        })
+    })
+    .await
 }
 
 async fn with_peer<'a, T>(
@@ -603,7 +658,7 @@ pub(crate) async fn follow(
     url: String,
     filters: Vec<Filter>,
 ) {
-    let operation = operation(&stop, None);
+    let operation = Operation::background(&stop, None);
     let mut since = time::now();
     let mut delay = Duration::from_secs(1);
     while !stop.is_cancelled() {
@@ -629,13 +684,4 @@ pub(crate) async fn follow(
         }
         delay = (delay * 2).min(CATCH_UP);
     }
-}
-
-fn operation(stop: &CancellationToken, timeout: Option<Duration>) -> Operation {
-    Operation::new(
-        stop.clone(),
-        SocialCancellation::new(),
-        CancellationToken::new(),
-        timeout,
-    )
 }

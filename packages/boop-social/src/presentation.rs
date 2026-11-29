@@ -10,13 +10,14 @@ use nostr::nips::nip30::Nip30Tag;
 use nostr::nips::nip73::ExternalContentId;
 use nostr::prelude::{
     Coordinate, Event, EventId, Filter, Kind, MatchEventOptions, Metadata, PublicKey, RelayUrl,
-    Signature, SingleLetterTag, Tag, Timestamp,
+    SingleLetterTag, Tag, Timestamp,
 };
-use nostrdb::{Filter as NativeFilter, Ndb, NdbStrVariant, Note, Transaction};
+use nostrdb::{Ndb, Transaction};
 use rusqlite::Connection;
 
 use crate::content::{self, ContentDocument, ContentNode};
 use crate::media::{self, MediaAttachment};
+use crate::storage::{event_from_note, native_filter, read_event};
 use crate::{PublicationState, SocialError, protocol, publication, relay};
 
 const FILTER_BATCH: usize = 48;
@@ -60,6 +61,8 @@ pub enum PostVisibility {
     Blocked,
     Hidden,
     Filtered,
+    /// The requested social-distance policy cannot be evaluated from locally observed lists.
+    DistanceUnavailable,
     ModerationUnavailable,
 }
 
@@ -506,102 +509,6 @@ pub(crate) fn post_kind(kind: Kind) -> bool {
     PostKind::from_nostr(kind).is_some()
 }
 
-pub(crate) fn native_filter(filter: &Filter) -> Result<NativeFilter, SocialError> {
-    let ids = filter.ids.as_ref().map_or(0, BTreeSet::len)
-        + filter.authors.as_ref().map_or(0, BTreeSet::len);
-    let tag_bytes = filter
-        .generic_tags
-        .values()
-        .flatten()
-        .map(|value| value.len() + 8)
-        .sum::<usize>();
-    let tag_count = filter
-        .generic_tags
-        .values()
-        .map(BTreeSet::len)
-        .sum::<usize>();
-    let data = ids * 32 + tag_bytes + filter.search.as_ref().map_or(0, String::len);
-    let elements = (ids + tag_count + 24) * 8;
-    // The native builder splits each 4 KiB page into element and data arenas.
-    let pages = 1 + (data / 3072).max(elements / 1024);
-    if pages > 256 || filter.generic_tags.len() > 4 {
-        return Err(SocialError::InvalidConfiguration);
-    }
-    let mut out = NativeFilter::new_with_capacity(pages as i32);
-    if let Some(ids) = &filter.ids {
-        out = out.ids(ids.iter().map(EventId::as_bytes));
-    }
-    if let Some(authors) = &filter.authors {
-        out = out.authors(authors.iter().map(PublicKey::as_bytes));
-    }
-    if let Some(kinds) = &filter.kinds {
-        out = out.kinds(kinds.iter().map(|kind| u64::from(kind.as_u16())));
-    }
-    if let Some(since) = filter.since {
-        out = out.since(since.as_secs());
-    }
-    if let Some(until) = filter.until {
-        // NostrDB seeks and matches an exclusive upper time bound.
-        out = out.until(until.as_secs().saturating_add(1));
-    }
-    if let Some(limit) = filter.limit {
-        out = out.limit(limit as u64);
-    }
-    if let Some(search) = &filter.search {
-        if search.contains('\0') {
-            return Err(SocialError::InvalidConfiguration);
-        }
-        out = out.search(search);
-    }
-    for (name, tags) in &filter.generic_tags {
-        out.start_tag_field(name.as_char())
-            .map_err(|_| SocialError::InvalidConfiguration)?;
-        for value in tags.iter() {
-            if value.contains('\0') {
-                return Err(SocialError::InvalidConfiguration);
-            }
-            if let Ok(id) = EventId::from_hex(value) {
-                out.add_id_element(id.as_bytes())
-            } else {
-                out.add_str_element(value)
-            }
-            .map_err(|_| SocialError::InvalidConfiguration)?;
-        }
-        out.end_field();
-    }
-    Ok(out.build())
-}
-
-pub(crate) fn event_from_note(note: &Note<'_>) -> Result<Event, SocialError> {
-    let kind = Kind::from_u16(u16::try_from(note.kind()).map_err(|_| SocialError::InvalidEvent)?);
-    protocol::classify(kind)?;
-    if note.is_rumor()
-        || (crate::lists::is_list(kind) && !crate::lists::encrypted_payload(note.content(), true))
-    {
-        return Err(SocialError::InvalidEvent);
-    }
-    let tags = note
-        .tags()
-        .iter()
-        .map(|tag| {
-            Tag::parse(tag.into_iter().map(|value| match value.variant() {
-                NdbStrVariant::Str(text) => text.to_owned(),
-                NdbStrVariant::Id(bytes) => EventId::from_byte_array(*bytes).to_hex(),
-            }))
-            .map_err(|_| SocialError::InvalidEvent)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Event::new(
-        EventId::from_byte_array(*note.id()),
-        PublicKey::from_slice(note.pubkey()).map_err(|_| SocialError::InvalidEvent)?,
-        Timestamp::from_secs(note.created_at()),
-        kind,
-        tags,
-        note.content(),
-        Signature::from_byte_array(*note.sig()),
-    ))
-}
-
 pub(crate) struct ReadView<'a> {
     pub(crate) db: &'a Ndb,
     pub(crate) transaction: Transaction,
@@ -616,6 +523,7 @@ pub(crate) struct ReadView<'a> {
 pub(crate) struct ProjectedPosts {
     pub(crate) posts: Vec<PostView>,
     pub(crate) related: Vec<Filter>,
+    pub(crate) poll_votes: Vec<crate::polls::VoteScope>,
     pub(crate) missing: Vec<Filter>,
     pub(crate) hints: Vec<String>,
     pub(crate) next_expiration: Option<jiff::Timestamp>,
@@ -681,15 +589,7 @@ impl<'a> ReadView<'a> {
     }
 
     pub(crate) fn event(&self, id: EventId) -> Result<Option<Event>, SocialError> {
-        match self.db.get_note_by_id(&self.transaction, id.as_bytes()) {
-            Ok(note) => match event_from_note(&note) {
-                Ok(event) => Ok(Some(event)),
-                Err(SocialError::InvalidEvent) => Ok(None),
-                Err(error) => Err(error),
-            },
-            Err(nostrdb::Error::NotFound) => Ok(None),
-            Err(_) => Err(SocialError::PublicStorage),
-        }
+        read_event(self.db, &self.transaction, id)
     }
 
     pub(crate) fn resolve(&self, target: &Target) -> Result<Option<Event>, SocialError> {
@@ -837,6 +737,7 @@ impl<'a> ReadView<'a> {
         let mut projected = ProjectedPosts {
             posts: Vec::with_capacity(events.len()),
             related: Vec::new(),
+            poll_votes: Vec::new(),
             missing: Vec::new(),
             hints: Vec::new(),
             next_expiration: None,
@@ -947,7 +848,7 @@ impl<'a> ReadView<'a> {
         let engagement_filters = reference_filters(
             post_targets.iter(),
             &[
-                ('e', &[1, 6, 7, 16, 1018, 1111]),
+                ('e', &[1, 6, 7, 16, 1111]),
                 ('a', &[7, 16, 1111]),
                 ('q', POST_KINDS),
             ],
@@ -969,12 +870,35 @@ impl<'a> ReadView<'a> {
             );
         }
 
+        let mut polls: HashMap<_, _> = events
+            .iter()
+            .filter_map(|event| crate::polls::parse(event).map(|poll| (event.id, poll)))
+            .collect();
+        let vote_filters = reference_filters(
+            polls
+                .keys()
+                .copied()
+                .map(Target::Event)
+                .collect::<Vec<_>>()
+                .iter(),
+            &[('e', &[1018])],
+        );
+        let (mut vote_events, votes_limited) = self.read_related(&vote_filters, RELATED_LIMIT)?;
+        if votes_limited {
+            let viewer_filters: Vec<_> = vote_filters
+                .into_iter()
+                .map(|filter| filter.author(self.viewer))
+                .collect();
+            let (viewer_votes, _) = self.read_related(&viewer_filters, RELATED_LIMIT)?;
+            vote_events.extend(viewer_votes);
+        }
         let event_ids: Vec<_> = events.iter().map(|event| event.id).collect();
         let publication = publication::states_for_events(self.private, &event_ids)?;
         let checked: Vec<_> = resolved
             .values()
             .chain(author_state.values())
             .chain(related.iter())
+            .chain(vote_events.iter())
             .collect();
         projected.next_expiration = checked
             .iter()
@@ -1032,14 +956,8 @@ impl<'a> ReadView<'a> {
             scan_limited,
         );
         let mut votes = BTreeMap::<EventId, Vec<&Event>>::new();
-        for vote in related
-            .iter()
-            .filter(|event| event.kind == Kind::PollResponse)
-        {
-            let mut ids = vote.tags.event_ids();
-            if let Some(id) = ids.next()
-                && ids.next().is_none()
-            {
+        for vote in &vote_events {
+            if let Some(id) = crate::polls::response_target(vote) {
                 votes.entry(id).or_default().push(vote);
             }
         }
@@ -1135,14 +1053,18 @@ impl<'a> ReadView<'a> {
                     None
                 },
                 engagement: aggregates.remove(&event.id).unwrap_or_default(),
-                poll: if is_public_content && event.kind == Kind::Poll {
-                    crate::polls::project(
+                poll: if let Some(poll) = polls.remove(&event.id).filter(|_| is_public_content) {
+                    projected
+                        .poll_votes
+                        .push(crate::polls::vote_scope(event, &poll));
+                    Some(crate::polls::project(
                         event,
+                        poll,
                         votes.get(&event.id).map_or(&[], Vec::as_slice),
                         self.viewer,
                         visibility,
-                        scan_limited,
-                    )
+                        votes_limited,
+                    ))
                 } else {
                     None
                 },
@@ -1233,29 +1155,43 @@ pub(crate) fn withdrawals(
             .map(|event| event.created_at)
             .min()
             .expect("nonempty author group");
-        let mut indexed: HashMap<Target, Vec<&Event>> = HashMap::new();
-        let mut unindexed: HashMap<Target, Vec<&Event>> = HashMap::new();
+        let mut indexed = Vec::new();
+        let mut has_unindexed = false;
+        let mut matches: HashMap<protocol::WithdrawalTarget, Vec<&Event>> = HashMap::new();
         for &event in &events {
-            for alias in Target::aliases(event) {
-                if matches!(&alias, Target::Address(address) if address.to_string().len() > MAX_TAG_INDEX_BYTES)
-                {
-                    unindexed.entry(alias).or_default().push(event);
-                } else {
-                    indexed.entry(alias).or_default().push(event);
+            for alias in protocol::WithdrawalTarget::for_event(event) {
+                match &alias {
+                    protocol::WithdrawalTarget::Event(id) => indexed.push(Target::Event(*id)),
+                    protocol::WithdrawalTarget::Address(address) => {
+                        if address.to_string().len() > MAX_TAG_INDEX_BYTES {
+                            has_unindexed = true;
+                        } else {
+                            indexed.push(Target::Address(address.clone()));
+                        }
+                    }
                 }
+                matches.entry(alias).or_default().push(event);
             }
         }
         let base = Filter::new()
             .author(author)
             .kind(Kind::EventDeletion)
             .since(since);
-        let mut filters = reference_filters(indexed.keys(), &[('e', &[5]), ('a', &[5])])
+        let mut filters = reference_filters(indexed.iter(), &[('e', &[5]), ('a', &[5])])
             .into_iter()
-            .map(|filter| filter.author(author).since(since))
+            .map(|filter| {
+                if filter
+                    .generic_tags
+                    .contains_key(&SingleLetterTag::LOWERCASE_A)
+                {
+                    filter.author(author).since(since)
+                } else {
+                    filter.author(author)
+                }
+            })
             .collect::<Vec<_>>();
-        if !unindexed.is_empty() {
+        if has_unindexed {
             filters.push(base);
-            indexed.extend(unindexed);
         }
         let filters = filters
             .iter()
@@ -1272,12 +1208,18 @@ pub(crate) fn withdrawals(
             if request.verify().is_err() {
                 return ControlFlow::Continue(Ok(()));
             }
-            for target in request.tags.iter().filter_map(tagged_target) {
-                if let Some(matches) = indexed.get(&target) {
+            for target in request
+                .tags
+                .iter()
+                .filter_map(|tag| protocol::WithdrawalTarget::parse(tag, author))
+            {
+                if let Some(events) = matches.get(&target) {
                     withdrawn.extend(
-                        matches
+                        events
                             .iter()
-                            .filter(|event| protocol::withdraws(&request, event))
+                            .filter(|event| {
+                                target.applies_through(request.created_at, event.created_at)
+                            })
                             .map(|event| event.id),
                     );
                 }
@@ -1347,7 +1289,9 @@ pub(crate) fn profile(author: PublicKey, event: Option<&Event>) -> ProfileSummar
             .nip05
             .as_deref()
             .and_then(|value| bounded_text(value, 128)),
-        media: event.map(media::attachments).unwrap_or_default(),
+        media: event
+            .map(|event| media::profile_attachments(event, &data))
+            .unwrap_or_default(),
     }
 }
 
@@ -1751,5 +1695,24 @@ mod tests {
         let summary = summary.get(&target.id).unwrap();
         assert_eq!(summary.known_reposts, 0);
         assert_eq!(summary.known_quotes, 1);
+    }
+
+    #[test]
+    fn profile_media_uses_the_parsed_profile_urls() {
+        let author = Keys::generate();
+        let picture = "https://example.com/profile.png";
+        let event = EventBuilder::new(
+            Kind::Metadata,
+            format!(r#"{{"picture":"{picture}","banner":"https://example.com/banner.png"}}"#),
+        )
+        .tag(Tag::parse(["imeta", &format!("url {picture}"), "m image/png"]).unwrap())
+        .finalize(&author)
+        .unwrap();
+
+        let profile = profile(author.public_key(), Some(&event));
+
+        assert_eq!(profile.picture.as_deref(), Some(picture));
+        assert_eq!(profile.media.len(), 1);
+        assert_eq!(profile.media[0].url, picture);
     }
 }

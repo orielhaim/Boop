@@ -2,27 +2,23 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
-use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, LazyLock};
-use std::thread;
 use std::time::Duration;
 
 use futures::{StreamExt, stream};
 use nostr::filter::MatchEventOptions;
 use nostr::prelude::{Coordinate, Event, EventId, Filter, Kind, Metadata, Nip19, PublicKey};
-use nostrdb::{Ndb, Transaction};
 use regex::Regex;
-use tokio::sync::{OwnedRwLockReadGuard, mpsc, oneshot};
 
 use crate::content;
 use crate::host::parse_account;
 use crate::presentation::{
-    POST_KINDS, PostView, ProfileSummary, ReadView, Target, event_from_note, native_filter,
-    post_kind, profile, reference_filters, reply_references, resolution_filters,
+    POST_KINDS, PostView, ProfileSummary, ReadView, Target, post_kind, profile, reference_filters,
+    reply_references, resolution_filters,
 };
 use crate::relay::{self, Network, RequestPriority};
 use crate::runtime::Operation;
-use crate::storage::{AccountStore, public_error};
+use crate::storage::{AccountStore, event_from_note, native_filter, public_error};
 use crate::{ContentTarget, CoverageState, SocialCancellation, SocialError, SocialSession};
 use crate::{routing, sync};
 
@@ -60,7 +56,8 @@ pub struct SearchRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SearchObservation {
-    pub cached_before_search: bool,
+    /// True when this event matched the local search before relay queries started.
+    pub matched_locally: bool,
     pub remote_relays: Vec<String>,
 }
 
@@ -125,7 +122,7 @@ impl Query {
                 let original = query_text(&text, 2048)?;
                 if scope != SearchScope::Profiles
                     && original.starts_with('#')
-                    && let Some(hashtag) = content::hashtag(original)
+                    && let Some(hashtag) = content::normalize_hashtag(original)
                 {
                     return Ok(Self::Hashtag(hashtag));
                 }
@@ -162,9 +159,9 @@ impl Query {
                     scope,
                 })
             }
-            SearchQuery::Hashtag { hashtag } => {
-                Ok(Self::Hashtag(content::hashtag(&hashtag).ok_or(invalid)?))
-            }
+            SearchQuery::Hashtag { hashtag } => Ok(Self::Hashtag(
+                content::normalize_hashtag(&hashtag).ok_or(invalid)?,
+            )),
             SearchQuery::Identifier { identifier } => {
                 let text = query_text(&identifier, 2048)?;
                 let (author, target) = match content::reference(text) {
@@ -251,33 +248,56 @@ impl Query {
 
     fn score(&self, event: &Event) -> Option<u8> {
         match self {
-            Self::Text { terms, scope } if event.kind == Kind::Metadata && *scope != SearchScope::Posts => {
+            Self::Text { terms, scope }
+                if event.kind == Kind::Metadata && *scope != SearchScope::Posts =>
+            {
                 let metadata = Metadata::from_json(&event.content).ok()?;
                 let name = metadata.name.as_deref().and_then(|text| terms.score(text));
-                let display = metadata.display_name.as_deref().and_then(|text| terms.score(text));
+                let display = metadata
+                    .display_name
+                    .as_deref()
+                    .and_then(|text| terms.score(text));
                 let nip05 = metadata.nip05.as_deref().and_then(|text| terms.score(text));
                 [name, display, nip05].into_iter().flatten().max()
             }
-            Self::Text { terms, scope } if *scope != SearchScope::Profiles && post_kind(event.kind) => {
+            Self::Text { terms, scope }
+                if *scope != SearchScope::Profiles && post_kind(event.kind) =>
+            {
                 if matches!(event.kind, Kind::Repost | Kind::GenericRepost) {
                     return None;
                 }
-                let headings = event.tags.iter().filter_map(|tag| match tag.as_slice() {
-                    [name, text, ..] if matches!(name.as_str(), "title" | "summary") => terms.score(text),
-                    _ => None,
-                }).map(|score| score + 1).max();
+                let headings = event
+                    .tags
+                    .iter()
+                    .filter_map(|tag| match tag.as_slice() {
+                        [name, text, ..] if matches!(name.as_str(), "title" | "summary") => {
+                            terms.score(text)
+                        }
+                        _ => None,
+                    })
+                    .map(|score| score + 1)
+                    .max();
                 headings.max(terms.score(&event.content))
             }
-            Self::Hashtag(hashtag) if post_kind(event.kind) => event.tags.iter().any(|tag| {
-                matches!(tag.as_slice(), [name, value, ..] if name == "t" && value.to_lowercase() == *hashtag)
-            }).then_some(1),
+            Self::Hashtag(hashtag) if post_kind(event.kind) => event
+                .tags
+                .iter()
+                .any(|tag| {
+                    matches!(tag.as_slice(), [name, value, ..] if name == "t"
+                    && content::normalize_hashtag(value).is_some_and(|value| value == *hashtag))
+                })
+                .then_some(1),
             Self::Exact { author, target } => {
                 let is_profile = event.kind == Kind::Metadata && Some(event.pubkey) == *author;
                 let exact = target.as_ref().is_some_and(|target| {
-                    target.matches(event) || matches!(target, Target::External(_))
-                        && reply_references(event).root.is_some_and(|root| root.target == *target)
+                    target.matches(event)
+                        || matches!(target, Target::External(_))
+                            && reply_references(event)
+                                .root
+                                .is_some_and(|root| root.target == *target)
                 });
-                (is_profile || exact && (post_kind(event.kind) || event.kind == Kind::Metadata)).then_some(5)
+                (is_profile || exact && (post_kind(event.kind) || event.kind == Kind::Metadata))
+                    .then_some(5)
             }
             _ => None,
         }
@@ -338,7 +358,7 @@ fn fold(text: &str) -> Cow<'_, str> {
         }
         return Cow::Borrowed(text);
     }
-    Cow::Owned(crate::moderation::fold(text).chars().filter(|character| !matches!(character,
+    Cow::Owned(crate::content::unicode_fold(text).chars().filter(|character| !matches!(character,
         '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}' | '\u{05c4}'..='\u{05c5}' | '\u{05c7}'))
         .collect())
 }
@@ -600,13 +620,13 @@ async fn execute(
                 store.refresh_graph(&operation)?;
                 let read = read_view(store, viewer, loopback)?;
                 let local = local_candidates(&read, &query, &operation)?;
-                let cached = local.events.keys().copied().collect();
+                let matched_locally = local.events.keys().copied().collect();
                 project(
                     &read,
                     &query,
                     local,
                     Source {
-                        cached,
+                        matched_locally,
                         remote: HashMap::new(),
                     },
                     viewer,
@@ -616,10 +636,7 @@ async fn execute(
             })
             .await;
     }
-    let cache_lease = operation
-        .wait(async { Ok(session.cache_readers.clone().read_owned().await) })
-        .await?;
-    let (epoch, mut local, cache_reader) = session
+    let (epoch, mut local) = session
         .with_store(&operation, |store| {
             let configured = routing::relays(&store.private)?;
             if relay_urls.iter().any(|url| {
@@ -630,15 +647,13 @@ async fn execute(
                 return Err(SocialError::Unauthorized);
             }
             let read = read_view(store, viewer, loopback)?;
-            let cache_reader = CacheMembership::start(store.public()?.db.clone(), cache_lease)?;
             Ok((
                 store.cache_epoch(),
                 local_candidates(&read, &query, &operation)?,
-                cache_reader,
             ))
         })
         .await?;
-    let mut cached: BTreeSet<_> = local.events.keys().copied().collect();
+    let matched_locally: BTreeSet<_> = local.events.keys().copied().collect();
     let remote_deadline = operation
         .reserve(session.options.deadline() / 4)
         .limited_to(REMOTE_BUDGET);
@@ -685,9 +700,6 @@ async fn execute(
                         }
                         continue;
                     }
-                    if cache_reader.contains(event.id, &operation).await? {
-                        cached.insert(event.id);
-                    }
                     match session
                         .commit_from(event.clone(), Some(&url), &remote_deadline)
                         .await
@@ -711,7 +723,6 @@ async fn execute(
         Ok::<(), SocialError>(())
     }
     .await;
-    cache_reader.close(&operation).await?;
     remote_result?;
     session.ensure_blocks(&operation).await?;
     session
@@ -733,95 +744,16 @@ async fn execute(
                 &read,
                 &query,
                 local,
-                Source { cached, remote },
+                Source {
+                    matched_locally,
+                    remote,
+                },
                 viewer,
                 limit,
                 coverage,
             )
         })
         .await
-}
-
-type CacheMembershipRequest = (EventId, oneshot::Sender<Result<bool, SocialError>>);
-
-struct CacheMembership {
-    requests: Option<mpsc::Sender<CacheMembershipRequest>>,
-    done: Option<oneshot::Receiver<()>>,
-}
-
-impl CacheMembership {
-    fn start(db: Ndb, lease: OwnedRwLockReadGuard<()>) -> Result<Self, SocialError> {
-        let (requests, mut receiver) = mpsc::channel::<CacheMembershipRequest>(32);
-        let (ready, initialized) = std_mpsc::sync_channel(0);
-        let (done, worker_done) = oneshot::channel();
-        let _worker = thread::Builder::new()
-            .name("boop-search-cache-snapshot".to_owned())
-            .spawn(move || {
-                let transaction = match Transaction::new(&db).map_err(public_error) {
-                    Ok(transaction) => {
-                        let _ = ready.send(Ok(()));
-                        transaction
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        drop(db);
-                        drop(lease);
-                        let _ = done.send(());
-                        return;
-                    }
-                };
-                while let Some((id, response)) = receiver.blocking_recv() {
-                    let exists = match db.get_note_by_id(&transaction, id.as_bytes()) {
-                        Ok(_) => Ok(true),
-                        Err(nostrdb::Error::NotFound) => Ok(false),
-                        Err(error) => Err(public_error(error)),
-                    };
-                    let _ = response.send(exists);
-                }
-                drop(transaction);
-                drop(db);
-                drop(lease);
-                let _ = done.send(());
-            })
-            .map_err(|_| SocialError::PublicStorage)?;
-        initialized
-            .recv()
-            .map_err(|_| SocialError::PublicStorage)??;
-        Ok(Self {
-            requests: Some(requests),
-            done: Some(worker_done),
-        })
-    }
-
-    async fn close(mut self, operation: &Operation) -> Result<(), SocialError> {
-        self.requests.take();
-        let done = self.done.take().ok_or(SocialError::PublicStorage)?;
-        operation
-            .wait(async move { done.await.map_err(|_| SocialError::PublicStorage) })
-            .await
-    }
-
-    async fn contains(&self, id: EventId, operation: &Operation) -> Result<bool, SocialError> {
-        let (response, result) = oneshot::channel();
-        operation
-            .wait(async {
-                self.requests
-                    .as_ref()
-                    .ok_or(SocialError::PublicStorage)?
-                    .send((id, response))
-                    .await
-                    .map_err(|_| SocialError::PublicStorage)?;
-                result.await.map_err(|_| SocialError::PublicStorage)?
-            })
-            .await
-    }
-}
-
-impl Drop for CacheMembership {
-    fn drop(&mut self) {
-        self.requests.take();
-        self.done.take();
-    }
 }
 
 async fn fetch(
@@ -853,14 +785,14 @@ async fn fetch(
 }
 
 struct Source {
-    cached: BTreeSet<EventId>,
+    matched_locally: BTreeSet<EventId>,
     remote: HashMap<EventId, BTreeSet<String>>,
 }
 
 impl Source {
     fn observation(&self, id: EventId) -> SearchObservation {
         SearchObservation {
-            cached_before_search: self.cached.contains(&id),
+            matched_locally: self.matched_locally.contains(&id),
             remote_relays: self
                 .remote
                 .get(&id)
@@ -963,4 +895,37 @@ fn project(
         local_coverage: candidates.coverage,
         relay_coverage: coverage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
+
+    #[test]
+    fn both_hashtag_query_forms_share_unicode_normalization() {
+        for query in [
+            SearchQuery::Text {
+                text: "#ＳＴＲＡＳＳＥ".into(),
+                scope: SearchScope::Posts,
+            },
+            SearchQuery::Hashtag {
+                hashtag: "Straße".into(),
+            },
+        ] {
+            let parsed = Query::parse(query).unwrap();
+            assert!(matches!(&parsed, Query::Hashtag(hashtag) if hashtag == "strasse"));
+            let event = EventBuilder::new(Kind::TextNote, "")
+                .tag(Tag::parse(["t", "Straße"]).unwrap())
+                .finalize(&Keys::generate())
+                .unwrap();
+            assert_eq!(parsed.score(&event), Some(1));
+        }
+        assert!(
+            Query::parse(SearchQuery::Hashtag {
+                hashtag: "##topic".into(),
+            })
+            .is_err()
+        );
+    }
 }

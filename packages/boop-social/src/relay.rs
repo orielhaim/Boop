@@ -135,12 +135,7 @@ impl WebSocketTransport for CheckedTransport {
                 .get(endpoint.0.as_str())
                 .cloned()
                 .ok_or_else(|| Error::transport(SocialError::UnsafeRelay))?;
-            let operation = Operation::new(
-                self.policy.clone(),
-                crate::SocialCancellation::new(),
-                CancellationToken::new(),
-                Some(Duration::from_secs(5)),
-            );
+            let operation = Operation::background(&self.policy, Some(Duration::from_secs(5)));
             let addresses = endpoint
                 .resolve(self.dns.clone(), &operation)
                 .await

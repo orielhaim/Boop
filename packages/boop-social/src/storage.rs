@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nostr::prelude::{
-    Coordinate, Event, EventId, Filter as NostrFilter, Kind, PublicKey, Timestamp,
+    Coordinate, Event, EventId, Filter as NostrFilter, Kind, PublicKey, Signature, Tag, Timestamp,
 };
 use nostrdb::{
-    Config, Filter, IngestMetadata, Ndb, Note, NoteKey, Subscription, SubscriptionStream,
-    Transaction,
+    Config, Filter, IngestMetadata, Ndb, NdbStrVariant, Note, NoteKey, Subscription,
+    SubscriptionStream, Transaction,
 };
 use rusqlite::{Connection, OptionalExtension};
 use tokio::sync::watch;
@@ -18,7 +18,6 @@ use zeroize::Zeroizing;
 
 use crate::SocialError;
 use crate::config::{MAX_EVENT_BYTES, MAX_QUERY_RESULTS};
-pub(crate) use crate::protocol::admit as admit_event;
 
 const GRAPH_KINDS: [u64; 3] = [3, 5, 10000];
 const PUBLIC: &str = "public";
@@ -59,14 +58,7 @@ impl PublicStore {
         let mut config = Config::new()
             .set_mapsize(cache_mib as usize * 1024 * 1024)
             .set_ingester_threads(2)
-            .set_ingest_filter(|note| {
-                !note.is_rumor()
-                    && crate::config::PUBLIC_KINDS
-                        .iter()
-                        .any(|kind| u32::from(*kind) == note.kind())
-                    && crate::presentation::event_from_note(note)
-                        .is_ok_and(|event| crate::protocol::validate_cached_payload(&event).is_ok())
-            });
+            .set_ingest_filter(|note| public_note_kind(note).is_ok());
         let observed = signals.is_some();
         let graph_revision = Arc::new(GraphRevision::default());
         if let Some(signals) = signals {
@@ -134,21 +126,7 @@ impl PublicStore {
 
     pub(crate) fn typed_event(&self, id: EventId) -> Result<Option<Event>, SocialError> {
         let transaction = Transaction::new(&self.db).map_err(public_error)?;
-        match self.db.get_note_by_id(&transaction, id.as_bytes()) {
-            Ok(note) => {
-                if note.is_rumor()
-                    || !u16::try_from(note.kind())
-                        .is_ok_and(|kind| crate::config::PUBLIC_KINDS.contains(&kind))
-                    || (crate::lists::is_list(nostr::prelude::Kind::from_u16(note.kind() as u16))
-                        && !crate::lists::encrypted_payload(note.content(), true))
-                {
-                    return Ok(None);
-                }
-                crate::presentation::event_from_note(&note).map(Some)
-            }
-            Err(nostrdb::Error::NotFound) => Ok(None),
-            Err(error) => Err(public_error(error)),
-        }
+        read_event(&self.db, &transaction, id)
     }
 
     pub(crate) fn recent(&self, limit: u32) -> Result<Vec<String>, SocialError> {
@@ -161,6 +139,7 @@ impl PublicStore {
             .query(&transaction, &[filter], limit as i32)
             .map_err(public_error)?
             .into_iter()
+            .filter(|row| public_note_kind(&row.note).is_ok())
             .map(|row| {
                 row.note
                     .json_with_bufsize(MAX_EVENT_BYTES * 2)
@@ -213,7 +192,7 @@ impl PublicStore {
         max: i32,
         relay: Option<&str>,
     ) -> Result<Option<Vec<(EventId, Timestamp)>>, SocialError> {
-        let mut filter = crate::presentation::native_filter(filter)?;
+        let mut filter = native_filter(filter)?;
         if let Some(relay) = relay {
             filter = Filter::copy_from(&filter).relays([relay]).build();
         }
@@ -235,6 +214,122 @@ impl PublicStore {
                 })
                 .collect(),
         ))
+    }
+}
+
+pub(crate) fn native_filter(filter: &NostrFilter) -> Result<Filter, SocialError> {
+    let ids = filter.ids.as_ref().map_or(0, BTreeSet::len)
+        + filter.authors.as_ref().map_or(0, BTreeSet::len);
+    let tag_bytes = filter
+        .generic_tags
+        .values()
+        .flatten()
+        .map(|value| value.len() + 8)
+        .sum::<usize>();
+    let tag_count = filter
+        .generic_tags
+        .values()
+        .map(BTreeSet::len)
+        .sum::<usize>();
+    let data = ids * 32 + tag_bytes + filter.search.as_ref().map_or(0, String::len);
+    let elements = (ids + tag_count + 24) * 8;
+    // The native builder splits each 4 KiB page into element and data arenas.
+    let pages = 1 + (data / 3072).max(elements / 1024);
+    if pages > 256 || filter.generic_tags.len() > 4 {
+        return Err(SocialError::InvalidConfiguration);
+    }
+    // The native JSON parser copies escaped tag and search strings without unescaping.
+    let mut out = Filter::new_with_capacity(pages as i32);
+    if let Some(ids) = &filter.ids {
+        out = out.ids(ids.iter().map(EventId::as_bytes));
+    }
+    if let Some(authors) = &filter.authors {
+        out = out.authors(authors.iter().map(PublicKey::as_bytes));
+    }
+    if let Some(kinds) = &filter.kinds {
+        out = out.kinds(kinds.iter().map(|kind| u64::from(kind.as_u16())));
+    }
+    if let Some(since) = filter.since {
+        out = out.since(since.as_secs());
+    }
+    if let Some(until) = filter.until {
+        // NostrDB seeks and matches an exclusive upper time bound.
+        out = out.until(until.as_secs().saturating_add(1));
+    }
+    if let Some(limit) = filter.limit {
+        out = out.limit(limit as u64);
+    }
+    if let Some(search) = &filter.search {
+        if search.contains('\0') {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        out = out.search(search);
+    }
+    for (name, tags) in &filter.generic_tags {
+        out.start_tag_field(name.as_char())
+            .map_err(|_| SocialError::InvalidConfiguration)?;
+        for value in tags.iter() {
+            if value.contains('\0') {
+                return Err(SocialError::InvalidConfiguration);
+            }
+            if let Ok(id) = EventId::from_hex(value) {
+                out.add_id_element(id.as_bytes())
+            } else {
+                out.add_str_element(value)
+            }
+            .map_err(|_| SocialError::InvalidConfiguration)?;
+        }
+        out.end_field();
+    }
+    Ok(out.build())
+}
+
+pub(crate) fn event_from_note(note: &Note<'_>) -> Result<Event, SocialError> {
+    let kind = public_note_kind(note)?;
+    let tags = note
+        .tags()
+        .iter()
+        .map(|tag| {
+            Tag::parse(tag.into_iter().map(|value| match value.variant() {
+                NdbStrVariant::Str(text) => text.to_owned(),
+                NdbStrVariant::Id(bytes) => EventId::from_byte_array(*bytes).to_hex(),
+            }))
+            .map_err(|_| SocialError::InvalidEvent)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Event::new(
+        EventId::from_byte_array(*note.id()),
+        PublicKey::from_slice(note.pubkey()).map_err(|_| SocialError::InvalidEvent)?,
+        Timestamp::from_secs(note.created_at()),
+        kind,
+        tags,
+        note.content(),
+        Signature::from_byte_array(*note.sig()),
+    ))
+}
+
+fn public_note_kind(note: &Note<'_>) -> Result<Kind, SocialError> {
+    if note.is_rumor() {
+        return Err(SocialError::InvalidEvent);
+    }
+    let kind = Kind::from_u16(u16::try_from(note.kind()).map_err(|_| SocialError::InvalidEvent)?);
+    crate::protocol::classify(kind)?;
+    Ok(kind)
+}
+
+pub(crate) fn read_event(
+    db: &Ndb,
+    transaction: &Transaction,
+    id: EventId,
+) -> Result<Option<Event>, SocialError> {
+    match db.get_note_by_id(transaction, id.as_bytes()) {
+        Ok(note) => match event_from_note(&note) {
+            Ok(event) => Ok(Some(event)),
+            Err(SocialError::InvalidEvent) => Ok(None),
+            Err(error) => Err(error),
+        },
+        Err(nostrdb::Error::NotFound) => Ok(None),
+        Err(error) => Err(public_error(error)),
     }
 }
 
@@ -470,6 +565,7 @@ impl AccountStore {
         let mut keep = vec![
             Filter::new().authors([viewer.as_bytes()]).build(),
             Filter::new().since(cutoff).build(),
+            Filter::new().kinds([5]).build(),
         ];
         if let Some(contacts) = own_contacts
             && !contacts.is_expired()
@@ -487,7 +583,7 @@ impl AccountStore {
                     .map(|batch| {
                         Filter::new()
                             .authors(batch.iter().map(|key| key.as_bytes()))
-                            .kinds([0, 3, 5, 10000, 10002])
+                            .kinds([0, 3, 10000, 10002])
                             .build()
                     }),
             );
@@ -650,7 +746,7 @@ impl AccountStore {
                 .get_note_by_key(&transaction, *key)
                 .map_err(public_error)?;
             if interested(&note) {
-                events.push(crate::presentation::event_from_note(&note)?);
+                events.push(event_from_note(&note)?);
             }
         }
         Ok((current, Some(events)))
@@ -812,7 +908,7 @@ mod tests {
         .unwrap();
         let deletion = EventBuilder::new(Kind::EventDeletion, "")
             .tags([Tag::event(list.id)])
-            .custom_created_at(Timestamp::from_secs(101))
+            .custom_created_at(Timestamp::from_secs(99))
             .finalize(&keys)
             .unwrap();
         let mut store = open();
@@ -936,7 +1032,7 @@ mod tests {
                 .unwrap();
             assert_eq!(notified.unwrap().len(), 1);
             assert_eq!(
-                admit_event(&public.event(event.id).unwrap().unwrap()).unwrap(),
+                crate::protocol::admit(&public.event(event.id).unwrap().unwrap()).unwrap(),
                 event
             );
             drop(stream);

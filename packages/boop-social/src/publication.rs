@@ -10,7 +10,6 @@ use crate::config::MAX_NOTE_BYTES;
 use crate::host::AccountSigner;
 use crate::relay::{self, Network, RequestPriority};
 use crate::runtime::Operation;
-use crate::session::validate_note;
 use crate::{SocialCancellation, SocialSession, identity, protocol, routing};
 
 use bitcoin_hashes::sha256;
@@ -20,7 +19,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::SocialError;
 use crate::config::MAX_EVENT_BYTES;
-use crate::storage::admit_event;
 use crate::storage::private_error;
 use crate::time;
 
@@ -573,7 +571,7 @@ pub(crate) fn finish_signing(
     }
     let unsigned = UnsignedEvent::from_json(raw).map_err(|_| SocialError::PrivateStorage)?;
     let raw = event.as_json();
-    admit_event(&raw)?;
+    protocol::admit(&raw)?;
     if unsigned.compute_id() != event.id {
         return Err(SocialError::InvalidEvent);
     }
@@ -711,7 +709,7 @@ fn claim_due_attempt(db: &mut Connection, at: i64) -> Result<Option<Attempt>, So
     let Some((token, relay_url, raw, previous_attempts)) = row else {
         return Ok(None);
     };
-    let event = admit_event(&raw).map_err(|_| SocialError::PrivateStorage)?;
+    let event = protocol::admit(&raw).map_err(|_| SocialError::PrivateStorage)?;
     let number = previous_attempts
         .checked_add(1)
         .ok_or(SocialError::PrivateStorage)?;
@@ -814,7 +812,7 @@ fn claim_local_ingestion_at(
     let Some((token, relay_url, raw, previous_attempts)) = row else {
         return Ok(None);
     };
-    let event = admit_event(&raw).map_err(|_| SocialError::PrivateStorage)?;
+    let event = protocol::admit(&raw).map_err(|_| SocialError::PrivateStorage)?;
     let attempts = previous_attempts
         .checked_add(1)
         .ok_or(SocialError::PrivateStorage)?;
@@ -995,29 +993,9 @@ fn validate_token(token: &str) -> Result<(), SocialError> {
     }
 }
 
-fn validate_note_content(kind: u16, content: &str) -> Result<(), SocialError> {
-    if kind == 1 {
-        return validate_note(content);
-    }
-    if content.len() > MAX_NOTE_BYTES || content.contains('\0') {
-        return Err(SocialError::InvalidEvent);
-    }
-    Ok(())
-}
-
 #[uniffi::export]
 impl SocialSession {
-    pub async fn enqueue_note(
-        self: Arc<Self>,
-        token: String,
-        content: String,
-        cancellation: Arc<SocialCancellation>,
-    ) -> Result<Publication, SocialError> {
-        self.enqueue_public_event(token, 1, content, Vec::new(), cancellation)
-            .await
-    }
-
-    pub async fn enqueue_public_event(
+    pub async fn publish_extended_post(
         self: Arc<Self>,
         token: String,
         kind: u16,
@@ -1025,10 +1003,16 @@ impl SocialSession {
         tags: Vec<Vec<String>>,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Publication, SocialError> {
-        if !protocol::publishable_post(Kind::from(kind)) || tags.len() > 128 {
+        if !matches!(kind, 20 | 21 | 22 | 30023 | 34235 | 34236)
+            || content.len() > MAX_NOTE_BYTES
+            || tags.len() > 128
+            || tags.iter().any(|tag| {
+                tag.first()
+                    .is_some_and(|name| matches!(name.as_str(), "e" | "a" | "q" | "E" | "A"))
+            })
+        {
             return Err(SocialError::InvalidEvent);
         }
-        validate_note_content(kind, &content)?;
         let tags = tags
             .into_iter()
             .map(Tag::parse)
@@ -1056,6 +1040,16 @@ impl SocialSession {
                 {
                     return Ok(existing);
                 }
+                session.ensure_blocks(&operation).await?;
+                session
+                    .with_store(&operation, |store| {
+                        store
+                            .moderation
+                            .ready()
+                            .then_some(())
+                            .ok_or(SocialError::ModerationUnavailable)
+                    })
+                    .await?;
                 session
                     .discover(&network, &[signer.account], &operation)
                     .await?;
@@ -1228,12 +1222,7 @@ impl SocialSession {
                 if token.is_cancelled() {
                     break;
                 }
-                let operation = Operation::new(
-                    token.clone(),
-                    SocialCancellation::new(),
-                    CancellationToken::new(),
-                    Some(self.options.deadline()),
-                );
+                let operation = Operation::background(&token, Some(self.options.deadline()));
                 let recovery = if needs_recovery {
                     self.with_store(&operation, |store| recover(&mut store.private))
                         .await

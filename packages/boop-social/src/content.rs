@@ -7,6 +7,7 @@ use nostr::nips::nip30::Nip30Tag;
 use nostr::prelude::{Event, FromBech32, Kind, Nip19};
 use pulldown_cmark::{CodeBlockKind, Event as Markdown, Options, Parser, Tag};
 use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::media::safe_public_url;
 
@@ -162,13 +163,27 @@ fn redact_encoded(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(redacted)
 }
 
-pub(crate) fn hashtag(text: &str) -> Option<String> {
-    let raw = text.trim_start_matches('#');
-    if raw.len() > 128 || contains_secret_identifier(raw) {
+pub(crate) fn normalize_hashtag(text: &str) -> Option<String> {
+    if text.len() > 128 || contains_secret_identifier(text) {
         return None;
     }
-    let value = raw.to_lowercase();
-    (value.len() <= 128 && HASHTAG.is_match(&value)).then_some(value)
+    let folded = unicode_fold(text);
+    let value = folded.strip_prefix('#').unwrap_or(&folded);
+    (value.len() <= 128 && HASHTAG.is_match(value)).then(|| value.to_owned())
+}
+
+pub(crate) fn unicode_fold(text: &str) -> String {
+    use caseless::Caseless;
+    text.nfkc().default_case_fold().nfc().collect()
+}
+
+pub(crate) fn hashtags_in_text(text: &str) -> Vec<String> {
+    let folded = unicode_fold(text);
+    TOKEN
+        .find_iter(&folded)
+        .filter_map(|token| token.as_str().strip_prefix('#'))
+        .filter_map(normalize_hashtag)
+        .collect()
 }
 
 pub(crate) fn contains_secret_identifier(text: &str) -> bool {
@@ -325,7 +340,7 @@ fn entities(text: &str, emoji: &HashMap<String, String>, nodes: &mut Vec<Content
             {
                 continue;
             }
-            hashtag(name).map(|name| ContentNode::Hashtag { name })
+            normalize_hashtag(name).map(|name| ContentNode::Hashtag { name })
         } else if let Some(shortcode) = token_text
             .strip_prefix(':')
             .and_then(|s| s.strip_suffix(':'))
@@ -490,6 +505,18 @@ pub(crate) fn document(event: &Event) -> ContentDocument {
 mod tests {
     use super::*;
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Tag, ToBech32};
+
+    #[test]
+    fn hashtag_normalization_uses_nfkc_full_casefold_and_one_prefix() {
+        assert_eq!(normalize_hashtag("#Straße"), Some("strasse".to_owned()));
+        assert_eq!(
+            normalize_hashtag("ＳＴＲＡＳＳＥ"),
+            Some("strasse".to_owned())
+        );
+        assert_eq!(normalize_hashtag("#עברית_2"), Some("עברית_2".to_owned()));
+        assert_eq!(normalize_hashtag("##topic"), None);
+        assert_eq!(normalize_hashtag("topic name"), None);
+    }
 
     #[test]
     fn text_note_preserves_plain_content_and_only_exposes_public_identifiers() {

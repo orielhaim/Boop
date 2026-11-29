@@ -3,7 +3,7 @@ use nostr::prelude::{Event, Kind};
 use nostrdb::SubscriptionStream;
 
 use crate::runtime::Operation;
-use crate::{SocialError, SocialSession, protocol};
+use crate::{SocialError, SocialSession};
 
 enum Write {
     Committed(Event),
@@ -75,7 +75,6 @@ impl SocialSession {
         if committed.id != id {
             return Err(SocialError::PublicStorage);
         }
-        protocol::validate_cached_payload(&committed).map_err(|_| SocialError::PublicStorage)?;
         committed.verify().map_err(|_| SocialError::PublicStorage)?;
         if let Some(relay) = relay {
             let added = self

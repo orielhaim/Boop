@@ -159,7 +159,7 @@ fn text_and_tags(post: &PostComposition) -> Result<(String, Vec<Tag>), SocialErr
     }
     let mut tags = Vec::new();
     for hashtag in &post.hashtags {
-        let hashtag = content::hashtag(hashtag).ok_or(SocialError::InvalidEvent)?;
+        let hashtag = content::normalize_hashtag(hashtag).ok_or(SocialError::InvalidEvent)?;
         tags.push(Tag::hashtag(hashtag));
     }
     for mention in &post.mentioned_authors {
@@ -192,7 +192,7 @@ impl DraftContent {
     }
 }
 
-fn read_target(read: &ReadView<'_>, target: &Target) -> Result<Event, SocialError> {
+pub(crate) fn read_target(read: &ReadView<'_>, target: &Target) -> Result<Event, SocialError> {
     let event = read
         .resolve(target)?
         .ok_or(SocialError::ContentUnavailable)?;
@@ -328,20 +328,20 @@ fn build(read: &ReadView<'_>, action: Action) -> Result<EventBuilder, SocialErro
     }
 }
 
-fn read_action(
-    store: &mut AccountStore,
+pub(crate) fn interaction_view<'a>(
+    store: &'a mut AccountStore,
     account: PublicKey,
     operation: &Operation,
-    action: Action,
-) -> Result<EventBuilder, SocialError> {
+) -> Result<ReadView<'a>, SocialError> {
     if !store.moderation.ready() {
         return Err(SocialError::ModerationUnavailable);
     }
     crate::moderation::refresh_distance(store, account, operation)?;
-    let view = ReadView::new(&store.public()?.db, &store.private, account, false)?
-        .with_state(&store.moderation, &store.lists)
-        .with_distances(store.graph.distances());
-    build(&view, action)
+    Ok(
+        ReadView::new(&store.public()?.db, &store.private, account, false)?
+            .with_state(&store.moderation, &store.lists)
+            .with_distances(store.graph.distances()),
+    )
 }
 
 impl SocialSession {
@@ -368,8 +368,9 @@ impl SocialSession {
                 let unsigned = session
                     .with_store(&operation, |store| {
                         let action = action(&store.private)?;
-                        let unsigned = read_action(store, account, &operation, action)?
-                            .finalize_unsigned(account);
+                        let unsigned =
+                            build(&interaction_view(store, account, &operation)?, action)?
+                                .finalize_unsigned(account);
                         crate::protocol::validate_unsigned(&unsigned)?;
                         Ok(unsigned)
                     })

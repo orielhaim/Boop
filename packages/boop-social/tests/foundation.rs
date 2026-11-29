@@ -276,9 +276,9 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(r
         .unwrap();
     session
         .clone()
-        .enqueue_note(
+        .publish_post(
             "round-trip".into(),
-            "local relay round trip".into(),
+            common::text_post("local relay round trip"),
             SocialCancellation::new(),
         )
         .await
@@ -505,23 +505,26 @@ async fn rejects_private_events_and_requires_opt_in_for_loopback(root: TempDir) 
     let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
     let signer = TestSigner::new(Signing::Correct);
     let session = enable(&engine, &signer).await;
-    let event = signer
-        .keys
-        .sign_event(UnsignedEvent::new(
-            signer.keys.public_key(),
-            Timestamp::now(),
-            Kind::GiftWrap,
-            [],
-            "private",
-        ))
-        .unwrap();
-    assert!(matches!(
-        session
-            .clone()
-            .ingest_event(event.as_json(), SocialCancellation::new())
-            .await,
-        Err(SocialError::InvalidEvent)
-    ));
+    for (kind, content) in [(Kind::GiftWrap, "private"), (Kind::Bookmarks, "[]")] {
+        let event = EventBuilder::new(kind, content)
+            .finalize(&signer.keys)
+            .unwrap();
+        assert!(matches!(
+            session
+                .clone()
+                .ingest_event(event.as_json(), SocialCancellation::new())
+                .await,
+            Err(SocialError::InvalidEvent)
+        ));
+        assert!(
+            session
+                .clone()
+                .cached_event(event.id.to_hex())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     assert!(matches!(
         session
             .clone()
@@ -587,9 +590,9 @@ async fn invalidating_the_session_before_publication_sends_no_event(root: TempDi
         .unwrap();
     session
         .clone()
-        .enqueue_note(
+        .publish_post(
             "revoked".into(),
-            "revoked before publication".into(),
+            common::text_post("revoked before publication"),
             SocialCancellation::new(),
         )
         .await

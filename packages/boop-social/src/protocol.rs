@@ -58,7 +58,7 @@ pub(crate) fn admit(raw: &str) -> Result<Event, SocialError> {
 }
 
 pub(crate) fn validate(event: &Event) -> Result<PublicEventClass, SocialError> {
-    let class = validate_cached_payload(event)?;
+    let class = validate_event_payload(event)?;
     if event.as_json().len() > event_byte_limit(event.kind) {
         return Err(SocialError::InvalidEvent);
     }
@@ -66,7 +66,7 @@ pub(crate) fn validate(event: &Event) -> Result<PublicEventClass, SocialError> {
     Ok(class)
 }
 
-pub(crate) fn validate_cached_payload(event: &Event) -> Result<PublicEventClass, SocialError> {
+fn validate_event_payload(event: &Event) -> Result<PublicEventClass, SocialError> {
     let class = validate_payload(event.kind, event.created_at, &event.tags, &event.content)?;
     if crate::lists::is_list(event.kind) && !crate::lists::encrypted_payload(&event.content, true) {
         return Err(SocialError::InvalidEvent);
@@ -166,29 +166,52 @@ pub(crate) fn replacement_filter(coordinate: &Coordinate) -> Filter {
 
 pub(crate) fn coordinate(event: &Event) -> Option<Coordinate> {
     if event.kind.is_replaceable() {
+        // A d tag on a non-addressable replaceable event does not define its identity.
         Some(Coordinate::new(event.kind, event.pubkey))
     } else {
         event.coordinate()
     }
 }
 
-pub(crate) fn withdraws(request: &Event, target: &Event) -> bool {
-    request.kind == Kind::EventDeletion
-        && target.kind != Kind::EventDeletion
-        && request.pubkey == target.pubkey
-        && request.created_at >= target.created_at
-        && request.tags.iter().any(|tag| {
-            let [name, value, ..] = tag.as_slice() else {
-                return false;
-            };
-            match name.as_str() {
-                "e" => EventId::from_hex(value).is_ok_and(|id| id == target.id),
-                "a" => Coordinate::parse(value)
-                    .ok()
-                    .is_some_and(|address| Some(address) == coordinate(target)),
-                _ => false,
-            }
-        })
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum WithdrawalTarget {
+    Event(EventId),
+    Address(Coordinate),
+}
+
+impl WithdrawalTarget {
+    pub(crate) fn parse(tag: &Tag, author: PublicKey) -> Option<Self> {
+        let [name, value, ..] = tag.as_slice() else {
+            return None;
+        };
+        match name.as_str() {
+            "e" => EventId::from_hex(value).ok().map(Self::Event),
+            "a" => Coordinate::parse(value)
+                .ok()
+                .filter(|address| {
+                    address.public_key == author
+                        && (address.kind.is_addressable()
+                            || address.kind.is_replaceable() && address.identifier.is_empty())
+                })
+                .map(Self::Address),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn for_event(event: &Event) -> impl Iterator<Item = Self> {
+        std::iter::once(Self::Event(event.id)).chain(coordinate(event).map(Self::Address))
+    }
+
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Event(id) => id.to_hex(),
+            Self::Address(address) => address.to_string(),
+        }
+    }
+
+    pub(crate) fn applies_through(&self, requested_at: Timestamp, created_at: Timestamp) -> bool {
+        matches!(self, Self::Event(_)) || requested_at >= created_at
+    }
 }
 
 pub(crate) fn supported_kinds() -> impl Iterator<Item = Kind> {

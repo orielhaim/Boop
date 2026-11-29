@@ -563,7 +563,7 @@ fn host_event(
     let event = state
         .event_json
         .as_deref()
-        .map(crate::storage::admit_event)
+        .map(crate::protocol::admit)
         .transpose()?;
     if event
         .as_ref()
