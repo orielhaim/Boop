@@ -387,7 +387,18 @@ function ProfileContent({
     );
 
   const about = profile?.about;
-  const website = profile?.website;
+  const rawWebsite = profile?.website;
+  const websiteInfo = (() => {
+    if (!rawWebsite) return null;
+    try {
+      const parsed = new URL(rawWebsite);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+        return null;
+      return { url: parsed.href, hostname: parsed.hostname };
+    } catch {
+      return null;
+    }
+  })();
   const back = () => {
     if (leaving.current || !navigation.isFocused()) return;
     if (dismissProfile()) return;
@@ -699,10 +710,10 @@ function ProfileContent({
           />
           {personHero(active)}
           {profileActions}
-          {(about || website) && (
+          {(about || websiteInfo) && (
             <View style={styles.details}>
               {about && <Ink selectable>{about}</Ink>}
-              {website && (
+              {websiteInfo && (
                 <View style={styles.link}>
                   <Icon name="language" size={16} />
                   <Ink
@@ -711,12 +722,12 @@ function ProfileContent({
                     style={[styles.primary, { color: colors.accent }]}
                     accessibilityRole="link"
                     onPress={() => {
-                      void Linking.openURL(website).catch(() =>
+                      void Linking.openURL(websiteInfo.url).catch(() =>
                         setNotice(t("contacts:unavailable")),
                       );
                     }}
                   >
-                    {new URL(website).hostname}
+                    {websiteInfo.hostname}
                   </Ink>
                 </View>
               )}

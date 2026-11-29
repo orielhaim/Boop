@@ -153,12 +153,38 @@ import { useOpenLater } from "./use-open-later";
 import { MarmotLink } from "./marmot-link";
 import { PluginEmbeds } from "@/components/plugins/embeds";
 import {
+  contactKind,
+  parseContactMessage,
+} from "@/core/messaging/special-messages/contact";
+import {
+  reduceRichPolls,
+  richPollKind,
+} from "@/core/messaging/special-messages/poll";
+import {
+  reduceSharedTimers,
+  sharedTimerKind,
+} from "@/core/messaging/special-messages/shared-timer";
+import {
+  reduceTaskLists,
+  taskListKind,
+} from "@/core/messaging/special-messages/task-list";
+import { MarmotContactCard, MarmotContactComposer } from "./marmot-contact";
+import {
   ConversationSearch,
   ForwardMessage,
   MentionMember,
   MessageEditHistory,
 } from "./marmot-message-tools";
-import { MarmotPoll, MarmotPollComposer } from "./marmot-poll";
+import {
+  MarmotPoll,
+  MarmotPollComposer,
+  MarmotRichPoll,
+} from "./marmot-poll";
+import {
+  MarmotSharedTimer,
+  MarmotSharedTimerComposer,
+} from "./marmot-shared-timer";
+import { MarmotTaskList, MarmotTaskListComposer } from "./marmot-task-list";
 import { useConversationWindow, useGroupCallWindow } from "./marmot-window";
 import { OpenLaterTray } from "./open-later-tray";
 import { SendMenu } from "./send-menu";
@@ -537,7 +563,7 @@ function MarmotConversationContent({
       ? visibility.ids
       : noVisibleMessages;
   const [panel, setPanel] = useState<
-    "search" | "edits" | "forward" | "poll" | null
+    "search" | "edits" | "forward" | "poll" | "tasklist" | "contact" | "timer" | null
   >(initialPanel ?? null);
   const [searchQuery, setSearchQuery] = useState("");
   const searching = panel === "search";
@@ -758,6 +784,29 @@ function MarmotConversationContent({
     blockState,
     navigation.isFocused,
   );
+  const richPollState = useMemo(
+    () => reduceRichPolls(rows ?? [], self),
+    [rows, self],
+  );
+  const taskListState = useMemo(() => reduceTaskLists(rows ?? []), [rows]);
+  const sharedTimerState = useMemo(
+    () => reduceSharedTimers(rows ?? [], self),
+    [rows, self],
+  );
+  const specialHidden = useMemo(() => {
+    const hiddenIds = new Set(richPollState.hiddenMessageIds);
+    for (const hiddenId of taskListState.hiddenMessageIds) {
+      hiddenIds.add(hiddenId);
+    }
+    for (const hiddenId of sharedTimerState.hiddenMessageIds) {
+      hiddenIds.add(hiddenId);
+    }
+    return hiddenIds;
+  }, [
+    richPollState.hiddenMessageIds,
+    sharedTimerState.hiddenMessageIds,
+    taskListState.hiddenMessageIds,
+  ]);
   const messages = useMemo(() => {
     const blocked = (key: string) =>
       key !== self &&
@@ -777,7 +826,11 @@ function MarmotConversationContent({
       );
     const prepared = (rows ?? [])
       .filter((row) => {
-        if ((row.system || !blocked(row.sender)) && !omitted.has(row.id))
+        if (
+          (row.system || !blocked(row.sender)) &&
+          !omitted.has(row.id) &&
+          !specialHidden.has(row.id)
+        )
           return true;
         preparedMessages.delete(row);
         return false;
@@ -851,6 +904,10 @@ function MarmotConversationContent({
               ? deletionLabel(row.deletionSource)
               : row.eventKind === timeLockKind ||
                   row.eventKind === locationKind ||
+                  row.eventKind === richPollKind ||
+                  row.eventKind === taskListKind ||
+                  row.eventKind === contactKind ||
+                  row.eventKind === sharedTimerKind ||
                   row.poll
                 ? ""
                 : row.text,
@@ -1193,7 +1250,7 @@ function MarmotConversationContent({
     if (canDispatch()) void fn().catch(showError);
   };
   function sendSpecial(
-    kind: 24881 | 24883 | 24884,
+    kind: 24881 | 24883 | 24884 | 24885 | 24886 | 24887 | 24888,
     body: string,
     target: string | null,
   ) {
@@ -1977,8 +2034,13 @@ function MarmotConversationContent({
           },
         ]
       : []),
-    ...(!peer && canSend
-      ? [{ id: "poll", title: t("messages:marmot.newPoll") }]
+    ...(canSend
+      ? [
+          { id: "poll", title: t("messages:marmot.newPoll") },
+          { id: "tasklist", title: t("messages:marmot.newTaskList") },
+          { id: "contact", title: t("messages:marmot.shareContact") },
+          { id: "timer", title: t("messages:marmot.newSharedTimer") },
+        ]
       : []),
     ...(canCompose && (composer ?? snapshot.draft?.text)?.trim()
       ? [{ id: "openLater", title: t("messages:openLater") }]
@@ -1998,6 +2060,9 @@ function MarmotConversationContent({
         setPanel("search");
         break;
       case "poll":
+      case "tasklist":
+      case "contact":
+      case "timer":
         if (canDispatch()) setPanel(action);
         break;
       case "pins": {
@@ -3177,6 +3242,49 @@ function MarmotConversationContent({
                   return (
                     <MarmotPoll group={id} row={row} canSend={canDispatch} />
                   );
+                const richPoll = row ? richPollState.polls.get(row.id) : undefined;
+                if (richPoll)
+                  return (
+                    <MarmotRichPoll
+                      poll={richPoll}
+                      selfKey={self}
+                      names={mentionNames}
+                      canSend={canDispatch}
+                      onSendSpecial={(body, replyTo) =>
+                        sendSpecial(richPollKind, body, replyTo)
+                      }
+                    />
+                  );
+                const taskList = row ? taskListState.lists.get(row.id) : undefined;
+                if (taskList)
+                  return (
+                    <MarmotTaskList
+                      list={taskList}
+                      selfKey={self}
+                      canSend={canDispatch}
+                      onSendSpecial={(body, replyTo) =>
+                        sendSpecial(taskListKind, body, replyTo)
+                      }
+                    />
+                  );
+                if (row?.eventKind === contactKind && !row.deleted) {
+                  const contact = parseContactMessage(row.text);
+                  if (contact) return <MarmotContactCard contact={contact} />;
+                }
+                const sharedTimer = row
+                  ? sharedTimerState.timers.get(row.id)
+                  : undefined;
+                if (sharedTimer)
+                  return (
+                    <MarmotSharedTimer
+                      timer={sharedTimer}
+                      names={mentionNames}
+                      canSend={canDispatch}
+                      onSendSpecial={(body, replyTo) =>
+                        sendSpecial(sharedTimerKind, body, replyTo)
+                      }
+                    />
+                  );
                 if (row?.eventKind === timeLockKind)
                   return (
                     <MarmotLocked
@@ -3268,13 +3376,39 @@ function MarmotConversationContent({
             />
           </AttachmentTrayBoundary>
           {focused && !locked && canAttach && (
-            <AttachmentTray tray={attachmentTray} />
+            <AttachmentTray
+              tray={attachmentTray}
+              onQuickAction={(action) => {
+                if (canDispatch()) setPanel(action);
+              }}
+            />
           )}
           {panel === "poll" && canSend && (
             <MarmotPollComposer
-              group={id}
               cancel={() => setPanel(null)}
               canSend={canDispatch}
+              onSend={(body) => sendSpecial(richPollKind, body, null)}
+            />
+          )}
+          {panel === "tasklist" && canSend && (
+            <MarmotTaskListComposer
+              cancel={() => setPanel(null)}
+              canSend={canDispatch}
+              onSend={(body) => sendSpecial(taskListKind, body, null)}
+            />
+          )}
+          {panel === "contact" && canSend && (
+            <MarmotContactComposer
+              cancel={() => setPanel(null)}
+              canSend={canDispatch}
+              onSend={(body) => sendSpecial(contactKind, body, null)}
+            />
+          )}
+          {panel === "timer" && canSend && (
+            <MarmotSharedTimerComposer
+              cancel={() => setPanel(null)}
+              canSend={canDispatch}
+              onSend={(body) => sendSpecial(sharedTimerKind, body, null)}
             />
           )}
           {focused && foreground && !locked && canSend && (

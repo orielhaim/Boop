@@ -63,6 +63,16 @@ export function createAppLock({
   let autoPrompted = false;
   let returnBy: number | null = null;
 
+  function ensureProtected() {
+    if (protectedWindow) return;
+    protectedWindow = true;
+    void protect(true).catch(() => {
+      protectedWindow = false;
+    });
+  }
+
+  if (enabled) ensureProtected();
+
   function update(patch: Partial<LockState>) {
     store.setState((state) => {
       Object.assign(state, patch);
@@ -125,6 +135,7 @@ export function createAppLock({
       } else if (!get().authenticating) {
         awayAt = now();
         locked ||= get().enabled && get().timeout === 0;
+        if (get().enabled) ensureProtected();
       }
       update({ active, locked });
     },

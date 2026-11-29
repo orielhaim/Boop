@@ -750,7 +750,7 @@ type Bridge = {
   discardMediaDraft(group: string): Promise<void>;
   sendSpecial(
     group: string,
-    kind: 24881 | 24883 | 24884,
+    kind: 24881 | 24883 | 24884 | 24885 | 24886 | 24887 | 24888,
     body: string,
     reply: string | null,
     token: string,
@@ -857,6 +857,13 @@ type Bridge = {
     expiresAt: number | null,
   ): Promise<void>;
   vote(group: string, id: string, choice: string[]): Promise<void>;
+  scheduleLocalNotification?(
+    id: string,
+    title: string,
+    body: string,
+    triggerAtSec: number,
+  ): Promise<void>;
+  cancelLocalNotification?(id: string): Promise<void>;
   startAccountSecurityEvents(
     subscriptionId: string,
     account: string,
@@ -1601,7 +1608,7 @@ export const marmot = {
     native().saveDraft(group, text, reply),
   sendSpecial: (
     group: string,
-    kind: 24881 | 24883 | 24884,
+    kind: 24881 | 24883 | 24884 | 24885 | 24886 | 24887 | 24888,
     body: string,
     reply: string | null,
     token = randomUUID(),
@@ -1825,6 +1832,16 @@ export const marmot = {
   ) => native().createPoll(group, question, options, multiple, expiresAt),
   vote: (group: string, id: string, choice: string[]) =>
     native().vote(group, id, choice),
+  scheduleLocalNotification: (
+    id: string,
+    title: string,
+    body: string,
+    triggerAtSec: number,
+  ) =>
+    native().scheduleLocalNotification?.(id, title, body, triggerAtSec) ??
+    Promise.resolve(),
+  cancelLocalNotification: (id: string) =>
+    native().cancelLocalNotification?.(id) ?? Promise.resolve(),
 };
 
 export type SignInResponse = "notNow" | "reject" | "dismiss";

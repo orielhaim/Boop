@@ -33,6 +33,9 @@ import { DesktopIcon } from "phosphor-react-native/src/icons/Desktop";
 import { DeviceMobileIcon } from "phosphor-react-native/src/icons/DeviceMobile";
 import { DevicesIcon } from "phosphor-react-native/src/icons/Devices";
 import { DownloadSimpleIcon } from "phosphor-react-native/src/icons/DownloadSimple";
+import { LightbulbIcon } from "phosphor-react-native/src/icons/Lightbulb";
+import { ListChecksIcon } from "phosphor-react-native/src/icons/ListChecks";
+import { XCircleIcon } from "phosphor-react-native/src/icons/XCircle";
 import { EnvelopeIcon } from "phosphor-react-native/src/icons/Envelope";
 import { FileIcon } from "phosphor-react-native/src/icons/File";
 import { FileArchiveIcon } from "phosphor-react-native/src/icons/FileArchive";
@@ -198,6 +201,9 @@ const icons = {
   history: ClockCounterClockwiseIcon,
   timedLock: LockKeyIcon,
   poll: ChartBarIcon,
+  taskList: ListChecksIcon,
+  quizHint: LightbulbIcon,
+  wrongCircle: XCircleIcon,
   sticker: StickerIcon,
   fingerprint: FingerprintIcon,
   faceId: ScanIcon,

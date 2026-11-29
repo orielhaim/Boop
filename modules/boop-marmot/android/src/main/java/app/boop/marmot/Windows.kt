@@ -343,7 +343,7 @@ private fun project(snapshot: ConversationWindowSnapshotFfi): Document = mapOf(
   "messages" to snapshot.messages.mapNotNull { message ->
     val row = message.timeline
     val system = row.groupSystem?.takeIf { it.provenance == GroupSystemEventProvenanceFfi.AUTHENTICATED_GROUP_STATE }
-    if (system == null && row.poll == null && row.kind !in setOf(9uL, 1111uL, 24881uL, 24883uL)) return@mapNotNull null
+    if (system == null && row.poll == null && row.kind !in setOf(9uL, 1111uL, 24881uL, 24883uL, 24885uL, 24886uL, 24887uL, 24888uL)) return@mapNotNull null
     mapOf(
       "id" to row.messageIdHex,
       "token" to row.clientToken,
@@ -357,10 +357,10 @@ private fun project(snapshot: ConversationWindowSnapshotFfi): Document = mapOf(
       "thread" to row.thread?.let { mapOf("root" to it.rootMessageIdHex, "parent" to it.parentMessageIdHex) },
       "replyPreview" to row.replyPreview?.let {
         mapOf("id" to it.messageIdHex, "sender" to it.sender, "eventKind" to it.kind.toDouble(),
-          "text" to if (it.kind == 24881uL) "" else it.plaintext,
+          "text" to if (it.kind in setOf(24881uL, 24885uL, 24886uL, 24887uL, 24888uL)) "" else it.plaintext,
           "deleted" to it.deleted, "deletionSource" to it.deletionSource.name.lowercase(),
           "invalidationStatus" to it.invalidationStatus,
-          "content" to it.contentTokens.takeUnless { _ -> it.kind == 24881uL }?.document(),
+          "content" to it.contentTokens.takeUnless { _ -> it.kind in setOf(24881uL, 24885uL, 24886uL, 24887uL, 24888uL) }?.document(),
           "expiresAt" to it.retentionExpiresAt?.toDouble(), "mentions" to message.references.replyMentions)
       },
       "mentions" to message.references.mentions,

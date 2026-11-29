@@ -6,11 +6,15 @@ import {
   useChatContext,
 } from "@kesha-antonov/react-native-chat";
 import { type ReactNode, useLayoutEffect } from "react";
-import { View } from "react-native";
+import { useTranslation } from "react-i18next";
+import { ScrollView, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { GlassSurface } from "@/components/glassyui/glass-surface";
+import { Action, Icon } from "@/components/ui/kit";
+import { namespaces } from "@/i18n";
+import { space, useTheme } from "@/theme";
 
 type AttachmentTrayRequest = AttachmentMenuRenderProps & {
   chat: IChatContext;
@@ -63,25 +67,94 @@ export function AttachmentTrayBoundary({
   );
 }
 
-export function AttachmentTray({ tray }: { tray: AttachmentTrayStore }) {
+export function AttachmentTray({
+  tray,
+  onQuickAction,
+}: {
+  tray: AttachmentTrayStore;
+  onQuickAction?: (action: "poll" | "tasklist" | "contact" | "timer") => void;
+}) {
+  const { t } = useTranslation(namespaces);
+  const { colors } = useTheme();
   const request = useStore(tray);
   if (!request) return null;
   const { chat, ...menu } = request;
   return (
     <ChatContext.Provider value={chat}>
       <View style={styles.layer}>
-        <AttachmentMenu
-          {...menu}
-          inline
-          isGalleryGridEnabled={false}
-          background={
-            <GlassSurface
-              preset="overlay"
-              elevation="none"
-              style={styles.background}
-            />
-          }
-        />
+        {onQuickAction && (
+          <View
+            style={[
+              styles.quickActionsBar,
+              { backgroundColor: colors.overlay, borderColor: colors.line },
+            ]}
+          >
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.quickActionsContent}
+            >
+              <Action
+                size="sm"
+                variant="soft"
+                onPress={() => {
+                  menu.onClose();
+                  onQuickAction("poll");
+                }}
+              >
+                <Icon name="poll" size={16} color={colors.accent} />
+                {t("messages:marmot.newPoll")}
+              </Action>
+              <Action
+                size="sm"
+                variant="soft"
+                onPress={() => {
+                  menu.onClose();
+                  onQuickAction("tasklist");
+                }}
+              >
+                <Icon name="taskList" size={16} color={colors.accent} />
+                {t("messages:marmot.newTaskList")}
+              </Action>
+              <Action
+                size="sm"
+                variant="soft"
+                onPress={() => {
+                  menu.onClose();
+                  onQuickAction("contact");
+                }}
+              >
+                <Icon name="person" size={16} color={colors.accent} />
+                {t("messages:marmot.shareContact")}
+              </Action>
+              <Action
+                size="sm"
+                variant="soft"
+                onPress={() => {
+                  menu.onClose();
+                  onQuickAction("timer");
+                }}
+              >
+                <Icon name="time" size={16} color={colors.accent} />
+                {t("messages:marmot.newSharedTimer")}
+              </Action>
+            </ScrollView>
+          </View>
+        )}
+        <View style={styles.menuBody}>
+          <AttachmentMenu
+            {...menu}
+            inline
+            isGalleryGridEnabled={false}
+            background={
+              <GlassSurface
+                preset="overlay"
+                elevation="none"
+                style={styles.background}
+              />
+            }
+          />
+        </View>
       </View>
     </ChatContext.Provider>
   );
@@ -92,6 +165,17 @@ const styles = StyleSheet.create({
   layer: {
     ...StyleSheet.absoluteFillObject,
     zIndex: 30,
+  },
+  quickActionsBar: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: space.xs,
+  },
+  quickActionsContent: {
+    paddingHorizontal: space.sm,
+    gap: space.xs,
+  },
+  menuBody: {
+    flex: 1,
   },
   background: {
     ...StyleSheet.absoluteFillObject,
