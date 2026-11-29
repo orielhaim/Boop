@@ -12,7 +12,7 @@ use crate::feed::{FeedNetwork, FeedQuery, Key, PageSelection, Source};
 use crate::host::parse_account;
 use crate::presentation::{ReadView, Target, engagement_filters};
 use crate::runtime::Operation;
-use crate::storage::{AccountStore, ViewChanges, ViewRevision};
+use crate::storage::{AccountStore, PageAdmission, ViewChanges, ViewRevision, WindowArrivals};
 use crate::sync::{HISTORY_STEP, History, WindowHistoryLane};
 use crate::thread::{ThreadCommand, ThreadLayout};
 use crate::time;
@@ -117,6 +117,7 @@ pub(crate) struct Plan {
     pub(crate) thread_live: Vec<Filter>,
     pub(crate) thread_author: Option<PublicKey>,
     pub(crate) engagement: BTreeMap<String, Vec<Filter>>,
+    pub(crate) engagement_hints: BTreeMap<String, Vec<String>>,
     pub(crate) poll_votes: Vec<crate::polls::VoteScope>,
     pub(crate) hints: Vec<String>,
 }
@@ -134,6 +135,7 @@ impl Default for Plan {
             thread_live: Vec::new(),
             thread_author: None,
             engagement: BTreeMap::new(),
+            engagement_hints: BTreeMap::new(),
             poll_votes: Vec::new(),
             hints: Vec::new(),
         }
@@ -184,7 +186,15 @@ impl Plan {
                 return true;
             }
         }
-        false
+        !self.thread_live.is_empty()
+            && kind == Kind::TextNote
+            && event
+                .get_or_insert_with(|| crate::storage::event_from_note(note))
+                .as_ref()
+                .is_ok_and(|event| {
+                    let links = crate::presentation::reply_references(event);
+                    links.parent.is_some() && !links.explicit_root
+                })
     }
 }
 
@@ -259,7 +269,7 @@ pub struct SocialWindow {
     changed: watch::Sender<u64>,
     pub(crate) network_wake: Arc<Notify>,
     activity: Mutex<(WindowActivity, Vec<String>, CancellationToken)>,
-    accepted_boundary: Arc<AtomicU64>,
+    arrivals: Arc<Mutex<WindowArrivals>>,
 }
 
 #[uniffi::export]
@@ -449,7 +459,7 @@ impl SocialWindow {
     pub fn close_window(&self) {
         self.stop.cancel();
         self.state.lock().unwrap().take();
-        self.accepted_boundary.store(u64::MAX, Ordering::Release);
+        *self.arrivals.lock().unwrap() = WindowArrivals::default();
         self.permit.lock().unwrap().take();
     }
 }
@@ -534,16 +544,16 @@ impl SocialWindow {
                         changed: watch::channel(0).0,
                         network_wake: Arc::new(Notify::new()),
                         activity: Mutex::new((activity, Vec::new(), activity_operation)),
-                        accepted_boundary: Arc::new(AtomicU64::new(0)),
+                        arrivals: Arc::default(),
                     });
                     session
                         .with_store(&operation, |store| {
                             window.project(&mut state, store, &operation, None)?;
                             store.window_boundaries.retain(|boundary| {
-                                boundary.upgrade().is_some_and(|value| value.load(Ordering::Acquire) != u64::MAX)
+                                boundary.upgrade().is_some_and(|value| value.lock().unwrap().request.is_some())
                             });
-                            store.window_boundaries.push(Arc::downgrade(&window.accepted_boundary));
-                            window.set_boundary(state.accepted);
+                            store.window_boundaries.push(Arc::downgrade(&window.arrivals));
+                            window.record_arrivals(&state);
                             Ok(())
                         })
                         .await?;
@@ -655,9 +665,17 @@ impl SocialWindow {
         }
     }
 
-    fn set_boundary(&self, boundary: Option<u64>) {
-        self.accepted_boundary
-            .store(boundary.map_or(0, |key| key + 1), Ordering::Release);
+    fn record_arrivals(&self, state: &State) {
+        let mut arrivals = self.arrivals.lock().unwrap();
+        arrivals.set_boundary(state.accepted);
+        arrivals.request = Some(state.request);
+    }
+
+    pub(crate) fn page_admission(&self, request: u64) -> PageAdmission {
+        PageAdmission {
+            window: Arc::downgrade(&self.arrivals),
+            request,
+        }
     }
 
     fn project(
@@ -671,7 +689,11 @@ impl SocialWindow {
         if !store.moderation.ready() {
             return Err(SocialError::ModerationUnavailable);
         }
-        let load_next = matches!(command, Some(Command::Next));
+        let paging = matches!(command, Some(Command::Next))
+            || matches!(
+                (&self.source, &command),
+                (WindowSource::Thread(_), Some(Command::Previous))
+            );
         let (mut history, mut request) = (state.history, state.request);
         let mut sync = state.sync;
         let mut history_lane = state.history_lane;
@@ -684,6 +706,7 @@ impl SocialWindow {
         let (posts, keys, mut info, mut plan, expiration) = {
             state.view_revision = store.collect_view_commits();
             let cache_replaced = store.cache_epoch() != state.visibility.cache;
+            let arrivals = self.arrivals.lock().unwrap();
             if store.reset_epoch != state.reset_epoch {
                 state.thread_layout = ThreadLayout::default();
                 state.accepted = None;
@@ -695,10 +718,7 @@ impl SocialWindow {
                 request += 1;
                 sync = WindowSync::Syncing;
             } else if cache_replaced {
-                state.accepted = self
-                    .accepted_boundary
-                    .load(Ordering::Acquire)
-                    .checked_sub(1);
+                state.accepted = arrivals.boundary;
                 request += 1;
                 history_complete = false;
                 sync = WindowSync::Syncing;
@@ -741,7 +761,7 @@ impl SocialWindow {
             let reveal = matches!(command, Some(Command::Reveal(_)));
             let last_key = crate::storage::last_note_key(read.db, &read.transaction)?;
             let accepted = state.accepted.unwrap_or(last_key);
-            let read = read.with_arrivals(&store.arrivals, accepted, last_key, reveal);
+            let read = read.with_arrivals(&arrivals, accepted, last_key, reveal);
             let graph_expiration = graph_data_expiration
                 .into_iter()
                 .chain(discovery.and_then(crate::graph::Discover::next_expiration))
@@ -824,6 +844,11 @@ impl SocialWindow {
                     let keys = rows.iter().map(|(key, _)| *key).collect();
                     let events = rows.into_iter().map(|(_, event)| event).collect::<Vec<_>>();
                     let projection = read.posts(&events)?;
+                    let engagement_hints = read
+                        .observed_relays(&events.iter().map(|event| event.id).collect::<Vec<_>>())?
+                        .into_iter()
+                        .map(|(id, hints)| (id.to_hex(), hints))
+                        .collect();
                     let FeedQuery {
                         filters,
                         network_filters,
@@ -845,6 +870,7 @@ impl SocialWindow {
                         route_related: !has_private_members,
                         related: graph_inputs,
                         poll_votes: projection.poll_votes,
+                        engagement_hints,
                         hints: projection.hints,
                         ..Plan::default()
                     };
@@ -892,7 +918,7 @@ impl SocialWindow {
                 info.sync = WindowSync::Syncing;
             }
         }
-        if (load_next || history_complete && matches!(history_lane, WindowHistoryLane::Latest))
+        if (paging || history_complete && matches!(history_lane, WindowHistoryLane::Latest))
             && state.seek_older
             && plan.network != FeedNetwork::Local
             && history.since != Timestamp::UNIX_EPOCH
@@ -1059,7 +1085,7 @@ impl SocialWindow {
             || previous.visibility.revisions() != state.visibility.revisions();
         let network_changed =
             previous.request != state.request || !Arc::ptr_eq(&previous.plan, &state.plan);
-        self.set_boundary(state.accepted);
+        self.record_arrivals(&state);
         *guard = Some(state);
         drop(guard);
         if changed {

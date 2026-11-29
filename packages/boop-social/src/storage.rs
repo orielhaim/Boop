@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use nostr::prelude::{
@@ -357,8 +357,7 @@ pub(crate) struct AccountStore {
     view_revision: AtomicU64,
     commit_sequence: u64,
     view_commits: VecDeque<NoteKey>,
-    pub(crate) arrivals: Arrivals,
-    pub(crate) window_boundaries: Vec<std::sync::Weak<AtomicU64>>,
+    pub(crate) window_boundaries: Vec<Weak<Mutex<WindowArrivals>>>,
     pub(crate) cache_generation: Arc<AtomicU64>,
     pub(crate) active_publication: Option<(String, Arc<crate::SocialCancellation>)>,
     pub(crate) checkpoints: crate::sync::Checkpoints,
@@ -371,12 +370,15 @@ pub(crate) struct AccountStore {
 }
 
 #[derive(Default)]
-pub(crate) struct Arrivals {
+pub(crate) struct WindowArrivals {
+    pub(crate) boundary: Option<u64>,
+    pub(crate) request: Option<u64>,
     history: Vec<u64>,
-    queued: BTreeMap<EventId, bool>,
+    // A response can arrive before its accepted notes become visible to a reader.
+    staged: BTreeSet<EventId>,
 }
 
-impl Arrivals {
+impl WindowArrivals {
     pub(crate) fn is_history(&self, note: &Note<'_>) -> bool {
         let Some(key) = note.key().map(|key| key.as_u64() as usize) else {
             return false;
@@ -384,54 +386,139 @@ impl Arrivals {
         self.history
             .get(key / 64)
             .is_some_and(|word| word & (1 << (key % 64)) != 0)
-            || self.queued.get(&EventId::from_byte_array(*note.id())) == Some(&true)
+            || (!self.staged.is_empty()
+                && self.staged.contains(&EventId::from_byte_array(*note.id())))
     }
 
-    fn mark(&mut self, key: NoteKey) {
+    fn mark(&mut self, key: NoteKey) -> bool {
         let key = key.as_u64() as usize;
         if self.history.len() <= key / 64 {
             self.history.resize(key / 64 + 1, 0);
         }
-        self.history[key / 64] |= 1 << (key % 64);
+        let bit = 1 << (key % 64);
+        let changed = self.history[key / 64] & bit == 0;
+        self.history[key / 64] |= bit;
+        changed
     }
 
-    pub(crate) fn stage(
-        &mut self,
-        db: &Ndb,
-        id: EventId,
-        historical: bool,
-    ) -> Result<bool, SocialError> {
-        if self.queued.contains_key(&id) {
-            return Ok(false);
+    pub(crate) fn set_boundary(&mut self, boundary: Option<u64>) {
+        if self.boundary != boundary {
+            self.history.clear();
+            self.staged.clear();
+            self.boundary = boundary;
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PageAdmission {
+    pub(crate) window: Weak<Mutex<WindowArrivals>>,
+    pub(crate) request: u64,
+}
+
+impl PageAdmission {
+    pub(crate) fn observe(
+        &self,
+        store: &AccountStore,
+        ids: impl IntoIterator<Item = EventId>,
+    ) -> Result<(), SocialError> {
+        let Some(window) = self.window.upgrade() else {
+            return Ok(());
+        };
+        let mut window = window.lock().unwrap();
+        let Some(boundary) = window
+            .boundary
+            .filter(|_| window.request == Some(self.request))
+        else {
+            return Ok(());
+        };
+        let db = &store.public()?.db;
         let txn = Transaction::new(db).map_err(public_error)?;
-        let mut committed = Vec::new();
-        self.queued.retain(|id, history| {
+        let mut staged = std::mem::take(&mut window.staged);
+        staged.retain(|id| {
             if let Ok(key) = db.get_notekey_by_id(&txn, id.as_bytes()) {
-                if *history {
-                    committed.push(key);
+                if key.as_u64() > boundary {
+                    window.mark(key);
                 }
                 false
             } else {
                 true
             }
         });
-        for key in committed {
-            self.mark(key);
+        let mut overflow = false;
+        let mut changed = false;
+        for id in ids {
+            match db.get_notekey_by_id(&txn, id.as_bytes()) {
+                Ok(key) => {
+                    if key.as_u64() > boundary {
+                        changed |= window.mark(key);
+                    }
+                }
+                Err(nostrdb::Error::NotFound) if staged.contains(&id) => {}
+                Err(nostrdb::Error::NotFound) if staged.len() < VIEW_COMMIT_LIMIT * 4 => {
+                    staged.insert(id);
+                }
+                Err(nostrdb::Error::NotFound) => overflow = true,
+                Err(error) => {
+                    window.staged = staged;
+                    return Err(public_error(error));
+                }
+            }
         }
-        if self.queued.len() >= VIEW_COMMIT_LIMIT {
-            return if historical {
-                Err(SocialError::CommitUnconfirmed)
-            } else {
-                Ok(false)
-            };
+        window.staged = staged;
+        if changed {
+            store.notify_views();
         }
-        self.queued.insert(id, historical);
-        Ok(true)
+        if overflow {
+            Err(SocialError::CommitUnconfirmed)
+        } else {
+            Ok(())
+        }
     }
 
-    pub(crate) fn unstage(&mut self, id: EventId) {
-        self.queued.remove(&id);
+    pub(crate) fn observe_cached(
+        &self,
+        store: &AccountStore,
+        filter: &NostrFilter,
+        relay: &str,
+        operation: &crate::runtime::Operation,
+    ) -> Result<(), SocialError> {
+        let Some(window) = self.window.upgrade() else {
+            return Ok(());
+        };
+        let mut window = window.lock().unwrap();
+        let Some(boundary) = window
+            .boundary
+            .filter(|_| window.request == Some(self.request))
+        else {
+            return Ok(());
+        };
+        let db = &store.public()?.db;
+        let txn = Transaction::new(db).map_err(public_error)?;
+        let filter = Filter::copy_from(&native_filter(filter)?)
+            .relays([relay])
+            .build();
+        let mut scanned = 0usize;
+        let mut changed = false;
+        let result = db
+            .try_fold(&txn, &[filter], Ok(()), |_, note| {
+                scanned += 1;
+                if scanned.is_multiple_of(64)
+                    && let Err(error) = operation.check()
+                {
+                    return std::ops::ControlFlow::Break(Err(error));
+                }
+                let key = note.key().expect("transactional note");
+                if key.as_u64() > boundary {
+                    changed |= window.mark(key);
+                }
+                std::ops::ControlFlow::Continue(Ok(()))
+            })
+            .map_err(public_error)?;
+        if changed {
+            store.notify_views();
+        }
+        result
     }
 }
 
@@ -583,7 +670,6 @@ impl AccountStore {
             view_revision: AtomicU64::new(0),
             commit_sequence: 0,
             view_commits: VecDeque::new(),
-            arrivals: Arrivals::default(),
             window_boundaries: Vec::new(),
             cache_generation: Default::default(),
             reset_epoch: 0,
@@ -704,14 +790,15 @@ impl AccountStore {
             let target = PublicStore::open(&pruned, cache_mib, None)?;
             let before = Transaction::new(source).map_err(public_error)?;
             let after = Transaction::new(&target.db).map_err(public_error)?;
-            let mut arrivals = Arrivals::default();
-            let mut boundaries = self
+            let handles = self
                 .window_boundaries
                 .iter()
-                .filter_map(|weak| weak.upgrade())
-                .map(|boundary| (boundary.load(Ordering::Acquire), boundary, 0u64))
+                .filter_map(Weak::upgrade)
                 .collect::<Vec<_>>();
-            boundaries.sort_unstable_by_key(|(previous, _, _)| *previous);
+            let mut boundaries = handles
+                .iter()
+                .map(|handle| (handle.lock().unwrap(), WindowArrivals::default()))
+                .collect::<Vec<_>>();
             // Prune can skip a note when a native index write fails. Check the replacement
             // before preserving any coverage that depends on those notes.
             let complete = source
@@ -726,13 +813,18 @@ impl AccountStore {
                         .is_ok_and(|kind| crate::presentation::POST_KINDS.contains(&kind))
                     {
                         let key = note.key().expect("transactional note").as_u64();
-                        let start = boundaries.partition_point(|(previous, _, _)| *previous <= key);
-                        for (_, _, accepted) in &mut boundaries[start..] {
-                            *accepted = (*accepted).max(new_key.as_u64());
+                        for (previous, next) in &mut boundaries {
+                            if let Some(boundary) = previous.boundary {
+                                if key <= boundary {
+                                    next.boundary =
+                                        Some(next.boundary.unwrap_or(0).max(new_key.as_u64()));
+                                } else if previous.is_history(&note) {
+                                    // The new boundary is finalized after all notes have been visited.
+                                    next.boundary.get_or_insert(0);
+                                    next.mark(new_key);
+                                }
+                            }
                         }
-                    }
-                    if self.arrivals.is_history(&note) {
-                        arrivals.mark(new_key);
                     }
                     true
                 })
@@ -741,9 +833,19 @@ impl AccountStore {
             if !complete {
                 return Err(SocialError::PublicStorage);
             }
-            Ok((arrivals, boundaries))
+            Ok(handles
+                .iter()
+                .cloned()
+                .zip(boundaries.into_iter().map(|(previous, mut next)| {
+                    next.request = previous.request;
+                    if previous.boundary.is_some() {
+                        next.boundary.get_or_insert(0);
+                    }
+                    next
+                }))
+                .collect::<Vec<_>>())
         })();
-        let (arrivals, boundaries) = match copy {
+        let boundaries = match copy {
             Ok(copy) => copy,
             Err(error) => {
                 remove_directory(&pruned)?;
@@ -752,7 +854,6 @@ impl AccountStore {
         };
         crate::sync::clear_pruned_coverage(&self.private, retain_since)?;
         crate::routing::clear_discovery(&self.private)?;
-        let previous_arrivals = std::mem::take(&mut self.arrivals);
         self.invalidate_cache()?;
         drop(self.public.take());
         let replace = (|| -> Result<PublicStore, SocialError> {
@@ -762,15 +863,10 @@ impl AccountStore {
         })();
         match replace {
             Ok(public) => {
-                self.arrivals = arrivals;
-                for (previous, boundary, key) in boundaries {
-                    if previous != 0 && previous != u64::MAX {
-                        let _ = boundary.compare_exchange(
-                            previous,
-                            key + 1,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
+                for (handle, next) in boundaries {
+                    let mut current = handle.lock().unwrap();
+                    if current.request.is_some() {
+                        *current = next;
                     }
                 }
                 self.public = Some(public);
@@ -778,7 +874,6 @@ impl AccountStore {
                 remove_directory(&backup)
             }
             Err(error) => {
-                self.arrivals = previous_arrivals;
                 if backup.is_dir() {
                     remove_directory(&active)?;
                     std::fs::rename(&backup, &active).map_err(|_| SocialError::Filesystem)?;
@@ -808,7 +903,6 @@ impl AccountStore {
             .ok_or(SocialError::Runtime)?;
         self.cache_generation.store(epoch, Ordering::Release);
         self.view_commits.clear();
-        self.arrivals = Arrivals::default();
         self.commit_sequence += 1;
         self.lists.0.clear();
         self.private_list_revision.fetch_add(1, Ordering::Release);

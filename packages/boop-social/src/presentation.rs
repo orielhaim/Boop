@@ -518,7 +518,7 @@ pub(crate) struct ReadView<'a> {
     moderation: Option<&'a crate::moderation::Moderation>,
     lists: Option<&'a crate::lists::ListCache>,
     distances: Option<&'a BTreeMap<PublicKey, u8>>,
-    arrivals: Option<(&'a crate::storage::Arrivals, u64, u64, bool)>,
+    arrivals: Option<(&'a crate::storage::WindowArrivals, u64, u64, bool)>,
 }
 
 pub(crate) struct ProjectedPosts {
@@ -552,7 +552,7 @@ impl<'a> ReadView<'a> {
 
     pub(crate) fn with_arrivals(
         mut self,
-        arrivals: &'a crate::storage::Arrivals,
+        arrivals: &'a crate::storage::WindowArrivals,
         accepted: u64,
         last: u64,
         reveal: bool,
@@ -571,14 +571,15 @@ impl<'a> ReadView<'a> {
         self.arrivals.is_some_and(|(_, _, _, reveal)| reveal) || !self.is_pending(note)
     }
 
-    pub(crate) fn pending_posts(
+    pub(crate) fn recent_pending_posts(
         &self,
     ) -> (impl Iterator<Item = Result<Note<'_>, SocialError>>, bool) {
         let (accepted, last) = self
             .arrivals
             .map(|(_, accepted, last, _)| (accepted, last))
             .unwrap_or_default();
-        let first = (accepted + 1).max(last.saturating_sub(2047));
+        let indexed = last.saturating_sub(accepted) > 2048;
+        let first = if indexed { last + 1 } else { accepted + 1 };
         let notes = (first..=last).rev().filter_map(|key| {
             match self
                 .db
@@ -594,7 +595,7 @@ impl<'a> ReadView<'a> {
                 Err(error) => Some(Err(crate::storage::public_error(error))),
             }
         });
-        (notes, first > accepted + 1)
+        (notes, indexed)
     }
 
     pub(crate) fn with_state(
@@ -639,6 +640,33 @@ impl<'a> ReadView<'a> {
 
     pub(crate) fn event(&self, id: EventId) -> Result<Option<Event>, SocialError> {
         read_event(self.db, &self.transaction, id)
+    }
+
+    pub(crate) fn observed_relays(
+        &self,
+        ids: &[EventId],
+    ) -> Result<BTreeMap<EventId, Vec<String>>, SocialError> {
+        let mut relays = BTreeMap::new();
+        for batch in ids.chunks(FILTER_BATCH) {
+            let filter = native_filter(&Filter::new().ids(batch.iter().copied()))?;
+            let rows = self
+                .db
+                .query(&self.transaction, &[filter], batch.len() as i32)
+                .map_err(|_| SocialError::PublicStorage)?;
+            for row in rows {
+                let id = EventId::from_byte_array(*row.note.id());
+                let values = row
+                    .note
+                    .relays(&self.transaction)
+                    .take(4)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if !values.is_empty() {
+                    relays.insert(id, values);
+                }
+            }
+        }
+        Ok(relays)
     }
 
     pub(crate) fn resolve(&self, target: &Target) -> Result<Option<Event>, SocialError> {

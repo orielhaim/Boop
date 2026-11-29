@@ -59,7 +59,6 @@ pub(crate) struct Operation {
     caller: CancellationToken,
     dropped: CancellationToken,
     deadline: Option<Instant>,
-    pub(crate) historical_page: bool,
 }
 
 impl Operation {
@@ -101,14 +100,6 @@ impl Operation {
             caller: caller.0.clone(),
             dropped,
             deadline: duration.map(|duration| Instant::now() + duration),
-            historical_page: false,
-        }
-    }
-
-    pub(crate) fn history_page(&self) -> Self {
-        Self {
-            historical_page: true,
-            ..self.clone()
         }
     }
 

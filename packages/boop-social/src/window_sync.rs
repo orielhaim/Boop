@@ -1,3 +1,4 @@
+use crate::storage::PageAdmission;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -33,6 +34,7 @@ struct NetworkDemand {
     owner: u64,
     activity: WindowActivity,
     visible: Vec<String>,
+    page: PageAdmission,
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +51,7 @@ struct HistorySync<'a> {
     selected: bool,
     history: History,
     lane: sync::WindowHistoryLane,
+    page: Option<PageAdmission>,
 }
 
 struct RoutesForWindow {
@@ -237,6 +240,7 @@ pub(crate) async fn run(
             break;
         };
         let (activity, visible, activity_token) = window_handle.network_demand();
+        let page = window_handle.page_admission(request);
         drop(window_handle);
         if state.demand.as_ref() != Some(&(activity, visible.clone())) {
             state.demand = Some((activity, visible));
@@ -258,6 +262,7 @@ pub(crate) async fn run(
             owner,
             activity,
             visible: engagement_visible,
+            page,
         };
         if activity == WindowActivity::Suspended || plan.network == FeedNetwork::Local {
             session.live_subscriptions.update(
@@ -469,6 +474,7 @@ async fn update(
         selected,
         history: range,
         lane,
+        page: (lane == sync::WindowHistoryLane::Older).then(|| demand.page.clone()),
     };
     let (page, catch_up, related, engagement, polls) = tokio::join!(
         async {
@@ -491,7 +497,6 @@ async fn update(
             operation,
             routes.related,
             selected,
-            false,
             &mut state.related_attempts
         ),
         sync_engagement(
@@ -508,7 +513,6 @@ async fn update(
             operation,
             routes.polls,
             selected,
-            true,
             &mut state.poll_attempts
         ),
     );
@@ -695,14 +699,40 @@ async fn window_routes(
     let read = routing
         .read_routes(authors, &fallback, allow_loopback)
         .await?;
+    let interaction = routing.interaction_routes(authors, allow_loopback).await?;
     let routed: std::collections::HashSet<_> = read.values().flatten().copied().collect();
+    let required_authors = plan
+        .filters
+        .iter()
+        .chain(&plan.missing)
+        .chain(&plan.related)
+        .chain(plan.authority.iter())
+        .filter(|_| plan.route_related || plan.authority.is_some())
+        .filter_map(|filter| filter.authors.as_ref())
+        .flatten()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
     let mut unrouted = !matches!(plan.network, FeedNetwork::Selected(_))
-        && authors.iter().any(|author| !routed.contains(author));
+        && required_authors
+            .iter()
+            .any(|author| !routed.contains(author));
     let mut feed = Routes::new();
     if plan.network != FeedNetwork::PublicReferences {
         for filter in &plan.filters {
             match &plan.network {
                 FeedNetwork::Selected(url) => add(&mut feed, url, filter.clone()),
+                _ if plan.thread_author.is_some() => {
+                    let assigned = route_unscoped(
+                        &mut feed,
+                        filter,
+                        plan.thread_author,
+                        &plan.hints,
+                        &fallback,
+                        &interaction,
+                        allow_loopback,
+                    );
+                    unrouted |= !assigned;
+                }
                 _ => route_filter(&mut feed, filter, &fallback, &read),
             }
         }
@@ -739,7 +769,7 @@ async fn window_routes(
                 plan.thread_author,
                 &plan.hints,
                 &fallback,
-                &read,
+                &interaction,
                 allow_loopback,
             )
         } else {
@@ -766,13 +796,14 @@ async fn window_routes(
                     if filter.authors.is_some() {
                         route_filter(&mut engagement, filter, &fallback, &read);
                     } else {
+                        let hints = plan.engagement_hints.get(id).map_or(&[][..], Vec::as_slice);
                         route_unscoped(
                             &mut engagement,
                             filter,
                             author.or(plan.thread_author),
-                            &plan.hints,
+                            hints,
                             &fallback,
-                            &read,
+                            &interaction,
                             allow_loopback,
                         );
                     }
@@ -813,23 +844,21 @@ async fn window_routes(
         }
     }
     if activity != WindowActivity::Suspended {
-        for filter in &plan.thread_live {
-            let mut filter = filter.clone();
-            filter.limit = Some(0);
-            let routes = if activity == WindowActivity::Focused {
-                &mut focused
-            } else {
-                &mut live
-            };
-            route_unscoped(
-                routes,
-                &filter,
-                plan.thread_author,
-                &plan.hints,
-                &fallback,
-                &read,
-                allow_loopback,
-            );
+        let routes = if activity == WindowActivity::Focused {
+            &mut focused
+        } else {
+            &mut live
+        };
+        for (url, filters) in &feed {
+            for filter in filters {
+                if plan.thread_live.iter().any(|thread_filter| {
+                    let mut thread_filter = thread_filter.clone();
+                    thread_filter.limit = None;
+                    thread_filter == *filter
+                }) {
+                    add(routes, url, filter.clone().limit(0));
+                }
+            }
         }
     }
     Ok(RoutesForWindow {
@@ -852,28 +881,18 @@ fn route_unscoped(
     authors_by_relay: &BTreeMap<String, Vec<PublicKey>>,
     allow_loopback: bool,
 ) -> bool {
-    let mut routes = BTreeMap::<String, ()>::new();
-    if let Some(author) = preferred_author {
-        for (url, authors) in authors_by_relay {
-            if authors.contains(&author) {
-                routes.insert(url.clone(), ());
-            }
-        }
-    }
-    if routes.is_empty() {
-        for hint in hints {
-            if let Ok(url) = crate::relay::canonical_url(hint, allow_loopback) {
-                routes.insert(url, ());
-                if routes.len() >= 2 {
-                    break;
-                }
-            }
-        }
-    }
-    if routes.is_empty() {
-        routes.extend(fallback.iter().take(2).cloned().map(|url| (url, ())));
-    }
-    for url in routes.keys() {
+    let declared = preferred_author
+        .into_iter()
+        .flat_map(|author| {
+            authors_by_relay
+                .iter()
+                .filter(move |(_, authors)| authors.contains(&author))
+                .map(|(url, _)| url.clone())
+        })
+        .collect::<Vec<_>>();
+    let routes =
+        crate::routing::merge_interaction_routes(&declared, hints, fallback, allow_loopback, 4);
+    for url in &routes {
         add(out, url, filter.clone());
     }
     !routes.is_empty()
@@ -931,6 +950,7 @@ async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> ReadPro
         selected,
         history,
         lane,
+        page,
     } = work;
     let mut scopes: Vec<_> = routes
         .iter()
@@ -944,20 +964,19 @@ async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> ReadPro
     scopes.retain(|(key, _)| !attempts.get(key).is_some_and(|(_, complete)| *complete));
     scopes.sort_by_key(|(key, _)| attempts.get(key).map(|(last, _)| *last));
     let reports = stream::iter(scopes.into_iter().take(MAX_HISTORY_ROUTES))
-        .map(|(key, filter)| async move {
-            operation.check().ok()?;
-            let started = Instant::now();
-            let mut scope = Scope::new(filter, history).stable_window(lane);
-            scope.relay_specific = selected;
-            let page_operation = if lane == sync::WindowHistoryLane::Older {
-                operation.history_page()
-            } else {
-                operation.clone()
-            };
-            let result = read_history(session, network, &key.0, &scope, &page_operation)
-                .await
-                .unwrap_or_default();
-            Some((key, started, result))
+        .map(|(key, filter)| {
+            let page = page.clone();
+            async move {
+                operation.check().ok()?;
+                let started = Instant::now();
+                let mut scope = Scope::new(filter, history).stable_window(lane);
+                scope.relay_specific = selected || page.is_some();
+                scope.page = page;
+                let result = read_history(session, network, &key.0, &scope, operation)
+                    .await
+                    .unwrap_or_default();
+                Some((key, started, result))
+            }
         })
         .buffer_unordered(HISTORY_CONCURRENCY)
         .collect::<Vec<_>>()
@@ -979,7 +998,6 @@ async fn sync_related(
     operation: &Operation,
     routes: Routes,
     selected: bool,
-    historical: bool,
     attempted: &mut Attempts,
 ) -> ReadProgress {
     let now = Instant::now();
@@ -1010,12 +1028,7 @@ async fn sync_related(
             let url = key.0.as_str();
             let result = if let Some(mut scope) = Scope::related(filter, until) {
                 scope.relay_specific = selected;
-                let scope_operation = if historical {
-                    operation.history_page()
-                } else {
-                    operation.clone()
-                };
-                read_history(session, network, url, &scope, &scope_operation)
+                read_history(session, network, url, &scope, operation)
                     .await
                     .unwrap_or_default()
             } else {
@@ -1110,9 +1123,7 @@ async fn sync_engagement(
             let query_url = url.clone();
             let result = with_peer(network, &url, operation, move |peer| {
                 Box::pin(async move {
-                    let sample_operation = operation.history_page();
-                    sync::read_matching(session, &peer, &query_url, &filters, &sample_operation)
-                        .await
+                    sync::read_matching(session, &peer, &query_url, &filters, operation).await
                 })
             })
             .await;

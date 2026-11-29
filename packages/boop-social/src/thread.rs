@@ -73,12 +73,18 @@ pub(crate) enum ThreadCommand {
     Reveal(Option<EventId>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageDirection {
+    Next,
+    Previous,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ThreadLayout {
     start: Option<EventId>,
     anchor: Option<EventId>,
     count: usize,
-    pending_next: bool,
+    pending_page: Option<PageDirection>,
     initialized: bool,
     accepted: bool,
     next_cached: bool,
@@ -93,7 +99,7 @@ impl ThreadLayout {
     }
 
     pub(crate) fn waiting_for_page(&self) -> bool {
-        self.pending_next
+        self.pending_page.is_some()
     }
 
     pub(crate) fn discard_missing(&mut self, view: &ReadView<'_>) {
@@ -149,7 +155,7 @@ pub(crate) fn project(
         .map(|event| event.id)
         .collect::<HashSet<_>>();
     let mut walk = Traversal::new(view, operation, &path.root, root);
-    let (pending_ids, range_incomplete) = walk.pending_replies()?;
+    let pending_ids = walk.pending_replies()?;
     let revealing = matches!(command, Some(ThreadCommand::Reveal(_)));
     let navigation_id = match &command {
         Some(ThreadCommand::Reveal(Some(id))) => Some(*id),
@@ -187,7 +193,16 @@ pub(crate) fn project(
     };
     context_ids.extend(supplemental.iter().copied());
     let reply_limit = MAX_THREAD_ITEMS.saturating_sub(context_ids.len()).max(page);
+    let was_waiting_for_page = passive && layout.pending_page.is_some();
+    let previously_retained: HashSet<_> =
+        layout.retained.iter().map(|position| position.id).collect();
     let page = walk.page(layout, command, page, &fixed, navigation_id, reply_limit)?;
+    let pagination_completed = was_waiting_for_page
+        && layout.pending_page.is_none()
+        && page
+            .rows
+            .iter()
+            .any(|position| !previously_retained.contains(&position.id));
     if revealing {
         layout.supplemental = supplemental.clone();
     }
@@ -320,6 +335,7 @@ pub(crate) fn project(
         limited: context.limited || page.next_cached || page.previous_cached,
     };
     let (thread_context, unresolved_context) = if passive
+        && !pagination_completed
         && let Some(mut previous) = layout.context.clone()
     {
         let unresolved = current_context
@@ -353,14 +369,12 @@ pub(crate) fn project(
     };
     let pending = crate::window::PendingContent {
         count: pending_ids.len().min(crate::window::PENDING_LIMIT) as u32,
-        more: range_incomplete
-            || pending_ids.len() > crate::window::PENDING_LIMIT
-            || unresolved_context,
+        more: pending_ids.len() > crate::window::PENDING_LIMIT || unresolved_context,
     };
     if !projected.posts.is_empty() && !layout.accepted {
         layout.accepted = true;
     }
-    if !passive || layout.context.is_none() {
+    if !passive || pagination_completed || layout.context.is_none() {
         layout.context = layout.accepted.then(|| thread_context.clone());
     }
     Ok(ThreadProjection {
@@ -628,6 +642,7 @@ struct Traversal<'a, 'db> {
     batches: VecDeque<SiblingBatch>,
     watched: BTreeSet<Target>,
     inconsistent: bool,
+    include_pending: bool,
 }
 
 impl<'a, 'db> Traversal<'a, 'db> {
@@ -647,6 +662,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
             batches: VecDeque::new(),
             watched: BTreeSet::new(),
             inconsistent: false,
+            include_pending: false,
         }
     }
 
@@ -656,49 +672,76 @@ impl<'a, 'db> Traversal<'a, 'db> {
         dedup_filters(filters)
     }
 
-    fn pending_replies(&mut self) -> Result<(Vec<EventId>, bool), SocialError> {
-        let (notes, mut incomplete) = self.read.pending_posts();
+    fn pending_replies(&mut self) -> Result<Vec<EventId>, SocialError> {
+        let (notes, indexed) = self.read.recent_pending_posts();
         let now = crate::time::to_nostr(crate::time::now());
         let mut chunk = Vec::with_capacity(64);
         let mut pending = Vec::new();
-        let mut scanned = 0usize;
-        for note in notes {
-            scanned += 1;
-            if scanned.is_multiple_of(64) {
+        if indexed {
+            let mut traversal = Self {
+                read: self.read,
+                operation: self.operation,
+                aliases: self.aliases.clone(),
+                root: self.root,
+                batches: VecDeque::new(),
+                watched: BTreeSet::new(),
+                inconsistent: false,
+                include_pending: true,
+            };
+            let mut position = traversal.first()?;
+            while let Some(current) = position {
                 self.operation.check()?;
+                let note = self
+                    .read
+                    .db
+                    .get_note_by_id(&self.read.transaction, current.id.as_bytes())
+                    .map_err(public_error)?;
+                if self.read.is_pending(&note) {
+                    let event = event_from_note(&note)?;
+                    if self.read.permits_post(&event) && !event.is_expired_at(now) {
+                        chunk.push(event);
+                    }
+                    if chunk.len() >= 64 {
+                        self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
+                        if pending.len() > crate::window::PENDING_LIMIT {
+                            break;
+                        }
+                    }
+                }
+                position = traversal.next(current)?;
             }
-            let note = note?;
-            if !self.read.is_pending(&note)
-                || !u16::try_from(note.kind()).is_ok_and(|kind| post_kind(Kind::from(kind)))
-            {
-                continue;
-            }
-            let event = event_from_note(&note)?;
-            if !self.read.permits_post(&event) || event.is_expired_at(now) {
-                continue;
-            }
-            let links = reply_references(&event);
-            if links.explicit_root
-                && !links
-                    .root
-                    .as_ref()
-                    .is_some_and(|root| self.aliases.contains(&root.target))
-            {
-                continue;
-            }
-            if self.position(event.id)?.is_some() {
-                chunk.push(event);
-                if chunk.len() >= 64 {
-                    self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
-                    if pending.len() > crate::window::PENDING_LIMIT {
-                        incomplete = true;
-                        break;
+        } else {
+            for (index, note) in notes.enumerate() {
+                if index.is_multiple_of(64) {
+                    self.operation.check()?;
+                }
+                let event = event_from_note(&note?)?;
+                if !self.read.permits_post(&event) || event.is_expired_at(now) {
+                    continue;
+                }
+                let links = reply_references(&event);
+                if links.parent.is_none()
+                    || links.explicit_root
+                        && !links
+                            .root
+                            .as_ref()
+                            .is_some_and(|root| self.aliases.contains(&root.target))
+                {
+                    continue;
+                }
+                if self.position(event.id)?.is_some() {
+                    chunk.push(event);
+                    if chunk.len() >= 64 {
+                        self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
+                        if pending.len() > crate::window::PENDING_LIMIT {
+                            break;
+                        }
                     }
                 }
             }
         }
         self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
-        Ok((pending, incomplete))
+        Ok(pending)
     }
 
     fn collect_unwithdrawn(
@@ -763,9 +806,19 @@ impl<'a, 'db> Traversal<'a, 'db> {
             layout.start = layout
                 .start
                 .or_else(|| layout.retained.first().map(|position| position.id));
-            layout.pending_next = true;
+            layout.pending_page = Some(PageDirection::Next);
         }
-        if layout.initialized && layout.accepted && command.is_none() && !layout.pending_next {
+        if matches!(command, Some(ThreadCommand::Previous)) {
+            layout.start = layout
+                .start
+                .or_else(|| layout.retained.first().map(|position| position.id));
+            layout.pending_page = Some(PageDirection::Previous);
+        }
+        if layout.initialized
+            && layout.accepted
+            && command.is_none()
+            && layout.pending_page.is_none()
+        {
             return self.finish_page(layout, layout.retained.clone(), layout.next_cached);
         }
         let mut first = None;
@@ -794,8 +847,8 @@ impl<'a, 'db> Traversal<'a, 'db> {
             first = self.first()?;
         }
 
-        if matches!(command, Some(ThreadCommand::Previous)) {
-            layout.pending_next = false;
+        let resuming_previous = layout.pending_page == Some(PageDirection::Previous);
+        if resuming_previous {
             let current_count = if layout.initialized {
                 layout.retained.len()
             } else {
@@ -804,7 +857,9 @@ impl<'a, 'db> Traversal<'a, 'db> {
             let mut added = 0;
             while let Some(top) = first {
                 let Some(previous) = self.prior(top)? else {
-                    layout.start = None;
+                    if added == 0 {
+                        layout.start = Some(top.id);
+                    }
                     break;
                 };
                 first = Some(previous);
@@ -815,19 +870,23 @@ impl<'a, 'db> Traversal<'a, 'db> {
                 }
             }
             layout.count = (current_count + added).min(limit);
+            if added > 0 {
+                layout.pending_page = None;
+            }
         }
 
-        let current_count = if matches!(command, Some(ThreadCommand::Previous)) {
+        let current_count = if matches!(command, Some(ThreadCommand::Previous)) || resuming_previous
+        {
             layout.count
         } else if layout.initialized {
             layout.retained.len()
         } else {
             layout.count
         };
-        let shifting = layout.pending_next && current_count == limit;
+        let shifting = layout.pending_page == Some(PageDirection::Next) && current_count == limit;
         let requested = if shifting {
             limit + size
-        } else if layout.pending_next {
+        } else if layout.pending_page.is_some() {
             (current_count + size).min(limit)
         } else {
             current_count
@@ -835,11 +894,11 @@ impl<'a, 'db> Traversal<'a, 'db> {
         let mut rows = self.collect(first, requested + 1)?;
         let next_cached = rows.len() > requested;
         rows.truncate(requested);
-        if layout.pending_next && rows.len() > current_count {
+        if layout.pending_page == Some(PageDirection::Next) && rows.len() > current_count {
             if current_count < limit {
                 layout.count = requested.min(limit);
             }
-            layout.pending_next = false;
+            layout.pending_page = None;
         }
         if rows.len() > limit {
             rows.drain(..rows.len() - limit);
@@ -1150,7 +1209,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
                     {
                         return ControlFlow::Break(Err(error));
                     }
-                    if !self.read.allows_history(&note) {
+                    if !self.include_pending && !self.read.allows_history(&note) {
                         return ControlFlow::Continue(Ok(()));
                     }
                     let key = Key {
@@ -1450,7 +1509,7 @@ mod tests {
         let last = crate::storage::last_note_key(&public.db, &transaction).unwrap();
         let accepted = last - 1;
         drop(transaction);
-        let arrivals = crate::storage::Arrivals::default();
+        let arrivals = crate::storage::WindowArrivals::default();
         let pending = ReadView::new(&public.db, &private, author.public_key(), false)
             .unwrap()
             .with_arrivals(&arrivals, accepted, last, false);
@@ -1476,6 +1535,146 @@ mod tests {
         assert_eq!(revealed.view.context.replies.len(), 2);
         assert_eq!(revealed.view.context.replies[1].post_id, late.id.to_hex());
         assert_eq!(revealed.view.context.replies[1].depth, 2);
+    }
+
+    #[tokio::test]
+    async fn completed_async_next_page_updates_posts_and_reply_context_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let public = PublicStore::open(directory.path(), 16, None).unwrap();
+        let private = Connection::open_in_memory().unwrap();
+        crate::publication::migrate(&private).unwrap();
+        crate::lists::migrate(&private).unwrap();
+        let author = Keys::generate();
+        let root = EventBuilder::new(Kind::TextNote, "root")
+            .finalize(&author)
+            .unwrap();
+        let first = EventBuilder::new(Kind::TextNote, "first")
+            .tag(Tag::event(root.id))
+            .custom_created_at(Timestamp::from_secs(100))
+            .finalize(&author)
+            .unwrap();
+        store(&public, &root).await;
+        store(&public, &first).await;
+        let target = Target::Event(root.id).view();
+        let operation = Operation::background(&tokio_util::sync::CancellationToken::new(), None);
+        let mut layout = ThreadLayout::default();
+
+        let initial_read = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
+        let initial = project(&initial_read, &target, 1, &mut layout, None, &operation).unwrap();
+        assert_eq!(initial.view.context.replies.len(), 1);
+        drop(initial_read);
+
+        let waiting_read = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
+        let waiting = project(
+            &waiting_read,
+            &target,
+            1,
+            &mut layout,
+            Some(ThreadCommand::Next),
+            &operation,
+        )
+        .unwrap();
+        assert_eq!(waiting.view.context.replies.len(), 1);
+        assert!(layout.waiting_for_page());
+        drop(waiting_read);
+
+        let second = EventBuilder::new(Kind::TextNote, "second")
+            .tag(Tag::event(root.id))
+            .custom_created_at(Timestamp::from_secs(101))
+            .finalize(&author)
+            .unwrap();
+        store(&public, &second).await;
+
+        let arrived_read = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
+        let arrived = project(&arrived_read, &target, 1, &mut layout, None, &operation).unwrap();
+        assert!(!layout.waiting_for_page());
+        assert_eq!(arrived.view.context.replies.len(), 2);
+        let reply_ids: HashSet<_> = arrived
+            .view
+            .context
+            .replies
+            .iter()
+            .map(|reply| reply.post_id.as_str())
+            .collect();
+        let post_ids: HashSet<_> = arrived
+            .view
+            .posts
+            .iter()
+            .map(|post| post.id.as_str())
+            .collect();
+        assert!(reply_ids.contains(first.id.to_hex().as_str()));
+        assert!(reply_ids.contains(second.id.to_hex().as_str()));
+        assert!(reply_ids.is_subset(&post_ids));
+    }
+
+    #[tokio::test]
+    async fn completed_async_previous_page_moves_posts_and_context_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let public = PublicStore::open(directory.path(), 16, None).unwrap();
+        let private = Connection::open_in_memory().unwrap();
+        crate::publication::migrate(&private).unwrap();
+        crate::lists::migrate(&private).unwrap();
+        let author = Keys::generate();
+        let root = EventBuilder::new(Kind::TextNote, "root")
+            .finalize(&author)
+            .unwrap();
+        let newest = EventBuilder::new(Kind::TextNote, "newest")
+            .tag(Tag::event(root.id))
+            .custom_created_at(Timestamp::from_secs(100))
+            .finalize(&author)
+            .unwrap();
+        store(&public, &root).await;
+        store(&public, &newest).await;
+        let target = Target::Event(root.id).view();
+        let operation = Operation::background(&tokio_util::sync::CancellationToken::new(), None);
+        let mut layout = ThreadLayout::default();
+
+        let initial_read = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
+        let initial = project(&initial_read, &target, 1, &mut layout, None, &operation).unwrap();
+        assert_eq!(initial.view.context.replies.len(), 1);
+        drop(initial_read);
+
+        let waiting_read = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
+        let waiting = project(
+            &waiting_read,
+            &target,
+            1,
+            &mut layout,
+            Some(ThreadCommand::Previous),
+            &operation,
+        )
+        .unwrap();
+        assert_eq!(waiting.view.context.replies.len(), 1);
+        assert!(layout.waiting_for_page());
+        drop(waiting_read);
+
+        let older = EventBuilder::new(Kind::TextNote, "older")
+            .tag(Tag::event(root.id))
+            .custom_created_at(Timestamp::from_secs(99))
+            .finalize(&author)
+            .unwrap();
+        store(&public, &older).await;
+
+        let arrived_read = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
+        let arrived = project(&arrived_read, &target, 1, &mut layout, None, &operation).unwrap();
+        assert!(!layout.waiting_for_page());
+        assert_eq!(arrived.view.context.replies.len(), 2);
+        assert_eq!(arrived.view.context.replies[0].post_id, older.id.to_hex());
+        assert_eq!(arrived.view.context.replies[1].post_id, newest.id.to_hex());
+        let reply_ids: HashSet<_> = arrived
+            .view
+            .context
+            .replies
+            .iter()
+            .map(|reply| reply.post_id.as_str())
+            .collect();
+        let post_ids: HashSet<_> = arrived
+            .view
+            .posts
+            .iter()
+            .map(|post| post.id.as_str())
+            .collect();
+        assert!(reply_ids.is_subset(&post_ids));
     }
 
     #[tokio::test]

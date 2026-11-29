@@ -1252,6 +1252,7 @@ pub(crate) struct Scope {
     pub(crate) range: History,
     pub(crate) relay_specific: bool,
     identity: ScopeIdentity,
+    pub(crate) page: Option<crate::storage::PageAdmission>,
 }
 
 #[derive(Clone, Copy)]
@@ -1276,6 +1277,7 @@ impl Scope {
             range,
             relay_specific: false,
             identity: ScopeIdentity::ExactRange,
+            page: None,
         }
     }
     pub(crate) fn named(mut self, name: &'static str) -> Self {
@@ -1380,6 +1382,25 @@ pub(crate) async fn history(
         resume,
         coverage_since,
     } = progress;
+    if let (Some(page), Some(through)) = (&scope.page, previous)
+        && through >= time::to_nostr(scope.range.since).as_secs()
+    {
+        let covered = scope
+            .filter
+            .clone()
+            .since(time::to_nostr(scope.range.since))
+            .until(Timestamp::from_secs(
+                through.min(time::to_nostr(scope.range.until).as_secs()),
+            ));
+        session
+            .with_store(operation, |store| {
+                if store.cache_epoch() != cache_epoch {
+                    return Err(SocialError::CommitUnconfirmed);
+                }
+                page.observe_cached(store, &covered, relay_url, operation)
+            })
+            .await?;
+    }
     let resume = resume.filter(|resume| resume.since <= scope.range.until);
     let mut since = resume
         .map(|resume| resume.since.max(scope.range.since))
@@ -1425,6 +1446,16 @@ pub(crate) async fn history(
                 }
             })
             .await?;
+        if let (Some(page), Some(items)) = (&scope.page, &local) {
+            session
+                .with_store(operation, |store| {
+                    if store.cache_epoch() != cache_epoch {
+                        return Err(SocialError::CommitUnconfirmed);
+                    }
+                    page.observe(store, items.iter().map(|(id, _)| *id))
+                })
+                .await?;
+        }
         let (response, negotiated) = match local {
             Some(items) => match negotiate(peer, &filter, items, operation).await {
                 Ok(ids) => (download(peer, &filter, ids, operation).await, true),
@@ -1454,13 +1485,29 @@ pub(crate) async fn history(
             invalid: response.invalid,
             used_negentropy: negotiated,
         };
-        for event in response.events {
-            match session.commit_from(event, Some(relay_url), operation).await {
-                Ok((_, true)) => report.previously_observed += 1,
-                Ok((_, false)) => report.received += 1,
-                Err(error) => {
-                    report.state = CoverageState::from_error(&error);
-                    break;
+        let mut events = response.events.into_iter();
+        'commit: while !events.as_slice().is_empty() {
+            if let Some(page) = &scope.page {
+                session
+                    .with_store(operation, |store| {
+                        if store.cache_epoch() != cache_epoch {
+                            return Err(SocialError::CommitUnconfirmed);
+                        }
+                        page.observe(
+                            store,
+                            events.as_slice().iter().take(64).map(|event| event.id),
+                        )
+                    })
+                    .await?;
+            }
+            for event in events.by_ref().take(64) {
+                match session.commit_from(event, Some(relay_url), operation).await {
+                    Ok((_, true)) => report.previously_observed += 1,
+                    Ok((_, false)) => report.received += 1,
+                    Err(error) => {
+                        report.state = CoverageState::from_error(&error);
+                        break 'commit;
+                    }
                 }
             }
         }

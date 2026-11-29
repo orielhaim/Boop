@@ -399,46 +399,42 @@ impl FeedQuery {
         operation: &Operation,
         limit: usize,
     ) -> Result<PendingPage, SocialError> {
-        let (notes, incomplete) = read.pending_posts();
+        let (notes, indexed) = read.recent_pending_posts();
         let mut pending = PendingPage {
             newest: None,
             matching: 0,
-            more: incomplete,
+            more: false,
         };
-        if self.filters.is_empty() {
-            pending.more = false;
-            return Ok(pending);
-        }
-        for (index, note) in notes.enumerate() {
-            if index.is_multiple_of(64) {
-                operation.check()?;
-            }
-            let note = note?;
-            if matches!(&self.network, FeedNetwork::Selected(url) if !note.relays(&read.transaction).any(|relay| relay == url))
+        let mut seen = BTreeSet::new();
+        let mut inspect = |note: &Note<'_>| -> Result<bool, SocialError> {
+            if seen.contains(note.id())
+                || !read.is_pending(note)
+                || matches!(&self.network, FeedNetwork::Selected(url) if !note.relays(&read.transaction).any(|relay| relay == url))
             {
-                continue;
+                return Ok(false);
             }
-            let event = event_from_note(&note)?;
-            if !self
-                .filters
-                .iter()
-                .any(|filter| filter.match_event(&event, MatchEventOptions::default()))
-                || event.is_expired()
+            let event = event_from_note(note)?;
+            if event.is_expired()
                 || !read.permits_post(&event)
+                || !self
+                    .filters
+                    .iter()
+                    .any(|filter| filter.match_event(&event, MatchEventOptions::default()))
             {
-                continue;
+                return Ok(false);
             }
             if let Some(address) = event.coordinate()
                 && read
                     .latest(&address)?
                     .is_none_or(|head| head.id != event.id)
             {
-                continue;
+                return Ok(false);
             }
             if read.withdrawals(&[&event])?.contains(&event.id) {
-                continue;
+                return Ok(false);
             }
-            let key = Key::from_note(&note);
+            seen.insert(*note.id());
+            let key = Key::from_note(note);
             if pending
                 .newest
                 .as_ref()
@@ -448,9 +444,51 @@ impl FeedQuery {
             }
             if pending.matching == limit {
                 pending.more = true;
-                break;
+                return Ok(true);
             }
             pending.matching += 1;
+            Ok(false)
+        };
+        if indexed {
+            let mut scanned = 0usize;
+            for filter in &self.filters {
+                let native = native_filter(filter)?;
+                let native = if let FeedNetwork::Selected(url) = &self.network {
+                    nostrdb::Filter::copy_from(&native)
+                        .relays([url.as_str()])
+                        .build()
+                } else {
+                    native
+                };
+                let capped = read
+                    .db
+                    .try_fold(&read.transaction, &[native], Ok(false), |_, note| {
+                        scanned += 1;
+                        let result = (|| {
+                            if scanned.is_multiple_of(64) {
+                                operation.check()?;
+                            }
+                            inspect(&note)
+                        })();
+                        match result {
+                            Ok(false) => ControlFlow::Continue(Ok(false)),
+                            result => ControlFlow::Break(result),
+                        }
+                    })
+                    .map_err(public_error)??;
+                if capped {
+                    break;
+                }
+            }
+        } else if !self.filters.is_empty() {
+            for (index, note) in notes.enumerate() {
+                if index.is_multiple_of(64) {
+                    operation.check()?;
+                }
+                if inspect(&note?)? {
+                    break;
+                }
+            }
         }
         Ok(pending)
     }

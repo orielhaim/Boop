@@ -185,8 +185,8 @@ impl SocialSession {
                         })
                         .await?;
                     let routes = operation
-                        .wait(routing.read_routes(
-                            &[author],
+                        .wait(routing.interaction_relays(
+                            author,
                             &hints,
                             session.options.allow_loopback_relay,
                         ))
@@ -194,7 +194,7 @@ impl SocialSession {
                     coverage = crate::sync::read_interactive(
                         &session,
                         &network,
-                        routes.into_keys(),
+                        routes.into_iter(),
                         &filters,
                         &operation,
                     )

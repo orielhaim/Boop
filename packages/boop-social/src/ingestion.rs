@@ -49,16 +49,7 @@ impl SocialSession {
                     return Ok(Write::Committed(observed));
                 }
                 store.collect_view_commits();
-                let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
-                let staged = store
-                    .arrivals
-                    .stage(&public.db, id, operation.historical_page)?;
-                if let Err(error) = store.public()?.enqueue_from(&event, relay) {
-                    if staged {
-                        store.arrivals.unstage(id);
-                    }
-                    return Err(error);
-                }
+                store.public()?.enqueue_from(&event, relay)?;
                 Ok(Write::Pending(stream))
             })
             .await?;

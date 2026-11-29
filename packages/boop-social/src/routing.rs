@@ -218,6 +218,59 @@ impl Routing {
         Ok(routes)
     }
 
+    pub(crate) async fn interaction_routes(
+        &self,
+        authors: &[PublicKey],
+        allow_loopback: bool,
+    ) -> Result<BTreeMap<String, Vec<PublicKey>>, SocialError> {
+        let gossip = self.gossip().await?;
+        let mut routes = BTreeMap::<String, Vec<PublicKey>>::new();
+        for author in authors.iter().copied().collect::<BTreeSet<_>>() {
+            for url in best(
+                &gossip,
+                &author,
+                BestRelaySelection::Read { limit: 128 },
+                allow_loopback,
+            )
+            .await?
+            .into_iter()
+            .take(4)
+            {
+                routes.entry(url).or_default().push(author);
+            }
+        }
+        Ok(routes)
+    }
+
+    pub(crate) async fn interaction_relays(
+        &self,
+        author: PublicKey,
+        hints: &[String],
+        allow_loopback: bool,
+    ) -> Result<Vec<String>, SocialError> {
+        let gossip = self.gossip().await?;
+        let declared = best(
+            &gossip,
+            &author,
+            BestRelaySelection::Read { limit: 128 },
+            allow_loopback,
+        )
+        .await?;
+        let fallback = self
+            .configured
+            .iter()
+            .filter(|relay| relay.read)
+            .map(|relay| relay.url.clone())
+            .collect::<Vec<_>>();
+        Ok(merge_interaction_routes(
+            &declared,
+            hints,
+            &fallback,
+            allow_loopback,
+            4,
+        ))
+    }
+
     pub(crate) async fn identity_routes(
         &self,
         author: PublicKey,
@@ -316,6 +369,28 @@ fn canonical_candidates(candidates: &[String], allow_loopback: bool) -> BTreeSet
         .iter()
         .filter_map(|candidate| canonical_url(candidate, allow_loopback).ok())
         .collect()
+}
+
+pub(crate) fn merge_interaction_routes(
+    declared: &[String],
+    hints: &[String],
+    fallback: &[String],
+    allow_loopback: bool,
+    limit: usize,
+) -> Vec<String> {
+    let mut selected = Vec::with_capacity(limit);
+    let mut seen = BTreeSet::new();
+    for candidate in declared.iter().chain(hints).chain(fallback) {
+        if let Ok(url) = canonical_url(candidate, allow_loopback)
+            && seen.insert(url.clone())
+        {
+            selected.push(url);
+            if selected.len() == limit {
+                break;
+            }
+        }
+    }
+    selected
 }
 
 #[uniffi::export]
