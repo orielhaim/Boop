@@ -236,23 +236,54 @@ fn inline_urls(text: &str) -> Vec<(Url, &str)> {
         .collect()
 }
 
-fn matches_inline(link: &(Url, &str), tagged: &Url) -> bool {
-    if link.0 == *tagged {
-        return true;
-    }
-    // Linkify can trim punctuation that is part of a signed attachment URL.
-    // Recover it only when those exact bytes follow the link in the content.
-    let Some((_, end)) = content_link_ranges(tagged.as_str()).next() else {
-        return false;
-    };
+fn trimmed_attachment(tagged: &Url) -> Option<(Url, &str)> {
+    let (_, end) = content_link_ranges(tagged.as_str()).next()?;
     let (prefix, suffix) = tagged.as_str().split_at(end);
-    !suffix.is_empty()
-        && suffix.bytes().all(|byte| byte.is_ascii_punctuation())
-        && safe_public_url(prefix).is_some_and(|prefix| prefix == link.0)
-        && link.1.strip_prefix(suffix).is_some_and(|rest| {
-            rest.is_empty()
-                || rest.starts_with(|ch: char| ch.is_whitespace() || ")]}>\"'.,;!?".contains(ch))
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_punctuation()) {
+        return None;
+    }
+    Some((safe_public_url(prefix)?, suffix))
+}
+
+fn inline_attachment_urls<'a>(
+    links: &[(Url, &str)],
+    candidates: &'a [Url],
+) -> (HashSet<&'a Url>, Vec<bool>) {
+    let exact: HashSet<_> = candidates.iter().collect();
+    let mut trimmed: HashMap<_, Vec<_>> = HashMap::new();
+    for url in &exact {
+        if let Some((prefix, suffix)) = trimmed_attachment(url) {
+            trimmed.entry(prefix).or_default().push((suffix, *url));
+        }
+    }
+    let mut matched = HashSet::new();
+    let described = links
+        .iter()
+        .map(|(prefix, following)| {
+            // Restore only punctuation actually present in the text. The longest matching
+            // URL claims the occurrence, including when its integrity metadata is invalid.
+            trimmed
+                .get(prefix)
+                .into_iter()
+                .flatten()
+                .filter(|(suffix, _)| {
+                    following.strip_prefix(suffix).is_some_and(|rest| {
+                        rest.is_empty()
+                            || rest.starts_with(|ch: char| {
+                                ch.is_whitespace() || ")]}>\"'.,;!?".contains(ch)
+                            })
+                    })
+                })
+                .max_by_key(|(suffix, _)| suffix.len())
+                .map(|&(_, url)| url)
+                .or_else(|| exact.get(prefix).copied())
+                .is_some_and(|url| {
+                    matched.insert(url);
+                    true
+                })
         })
+        .collect();
+    (matched, described)
 }
 
 fn mime(value: &str) -> Option<String> {
@@ -402,23 +433,23 @@ pub(crate) fn attachments(event: &Event) -> Vec<MediaAttachment> {
         return profile_attachments(event);
     }
     let links = inline_urls(&event.content);
-    let mut described = HashSet::new();
     let dedicated = matches!(event.kind.as_u16(), 20..=22 | 34235 | 34236);
-    let mut attachments = attachment_tags(event, |url| {
-        let mut matched = false;
-        for link in &links {
-            if matches_inline(link, url) {
-                described.insert(link.0.clone());
-                matched = true;
-            }
-        }
-        matched || dedicated
-    });
-    for (url, _) in links {
+    let candidates: Vec<_> = imeta_fields(event)
+        .flat_map(tagged_urls)
+        .filter_map(safe_public_url)
+        .collect();
+    let (matched, described) = inline_attachment_urls(&links, &candidates);
+    let mut attachments = attachment_tags(event, |url| matched.contains(url) || dedicated);
+    let mut seen: HashSet<_> = candidates
+        .iter()
+        .filter(|url| dedicated || matched.contains(url))
+        .cloned()
+        .collect();
+    for ((url, _), described) in links.into_iter().zip(described) {
         if attachments.len() >= MAX_ATTACHMENTS {
             break;
         }
-        if described.insert(url.clone()) {
+        if !described && seen.insert(url.clone()) {
             let mut media = attachment(&url, event.pubkey);
             media.mime_type = inline_mime(&url).map(str::to_owned);
             if media.sha256.is_some() || media.mime_type.is_some() {
@@ -444,14 +475,8 @@ fn profile_attachments(event: &Event) -> Vec<MediaAttachment> {
 fn attachment_tags(event: &Event, mut matches: impl FnMut(&Url) -> bool) -> Vec<MediaAttachment> {
     let mut positions = HashMap::<Url, usize>::new();
     let mut entries: Vec<Option<MediaAttachment>> = Vec::new();
-    for tag in event.tags.iter() {
-        let [name, fields @ ..] = tag.as_slice() else {
-            continue;
-        };
-        if name != "imeta" {
-            continue;
-        }
-        let tagged = fields.iter().filter_map(|field| field.strip_prefix("url "));
+    for fields in imeta_fields(event) {
+        let tagged = tagged_urls(fields);
         let valid = fields.len() >= 2 && tagged.clone().count() == 1;
         for url in tagged
             .filter_map(safe_public_url)
@@ -481,6 +506,17 @@ fn attachment_tags(event: &Event, mut matches: impl FnMut(&Url) -> bool) -> Vec<
         .collect()
 }
 
+fn imeta_fields(event: &Event) -> impl Iterator<Item = &[String]> {
+    event.tags.iter().filter_map(|tag| match tag.as_slice() {
+        [name, fields @ ..] if name == "imeta" => Some(fields),
+        _ => None,
+    })
+}
+
+fn tagged_urls(fields: &[String]) -> impl Iterator<Item = &str> + Clone {
+    fields.iter().filter_map(|field| field.strip_prefix("url "))
+}
+
 pub(crate) fn compose_attachments(
     mut text: String,
     attachments: &[PostAttachment],
@@ -489,19 +525,22 @@ pub(crate) fn compose_attachments(
     if attachments.len() > MAX_ATTACHMENTS {
         return Err(SocialError::InvalidMedia);
     }
-    let inline = inline_urls(&text);
-    let mut missing = Vec::new();
     let mut seen = HashSet::new();
-    for attachment in attachments {
-        let url = safe_public_url(&attachment.url).ok_or(SocialError::UnsafeMedia)?;
-        if !seen.insert(url.clone()) {
+    let urls = attachments
+        .iter()
+        .map(|attachment| safe_public_url(&attachment.url).ok_or(SocialError::UnsafeMedia))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (inline, _) = inline_attachment_urls(&inline_urls(&text), &urls);
+    let mut missing = Vec::new();
+    for (attachment, url) in attachments.iter().zip(&urls) {
+        if !seen.insert(url) {
             return Err(SocialError::InvalidMedia);
         }
         let hash: sha256::Hash = attachment
             .sha256
             .parse()
             .map_err(|_| SocialError::InvalidMedia)?;
-        if extract_sha256(&url).is_some_and(|embedded| embedded != hash) {
+        if extract_sha256(url).is_some_and(|embedded| embedded != hash) {
             return Err(SocialError::MediaIntegrity);
         }
         let media_type = mime(&attachment.mime_type).ok_or(SocialError::InvalidMedia)?;
@@ -525,13 +564,13 @@ pub(crate) fn compose_attachments(
             .map(str::trim)
             .filter(|alt| !alt.is_empty())
         {
-            if !crate::lists::safe_text(alt, 1024) || contains_secret_identifier(alt) {
+            if !crate::lists::safe_text(alt, 1024) {
                 return Err(SocialError::InvalidMedia);
             }
             fields.push(format!("alt {alt}"));
         }
         tags.push(Tag::parse(fields).map_err(|_| SocialError::InvalidMedia)?);
-        if !inline.iter().any(|link| matches_inline(link, &url)) {
+        if !inline.contains(url) {
             missing.push(url);
         }
     }
@@ -892,11 +931,13 @@ impl SocialSession {
                             .as_deref()
                             .and_then(|author| PublicKey::from_hex(author).ok())
                             .filter(|_| expected_hash.is_some())
-                            && let Ok(public) = store.public()
+                            && let Ok(read) = store.read_view()
                             && let Ok(Some(event)) =
-                                public.latest(&Coordinate::new(Kind::BlossomServerList, author))
+                                read.latest(&Coordinate::new(Kind::BlossomServerList, author))
                             && !event.is_expired()
-                            && store.withdrawn(&event).is_ok_and(|withdrawn| !withdrawn)
+                            && read
+                                .withdrawals(&[&event])
+                                .is_ok_and(|withdrawn| withdrawn.is_empty())
                         {
                             servers = server_urls(&event);
                         }
@@ -1069,6 +1110,40 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, url);
         assert_eq!(entries[0].sha256, Some(sha256));
+    }
+
+    #[test]
+    fn one_inline_occurrence_claims_only_the_longest_attachment_url() {
+        let trimmed = "https://example.com/image.png?label=a";
+        let restored = format!("{trimmed}.");
+        let hash = sha256::Hash::hash(b"image");
+        let event = EventBuilder::new(Kind::TextNote, format!("See ({restored})"))
+            .tags([trimmed, &restored].map(|url| {
+                Tag::parse(["imeta", &format!("url {url}"), &format!("x {hash}")]).unwrap()
+            }))
+            .finalize(&Keys::generate())
+            .unwrap();
+        let entries = attachments(&event);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, restored);
+
+        let requested = [trimmed, &restored].map(|url| PostAttachment {
+            url: url.to_owned(),
+            sha256: hash.to_string(),
+            mime_type: "image/png".to_owned(),
+            size: 5,
+            width: None,
+            height: None,
+            alt: None,
+        });
+        let mut tags = Vec::new();
+        let content = compose_attachments(event.content, &requested, &mut tags).unwrap();
+        assert_eq!(content, format!("See ({restored})\n{trimmed}"));
+        let event = EventBuilder::new(Kind::TextNote, content)
+            .tags(tags)
+            .finalize(&Keys::generate())
+            .unwrap();
+        assert_eq!(attachments(&event).len(), 2);
     }
 
     #[test]

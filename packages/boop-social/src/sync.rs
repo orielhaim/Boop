@@ -1,6 +1,11 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::relay::Network;
+use crate::{SocialCancellation, routing};
+use futures::StreamExt;
 
 use jiff::{SignedDuration, Timestamp as UtcTimestamp};
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
@@ -41,10 +46,12 @@ pub struct SyncQuery {
 impl SyncQuery {
     pub(crate) fn parse(&self) -> Result<(Vec<PublicKey>, Vec<Kind>, History), SocialError> {
         let now = time::now();
-        let until = self
-            .until
-            .and_then(time::from_seconds)
-            .map_or(now, |until| until.min(now));
+        let until = match self.until {
+            Some(until) => time::from_seconds(until)
+                .ok_or(SocialError::InvalidConfiguration)?
+                .min(now),
+            None => now,
+        };
         let since = time::from_seconds(self.since).ok_or(SocialError::InvalidConfiguration)?;
         if !(1..=96).contains(&self.authors.len())
             || self.kinds.len() > 24
@@ -118,6 +125,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
     db.execute_batch(
         "CREATE TABLE relay_coverage (
            relay TEXT NOT NULL, scope TEXT NOT NULL, through INTEGER NOT NULL,
+           next_since INTEGER, slice_seconds INTEGER, coverage_since INTEGER,
            PRIMARY KEY (relay, scope)
          ) WITHOUT ROWID;",
     )
@@ -153,46 +161,6 @@ pub(crate) fn clear_pruned_coverage(
     )
     .map_err(private_error)?;
     Ok(())
-}
-
-pub(crate) fn migrate_progress(db: &Connection) -> Result<(), SocialError> {
-    db.execute_batch(
-        "ALTER TABLE relay_coverage ADD COLUMN next_since INTEGER;
-         ALTER TABLE relay_coverage ADD COLUMN slice_seconds INTEGER;",
-    )
-    .map_err(private_error)?;
-    let mut next = (String::new(), String::new());
-    loop {
-        let rows = db
-            .prepare(
-                "SELECT relay, scope FROM relay_coverage WHERE (relay, scope)>(?1,?2)
-             AND (scope LIKE '{%' OR scope LIKE 'relay:{%') ORDER BY relay,scope LIMIT 64",
-            )
-            .map_err(private_error)?
-            .query_map((&next.0, &next.1), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(private_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(private_error)?;
-        if rows.is_empty() {
-            break;
-        }
-        for (relay, scope) in rows {
-            db.execute(
-                "UPDATE relay_coverage SET scope=?3 WHERE relay=?1 AND scope=?2",
-                (&relay, &scope, crate::publication::fingerprint(&scope)),
-            )
-            .map_err(private_error)?;
-            next = (relay, scope);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn migrate_stable_scopes(db: &Connection) -> Result<(), SocialError> {
-    db.execute_batch("ALTER TABLE relay_coverage ADD COLUMN coverage_since INTEGER;")
-        .map_err(private_error)
 }
 
 pub(crate) fn checkpoint(
@@ -392,6 +360,183 @@ fn narrower_continuation(since: UtcTimestamp, until: UtcTimestamp) -> Option<Con
     })
 }
 
+#[uniffi::export]
+impl SocialSession {
+    pub async fn synchronize(
+        self: Arc<Self>,
+        query: SyncQuery,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Vec<Coverage>, SocialError> {
+        self.run(cancellation, |session, operation, network| async move {
+            let scopes = session.scopes(&query, &operation, &network).await?;
+            let work = operation.reserve(std::time::Duration::from_millis(25));
+            let reports = futures::stream::iter(scopes)
+                .map(|(url, scope)| {
+                    let network = &network;
+                    let operation = &work;
+                    let session = &session;
+                    async move {
+                        let mut unavailable = unavailable(url.clone(), &scope);
+                        let Ok(_slot) = network.slot(query.priority, operation).await else {
+                            unavailable.state = crate::CoverageState::Interrupted;
+                            return (None, vec![unavailable]);
+                        };
+                        let connect = operation.limited_to(std::time::Duration::from_secs(2));
+                        let Ok(peer) = network.peer(&url, &connect).await else {
+                            return (None, vec![unavailable]);
+                        };
+                        if peer.connect(&connect).await.is_err() {
+                            return (None, vec![unavailable]);
+                        }
+                        let incomplete =
+                            |error: &SocialError| incomplete(url.clone(), &scope, error);
+                        history(session, &peer, &url, &scope, operation)
+                            .await
+                            .map(|(epoch, reports)| (Some(epoch), reports))
+                            .unwrap_or_else(|error| (None, vec![incomplete(&error)]))
+                    }
+                })
+                .buffered(6)
+                .collect::<Vec<_>>()
+                .await;
+            let current = session
+                .with_store(&operation, |store| Ok(store.cache_epoch()))
+                .await?;
+            Ok(reports
+                .into_iter()
+                .flat_map(|(epoch, reports)| {
+                    reports.into_iter().map(move |mut report| {
+                        if epoch.is_some_and(|epoch| epoch != current) {
+                            report.state = crate::CoverageState::Uncommitted;
+                            report.complete_through = None;
+                        }
+                        report
+                    })
+                })
+                .collect())
+        })
+        .await
+    }
+
+    pub async fn subscribe_live(
+        self: Arc<Self>,
+        query: SyncQuery,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<(), SocialError> {
+        if query.until.is_some() {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        self.run_with_budget(
+            cancellation,
+            None,
+            |session, operation, network| async move {
+                let connection_budget = session.options.deadline();
+                let scopes = session
+                    .scopes(&query, &operation.limited_to(connection_budget), &network)
+                    .await?;
+                let operation = operation.child();
+                let concurrency = scopes.len().max(1);
+                let mut reports = futures::stream::iter(scopes)
+                    .map(|(url, scope)| {
+                        let network = &network;
+                        let operation = &operation;
+                        let session = &session;
+                        async move {
+                            let mut since = scope.range.since;
+                            let mut retry = std::time::Duration::from_secs(1);
+                            loop {
+                                let result = async {
+                                    let _slot = network.live_slot(operation).await?;
+                                    let setup = operation.limited_to(connection_budget);
+                                    let peer = network.peer(&url, &setup).await?;
+                                    peer.connect(&setup).await?;
+                                    let lease =
+                                        operation.limited_to(std::time::Duration::from_secs(10));
+                                    live(session, &peer, &url, &scope, &mut since, &lease).await
+                                }
+                                .await;
+                                match result {
+                                    Err(
+                                        SocialError::Relay
+                                        | SocialError::Busy
+                                        | SocialError::Deadline
+                                        | SocialError::CommitUnconfirmed,
+                                    ) => {
+                                        operation
+                                            .wait(async {
+                                                tokio::time::sleep(retry).await;
+                                                Ok(())
+                                            })
+                                            .await?;
+                                        retry = (retry * 2).min(std::time::Duration::from_secs(30));
+                                    }
+                                    Ok(()) => retry = std::time::Duration::from_secs(1),
+                                    result => return result,
+                                }
+                            }
+                        }
+                    })
+                    .buffer_unordered(concurrency);
+                while let Some(result) = reports.next().await {
+                    if let Err(error) = result {
+                        operation.policy_token().cancel();
+                        // Keep polling subscribed siblings until they send CLOSE.
+                        while reports.next().await.is_some() {}
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+}
+
+impl SocialSession {
+    async fn scopes(
+        &self,
+        query: &SyncQuery,
+        operation: &Operation,
+        network: &Network,
+    ) -> Result<Vec<(String, Scope)>, SocialError> {
+        let (authors, kinds, range) = query.parse()?;
+        self.discover(network, &authors, operation).await?;
+        let routing = self
+            .with_store(operation, |store| routing::Routing::load(store, &authors))
+            .await?;
+        let routes = routing
+            .read_routes(
+                &authors,
+                &query.relay_hints,
+                self.options.allow_loopback_relay,
+            )
+            .await?;
+        let routed: std::collections::HashSet<_> = routes.values().flatten().copied().collect();
+        if authors.iter().any(|author| !routed.contains(author)) {
+            return Err(SocialError::Relay);
+        }
+        Ok(routes
+            .into_iter()
+            .flat_map(|(url, authors)| {
+                authors
+                    .chunks(AUTHORS_PER_FILTER)
+                    .map(|authors| {
+                        (
+                            url.clone(),
+                            Scope::new(
+                                nostr::prelude::Filter::new()
+                                    .authors(authors.iter().copied())
+                                    .kinds(kinds.iter().copied()),
+                                range,
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,8 +562,6 @@ mod tests {
     fn checkpoint_budget_preserves_existing_coverage_and_rejects_new_scopes() {
         let db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
-        migrate_progress(&db).unwrap();
-        migrate_stable_scopes(&db).unwrap();
 
         assert_eq!(
             save_progress(
@@ -464,8 +607,6 @@ mod tests {
     fn stale_attempts_cannot_clear_or_rewind_a_saved_continuation() {
         let db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
-        migrate_progress(&db).unwrap();
-        migrate_stable_scopes(&db).unwrap();
         let relay = "wss://relay.example";
         let scope = "feed";
         let resume = |since: u64, width: i64| Continuation {
@@ -598,8 +739,6 @@ mod tests {
 
         let db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
-        migrate_progress(&db).unwrap();
-        migrate_stable_scopes(&db).unwrap();
         let relay = "wss://relay.example";
         let key = first.key();
         let baseline = time::from_seconds(100).unwrap();
@@ -654,8 +793,6 @@ mod tests {
     fn pruning_invalidates_sync_coverage_but_preserves_notification_checkpoints() {
         let db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
-        migrate_progress(&db).unwrap();
-        migrate_stable_scopes(&db).unwrap();
 
         for scope in ["feed-scope", "relay:feed-scope"] {
             assert_eq!(
@@ -1334,6 +1471,9 @@ pub(crate) async fn live_filters(
     let id = SubscriptionId::generate();
     let mut receiver = peer.frames();
     let mut reached_eose = false;
+    let mut stored_complete = false;
+    let mut stored_head = *since;
+    let mut stored_counts = vec![0usize; filters.len()];
     let mut committing = false;
     let result = operation
         .wait(async {
@@ -1348,12 +1488,19 @@ pub(crate) async fn live_filters(
                         Ok(RelayMessage::Event {
                             subscription_id,
                             event,
-                        }) if *subscription_id == id
-                            && filters.iter().any(|filter| {
-                                filter.match_event(&event, MatchEventOptions::default())
-                            })
-                            && protocol::validate(&event).is_ok() =>
-                        {
+                        }) if *subscription_id == id => {
+                            let mut matches = false;
+                            for (filter, count) in filters.iter().zip(&mut stored_counts) {
+                                if filter.match_event(&event, MatchEventOptions::default()) {
+                                    matches = true;
+                                    if !reached_eose {
+                                        *count = count.saturating_add(1);
+                                    }
+                                }
+                            }
+                            if !matches || protocol::validate(&event).is_err() {
+                                continue;
+                            }
                             let now = time::now();
                             let timestamp = time::from_seconds(event.created_at.as_secs())
                                 .map_or(now, |at| at.min(now));
@@ -1366,12 +1513,23 @@ pub(crate) async fn live_filters(
                                 )
                                 .await?;
                             committing = false;
-                            *since = (*since).max(timestamp);
+                            if stored_complete {
+                                *since = (*since).max(timestamp);
+                            } else {
+                                stored_head = stored_head.max(timestamp);
+                            }
                         }
                         Ok(RelayMessage::EndOfStoredEvents(subscription_id))
-                            if *subscription_id == id =>
+                            if *subscription_id == id && !reached_eose =>
                         {
-                            reached_eose = true
+                            reached_eose = true;
+                            stored_complete =
+                                filters.iter().zip(&stored_counts).all(|(filter, count)| {
+                                    filter.limit.is_none_or(|limit| *count < limit)
+                                });
+                            if stored_complete {
+                                *since = stored_head;
+                            }
                         }
                         Ok(RelayMessage::Closed {
                             subscription_id, ..

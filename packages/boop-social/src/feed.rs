@@ -199,11 +199,10 @@ impl Source {
             Self::PrivateBookmarks(address) => {
                 network = FeedNetwork::Local;
                 if let Some(head) = list(address, true)? {
-                    bookmark_filters(
-                        read,
-                        read.private_list(address, head.id).into_iter().flatten(),
-                        base,
-                    )?
+                    let tags = read
+                        .private_list(address, head.id)
+                        .ok_or(SocialError::IdentityUnavailable)?;
+                    bookmark_filters(read, tags.iter(), base)?
                 } else {
                     Vec::new()
                 }

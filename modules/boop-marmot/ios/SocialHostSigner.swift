@@ -178,16 +178,17 @@ actor SocialHostSigner: HostSigner {
     return ((now - 60)...now).contains(created) && ((now + 1)...(now + 300)).contains(expiration)
   }
 
-  func identityOwned(account: String, generation: UInt64, kind: IdentityKind) async throws -> Bool {
+  func identityState(account: String, generation: UInt64, kind: IdentityKind) async throws -> HostIdentityState {
     try await authorize(account: account, generation: generation)
-    return true
-  }
-
-  func authoritativeIdentity(account: String, generation: UInt64, kind: IdentityKind) async throws -> String? {
-    try await authorize(account: account, generation: generation)
-    let event: String?
+    let state: HostIdentityState
     do {
-      event = try await readAuthoritativeIdentity(account, kind)
+      if kind == .mutes {
+        let list = try await readBlockList(account).muteList
+        state = HostIdentityState(owned: true, eventJson: nil, muteList: list)
+      } else {
+        let event = try await readAuthoritativeIdentity(account, kind)
+        state = HostIdentityState(owned: true, eventJson: event, muteList: nil)
+      }
     } catch is CancellationError {
       throw HostError.Cancelled
     } catch let error as HostError {
@@ -196,7 +197,7 @@ actor SocialHostSigner: HostSigner {
       throw HostError.IdentityUnavailable
     }
     try await authorize(account: account, generation: generation)
-    return event
+    return state
   }
 
   func mutateIdentity(request: HostIdentityRequest) async throws {

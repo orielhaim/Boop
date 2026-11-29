@@ -2164,7 +2164,8 @@ actor Runtime {
     }
     return HostModerationSnapshot(
       revision: snapshot.revision, blocked: snapshot.users.map(\.publicKey),
-      muteList: HostMuteList(eventId: snapshot.muteListEventId, publicTags: snapshot.publicMutes,
+      muteList: HostMuteList(eventId: snapshot.muteListEventId, createdAt: snapshot.muteListCreatedAt,
+                             publicTags: snapshot.publicMutes,
                              privateTags: snapshot.privateMutes)
     )
   }
@@ -2193,8 +2194,6 @@ actor Runtime {
       case .setProfileField: result = try await publish(0)
       case .setFollow: result = try await publish(3)
       case .setRelay: result = try await publish(10002)
-      case .setMutedAccount:
-        throw HostError.Unauthorized
       case .setMuteListEntry(let entry, let privacy, let present):
         let isPrivate = privacy == .private
         switch entry {

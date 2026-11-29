@@ -2030,7 +2030,10 @@ class BoopMarmotModule : Module() {
         HostModerationSnapshot(
           revision = snapshot.revision,
           blocked = snapshot.users.map { it.publicKey },
-          muteList = HostMuteList(snapshot.muteListEventId, snapshot.publicMutes, snapshot.privateMutes),
+          muteList = HostMuteList(
+            snapshot.muteListEventId, snapshot.muteListCreatedAt, snapshot.publicMutes,
+            snapshot.privateMutes,
+          ),
         )
       }
     }
@@ -2050,8 +2053,6 @@ class BoopMarmotModule : Module() {
         is IdentityChange.SetProfileField -> publish(0)
         is IdentityChange.SetFollow -> publish(3)
         is IdentityChange.SetRelay -> publish(10002)
-        is IdentityChange.SetMutedAccount ->
-          throw HostException.Unauthorized()
         is IdentityChange.SetMuteListEntry -> {
           val isPrivate = change.privacy == ListPrivacy.PRIVATE
           when (val entry = change.entry) {

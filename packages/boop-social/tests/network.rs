@@ -13,8 +13,8 @@ use boop_social::{
 use futures::{SinkExt, StreamExt};
 use nostr::event::SignEvent;
 use nostr::prelude::{
-    ClientMessage, Event, Filter, Keys, Kind, MatchEventOptions, RelayMessage, Tag, Timestamp,
-    UnsignedEvent,
+    ClientMessage, Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind, MatchEventOptions,
+    RelayMessage, Tag, Timestamp, UnsignedEvent,
 };
 use nostr_sdk::prelude::{Client, LocalRelay};
 use rstest::{fixture, rstest};
@@ -93,17 +93,17 @@ impl HostSigner for TestSigner {
         Ok(event.sig.to_hex())
     }
 
-    async fn identity_owned(&self, _: String, _: u64, _: IdentityKind) -> Result<bool, HostError> {
-        Ok(false)
-    }
-
-    async fn authoritative_identity(
+    async fn identity_state(
         &self,
         _: String,
         _: u64,
         _: IdentityKind,
-    ) -> Result<Option<String>, HostError> {
-        Err(HostError::IdentityUnavailable)
+    ) -> Result<boop_social::HostIdentityState, HostError> {
+        Ok(boop_social::HostIdentityState {
+            owned: false,
+            event_json: None,
+            mute_list: None,
+        })
     }
 
     async fn mutate_identity(&self, _: HostIdentityRequest) -> Result<(), HostError> {
@@ -468,7 +468,7 @@ async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
         present: true,
     };
     for _ in 0..2 {
-        let publication = session
+        let outcome = session
             .clone()
             .edit_list(
                 "private-bookmark".into(),
@@ -478,8 +478,10 @@ async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
                 SocialCancellation::new(),
             )
             .await
-            .unwrap()
             .unwrap();
+        let boop_social::IdentityMutationOutcome::Queued(publication) = outcome else {
+            panic!("repeat list edit did not return its durable publication");
+        };
         assert_eq!(publication.token, "private-bookmark");
     }
     let publication = await_publication(
@@ -597,6 +599,44 @@ async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
             .await,
         Err(SocialError::IdentityUnavailable)
     ));
+
+    session
+        .clone()
+        .ingest_event(target.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::PrivateBookmarks { identifier: None },
+            5,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(window.snapshot().unwrap().posts[0].id, target.id.to_hex());
+    {
+        use base64::Engine;
+        let mut invalid = [0; 99];
+        invalid[0] = 2;
+        let replacement = EventBuilder::new(
+            Kind::Bookmarks,
+            base64::engine::general_purpose::STANDARD.encode(invalid),
+        )
+        .custom_created_at(Timestamp::from_secs(Timestamp::now().as_secs() + 1))
+        .finalize(&signer.0)
+        .unwrap();
+        session
+            .clone()
+            .ingest_event(replacement.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        window.snapshot(),
+        Err(SocialError::IdentityUnavailable)
+    ));
+    window.close_window();
     engine.shutdown().await.unwrap();
 }
 
@@ -720,11 +760,21 @@ async fn large_follow_list_and_unfollow_update_the_inbox(#[future(awt)] account:
         .custom_created_at(Timestamp::from_secs(now.as_secs() + 1))
         .finalize(&author)
         .unwrap();
+    let before_follow = session.clone().notifications(10, None).await.unwrap();
     session
         .clone()
         .ingest_event(follow.as_json(), SocialCancellation::new())
         .await
         .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        session
+            .clone()
+            .observe_notifications(before_follow.revision, SocialCancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let inbox = session.clone().notifications(10, None).await.unwrap();
     assert!(matches!(&inbox.notifications[..], [item]
         if item.kind == NotificationKind::Follow && item.event_id == follow.id.to_hex()));
@@ -1344,7 +1394,7 @@ async fn follow_list_edges_beyond_128_are_used_and_budget_is_reported(
         signer,
         ..
     } = account;
-    let mut follows: Vec<_> = (0..1024).map(|_| Keys::generate()).collect();
+    let mut follows: Vec<_> = (0..4096).map(|_| Keys::generate()).collect();
     follows.sort_unstable_by_key(Keys::public_key);
     let timestamp = Timestamp::now().as_secs() - 10;
     let follow = signer
@@ -2603,6 +2653,53 @@ async fn subscription_commits_an_event_sent_after_eose_and_cancels(
     .await
     .unwrap();
     assert_eq!(observed, *event);
+    cancellation.cancel();
+    assert!(matches!(
+        subscription.await.unwrap(),
+        Err(SocialError::Cancelled)
+    ));
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn live_disconnect_before_eose_retries_the_unverified_range(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let event = note(&author, now, "stored event before an interrupted EOSE");
+    let mut relay = TestRelay::run(History::Disconnect, vec![event.clone()], false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let mut scope = query(&author, now - 3600, now);
+    scope.until = None;
+    let cancellation = SocialCancellation::new();
+    let subscription = tokio::spawn(session.clone().subscribe_live(scope, cancellation.clone()));
+    let starts = tokio::time::timeout(Duration::from_secs(25), async {
+        let first = relay.requests.recv().await.unwrap().since;
+        let retry = relay.requests.recv().await.unwrap().since;
+        (first, retry)
+    })
+    .await
+    .unwrap();
+    assert!(
+        session
+            .clone()
+            .cached_event(event.id.to_hex())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(starts.0, Some(Timestamp::from_secs(now - 3600)));
+    assert_eq!(starts.1, starts.0);
     cancellation.cancel();
     assert!(matches!(
         subscription.await.unwrap(),

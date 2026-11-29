@@ -36,8 +36,16 @@ pub struct HostModerationSnapshot {
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct HostMuteList {
     pub event_id: Option<String>,
+    pub created_at: Option<u64>,
     pub public_tags: Vec<Vec<String>>,
     pub private_tags: Vec<Vec<String>>,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HostIdentityState {
+    pub owned: bool,
+    pub event_json: Option<String>,
+    pub mute_list: Option<HostMuteList>,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -55,18 +63,12 @@ pub trait HostSigner: Send + Sync {
     async fn authorize(&self, account: String, generation: u64) -> Result<(), HostError>;
     async fn public_key(&self) -> Result<String, HostError>;
     async fn sign_event(&self, request: SignEventRequest) -> Result<String, HostError>;
-    async fn identity_owned(
+    async fn identity_state(
         &self,
         account: String,
         generation: u64,
         kind: IdentityKind,
-    ) -> Result<bool, HostError>;
-    async fn authoritative_identity(
-        &self,
-        account: String,
-        generation: u64,
-        kind: IdentityKind,
-    ) -> Result<Option<String>, HostError>;
+    ) -> Result<HostIdentityState, HostError>;
     async fn mutate_identity(&self, request: HostIdentityRequest) -> Result<(), HostError>;
     async fn transform_private_list(&self, request: PrivateListCipher)
     -> Result<String, HostError>;
@@ -180,14 +182,17 @@ impl AccountSigner {
         Ok(())
     }
 
-    pub(crate) async fn identity_owned(&self, kind: IdentityKind) -> Result<bool, SocialError> {
+    pub(crate) async fn identity_state(
+        &self,
+        kind: IdentityKind,
+    ) -> Result<HostIdentityState, SocialError> {
         self.authorize().await?;
-        let owned = self
+        let state = self
             .host
-            .identity_owned(self.account.to_hex(), self.generation, kind)
+            .identity_state(self.account.to_hex(), self.generation, kind)
             .await?;
         self.authorize().await?;
-        Ok(owned)
+        Ok(state)
     }
 
     pub(crate) fn identity_request(
@@ -231,7 +236,9 @@ impl AsyncSignEvent for AccountSigner {
                 kind if crate::protocol::publishable_post(kind) => SigningPurpose::PublicEvent,
                 kind if kind.as_u16() == 1984 => SigningPurpose::PublicReport,
                 kind if crate::lists::is_list(kind) => {
-                    if kind == Kind::MuteList && self.identity_owned(IdentityKind::Mutes).await? {
+                    if kind == Kind::MuteList
+                        && self.identity_state(IdentityKind::Mutes).await?.owned
+                    {
                         return Err(SocialError::Unauthorized);
                     }
                     SigningPurpose::PublicList
@@ -240,7 +247,7 @@ impl AsyncSignEvent for AccountSigner {
                     let Some(kind) = IdentityKind::from_kind(kind) else {
                         return Err(SocialError::Unauthorized);
                     };
-                    if self.identity_owned(kind).await? {
+                    if self.identity_state(kind).await?.owned {
                         return Err(SocialError::Unauthorized);
                     }
                     SigningPurpose::PublicIdentityState

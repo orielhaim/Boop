@@ -1,5 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
+
+use nostr::event::AsyncSignEvent;
+use nostr::prelude::{Kind, Tag, Timestamp};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::MAX_NOTE_BYTES;
+use crate::host::AccountSigner;
+use crate::relay::{self, Network, RequestPriority};
+use crate::runtime::Operation;
+use crate::session::validate_note;
+use crate::{SocialCancellation, SocialSession, identity, protocol, routing};
 
 use bitcoin_hashes::sha256;
 use jiff::SignedDuration;
@@ -46,7 +58,7 @@ pub enum RelayPublicationState {
     Skipped,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RelayPublication {
     pub url: String,
     pub state: RelayPublicationState,
@@ -55,7 +67,7 @@ pub struct RelayPublication {
     pub uncertain: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Publication {
     pub token: String,
     pub event_id: Option<String>,
@@ -101,6 +113,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
             signing_rejected INTEGER NOT NULL DEFAULT 0,
             cancelled INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;
+        CREATE INDEX publication_event ON publications(event_id) WHERE event_id IS NOT NULL;
         CREATE INDEX publication_coordinates ON publications(coordinate, created_at)
             WHERE coordinate IS NOT NULL;
         CREATE TABLE publication_relays (
@@ -110,6 +123,9 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
             attempts INTEGER NOT NULL DEFAULT 0,
             due_at INTEGER,
             uncertain INTEGER NOT NULL DEFAULT 0,
+            local_pending INTEGER NOT NULL DEFAULT 0 CHECK (local_pending IN (0, 1)),
+            local_due_at INTEGER,
+            local_attempts INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(token, url)
         ) WITHOUT ROWID;
         CREATE TABLE publication_relay_backoff (
@@ -118,6 +134,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
         ) WITHOUT ROWID;
         CREATE INDEX publication_due ON publication_relays(due_at, token, url)
             WHERE due_at IS NOT NULL;
+        CREATE INDEX publication_local_due ON publication_relays(local_due_at) WHERE local_pending=1;
         CREATE INDEX publication_inflight ON publication_relays(url)
             WHERE state='publishing';",
     )
@@ -126,43 +143,6 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
 
 pub(crate) fn fingerprint(request: &str) -> String {
     sha256::Hash::hash(request.as_bytes()).to_string()
-}
-
-pub(crate) fn migrate_receipts(db: &Connection) -> Result<(), SocialError> {
-    for table in ["publications", "host_identity_receipts"] {
-        let mut next = String::new();
-        loop {
-            let rows = db
-                .prepare(&format!(
-                    "SELECT token, request FROM {table} WHERE token>?1 ORDER BY token LIMIT 32"
-                ))
-                .map_err(private_error)?
-                .query_map([&next], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(private_error)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(private_error)?;
-            if rows.is_empty() {
-                break;
-            }
-            let mut update = db
-                .prepare(&format!("UPDATE {table} SET request=?2 WHERE token=?1"))
-                .map_err(private_error)?;
-            for (token, request) in rows {
-                update
-                    .execute((&token, fingerprint(&request)))
-                    .map_err(private_error)?;
-                next = token;
-            }
-        }
-    }
-    db.execute(
-        "UPDATE publications SET unsigned_event='' WHERE cancelled=1 OR signing_rejected=1",
-        [],
-    )
-    .map_err(private_error)?;
-    Ok(())
 }
 
 pub(crate) fn maintain(db: &Connection) -> Result<(), SocialError> {
@@ -240,13 +220,13 @@ pub(crate) fn release_receipts(db: &mut Connection, tokens: &[String]) -> Result
         }
         let unresolved: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM host_identity_receipts WHERE token=?1 AND complete=0)",
+                "SELECT EXISTS(SELECT 1 FROM identity_mutation_receipts WHERE token=?1 AND status=0)",
                 [token],
                 |row| row.get(0),
             )
             .map_err(private_error)?;
         if unresolved {
-            return Err(SocialError::HostIdentityMutation);
+            return Err(SocialError::IdentityMutationUncertain);
         }
         let local_pending: bool = tx
             .query_row(
@@ -259,7 +239,7 @@ pub(crate) fn release_receipts(db: &mut Connection, tokens: &[String]) -> Result
             return Err(SocialError::Busy);
         }
         tx.execute(
-            "DELETE FROM host_identity_receipts WHERE token=?1 AND complete=1",
+            "DELETE FROM identity_mutation_receipts WHERE token=?1 AND status IN (1,2)",
             [token],
         )
         .map_err(private_error)?;
@@ -1015,6 +995,468 @@ fn validate_token(token: &str) -> Result<(), SocialError> {
     }
 }
 
+fn validate_note_content(kind: u16, content: &str) -> Result<(), SocialError> {
+    if kind == 1 {
+        return validate_note(content);
+    }
+    if content.len() > MAX_NOTE_BYTES || content.contains('\0') {
+        return Err(SocialError::InvalidEvent);
+    }
+    Ok(())
+}
+
+#[uniffi::export]
+impl SocialSession {
+    pub async fn enqueue_note(
+        self: Arc<Self>,
+        token: String,
+        content: String,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Publication, SocialError> {
+        self.enqueue_public_event(token, 1, content, Vec::new(), cancellation)
+            .await
+    }
+
+    pub async fn enqueue_public_event(
+        self: Arc<Self>,
+        token: String,
+        kind: u16,
+        content: String,
+        tags: Vec<Vec<String>>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Publication, SocialError> {
+        if !protocol::publishable_post(Kind::from(kind)) || tags.len() > 128 {
+            return Err(SocialError::InvalidEvent);
+        }
+        validate_note_content(kind, &content)?;
+        let tags = tags
+            .into_iter()
+            .map(Tag::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| SocialError::InvalidEvent)?;
+        self.run(
+            cancellation,
+            move |session, operation, network| async move {
+                let signer = session.account_signer()?;
+                let unsigned = UnsignedEvent::new(
+                    signer.account,
+                    Timestamp::now(),
+                    Kind::from(kind),
+                    tags,
+                    content,
+                );
+                protocol::validate_unsigned(&unsigned)?;
+                let request = serde_json::to_string(&(kind, &unsigned.content, &unsigned.tags))
+                    .map_err(|_| SocialError::InvalidEvent)?;
+                if let Some(existing) = session
+                    .with_store(&operation, |store| {
+                        status_for_request(&store.private, &token, &request)
+                    })
+                    .await?
+                {
+                    return Ok(existing);
+                }
+                session
+                    .discover(&network, &[signer.account], &operation)
+                    .await?;
+                session
+                    .enqueue(&operation, &token, &request, &unsigned)
+                    .await
+            },
+        )
+        .await
+    }
+
+    pub async fn publication_status(
+        self: Arc<Self>,
+        token: String,
+    ) -> Result<Option<Publication>, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            |session, operation, _| async move {
+                session
+                    .with_store(&operation, |store| status(&store.private, &token))
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Release receipts the caller has permanently retired. Pending and uncertain work is protected.
+    pub async fn release_publication_receipts(
+        self: Arc<Self>,
+        tokens: Vec<String>,
+    ) -> Result<(), SocialError> {
+        if !(1..=128).contains(&tokens.len()) {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session
+                    .with_store(&operation, |store| {
+                        release_receipts(&mut store.private, &tokens)?;
+                        store.notify_views();
+                        Ok(())
+                    })
+                    .await?;
+                session.wake.notify_one();
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    pub async fn cancel_publication(
+        self: Arc<Self>,
+        token: String,
+    ) -> Result<Publication, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            |session, operation, _| async move {
+                let publication = session
+                    .with_store(&operation, |store| {
+                        let publication = cancel(&mut store.private, &token)?;
+                        store.notify_views();
+                        Ok(publication)
+                    })
+                    .await?;
+                if let Some((active_token, cancellation)) =
+                    session.active_send.lock().unwrap().as_ref()
+                    && active_token == &token
+                {
+                    cancellation.cancel();
+                }
+                Ok(publication)
+            },
+        )
+        .await
+    }
+}
+
+impl SocialSession {
+    pub(crate) async fn enqueue(
+        &self,
+        operation: &Operation,
+        token: &str,
+        request: &str,
+        unsigned: &UnsignedEvent,
+    ) -> Result<Publication, SocialError> {
+        self.enqueue_to(
+            operation,
+            token,
+            request,
+            unsigned,
+            std::collections::BTreeSet::new(),
+        )
+        .await
+    }
+
+    pub(crate) async fn enqueue_to(
+        &self,
+        operation: &Operation,
+        token: &str,
+        request: &str,
+        unsigned: &UnsignedEvent,
+        destinations: std::collections::BTreeSet<String>,
+    ) -> Result<Publication, SocialError> {
+        let recipients = if protocol::publishable_post(unsigned.kind) {
+            unsigned
+                .tags
+                .public_keys()
+                .filter(|key| *key != unsigned.pubkey)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .take(16)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut authors = vec![unsigned.pubkey];
+        authors.extend(&recipients);
+        let routing = self
+            .with_store(operation, |store| routing::Routing::load(store, &authors))
+            .await?;
+        let mut urls: Vec<_> = destinations.into_iter().collect();
+        let routed = routing
+            .write_routes(
+                &unsigned.pubkey,
+                &recipients,
+                self.options.allow_loopback_relay,
+            )
+            .await?;
+        for url in routed {
+            if urls.len() == 16 {
+                break;
+            }
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        if unsigned.kind == Kind::RelayList {
+            for tag in unsigned.tags.iter() {
+                let [name, url, rest @ ..] = tag.as_slice() else {
+                    continue;
+                };
+                if name == "r"
+                    && rest.first().is_none_or(|role| role == "write")
+                    && let Ok(url) = relay::canonical_url(url, self.options.allow_loopback_relay)
+                    && !urls.contains(&url)
+                    && urls.len() < 16
+                {
+                    urls.push(url);
+                }
+            }
+        }
+        let publication = self
+            .with_store(operation, |store| {
+                if identity::has_identity_receipt(&store.private, token)? {
+                    return Err(SocialError::PublicationConflict);
+                }
+                enqueue(&mut store.private, token, request, unsigned, &urls)
+            })
+            .await?;
+        self.wake.notify_one();
+        Ok(publication)
+    }
+
+    pub(crate) async fn supervise(&self, token: CancellationToken, network: Arc<Network>) {
+        {
+            let _worker = self.worker.lock().await;
+            let mut needs_recovery = true;
+            loop {
+                if token.is_cancelled() {
+                    break;
+                }
+                let operation = Operation::new(
+                    token.clone(),
+                    SocialCancellation::new(),
+                    CancellationToken::new(),
+                    Some(self.options.deadline()),
+                );
+                let recovery = if needs_recovery {
+                    self.with_store(&operation, |store| recover(&mut store.private))
+                        .await
+                } else {
+                    Ok(())
+                };
+                let step = match recovery {
+                    Ok(()) => {
+                        needs_recovery = false;
+                        self.worker_step(&token, &network, &operation).await
+                    }
+                    Err(error) => Err(error),
+                };
+                let delay = match step {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        self.with_store(&operation, |store| retry_wait(&store.private))
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                let delay = match delay {
+                    Ok(delay) => delay,
+                    Err(error) => {
+                        needs_recovery = true;
+                        tracing::warn!(category = ?std::mem::discriminant(&error), "publication worker could not complete a step");
+                        Some(std::time::Duration::from_secs(5))
+                    }
+                };
+                tokio::select! {
+                    () = token.cancelled() => break,
+                    () = self.wake.notified() => {},
+                    () = async {
+                        if let Some(delay) = delay {
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {},
+                }
+            }
+        }
+        network.shutdown().await;
+    }
+
+    async fn worker_step(
+        &self,
+        policy: &CancellationToken,
+        network: &Network,
+        operation: &Operation,
+    ) -> Result<bool, SocialError> {
+        let local = self
+            .with_store(operation, |store| claim_local_ingestion(&mut store.private))
+            .await?;
+        if let Some(local) = local {
+            let result = self
+                .commit_from(local.event.clone(), Some(&local.relay_url), operation)
+                .await;
+            self.with_store_unchecked(|store| {
+                finish_local_ingestion(&store.private, &local, result.is_ok())?;
+                store.notify_views();
+                Ok(())
+            })
+            .await?;
+            if let Err(error) = result {
+                tracing::debug!(
+                    category = ?std::mem::discriminant(&error),
+                    "acknowledged event local ingestion deferred"
+                );
+            }
+            return Ok(true);
+        }
+
+        let signer = self.account_signer()?;
+        let mut signed = false;
+        let pending = self
+            .with_store(operation, |store| pending_signatures(&store.private))
+            .await?;
+        if let Some(token) = pending.first() {
+            let _signing = operation
+                .wait(async { Ok(self.signing.lock().await) })
+                .await?;
+            let unsigned = self
+                .with_store(operation, |store| claim_signing(&store.private, token))
+                .await?;
+            if let Some(unsigned) = unsigned {
+                let result = operation
+                    .wait(signer.sign_event_async(unsigned))
+                    .await
+                    .and_then(|event| protocol::validate(&event).map(|_| event));
+                signed = self
+                    .with_store_unchecked(|store| {
+                        let db = &mut store.private;
+                        match result {
+                            Ok(event) => {
+                                if let Err(error) = finish_signing(db, token, &event) {
+                                    release_signing(db, token)?;
+                                    return Err(error);
+                                }
+                                Ok(true)
+                            }
+                            Err(
+                                SocialError::InvalidSignature
+                                | SocialError::InvalidEvent
+                                | SocialError::IdentityMismatch,
+                            ) => {
+                                reject_signing(db, token)?;
+                                Ok(true)
+                            }
+                            Err(error) => {
+                                release_signing(db, token)?;
+                                tracing::debug!(
+                                    category = ?std::mem::discriminant(&error),
+                                    "publication signing deferred"
+                                );
+                                Ok(false)
+                            }
+                        }
+                    })
+                    .await?;
+            }
+        }
+        let due = self
+            .with_store(operation, |store| retry_wait(&store.private))
+            .await?;
+        if due.is_none_or(|delay| !delay.is_zero()) {
+            return Ok(signed);
+        }
+        let _slot = network
+            .slot(RequestPriority::Interactive, operation)
+            .await?;
+        let attempt = self
+            .with_store(operation, |store| {
+                let attempt = claim_attempt(&mut store.private)?;
+                if attempt.is_some() {
+                    store.notify_views();
+                }
+                Ok(attempt)
+            })
+            .await?;
+        let Some(attempt) = attempt else {
+            return Ok(signed);
+        };
+        let cancellation = SocialCancellation::new();
+        {
+            let mut sending = self.active_send.lock().unwrap();
+            *sending = Some((attempt.token.clone(), cancellation.clone()));
+        }
+        let operation = Operation::new(
+            policy.clone(),
+            cancellation,
+            CancellationToken::new(),
+            Some(self.options.deadline()),
+        );
+        let outcome = self
+            .send_attempt(network, &signer, &attempt, &operation)
+            .await;
+        self.active_send.lock().unwrap().take();
+        self.with_store_unchecked(|store| {
+            finish_attempt(&mut store.private, &attempt, outcome)?;
+            store.notify_views();
+            Ok(())
+        })
+        .await?;
+        Ok(true)
+    }
+
+    async fn send_attempt(
+        &self,
+        network: &Network,
+        signer: &AccountSigner,
+        attempt: &Attempt,
+        operation: &Operation,
+    ) -> AttemptOutcome {
+        if attempt.event.pubkey != signer.account {
+            return AttemptOutcome::Rejected;
+        }
+        let Ok(url) = relay::canonical_url(&attempt.relay_url, self.options.allow_loopback_relay)
+        else {
+            return AttemptOutcome::Rejected;
+        };
+        let Ok(peer) = network.peer(&url, operation).await else {
+            return AttemptOutcome::Retry;
+        };
+        if peer.connect(operation).await.is_err() {
+            return AttemptOutcome::Retry;
+        }
+        let mut exposed = false;
+        let result = peer
+            .send(&attempt.event, operation, async {
+                if !self
+                    .with_store(operation, |store| {
+                        attempt_is_active(&store.private, attempt)
+                    })
+                    .await?
+                {
+                    return Err(SocialError::Cancelled);
+                }
+                signer.authorize().await?;
+                exposed = true;
+                Ok(())
+            })
+            .await;
+        match result {
+            Ok((true, _)) => AttemptOutcome::Accepted,
+            Ok((false, message)) if message.starts_with("duplicate:") => {
+                match peer.fetch_exact(attempt.event.id, operation).await {
+                    Ok(event) if protocol::validate(&event).is_ok() => AttemptOutcome::Accepted,
+                    _ => AttemptOutcome::Unknown,
+                }
+            }
+            Ok((false, message))
+                if message.starts_with("rate-limited:") || message.starts_with("error:") =>
+            {
+                AttemptOutcome::Retry
+            }
+            Ok((false, _)) => AttemptOutcome::Rejected,
+            Err(_) if exposed => AttemptOutcome::Unknown,
+            Err(_) => AttemptOutcome::Retry,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nostr::event::SignEvent;
@@ -1031,14 +1473,6 @@ mod tests {
         .unwrap();
         migrate(db).unwrap();
         crate::identity::migrate(db).unwrap();
-        crate::identity::migrate_receipt_ordering(db).unwrap();
-        db.execute_batch(
-            "ALTER TABLE publication_relays
-                ADD COLUMN local_pending INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE publication_relays ADD COLUMN local_due_at INTEGER;
-             ALTER TABLE publication_relays ADD COLUMN local_attempts INTEGER NOT NULL DEFAULT 0;",
-        )
-        .unwrap();
     }
 
     #[fixture]
@@ -1140,43 +1574,6 @@ mod tests {
                 .state,
             PublicationState::Cancelled
         );
-    }
-
-    #[rstest]
-    fn migrating_legacy_requests_preserves_conflicts_and_uncertain_host_claims(mut db: Connection) {
-        let keys = Keys::generate();
-        enqueue(
-            &mut db,
-            "post",
-            "same intent",
-            &note(&keys),
-            &["wss://one.example".into()],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE publications SET request='same intent' WHERE token='post'",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO host_identity_receipts(token,request) VALUES ('host','pending intent')",
-            [],
-        )
-        .unwrap();
-        migrate_receipts(&db).unwrap();
-        assert!(
-            status_for_request(&db, "post", "same intent")
-                .unwrap()
-                .is_some()
-        );
-        assert!(matches!(
-            status_for_request(&db, "post", "other"),
-            Err(SocialError::PublicationConflict)
-        ));
-        assert!(matches!(
-            crate::identity::host_receipt(&db, "host", "pending intent"),
-            Ok(crate::identity::HostReceipt::Uncertain { .. })
-        ));
     }
 
     #[rstest]

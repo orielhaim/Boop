@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 
 use crate::host::{AccountSigner, parse_account};
 use crate::{
-    IdentityBase, IdentityKind, Publication, SocialCancellation, SocialError, SocialSession,
+    IdentityBase, IdentityKind, IdentityMutationOutcome, SocialCancellation, SocialError,
+    SocialSession,
 };
 
 const MAX_WITHDRAWAL_BYTES: i64 = 2 * 1024 * 1024;
@@ -76,14 +77,8 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
         "CREATE TABLE private_list_heads (
         coordinate TEXT PRIMARY KEY, id TEXT NOT NULL, created_at INTEGER NOT NULL,
         event TEXT NOT NULL, withdrawn INTEGER NOT NULL DEFAULT 0
-    ) WITHOUT ROWID;",
-    )
-    .map_err(|_| SocialError::PrivateStorage)
-}
-
-pub(crate) fn migrate_withdrawals(db: &Connection) -> Result<(), SocialError> {
-    db.execute_batch(
-        "CREATE TABLE own_withdrawals (
+    ) WITHOUT ROWID;
+         CREATE TABLE own_withdrawals (
             target TEXT PRIMARY KEY, through INTEGER NOT NULL
         ) WITHOUT ROWID;",
     )
@@ -457,6 +452,11 @@ pub struct SocialListInventory {
 pub(crate) struct ListCache(pub(crate) BTreeMap<Coordinate, (EventId, Vec<Tag>)>);
 
 impl ListCache {
+    pub(crate) fn tags(&self, coordinate: &Coordinate, revision: EventId) -> Option<&[Tag]> {
+        let (id, tags) = self.0.get(coordinate)?;
+        (*id == revision).then_some(tags)
+    }
+
     pub(crate) fn insert(&mut self, coordinate: Coordinate, event: EventId, tags: Vec<Tag>) {
         if self.0.len() >= 32 && !self.0.contains_key(&coordinate) {
             let evict = self
@@ -551,29 +551,13 @@ impl SocialSession {
         }
         let head = self
             .with_store(op, |store| {
-                let public = store.public()?;
-                let head =
-                    match retained_head(&store.private, coordinate, public.latest(coordinate)?)? {
-                        Some(head) if !head.is_expired() && !store.withdrawn(&head)? => Some(head),
-                        _ => None,
-                    };
-                if let Some(head) = &head
-                    && store
-                        .lists
-                        .0
-                        .get(coordinate)
-                        .is_some_and(|(id, _)| *id == head.id)
-                {
+                let head = visible_private_head(store, coordinate)?;
+                let revision = head.as_ref().map(|head| head.id);
+                let cached = store.lists.0.get(coordinate).map(|(id, _)| *id);
+                if revision == cached {
                     return Ok(None);
                 }
-                if let Some(head) = &head
-                    && store
-                        .lists
-                        .0
-                        .get(coordinate)
-                        .is_some_and(|(id, _)| *id == head.id)
-                    && store.lists.0.remove(coordinate).is_some()
-                {
+                if store.lists.0.remove(coordinate).is_some() {
                     store.notify_views();
                 }
                 Ok(head)
@@ -582,27 +566,28 @@ impl SocialSession {
         let Some(head) = head else { return Ok(()) };
         let tags = op.wait(decrypt(&signer, &head)).await?;
         self.with_store(op, |store| {
-            let current = retained_head(
-                &store.private,
-                coordinate,
-                store.public()?.latest(coordinate)?,
-            )?;
-            if let Some(current) = current
-                && current.id == head.id
-                && !current.is_expired()
-                && !store.withdrawn(&current)?
+            if visible_private_head(store, coordinate)?.is_none_or(|current| current.id != head.id)
             {
-                store.lists.insert(coordinate.clone(), head.id, tags);
-                store.notify_views();
-                Ok(())
-            } else {
-                if store.lists.0.remove(coordinate).is_some() {
-                    store.notify_views();
-                }
-                Err(SocialError::IdentityUnavailable)
+                return Err(SocialError::IdentityUnavailable);
             }
+            store.lists.insert(coordinate.clone(), head.id, tags);
+            store.notify_views();
+            Ok(())
         })
         .await
+    }
+}
+
+pub(crate) fn visible_private_head(
+    store: &crate::storage::AccountStore,
+    coordinate: &Coordinate,
+) -> Result<Option<Event>, SocialError> {
+    let read = store.read_view()?;
+    match read.private_list_head(coordinate)? {
+        Some(head) if !head.is_expired() && read.withdrawals(&[&head])?.is_empty() => {
+            Ok(Some(head))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -783,68 +768,46 @@ impl SocialSession {
                     }));
                 }
             }
-            let Some(event) = session
+            if include_private {
+                session.load_private_list(&coordinate, &operation).await?;
+            }
+            session
                 .with_store(&operation, |store| {
-                    let public = store.public()?;
-                    let mut event = public.latest(&coordinate)?;
-                    if include_private || owner == signer.account {
-                        event = retained_head(&store.private, &coordinate, event)?;
-                    }
-                    match event {
-                        Some(event) if !event.is_expired() && !store.withdrawn(&event)? => {
-                            Ok(Some(event))
+                    let event = if owner == signer.account {
+                        visible_private_head(store, &coordinate)?
+                    } else {
+                        match store.read_view()?.latest(&coordinate)? {
+                            Some(event) if !event.is_expired() && !store.withdrawn(&event)? => {
+                                Some(event)
+                            }
+                            _ => None,
                         }
-                        _ => Ok(None),
-                    }
+                    };
+                    let Some(event) = event else { return Ok(None) };
+                    let entries = |tags: &[Tag]| {
+                        tags.iter()
+                            .filter_map(|tag| ListEntry::from_tag(tag, address.kind))
+                            .collect()
+                    };
+                    let private_entries = if include_private {
+                        let tags = store
+                            .lists
+                            .tags(&coordinate, event.id)
+                            .ok_or(SocialError::IdentityUnavailable)?;
+                        Some(entries(tags))
+                    } else {
+                        None
+                    };
+                    Ok(Some(SocialList {
+                        event_id: event.id.to_hex(),
+                        owner: owner.to_hex(),
+                        title: title(&event),
+                        public_entries: entries(&event.tags),
+                        private_entries,
+                        address,
+                    }))
                 })
-                .await?
-            else {
-                return Ok(None);
-            };
-            let private_entries = if include_private {
-                let tags = operation.wait(decrypt(&signer, &event)).await?;
-                let items = tags
-                    .iter()
-                    .filter_map(|tag| ListEntry::from_tag(tag, address.kind))
-                    .collect();
-                let current = session
-                    .with_store(&operation, |store| {
-                        let current = retained_head(
-                            &store.private,
-                            &coordinate,
-                            store.public()?.latest(&coordinate)?,
-                        )?;
-                        let current = if let Some(head) = current {
-                            head.id == event.id && !head.is_expired() && !store.withdrawn(&head)?
-                        } else {
-                            false
-                        };
-                        if current {
-                            store.lists.insert(coordinate, event.id, tags);
-                            store.notify_views();
-                        }
-                        Ok(current)
-                    })
-                    .await?;
-                if !current {
-                    return Ok(None);
-                }
-                Some(items)
-            } else {
-                None
-            };
-            Ok(Some(SocialList {
-                event_id: event.id.to_hex(),
-                owner: owner.to_hex(),
-                address: address.clone(),
-                title: title(&event),
-                public_entries: event
-                    .tags
-                    .iter()
-                    .filter_map(|tag| ListEntry::from_tag(tag, address.kind))
-                    .collect(),
-                private_entries,
-            }))
+                .await
         })
         .await
     }
@@ -856,7 +819,8 @@ impl SocialSession {
         base: IdentityBase,
         change: ListChange,
         cancellation: Arc<SocialCancellation>,
-    ) -> Result<Option<Publication>, SocialError> {
+    ) -> Result<IdentityMutationOutcome, SocialError> {
+        let base = base.canonical()?;
         self.run(
             cancellation,
             move |session, operation, network| async move {
@@ -878,11 +842,50 @@ impl SocialSession {
                     },
                     change => change,
                 };
-                if address.kind == ListKind::Mutes
-                    && operation
-                        .wait(signer.identity_owned(IdentityKind::Mutes))
+                let host_request = match (&change, address.kind) {
+                    (
+                        ListChange::SetEntry {
+                            privacy,
+                            entry,
+                            present,
+                        },
+                        ListKind::Mutes,
+                    ) => Some(format!(
+                        "host-mute-list:{}",
+                        sha256::Hash::hash(
+                            format!("{base:?}:{entry:?}:{privacy:?}:{present}").as_bytes()
+                        )
+                    )),
+                    _ => None,
+                };
+                let mut pending_host = false;
+                if let Some(request) = host_request.as_deref() {
+                    match session
+                        .with_store(&operation, |store| {
+                            crate::identity::identity_receipt(&store.private, &token, request)
+                        })
                         .await?
-                {
+                    {
+                        crate::identity::IdentityReceipt::Applied => {
+                            return Ok(IdentityMutationOutcome::Applied);
+                        }
+                        crate::identity::IdentityReceipt::Unchanged => {
+                            return Ok(IdentityMutationOutcome::Unchanged);
+                        }
+                        crate::identity::IdentityReceipt::Missing => {}
+                        crate::identity::IdentityReceipt::Pending { .. } => pending_host = true,
+                    }
+                }
+                let host_state = if address.kind == ListKind::Mutes {
+                    Some(
+                        operation
+                            .wait(signer.identity_state(IdentityKind::Mutes))
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                if host_state.as_ref().is_some_and(|state| state.owned) {
                     let ListChange::SetEntry {
                         privacy,
                         entry,
@@ -894,65 +897,95 @@ impl SocialSession {
                     if matches!(entry, ListEntry::Author { .. }) {
                         return Err(SocialError::Unauthorized);
                     }
-                    let request = format!(
-                        "host-mute-list:{}",
-                        sha256::Hash::hash(
-                            format!("{base:?}:{entry:?}:{privacy:?}:{present}").as_bytes()
-                        )
-                    );
+                    let request = host_request
+                        .as_ref()
+                        .ok_or(SocialError::IdentityUnavailable)?;
                     let change = crate::IdentityChange::SetMuteListEntry {
-                        entry,
+                        entry: entry.clone(),
                         privacy,
                         present,
                     };
-                    if session
-                        .resolve_host_receipt(
-                            &operation,
-                            &token,
-                            &request,
-                            &signer,
-                            (&base, &change),
-                        )
-                        .await?
-                    {
-                        return Ok(None);
-                    }
-                    let base_head = session
-                        .with_store(&operation, |store| {
-                            crate::lists::authoritative_head(
-                                &store.private,
-                                &coordinate,
-                                store.public()?.latest(&coordinate)?,
+                    let state = host_state
+                        .as_ref()
+                        .ok_or(SocialError::IdentityUnavailable)?;
+                    if pending_host
+                        && let Some(outcome) = session
+                            .resolve_host_receipt(
+                                &operation,
+                                &token,
+                                request,
+                                &signer,
+                                state,
+                                (&base, &change),
                             )
-                        })
-                        .await?;
+                            .await?
+                    {
+                        return Ok(outcome);
+                    }
+                    let head = state
+                        .mute_list
+                        .as_ref()
+                        .ok_or(SocialError::IdentityUnavailable)?;
+                    let base_head = crate::identity::check_mute_base(&base, head)?;
+                    if crate::identity::mute_change_satisfied(head, &change)? {
+                        session
+                            .with_store(&operation, |store| {
+                                crate::identity::record_identity_unchanged(
+                                    &store.private,
+                                    &token,
+                                    request,
+                                )
+                            })
+                            .await?;
+                        return Ok(IdentityMutationOutcome::Unchanged);
+                    }
                     return session
                         .delegate_identity(
                             &operation,
                             &token,
-                            &request,
+                            request,
                             &signer,
-                            Some(signer.identity_request(change, base, None)),
-                            base_head.as_ref(),
+                            signer.identity_request(change, base, None),
+                            base_head.as_ref().map(|(id, time)| (id.as_str(), *time)),
                         )
                         .await
-                        .map(|()| None);
+                        .map(|()| IdentityMutationOutcome::Applied);
+                }
+                if pending_host {
+                    return Err(SocialError::IdentityMutationUncertain);
                 }
                 // Keep private mutation details out of publication request records.
                 let request = format!(
                     "list:{}",
                     sha256::Hash::hash(format!("{coordinate}:{base:?}:{change:?}").as_bytes())
                 );
+                match session
+                    .with_store(&operation, |store| {
+                        crate::identity::identity_receipt(&store.private, &token, &request)
+                    })
+                    .await?
+                {
+                    crate::identity::IdentityReceipt::Applied => {
+                        return Err(SocialError::PublicationConflict);
+                    }
+                    crate::identity::IdentityReceipt::Unchanged => {
+                        return Ok(IdentityMutationOutcome::Unchanged);
+                    }
+                    crate::identity::IdentityReceipt::Missing => {}
+                    crate::identity::IdentityReceipt::Pending { .. } => {
+                        return Err(SocialError::IdentityMutationUncertain);
+                    }
+                }
                 if let Some(existing) = session
                     .with_store(&operation, |store| {
                         crate::publication::status_for_request(&store.private, &token, &request)
                     })
                     .await?
                 {
-                    return Ok(Some(existing));
+                    return Ok(IdentityMutationOutcome::Queued(existing));
                 }
                 let latest = session
-                    .identity_head(&network, &coordinate, &operation)
+                    .read_relay_identity(&network, &coordinate, &operation)
                     .await?;
                 crate::identity::check_base(&base, latest.as_ref())?;
                 let mut tags: Vec<Tag> = latest
@@ -1045,7 +1078,16 @@ impl SocialSession {
                     }
                 };
                 if !changed {
-                    return Ok(None);
+                    session
+                        .with_store(&operation, |store| {
+                            crate::identity::record_identity_unchanged(
+                                &store.private,
+                                &token,
+                                &request,
+                            )
+                        })
+                        .await?;
+                    return Ok(IdentityMutationOutcome::Unchanged);
                 }
                 let mut unsigned = UnsignedEvent::new(
                     signer.account,
@@ -1059,7 +1101,7 @@ impl SocialSession {
                 session
                     .enqueue(&operation, &token, &request, &unsigned)
                     .await
-                    .map(Some)
+                    .map(IdentityMutationOutcome::Queued)
             },
         )
         .await

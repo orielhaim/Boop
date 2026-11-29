@@ -4,6 +4,12 @@ import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.ipf.marmotkit.*
 import app.boop.social.ffi.DraftContent
+import app.boop.social.ffi.IdentityBase
+import app.boop.social.ffi.IdentityChange
+import app.boop.social.ffi.IdentityKind
+import app.boop.social.ffi.IdentityMutationOutcome
+import app.boop.social.ffi.ListEntry
+import app.boop.social.ffi.ListPrivacy
 import app.boop.social.ffi.PostAttachment
 import app.boop.social.ffi.PostComposition
 import app.boop.social.ffi.SocialCancellation
@@ -59,7 +65,10 @@ class MarmotRelayTest {
       fun moderation(snapshot: BlockListSnapshotFfi) = app.boop.social.ffi.HostModerationSnapshot(
         snapshot.revision,
         snapshot.users.map { it.publicKey },
-        app.boop.social.ffi.HostMuteList(snapshot.muteListEventId, snapshot.publicMutes, snapshot.privateMutes),
+        app.boop.social.ffi.HostMuteList(
+          snapshot.muteListEventId, snapshot.muteListCreatedAt, snapshot.publicMutes,
+          snapshot.privateMutes,
+        ),
       )
       val owner = SocialNativeOwner(
         storageRoot = File(root, "social").canonicalPath,
@@ -80,6 +89,15 @@ class MarmotRelayTest {
             while (snapshot.revision == revision) snapshot = checkNotNull(stream.next())
             moderation(snapshot)
           }
+        },
+        writeIdentity = { request ->
+          val change = request.change as IdentityChange.SetMuteListEntry
+          val entry = change.entry as ListEntry.Word
+          val expected = (request.base as? IdentityBase.Current)?.eventId
+          assertEquals(true, kit.setSocialMuteEntry(
+            request.account, "word", entry.word, change.privacy == ListPrivacy.PRIVATE,
+            change.present, expected,
+          ))
         },
         postNotification = {},
       )
@@ -144,6 +162,29 @@ class MarmotRelayTest {
         assertTrue(session.recentNotes(10u).any { JSONObject(it).getString("id") == publishedId })
         session.discardDraft(draft.id, draft.revision)
         assertNull(session.readDraft(draft.id))
+
+        SocialCancellation().use { cancellation ->
+          val initial = session.currentIdentity(IdentityKind.MUTES, cancellation)
+          val base = initial?.let { IdentityBase.Current(it.eventId) } ?: IdentityBase.Initialize
+          val entry = ListEntry.Word("atomic native snapshot fixture")
+          val add = IdentityChange.SetMuteListEntry(entry, ListPrivacy.PRIVATE, true)
+          val mutation = UUID.randomUUID().toString()
+          assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(mutation, base, add, cancellation))
+          val head = checkNotNull(session.currentIdentity(IdentityKind.MUTES, cancellation))
+          kit.subscribeBlockedUsers(createdAccount).use { stream ->
+            val snapshot = checkNotNull(stream.snapshot())
+            assertEquals(head.eventId, snapshot.muteListEventId)
+            assertEquals(head.createdAt, snapshot.muteListCreatedAt)
+            assertTrue(snapshot.users.isEmpty())
+            assertTrue(snapshot.privateMutes.contains(listOf("word", entry.word)))
+          }
+          session.resetCache()
+          assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(
+            UUID.randomUUID().toString(), IdentityBase.Current(head.eventId),
+            IdentityChange.SetMuteListEntry(entry, ListPrivacy.PRIVATE, false), cancellation,
+          ))
+          assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(mutation, base, add, cancellation))
+        }
       }
 
       owner.retire(createdAccount)
@@ -683,6 +724,7 @@ class MarmotRelayTest {
         }
         alice.kit.editMessage(alice.key, direct, first.messageIdHex, "edited by Alice")
         await("edit history") { bob.kit.messageEditHistory(bob.key, direct, first.messageIdHex, null, null, 20u).versions.isNotEmpty() }
+        bob.kit.chatListRow(bob.key, direct)?.lastMessage?.let { waitForNextTimelineSecond(it.timelineAt) }
         val applicationEvent = """{"latitude":0,"longitude":0}"""
         val location = alice.kit.submitCustomEventWithClientToken(
           alice.key, direct, 24883uL, emptyList(), applicationEvent, "location-1",
@@ -1007,8 +1049,7 @@ class MarmotRelayTest {
     assertEquals(lastRead.messageIdHex, marked?.lastReadMessageIdHex)
     // Keep the next send past the read marker even when the relay fixture can
     // deliver multiple messages within the same protocol timestamp second.
-    val nextSecond = (lastRead.timelineAt.toLong() + 1) * 1_000
-    delay((nextSecond - System.currentTimeMillis()).coerceAtLeast(0))
+    waitForNextTimelineSecond(lastRead.timelineAt)
     val seed = "unread prefetch fixture"
     sender.kit.sendTextWithClientToken(sender.key, group, seed, "unread-prefetch-fixture")
     recipient.receives(group, sender.key, seed)
@@ -1224,6 +1265,7 @@ class MarmotRelayTest {
         listOf("e", directReply, "", "reply"),
       ),
     )
+    recipient.kit.chatListRow(recipient.key, group)?.lastMessage?.let { waitForNextTimelineSecond(it.timelineAt) }
     val sent = MediaFileTransferControlFfi().use {
       sender.kit.uploadMediaFilesWithClientToken(sender.key, group, request, it, "fixture-media")
     }
@@ -1231,6 +1273,9 @@ class MarmotRelayTest {
     recipient.receives(group, sender.key, caption)
     val row = recipient.kit.timelineMessages(recipient.key, TimelineMessageQueryFfi(group, caption, null, null, null,
       cursorGroupId = null, before = null, beforeMessageId = null, after = null, afterMessageId = null, limit = 30u)).messages.single()
+    await("file becomes the latest chat preview") {
+      recipient.kit.chatListRow(recipient.key, group)?.lastMessage?.messageIdHex == row.messageIdHex
+    }
     val preview = checkNotNull(recipient.kit.chatList(recipient.key, false)
       .single { it.groupIdHex == group }.lastMessage)
     assertEquals(row.messageIdHex, preview.messageIdHex)
@@ -1480,6 +1525,11 @@ class MarmotRelayTest {
       assertNotNull(persisted.sourceMessageIdHex)
       assertEquals(persisted.sourceMessageIdHex, message["sourceId"])
     } finally { anchored.stop() }
+  }
+
+  private suspend fun waitForNextTimelineSecond(timelineAt: ULong) {
+    val nextSecond = (timelineAt.toLong() + 1) * 1_000
+    delay((nextSecond - System.currentTimeMillis()).coerceAtLeast(0))
   }
 
   private fun latestTimeline(group: String, search: String? = null) =

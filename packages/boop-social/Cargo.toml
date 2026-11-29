@@ -26,7 +26,7 @@ bitcoin_hashes = "1.1"
 caseless = "=0.2.2"
 faster-hex = { version = "0.10", default-features = false, features = ["std"] }
 futures = "0.3.31"
-ipnet = "=2.12.2"
+ipnet = "2.12"
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 linkify = "0.12"
 nostr = { version = "=0.45.8", features = ["os-rng"] }

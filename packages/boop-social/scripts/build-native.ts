@@ -26,14 +26,8 @@ const hostTargetDir = resolve(
   process.env.BOOP_SOCIAL_HOST_TARGET_DIR ?? join(root, "target"),
 );
 const hostEnv = { ...env, CARGO_TARGET_DIR: hostTargetDir };
-const kotlinPath = join(
-  "kotlin",
-  "app",
-  "boop",
-  "social",
-  "ffi",
-  "boop_social.kt",
-);
+const kotlinBinding = join("app", "boop", "social", "ffi", "boop_social.kt");
+const kotlinPath = join("kotlin", kotlinBinding);
 const framework = "BoopSocialFFI";
 const iosDeploymentTarget = "18.0";
 const androidApi = "26";
@@ -96,7 +90,7 @@ async function fingerprint(configuration: unknown) {
       bun: Bun.version,
       environment: Object.entries(env)
         .filter(([name]) =>
-          /^(?:CARGO_(?:BUILD|PROFILE|TARGET|ENCODED_RUSTFLAGS$)|RUSTFLAGS|RUSTUP_TOOLCHAIN$|RUSTC(?:_|$)|CC(?:_|$)|CFLAGS(?:_|$)|AR(?:_|$)|MAKEFLAGS$|OPENSSL_|IPHONEOS_DEPLOYMENT_TARGET$)/.test(
+          /^(?:CARGO_(?:BUILD|PROFILE|TARGET|ENCODED_RUSTFLAGS$)|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN$|RUSTC(?:_|$)|CC(?:_|$)|CXX(?:_|$)|CFLAGS(?:_|$)|CXXFLAGS(?:_|$)|AR(?:_|$)|RANLIB(?:_|$)|PKG_CONFIG(?:_|$)|MAKEFLAGS$|OPENSSL_|SODIUM_|BOOP_MSYS2_BIN$|PATH$|SDKROOT$|IPHONEOS_DEPLOYMENT_TARGET$)/i.test(
             name,
           ),
         )
@@ -318,7 +312,7 @@ async function windowsSodium(
   const digest = createHash("sha256")
     .update(await readFile(archive))
     .update(await readFile(buildScript))
-    .update(JSON.stringify([abi.clangTarget, ndkProperties]))
+    .update(JSON.stringify([abi.clangTarget, ndkProperties, llvmBin, msys]))
     .digest("hex");
   const work = join(staging, "sodium", abi.name, digest.slice(0, 20));
   const destination = join(work, "installed");
@@ -487,7 +481,7 @@ async function android(abiValue: string | undefined, output?: string) {
       input: string;
       name: string;
     }[] = [];
-    let firstArtifact: string | undefined;
+    const bindingsInputs: { abi: string; library: string }[] = [];
     for (const [index, abi] of abis.entries()) {
       const library = libraries[index];
       if (!library) throw new Error("Android artifact mapping is incomplete");
@@ -500,7 +494,7 @@ async function android(abiValue: string | undefined, output?: string) {
       const abiDirectory = join(dest, "jniLibs", abi.name);
       const name = basename(library);
       if (await isCurrent(abiDirectory, abiInput, [name])) {
-        firstArtifact ??= join(dest, library);
+        bindingsInputs.push({ abi: abi.name, library: join(dest, library) });
         continue;
       }
       const key = abi.rustTarget.replaceAll("-", "_");
@@ -553,7 +547,7 @@ async function android(abiValue: string | undefined, output?: string) {
       const artifact = join(stagedDirectory, library);
       await mkdir(dirname(artifact), { recursive: true });
       await copyFile(binary, artifact);
-      firstArtifact ??= artifact;
+      bindingsInputs.push({ abi: abi.name, library: artifact });
       rebuilt.push({
         directory: abiDirectory,
         artifact,
@@ -561,9 +555,19 @@ async function android(abiValue: string | undefined, output?: string) {
         name,
       });
     }
-    if (!firstArtifact) throw new Error("Select at least one Android ABI");
+    const [first, ...remaining] = bindingsInputs;
+    if (!first) throw new Error("Select at least one Android ABI");
     const stagedKotlin = join(stagedDirectory, "kotlin");
-    await generateBindings(firstArtifact, "kotlin", stagedKotlin);
+    await generateBindings(first.library, "kotlin", stagedKotlin);
+    const bindings = await readFile(join(stagedKotlin, kotlinBinding));
+    for (const { abi, library } of remaining) {
+      const output = join(stagedDirectory, `bindings-${abi}`);
+      await generateBindings(library, "kotlin", output);
+      if (!bindings.equals(await readFile(join(output, kotlinBinding))))
+        throw new Error(
+          `Social UniFFI bindings differ between ${first.abi} and ${abi}`,
+        );
+    }
     if (
       (await fingerprint({ platform: "android", abis, ndk, ndkProperties })) !==
       input

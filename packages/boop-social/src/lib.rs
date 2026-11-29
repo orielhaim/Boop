@@ -7,6 +7,7 @@ mod feed;
 mod graph;
 mod host;
 mod identity;
+mod ingestion;
 mod lists;
 mod media;
 mod moderation;
@@ -40,10 +41,13 @@ pub use graph::{
     DiscoveryCandidate, DiscoveryCandidates, GraphConnections, GraphDirection, GraphRelationship,
 };
 pub use host::{
-    HostModerationSnapshot, HostMuteList, HostSigner, PrivateListCipher, SignEventRequest,
-    SigningPurpose,
+    HostIdentityState, HostModerationSnapshot, HostMuteList, HostSigner, PrivateListCipher,
+    SignEventRequest, SigningPurpose,
 };
-pub use identity::{HostIdentityRequest, IdentityBase, IdentityChange, IdentityKind, ProfileField};
+pub use identity::{
+    HostIdentityRequest, IdentityBase, IdentityChange, IdentityHead, IdentityKind,
+    IdentityMutationOutcome, ProfileField,
+};
 pub use lists::{
     ListAddress, ListChange, ListEntry, ListKind, ListPrivacy, SocialList, SocialListInventory,
     SocialListSummary,

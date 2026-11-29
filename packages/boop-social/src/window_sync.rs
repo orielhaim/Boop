@@ -331,7 +331,7 @@ async fn route(
     let (routing, configured) = session
         .with_store(operation, |store| {
             Ok((
-                Routing::load(&store.private, &authors)?,
+                Routing::load(store, &authors)?,
                 routing::relays(&store.private)?,
             ))
         })
@@ -607,9 +607,9 @@ pub(crate) async fn follow(
     let mut since = time::now();
     let mut delay = Duration::from_secs(1);
     while !stop.is_cancelled() {
-        let setup = operation.limited_to(Duration::from_secs(4));
         let result = async {
-            let _permit = network.live_slot(&setup).await?;
+            let _permit = network.live_slot(&operation).await?;
+            let setup = operation.limited_to(Duration::from_secs(4));
             let peer = network.peer(&url, &setup).await?;
             peer.connect(&setup).await?;
             let lease = operation.limited_to(Duration::from_secs(10));

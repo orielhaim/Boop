@@ -1,8 +1,17 @@
-use nostr::prelude::{Event, EventId, Kind, PublicKey, RelayUrl, Tag, UnsignedEvent};
+use std::sync::Arc;
+
+use futures::StreamExt;
+use nostr::prelude::{Coordinate, Event, EventId, Kind, PublicKey, RelayUrl, Tag, UnsignedEvent};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::{SocialError, host::parse_account, protocol, publication, relay::RelayEndpoint};
+use crate::host::{AccountSigner, parse_account};
+use crate::relay::{Network, RelayEndpoint, RequestPriority};
+use crate::runtime::Operation;
+use crate::{
+    ListAddress, ListChange, ListKind, SocialCancellation, SocialError, SocialSession, protocol,
+    publication, routing, sync,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum IdentityKind {
@@ -60,13 +69,26 @@ impl ProfileField {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, uniffi::Enum)]
 pub enum IdentityBase {
     Current { event_id: String },
     Initialize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+impl IdentityBase {
+    pub(crate) fn canonical(self) -> Result<Self, SocialError> {
+        match self {
+            Self::Initialize => Ok(Self::Initialize),
+            Self::Current { event_id } => Ok(Self::Current {
+                event_id: EventId::from_hex(&event_id)
+                    .map_err(|_| SocialError::InvalidEvent)?
+                    .to_hex(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Enum)]
 pub enum IdentityChange {
     SetProfileField {
         field: ProfileField,
@@ -80,10 +102,6 @@ pub enum IdentityChange {
         url: String,
         read: bool,
         write: bool,
-    },
-    SetMutedAccount {
-        pubkey: String,
-        muted: bool,
     },
     SetMuteListEntry {
         entry: crate::ListEntry,
@@ -102,112 +120,158 @@ pub struct HostIdentityRequest {
     pub unsigned_json: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum IdentityMutationOutcome {
+    Unchanged,
+    Applied,
+    Queued(crate::Publication),
+}
+
 pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
     db.execute_batch(
-        "CREATE TABLE host_identity_receipts (
+        "CREATE TABLE identity_mutation_receipts (
             token TEXT PRIMARY KEY,
             request TEXT NOT NULL,
-            complete INTEGER NOT NULL DEFAULT 0 CHECK(complete IN (0,1))
+            status INTEGER NOT NULL CHECK(status IN (0,1,2)),
+            base_known INTEGER NOT NULL CHECK(base_known IN (0,1)),
+            base_event_id TEXT,
+            base_created_at INTEGER
         ) WITHOUT ROWID;",
     )
     .map_err(private_error)
 }
 
-pub(crate) fn migrate_receipt_ordering(db: &Connection) -> Result<(), SocialError> {
-    db.execute_batch(
-        "ALTER TABLE host_identity_receipts ADD COLUMN base_event_id TEXT;
-         ALTER TABLE host_identity_receipts ADD COLUMN base_created_at INTEGER;",
-    )
-    .map_err(private_error)
-}
-
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum HostReceipt {
+pub(crate) enum IdentityReceipt {
     Missing,
-    Confirmed,
-    Uncertain {
+    Applied,
+    Unchanged,
+    Pending {
+        base_known: bool,
         base_event_id: Option<String>,
         base_created_at: Option<u64>,
     },
 }
 
-pub(crate) fn host_receipt(
+pub(crate) fn identity_receipt(
     db: &Connection,
     token: &str,
     request: &str,
-) -> Result<HostReceipt, SocialError> {
-    let existing: Option<(String, bool, Option<String>, Option<i64>)> = db
+) -> Result<IdentityReceipt, SocialError> {
+    let existing = db
         .query_row(
-            "SELECT request, complete, base_event_id, base_created_at FROM host_identity_receipts WHERE token=?1",
+            "SELECT request, status, base_known, base_event_id, base_created_at FROM identity_mutation_receipts WHERE token=?1",
             [token],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get(2)?, row.get(3)?, row.get::<_, Option<i64>>(4)?)),
         )
         .optional()
         .map_err(private_error)?;
     match existing {
-        Some((old, _, _, _)) if old != publication::fingerprint(request) => {
+        Some((old, _, _, _, _)) if old != publication::fingerprint(request) => {
             Err(SocialError::PublicationConflict)
         }
-        Some((_, true, _, _)) => Ok(HostReceipt::Confirmed),
-        Some((_, false, base_event_id, base_created_at)) => Ok(HostReceipt::Uncertain {
+        Some((_, 1, _, _, _)) => Ok(IdentityReceipt::Applied),
+        Some((_, 2, _, _, _)) => Ok(IdentityReceipt::Unchanged),
+        Some((_, 0, base_known, base_event_id, base_created_at)) => Ok(IdentityReceipt::Pending {
+            base_known,
             base_event_id,
             base_created_at: base_created_at.and_then(|time| u64::try_from(time).ok()),
         }),
-        None => {
-            if publication::status_for_request(db, token, request)?.is_some() {
-                return Err(SocialError::PublicationConflict);
-            }
-            Ok(HostReceipt::Missing)
-        }
+        Some(_) => Err(SocialError::PrivateStorage),
+        None => Ok(IdentityReceipt::Missing),
     }
 }
 
-pub(crate) fn has_host_receipt(db: &Connection, token: &str) -> Result<bool, SocialError> {
+pub(crate) fn has_identity_receipt(db: &Connection, token: &str) -> Result<bool, SocialError> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM host_identity_receipts WHERE token=?1)",
+        "SELECT EXISTS(SELECT 1 FROM identity_mutation_receipts WHERE token=?1)",
         [token],
         |row| row.get(0),
     )
     .map_err(private_error)
 }
 
-pub(crate) fn claim_host_receipt(
+pub(crate) fn claim_identity_receipt(
     db: &Connection,
     token: &str,
     request: &str,
     base: &IdentityBase,
-    base_head: Option<&Event>,
+    base_head: Option<(&str, u64)>,
 ) -> Result<(), SocialError> {
-    match host_receipt(db, token, request)? {
-        HostReceipt::Missing => {}
-        HostReceipt::Confirmed => return Err(SocialError::PublicationConflict),
-        HostReceipt::Uncertain { .. } => return Err(SocialError::HostIdentityMutation),
+    match identity_receipt(db, token, request)? {
+        IdentityReceipt::Missing => {
+            if publication::status_for_request(db, token, request)?.is_some() {
+                return Err(SocialError::PublicationConflict);
+            }
+        }
+        IdentityReceipt::Applied | IdentityReceipt::Unchanged => {
+            return Err(SocialError::PublicationConflict);
+        }
+        IdentityReceipt::Pending { .. } => return Err(SocialError::IdentityMutationUncertain),
     }
     let count: u32 = db
-        .query_row("SELECT count(*) FROM host_identity_receipts", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT count(*) FROM identity_mutation_receipts",
+            [],
+            |row| row.get(0),
+        )
         .map_err(private_error)?;
     if count >= 4096 {
         return Err(SocialError::PrivateStorageFull);
     }
     let ordering = match (base, base_head) {
         (IdentityBase::Current { event_id }, Some(event))
-            if EventId::from_hex(event_id).ok() == Some(event.id) =>
+            if EventId::from_hex(event_id)
+                .ok()
+                .is_some_and(|id| id.to_hex() == event.0) =>
         {
-            Some((event.id.to_hex(), event.created_at.as_secs() as i64))
+            Some(Some((event.0.to_owned(), event.1 as i64)))
         }
-        (IdentityBase::Initialize, None) | (IdentityBase::Current { .. }, None) => None,
+        (IdentityBase::Initialize, None) => Some(None),
+        (IdentityBase::Current { .. }, None) => return Err(SocialError::IdentityUnavailable),
         _ => return Err(SocialError::IdentityConflict),
     };
     db.execute(
-        "INSERT INTO host_identity_receipts(token, request, base_event_id, base_created_at) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO identity_mutation_receipts(token, request, status, base_known, base_event_id, base_created_at) VALUES (?1, ?2, 0, 1, ?3, ?4)",
         rusqlite::params![
             token,
             publication::fingerprint(request),
-            ordering.as_ref().map(|(id, _)| id),
-            ordering.as_ref().map(|(_, created_at)| created_at),
+            ordering.as_ref().and_then(Option::as_ref).map(|(id, _)| id),
+            ordering.as_ref().and_then(Option::as_ref).map(|(_, created_at)| created_at),
         ],
+    )
+    .map_err(private_error)?;
+    Ok(())
+}
+
+pub(crate) fn record_identity_unchanged(
+    db: &Connection,
+    token: &str,
+    request: &str,
+) -> Result<(), SocialError> {
+    match identity_receipt(db, token, request)? {
+        IdentityReceipt::Missing => {
+            if publication::status_for_request(db, token, request)?.is_some() {
+                return Err(SocialError::PublicationConflict);
+            }
+        }
+        IdentityReceipt::Unchanged => return Ok(()),
+        IdentityReceipt::Applied => return Err(SocialError::PublicationConflict),
+        IdentityReceipt::Pending { .. } => return Err(SocialError::IdentityMutationUncertain),
+    }
+    let count: u32 = db
+        .query_row(
+            "SELECT count(*) FROM identity_mutation_receipts",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(private_error)?;
+    if count >= 4096 {
+        return Err(SocialError::PrivateStorageFull);
+    }
+    db.execute(
+        "INSERT INTO identity_mutation_receipts(token, request, status, base_known) VALUES (?1, ?2, 2, 1)",
+        (token, publication::fingerprint(request)),
     )
     .map_err(private_error)?;
     Ok(())
@@ -215,20 +279,38 @@ pub(crate) fn claim_host_receipt(
 
 pub(crate) fn mute_change_observed(
     head: crate::HostMuteList,
+    base_known: bool,
     base_event_id: Option<&str>,
     base_created_at: Option<u64>,
-    head_event: Option<&Event>,
     change: &IdentityChange,
 ) -> Result<bool, SocialError> {
-    let Some(id) = head.event_id.and_then(|id| EventId::from_hex(&id).ok()) else {
+    let Some(id) = head
+        .event_id
+        .as_deref()
+        .and_then(|id| EventId::from_hex(id).ok())
+    else {
         return Ok(false);
     };
-    let Some(head_event) = head_event.filter(|event| event.id == id) else {
-        return Ok(false);
+    let ranks_after_base = match (base_event_id, base_created_at, head.created_at) {
+        (Some(base_id), Some(base_time), Some(head_time)) => {
+            let base_id = EventId::from_hex(base_id).ok();
+            base_id.is_some_and(|base_id| {
+                head_time > base_time || (head_time == base_time && id < base_id)
+            })
+        }
+        (None, None, Some(_)) => base_known,
+        _ => false,
     };
-    if !ranks_after_base(base_event_id, base_created_at, head_event) {
+    if !ranks_after_base {
         return Ok(false);
     }
+    mute_change_satisfied(&head, change)
+}
+
+pub(crate) fn mute_change_satisfied(
+    head: &crate::HostMuteList,
+    change: &IdentityChange,
+) -> Result<bool, SocialError> {
     let IdentityChange::SetMuteListEntry {
         entry,
         privacy,
@@ -239,11 +321,11 @@ pub(crate) fn mute_change_observed(
     };
     let requested = entry.tag(crate::ListKind::Mutes)?;
     let tags = match privacy {
-        crate::ListPrivacy::Public => head.public_tags,
-        crate::ListPrivacy::Private => head.private_tags,
+        crate::ListPrivacy::Public => &head.public_tags,
+        crate::ListPrivacy::Private => &head.private_tags,
     };
     let found = tags
-        .into_iter()
+        .iter()
         .filter_map(|tag| Tag::parse(tag).ok())
         .any(|tag| {
             crate::ListEntry::from_tag(&tag, crate::ListKind::Mutes)
@@ -277,6 +359,19 @@ pub(crate) fn ranks_after_base(
         || (event.created_at.as_secs() == base_created_at && event.id < base_id)
 }
 
+pub(crate) fn ranks_after_known_base(
+    base_known: bool,
+    base_event_id: Option<&str>,
+    base_created_at: Option<u64>,
+    event: &Event,
+) -> bool {
+    match (base_event_id, base_created_at) {
+        (Some(_), Some(_)) => ranks_after_base(base_event_id, base_created_at, event),
+        (None, None) => base_known,
+        _ => false,
+    }
+}
+
 pub(crate) fn change_observed(
     account: PublicKey,
     event: &Event,
@@ -297,21 +392,22 @@ pub(crate) fn change_observed(
         )
 }
 
-pub(crate) fn finish_host_receipt(
+pub(crate) fn finish_identity_receipt(
     db: &Connection,
     token: &str,
     outcome: &Result<(), SocialError>,
     dispatched: bool,
 ) -> Result<(), SocialError> {
     let statement = match outcome {
-        Ok(()) => "UPDATE host_identity_receipts SET complete=1 WHERE token=?1 AND complete=0",
+        Ok(()) => "UPDATE identity_mutation_receipts SET status=1 WHERE token=?1 AND status=0",
         Err(
             SocialError::IdentityConflict
             | SocialError::IdentityUnavailable
-            | SocialError::Unauthorized
             | SocialError::IdentityMismatch,
-        ) => "DELETE FROM host_identity_receipts WHERE token=?1 AND complete=0",
-        Err(_) if !dispatched => "DELETE FROM host_identity_receipts WHERE token=?1 AND complete=0",
+        ) => "DELETE FROM identity_mutation_receipts WHERE token=?1 AND status=0",
+        Err(_) if !dispatched => {
+            "DELETE FROM identity_mutation_receipts WHERE token=?1 AND status=0"
+        }
         Err(_) => return Ok(()),
     };
     let rows = db.execute(statement, [token]).map_err(private_error)?;
@@ -331,7 +427,7 @@ impl IdentityChange {
             Self::SetProfileField { .. } => IdentityKind::Profile,
             Self::SetFollow { .. } => IdentityKind::Follows,
             Self::SetRelay { .. } => IdentityKind::RelayDeclaration,
-            Self::SetMutedAccount { .. } | Self::SetMuteListEntry { .. } => IdentityKind::Mutes,
+            Self::SetMuteListEntry { .. } => IdentityKind::Mutes,
         }
     }
 
@@ -345,7 +441,7 @@ impl IdentityChange {
                     return Err(SocialError::InvalidEvent);
                 }
             }
-            Self::SetFollow { pubkey, .. } | Self::SetMutedAccount { pubkey, .. } => {
+            Self::SetFollow { pubkey, .. } => {
                 parse_account(pubkey)?;
             }
             Self::SetMuteListEntry { entry, .. } => {
@@ -409,9 +505,6 @@ pub(crate) fn prepare(
         IdentityChange::SetFollow { pubkey, following } => {
             modify_person_tag(&mut tags, pubkey, *following)
         }
-        IdentityChange::SetMutedAccount { pubkey, muted } => {
-            modify_person_tag(&mut tags, pubkey, *muted)
-        }
         IdentityChange::SetMuteListEntry { .. } => return Err(SocialError::Unauthorized),
         IdentityChange::SetRelay { url, read, write } => {
             modify_relay_tags(&mut tags, url, *read, *write)?
@@ -437,6 +530,48 @@ pub(crate) fn check_base(base: &IdentityBase, current: Option<&Event>) -> Result
         (IdentityBase::Current { .. }, None) => Err(SocialError::IdentityUnavailable),
         _ => Err(SocialError::IdentityConflict),
     }
+}
+
+fn mute_head(list: &crate::HostMuteList) -> Result<Option<(String, u64)>, SocialError> {
+    match (list.event_id.as_deref(), list.created_at) {
+        (None, None) => Ok(None),
+        (Some(id), Some(created_at)) if EventId::from_hex(id).is_ok() => {
+            Ok(Some((id.to_owned(), created_at)))
+        }
+        _ => Err(SocialError::IdentityUnavailable),
+    }
+}
+
+pub(crate) fn check_mute_base(
+    base: &IdentityBase,
+    list: &crate::HostMuteList,
+) -> Result<Option<(String, u64)>, SocialError> {
+    let head = mute_head(list)?;
+    match (base, head.as_ref()) {
+        (IdentityBase::Initialize, None) => Ok(head),
+        (IdentityBase::Current { event_id }, Some((id, _))) if event_id == id => Ok(head),
+        (IdentityBase::Current { .. }, None) => Err(SocialError::IdentityUnavailable),
+        _ => Err(SocialError::IdentityConflict),
+    }
+}
+
+fn host_event(
+    kind: IdentityKind,
+    account: PublicKey,
+    state: &crate::HostIdentityState,
+) -> Result<Option<Event>, SocialError> {
+    let event = state
+        .event_json
+        .as_deref()
+        .map(crate::storage::admit_event)
+        .transpose()?;
+    if event
+        .as_ref()
+        .is_some_and(|event| event.kind != kind.event_kind() || event.pubkey != account)
+    {
+        return Err(SocialError::IdentityUnavailable);
+    }
+    Ok(event)
 }
 
 pub(crate) fn successor_time(
@@ -554,6 +689,390 @@ fn append_relay_role(
             fields.extend_from_slice(extensions);
         }
         tags.push(Tag::parse(fields).expect("nonempty r tag"));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct IdentityHead {
+    pub event_id: String,
+    pub created_at: u64,
+}
+
+#[uniffi::export]
+impl SocialSession {
+    pub async fn current_identity(
+        self: Arc<Self>,
+        kind: IdentityKind,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Option<IdentityHead>, SocialError> {
+        self.run(
+            cancellation,
+            move |session, operation, network| async move {
+                let signer = session.account_signer()?;
+                let state = operation.wait(signer.identity_state(kind)).await?;
+                let head = if state.owned {
+                    if kind == IdentityKind::Mutes {
+                        mute_head(
+                            state
+                                .mute_list
+                                .as_ref()
+                                .ok_or(SocialError::IdentityUnavailable)?,
+                        )?
+                    } else {
+                        host_event(kind, signer.account, &state)?
+                            .map(|event| (event.id.to_hex(), event.created_at.as_secs()))
+                    }
+                } else {
+                    let coordinate = Coordinate::new(kind.event_kind(), signer.account);
+                    session
+                        .read_relay_identity(&network, &coordinate, &operation)
+                        .await?
+                        .map(|event| (event.id.to_hex(), event.created_at.as_secs()))
+                };
+                Ok(head.map(|(event_id, created_at)| IdentityHead {
+                    event_id,
+                    created_at,
+                }))
+            },
+        )
+        .await
+    }
+
+    pub async fn mutate_identity(
+        self: Arc<Self>,
+        token: String,
+        base: IdentityBase,
+        change: IdentityChange,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<crate::IdentityMutationOutcome, SocialError> {
+        if let IdentityChange::SetMuteListEntry {
+            entry,
+            privacy,
+            present,
+        } = change
+        {
+            return self
+                .edit_list(
+                    token,
+                    ListAddress {
+                        kind: ListKind::Mutes,
+                        identifier: None,
+                    },
+                    base,
+                    ListChange::SetEntry {
+                        entry,
+                        privacy,
+                        present,
+                    },
+                    cancellation,
+                )
+                .await;
+        }
+        let base = base.canonical()?;
+        self.run(cancellation, |session, operation, network| async move {
+            let _mutation = operation
+                .wait(async { Ok(session.identity_changes.lock().await) })
+                .await?;
+            change.validate(session.options.allow_loopback_relay)?;
+            let signer = session.account_signer()?;
+            let kind = change.kind();
+            let request = format!("identity:{base:?}:{change:?}");
+            let saved = session
+                .with_store(&operation, |store| {
+                    identity_receipt(&store.private, &token, &request)
+                })
+                .await?;
+            let pending_identity = matches!(saved, IdentityReceipt::Pending { .. });
+            match saved {
+                IdentityReceipt::Applied => {
+                    return Ok(crate::IdentityMutationOutcome::Applied);
+                }
+                IdentityReceipt::Unchanged => {
+                    return Ok(crate::IdentityMutationOutcome::Unchanged);
+                }
+                IdentityReceipt::Missing | IdentityReceipt::Pending { .. } => {}
+            }
+            let host_state = operation.wait(signer.identity_state(kind)).await?;
+            let owned = host_state.owned;
+            if pending_identity && !owned {
+                return Err(SocialError::IdentityMutationUncertain);
+            }
+            if owned
+                && let Some(outcome) = session
+                    .resolve_host_receipt(
+                        &operation,
+                        &token,
+                        &request,
+                        &signer,
+                        &host_state,
+                        (&base, &change),
+                    )
+                    .await?
+            {
+                return Ok(outcome);
+            }
+            if owned {
+                let latest = host_event(kind, signer.account, &host_state)?;
+                let base_head = latest
+                    .as_ref()
+                    .map(|event| (event.id.to_hex(), event.created_at.as_secs()));
+                let unsigned = prepare(signer.account, &base, latest.as_ref(), &change)?;
+                let Some(unsigned) = unsigned else {
+                    session
+                        .with_store(&operation, |store| {
+                            record_identity_unchanged(&store.private, &token, &request)
+                        })
+                        .await?;
+                    return Ok(crate::IdentityMutationOutcome::Unchanged);
+                };
+                session
+                    .delegate_identity(
+                        &operation,
+                        &token,
+                        &request,
+                        &signer,
+                        signer.identity_request(change, base, Some(unsigned)),
+                        base_head.as_ref().map(|(id, time)| (id.as_str(), *time)),
+                    )
+                    .await?;
+                return Ok(crate::IdentityMutationOutcome::Applied);
+            }
+            if let Some(existing) = session
+                .with_store(&operation, |store| {
+                    publication::status_for_request(&store.private, &token, &request)
+                })
+                .await?
+            {
+                return Ok(crate::IdentityMutationOutcome::Queued(existing));
+            }
+            let coordinate = Coordinate::new(kind.event_kind(), signer.account);
+            let latest = session
+                .read_relay_identity(&network, &coordinate, &operation)
+                .await?;
+            let unsigned = prepare(signer.account, &base, latest.as_ref(), &change)?;
+            match unsigned {
+                Some(unsigned) => Ok(crate::IdentityMutationOutcome::Queued(
+                    session
+                        .enqueue(&operation, &token, &request, &unsigned)
+                        .await?,
+                )),
+                None => {
+                    session
+                        .with_store(&operation, |store| {
+                            record_identity_unchanged(&store.private, &token, &request)
+                        })
+                        .await?;
+                    Ok(crate::IdentityMutationOutcome::Unchanged)
+                }
+            }
+        })
+        .await
+    }
+}
+
+impl SocialSession {
+    pub(crate) async fn read_relay_identity(
+        &self,
+        network: &Network,
+        coordinate: &Coordinate,
+        operation: &Operation,
+    ) -> Result<Option<Event>, SocialError> {
+        let filter = protocol::replacement_filter(coordinate);
+        self.discover(network, &[coordinate.public_key], operation)
+            .await?;
+        let routes = self
+            .with_store(operation, |store| {
+                routing::Routing::load(store, &[coordinate.public_key])
+            })
+            .await?;
+        let configured = self
+            .with_store(operation, |store| routing::relays(&store.private))
+            .await?;
+        let mut targets: Vec<_> = configured
+            .into_iter()
+            .filter(|relay| relay.read || relay.write)
+            .map(|relay| relay.url)
+            .collect();
+        targets.extend(
+            routes
+                .write_routes(
+                    &coordinate.public_key,
+                    &[],
+                    self.options.allow_loopback_relay,
+                )
+                .await?,
+        );
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() || targets.len() > 16 {
+            return Err(SocialError::IdentityUnavailable);
+        }
+        let mut latest = None;
+        {
+            let responses = futures::stream::iter(targets)
+                .map(|url| {
+                    let filter = filter.clone();
+                    let session = self;
+                    async move {
+                        let _slot = network
+                            .slot(RequestPriority::Interactive, operation)
+                            .await?;
+                        let peer = network.peer(&url, operation).await?;
+                        peer.connect(operation)
+                            .await
+                            .map_err(|_| SocialError::IdentityUnavailable)?;
+                        sync::identity_snapshot(session, &peer, &url, filter, operation).await
+                    }
+                })
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
+            for response in responses {
+                if let Some(event) = response?
+                    && latest
+                        .as_ref()
+                        .is_none_or(|previous| protocol::wins(&event, previous))
+                {
+                    latest = Some(event);
+                }
+            }
+        }
+        let cached = self
+            .with_store(operation, |store| {
+                let cached = store.read_view()?.latest(coordinate)?;
+                if crate::lists::is_list(coordinate.kind) {
+                    crate::lists::authoritative_head(&store.private, coordinate, cached)
+                } else {
+                    Ok(cached)
+                }
+            })
+            .await?;
+        if cached.as_ref().map(|event| event.id) != latest.as_ref().map(|event| event.id) {
+            return Err(SocialError::IdentityUnavailable);
+        }
+        Ok(latest)
+    }
+
+    pub(crate) async fn resolve_host_receipt(
+        &self,
+        operation: &Operation,
+        token: &str,
+        request: &str,
+        signer: &AccountSigner,
+        state: &crate::HostIdentityState,
+        (base, change): (&IdentityBase, &IdentityChange),
+    ) -> Result<Option<crate::IdentityMutationOutcome>, SocialError> {
+        match self
+            .with_store(operation, |store| {
+                identity_receipt(&store.private, token, request)
+            })
+            .await?
+        {
+            IdentityReceipt::Missing => return Ok(None),
+            IdentityReceipt::Applied => {
+                return Ok(Some(crate::IdentityMutationOutcome::Applied));
+            }
+            IdentityReceipt::Unchanged => {
+                return Ok(Some(crate::IdentityMutationOutcome::Unchanged));
+            }
+            IdentityReceipt::Pending { .. } => {}
+        }
+        let receipt_order = self
+            .with_store(operation, |store| {
+                identity_receipt(&store.private, token, request)
+            })
+            .await?;
+        let IdentityReceipt::Pending {
+            base_known,
+            base_event_id,
+            base_created_at,
+        } = receipt_order
+        else {
+            return Err(SocialError::IdentityMutationUncertain);
+        };
+        let kind = change.kind();
+        let observed = if kind == IdentityKind::Mutes {
+            state
+                .mute_list
+                .clone()
+                .map(|head| {
+                    mute_change_observed(
+                        head,
+                        base_known,
+                        base_event_id.as_deref(),
+                        base_created_at,
+                        change,
+                    )
+                })
+                .transpose()?
+                .unwrap_or(false)
+        } else {
+            host_event(kind, signer.account, state)?.is_some_and(|event| {
+                !event.is_expired()
+                    && ranks_after_known_base(
+                        base_known,
+                        base_event_id.as_deref(),
+                        base_created_at,
+                        &event,
+                    )
+                    && change_observed(signer.account, &event, base, change)
+            })
+        };
+        if observed {
+            self.with_store(operation, |store| {
+                finish_identity_receipt(&store.private, token, &Ok(()), true)
+            })
+            .await?;
+            return Ok(Some(crate::IdentityMutationOutcome::Applied));
+        }
+        Err(SocialError::IdentityMutationUncertain)
+    }
+
+    pub(crate) async fn delegate_identity(
+        &self,
+        operation: &Operation,
+        token: &str,
+        request: &str,
+        signer: &AccountSigner,
+        mutation: HostIdentityRequest,
+        base_head: Option<(&str, u64)>,
+    ) -> Result<(), SocialError> {
+        self.with_store(operation, |store| {
+            claim_identity_receipt(&store.private, token, request, &mutation.base, base_head)
+        })
+        .await?;
+        let mut dispatched = false;
+        let mut host_result = None;
+        let result = operation
+            .wait(async {
+                operation.check()?;
+                dispatched = true;
+                host_result = Some(
+                    signer
+                        .host
+                        .mutate_identity(mutation)
+                        .await
+                        .map_err(SocialError::from),
+                );
+                Ok(())
+            })
+            .await;
+        let result = host_result.unwrap_or(result);
+        self.with_store_unchecked(|store| {
+            finish_identity_receipt(&store.private, token, &result, dispatched)
+        })
+        .await
+        .map_err(|_| SocialError::IdentityMutationUncertain)?;
+        match result {
+            Err(
+                SocialError::IdentityUnavailable
+                | SocialError::IdentityConflict
+                | SocialError::IdentityMismatch,
+            )
+            | Ok(()) => result,
+            Err(_) if !dispatched => result,
+            Err(_) => Err(SocialError::IdentityMutationUncertain),
+        }
     }
 }
 
@@ -691,63 +1210,49 @@ mod tests {
     }
 
     #[test]
-    fn editing_a_public_mute_preserves_encrypted_entries() {
-        let keys = Keys::generate();
-        let target = Keys::generate().public_key().to_hex();
-        let current = state(
-            &keys,
-            Kind::MuteList,
-            &[&["p", &target], &["word", "unchanged"]],
-            "uninterpreted ciphertext",
-            Timestamp::now(),
-        );
-        let edited = prepare(
-            keys.public_key(),
-            &base(&current),
-            Some(&current),
-            &IdentityChange::SetMutedAccount {
-                pubkey: target,
-                muted: false,
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(edited.tags.len(), 1);
-        assert_eq!(edited.tags[0].as_slice(), ["word", "unchanged"]);
-        assert_eq!(edited.content, current.content);
-    }
-
-    #[test]
     fn interrupted_host_write_keeps_its_claim_after_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("identity.sqlite");
         let connection = Connection::open(&path).unwrap();
         publication::migrate(&connection).unwrap();
         migrate(&connection).unwrap();
-        migrate_receipt_ordering(&connection).unwrap();
         let token = "host-edit";
         let request = "follow-one-account";
         let keys = Keys::generate();
         let base_event = state(&keys, Kind::ContactList, &[], "", Timestamp::from_secs(100));
         let base = base(&base_event);
         assert_eq!(
-            host_receipt(&connection, token, request).unwrap(),
-            HostReceipt::Missing
+            identity_receipt(&connection, token, request).unwrap(),
+            IdentityReceipt::Missing
         );
-        claim_host_receipt(&connection, token, request, &base, Some(&base_event)).unwrap();
+        let base_id = base_event.id.to_hex();
+        claim_identity_receipt(
+            &connection,
+            token,
+            request,
+            &base,
+            Some((&base_id, base_event.created_at.as_secs())),
+        )
+        .unwrap();
         drop(connection);
 
         let connection = Connection::open(&path).unwrap();
         assert!(matches!(
-            claim_host_receipt(&connection, token, request, &base, Some(&base_event)),
-            Err(SocialError::HostIdentityMutation)
+            claim_identity_receipt(
+                &connection,
+                token,
+                request,
+                &base,
+                Some((&base_id, base_event.created_at.as_secs())),
+            ),
+            Err(SocialError::IdentityMutationUncertain)
         ));
         assert!(matches!(
-            host_receipt(&connection, token, "different-intent"),
+            identity_receipt(&connection, token, "different-intent"),
             Err(SocialError::PublicationConflict)
         ));
         let rejected = "host-preflight-rejected";
-        claim_host_receipt(
+        claim_identity_receipt(
             &connection,
             rejected,
             request,
@@ -755,7 +1260,7 @@ mod tests {
             None,
         )
         .unwrap();
-        finish_host_receipt(
+        finish_identity_receipt(
             &connection,
             rejected,
             &Err(SocialError::IdentityUnavailable),
@@ -763,12 +1268,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            host_receipt(&connection, rejected, request).unwrap(),
-            HostReceipt::Missing
+            identity_receipt(&connection, rejected, request).unwrap(),
+            IdentityReceipt::Missing
         );
 
         let confirmed = "host-confirmed";
-        claim_host_receipt(
+        claim_identity_receipt(
             &connection,
             confirmed,
             request,
@@ -776,14 +1281,14 @@ mod tests {
             None,
         )
         .unwrap();
-        finish_host_receipt(&connection, confirmed, &Ok(()), true).unwrap();
+        finish_identity_receipt(&connection, confirmed, &Ok(()), true).unwrap();
         assert_eq!(
-            host_receipt(&connection, confirmed, request).unwrap(),
-            HostReceipt::Confirmed
+            identity_receipt(&connection, confirmed, request).unwrap(),
+            IdentityReceipt::Applied
         );
 
         let cancelled = "cancelled-before-dispatch";
-        claim_host_receipt(
+        claim_identity_receipt(
             &connection,
             cancelled,
             request,
@@ -791,11 +1296,24 @@ mod tests {
             None,
         )
         .unwrap();
-        finish_host_receipt(&connection, cancelled, &Err(SocialError::Cancelled), false).unwrap();
+        finish_identity_receipt(&connection, cancelled, &Err(SocialError::Cancelled), false)
+            .unwrap();
         assert_eq!(
-            host_receipt(&connection, cancelled, request).unwrap(),
-            HostReceipt::Missing
+            identity_receipt(&connection, cancelled, request).unwrap(),
+            IdentityReceipt::Missing
         );
+
+        let unchanged = "already-following";
+        record_identity_unchanged(&connection, unchanged, request).unwrap();
+        record_identity_unchanged(&connection, unchanged, request).unwrap();
+        assert_eq!(
+            identity_receipt(&connection, unchanged, request).unwrap(),
+            IdentityReceipt::Unchanged
+        );
+        assert!(matches!(
+            record_identity_unchanged(&connection, unchanged, "different-intent"),
+            Err(SocialError::PublicationConflict)
+        ));
     }
 
     #[test]
@@ -803,27 +1321,31 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         publication::migrate(&db).unwrap();
         migrate(&db).unwrap();
-        migrate_receipt_ordering(&db).unwrap();
         let keys = Keys::generate();
         let base_event = state(&keys, Kind::Metadata, &[], "{}", Timestamp::from_secs(42));
         let base = base(&base_event);
 
-        claim_host_receipt(&db, "ordered", "intent", &base, Some(&base_event)).unwrap();
+        let base_id = base_event.id.to_hex();
+        claim_identity_receipt(
+            &db,
+            "ordered",
+            "intent",
+            &base,
+            Some((&base_id, base_event.created_at.as_secs())),
+        )
+        .unwrap();
         assert_eq!(
-            host_receipt(&db, "ordered", "intent").unwrap(),
-            HostReceipt::Uncertain {
+            identity_receipt(&db, "ordered", "intent").unwrap(),
+            IdentityReceipt::Pending {
+                base_known: true,
                 base_event_id: Some(base_event.id.to_hex()),
                 base_created_at: Some(42),
             }
         );
-        claim_host_receipt(&db, "unverified", "intent", &base, None).unwrap();
-        assert_eq!(
-            host_receipt(&db, "unverified", "intent").unwrap(),
-            HostReceipt::Uncertain {
-                base_event_id: None,
-                base_created_at: None,
-            }
-        );
+        assert!(matches!(
+            claim_identity_receipt(&db, "unverified", "intent", &base, None),
+            Err(SocialError::IdentityUnavailable)
+        ));
     }
 
     #[test]

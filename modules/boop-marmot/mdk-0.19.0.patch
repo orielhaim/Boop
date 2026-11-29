@@ -2506,11 +2506,12 @@ index f3d3dab..3cbf263 100644
 diff --git a/crates/marmot-uniffi/src/commands/user_blocks.rs b/crates/marmot-uniffi/src/commands/user_blocks.rs
 --- a/crates/marmot-uniffi/src/commands/user_blocks.rs
 +++ b/crates/marmot-uniffi/src/commands/user_blocks.rs
-@@ -22,12 +22,18 @@
+@@ -22,12 +22,20 @@
  pub struct BlockListSnapshotFfi {
      pub revision: u64,
      pub users: Vec<BlockedUserFfi>,
 +    pub mute_list_event_id: Option<String>,
++    pub mute_list_created_at: Option<u64>,
 +    pub public_mutes: Vec<Vec<String>>,
 +    pub private_mutes: Vec<Vec<String>>,
  }
@@ -2520,6 +2521,7 @@ diff --git a/crates/marmot-uniffi/src/commands/user_blocks.rs b/crates/marmot-un
              revision: value.revision,
              users: value.users.into_iter().map(Into::into).collect(),
 +            mute_list_event_id: value.mute_list_event_id,
++            mute_list_created_at: value.mute_list_created_at,
 +            public_mutes: value.public_mutes,
 +            private_mutes: value.private_mutes,
          }
@@ -2570,11 +2572,12 @@ diff --git a/crates/marmot-uniffi/src/commands/user_blocks.rs b/crates/marmot-un
 diff --git a/crates/storage-sqlite/src/app/transport/user_blocks.rs b/crates/storage-sqlite/src/app/transport/user_blocks.rs
 --- a/crates/storage-sqlite/src/app/transport/user_blocks.rs
 +++ b/crates/storage-sqlite/src/app/transport/user_blocks.rs
-@@ -17,6 +17,9 @@
+@@ -17,6 +17,10 @@
  pub struct BlockListSnapshot {
      pub revision: u64,
      pub users: Vec<BlockedUser>,
 +    pub mute_list_event_id: Option<String>,
++    pub mute_list_created_at: Option<u64>,
 +    pub public_mutes: Vec<Vec<String>>,
 +    pub private_mutes: Vec<Vec<String>>,
  }
@@ -2586,19 +2589,21 @@ diff --git a/crates/storage-sqlite/src/app/transport/user_blocks.rs b/crates/sto
          let conn = self.lock()?;
 -        let revision: i64 = conn
 -            .query_row("SELECT revision FROM user_block_list", [], |r| r.get(0))
-+        let (revision, event_id, public, private): (i64, String, String, String) = conn
++        let (revision, event_id, event_created_at, public, private): (i64, String, i64, String, String) = conn
 +            .query_row(
-+                "SELECT revision,event_id,public_tags,private_tags FROM user_block_list", [],
-+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
++                "SELECT revision,event_id,event_created_at,public_tags,private_tags FROM user_block_list", [],
++                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
 +            )
              .storage()?;
          let mut stmt = conn.prepare("SELECT public_key, is_private, created_at_ms FROM user_blocks ORDER BY created_at_ms DESC, public_key").storage()?;
          let users = stmt
-@@ -72,6 +78,9 @@
+@@ -72,6 +78,11 @@
++        let mute_list_created_at = if event_id.is_empty() { None } else { Some(crate::i64_to_u64(event_created_at)?) };
          Ok(BlockListSnapshot {
              revision: crate::i64_to_u64(revision)?,
              users,
 +            mute_list_event_id: (!event_id.is_empty()).then_some(event_id),
++            mute_list_created_at,
 +            public_mutes: serde_json::from_str(&public).map_err(json_error)?,
 +            private_mutes: serde_json::from_str(&private).map_err(json_error)?,
          })

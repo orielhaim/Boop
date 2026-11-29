@@ -51,7 +51,7 @@ fn admitted_ip(ip: IpAddr) -> bool {
             "2001::/23",
             "2001:db8::/32",
             "2002::/16",
-            "3fff::/16",
+            "3fff::/20",
         ]
         .map(|prefix| prefix.parse().unwrap())
     });
@@ -682,11 +682,15 @@ impl Peer {
     pub(crate) async fn connect(&self, operation: &Operation) -> Result<(), SocialError> {
         operation
             .wait(async {
-                self.relay
-                    .try_connect()
-                    .timeout(Duration::from_secs(5))
-                    .await
-                    .map_err(|_| SocialError::Relay)
+                // The relay owns the connection task. Dropping a caller's wait must
+                // not leave try_connect suspended with the relay marked Connecting.
+                self.relay.connect();
+                self.relay.wait_for_connection(Duration::from_secs(5)).await;
+                if self.relay.status().is_connected() {
+                    Ok(())
+                } else {
+                    Err(SocialError::Relay)
+                }
             })
             .await
     }

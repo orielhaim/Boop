@@ -59,7 +59,7 @@ pub enum SocialError {
     #[error("Authoritative identity state is unavailable")]
     IdentityUnavailable,
     #[error("The host identity mutation outcome is uncertain")]
-    HostIdentityMutation,
+    IdentityMutationUncertain,
     #[error("Relay address is not admitted")]
     UnsafeRelay,
     #[error("Relay operation failed")]

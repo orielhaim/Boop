@@ -104,30 +104,21 @@ impl HostSigner for TestSigner {
         Ok(())
     }
 
-    async fn identity_owned(
+    async fn identity_state(
         &self,
         _: String,
         _: u64,
         kind: IdentityKind,
-    ) -> Result<bool, HostError> {
-        Ok(kind == IdentityKind::Profile && self.owns_profile.load(Ordering::Acquire))
-    }
-
-    async fn authoritative_identity(
-        &self,
-        _: String,
-        _: u64,
-        kind: IdentityKind,
-    ) -> Result<Option<String>, HostError> {
+    ) -> Result<boop_social::HostIdentityState, HostError> {
         if kind != IdentityKind::Profile {
             return Err(HostError::IdentityUnavailable);
         }
-        Ok(self
-            .authoritative_profile
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(Event::as_json))
+        let event = self.authoritative_profile.lock().unwrap().as_ref().cloned();
+        Ok(boop_social::HostIdentityState {
+            owned: self.owns_profile.load(Ordering::Acquire),
+            event_json: event.as_ref().map(Event::as_json),
+            mute_list: None,
+        })
     }
 
     async fn mutate_identity(
@@ -256,11 +247,14 @@ async fn uncertain_identity_receipt_reconciles_from_authoritative_host_without_d
     };
     assert!(matches!(
         mutate(session.clone()).await,
-        Err(SocialError::HostIdentityMutation)
+        Err(SocialError::IdentityMutationUncertain)
     ));
     engine.clone().retire(session.generation()).await.unwrap();
     let reopened = enable(&engine, &host).await;
-    assert!(mutate(reopened).await.unwrap().is_none());
+    assert!(matches!(
+        mutate(reopened).await.unwrap(),
+        boop_social::IdentityMutationOutcome::Applied
+    ));
     engine.shutdown().await.unwrap();
     relay.shutdown();
 }
@@ -705,6 +699,7 @@ async fn committed_notifications_use_host_blocks_and_persist_read_state(root: Te
         state.revision += 1;
         state.mute_list = Some(boop_social::HostMuteList {
             event_id: Some(id.clone()),
+            created_at: Some(1),
             public_tags: vec![],
             private_tags: vec![vec!["word".into(), "HELLO".into()]],
         });

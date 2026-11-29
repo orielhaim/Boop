@@ -420,7 +420,7 @@ impl SocialSession {
                 if matches!(lookup, ProfileLookup::Refresh) {
                     let routes = session
                         .with_store(&operation, |store| {
-                            crate::routing::Routing::load(&store.private, &[author])
+                            crate::routing::Routing::load(store, &[author])
                         })
                         .await?;
                     let targets = operation

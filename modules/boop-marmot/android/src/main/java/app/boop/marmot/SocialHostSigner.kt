@@ -2,6 +2,7 @@ package app.boop.marmot
 
 import app.boop.social.ffi.HostException
 import app.boop.social.ffi.HostIdentityRequest
+import app.boop.social.ffi.HostIdentityState
 import app.boop.social.ffi.HostModerationSnapshot
 import app.boop.social.ffi.HostNotification
 import app.boop.social.ffi.HostSigner
@@ -164,15 +165,18 @@ internal class SocialHostSigner(
       created in (now - 60)..now && expiration in (now + 1)..(now + 300)
   }
 
-  override suspend fun identityOwned(account: String, generation: ULong, kind: IdentityKind): Boolean {
+  override suspend fun identityState(account: String, generation: ULong, kind: IdentityKind): HostIdentityState {
     authorize(account, generation)
-    return writeIdentity != null
-  }
-
-  override suspend fun authoritativeIdentity(account: String, generation: ULong, kind: IdentityKind): String? {
-    authorize(account, generation)
-    val event = try {
-      readAuthoritativeIdentity(account, kind)
+    val owned = writeIdentity != null
+    if (!owned) return HostIdentityState(false, null, null)
+    val state = try {
+      if (kind == IdentityKind.MUTES) {
+        val list = readBlockList(account).muteList
+        HostIdentityState(owned, null, list)
+      } else {
+        val event = readAuthoritativeIdentity(account, kind)
+        HostIdentityState(owned, event, null)
+      }
     } catch (_: CancellationException) {
       throw HostException.Cancelled()
     } catch (error: HostException) {
@@ -181,7 +185,7 @@ internal class SocialHostSigner(
       throw HostException.IdentityUnavailable()
     }
     authorize(account, generation)
-    return event
+    return state
   }
 
   override suspend fun mutateIdentity(request: HostIdentityRequest) {

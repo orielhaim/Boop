@@ -172,6 +172,7 @@ struct State {
     cache_epoch: u64,
     reset_epoch: u64,
     moderation_revision: u64,
+    private_list_revision: u64,
     view_revision: ViewRevision,
 }
 
@@ -185,6 +186,7 @@ pub struct SocialWindow {
     permit: Mutex<Option<OwnedSemaphorePermit>>,
     state: Mutex<Option<State>>,
     moderation_revision: Arc<AtomicU64>,
+    private_list_revision: Option<Arc<AtomicU64>>,
     changed: watch::Sender<u64>,
     pub(crate) network_wake: Arc<Notify>,
 }
@@ -231,14 +233,14 @@ impl SocialSession {
 impl SocialWindow {
     pub fn snapshot(&self) -> Result<WindowSnapshot, SocialError> {
         self.check()?;
-        let (snapshot, moderation_revision) = {
+        let (snapshot, visibility) = {
             let guard = self.state.lock().unwrap();
             let state = guard.as_ref().ok_or(SocialError::Closed)?;
-            (state.snapshot.clone(), state.moderation_revision)
+            (state.snapshot.clone(), state.visibility())
         };
         let snapshot = (*snapshot).clone();
         self.check()?;
-        self.check_moderation(moderation_revision)?;
+        self.check_visibility(visibility)?;
         Ok(snapshot)
     }
 
@@ -254,18 +256,16 @@ impl SocialWindow {
             .wait(async {
                 loop {
                     changed.borrow_and_update();
-                    let (snapshot, delta, moderation_revision) = {
+                    let (snapshot, delta, visibility) = {
                         let guard = self.state.lock().unwrap();
                         let state = guard.as_ref().ok_or(SocialError::Closed)?;
                         (
                             state.snapshot.clone(),
                             state.delta.clone(),
-                            state.moderation_revision,
+                            state.visibility(),
                         )
                     };
-                    if after != snapshot.revision
-                        && self.check_moderation(moderation_revision).is_ok()
-                    {
+                    if after != snapshot.revision && self.check_visibility(visibility).is_ok() {
                         let update = match delta {
                             Some(delta)
                                 if after.generation == delta.revision.generation
@@ -279,7 +279,7 @@ impl SocialWindow {
                                 snapshot: (*snapshot).clone(),
                             },
                         };
-                        if self.check_moderation(moderation_revision).is_ok() {
+                        if self.check_visibility(visibility).is_ok() {
                             return Ok(update);
                         }
                     }
@@ -382,9 +382,14 @@ impl SocialWindow {
                     }
                     let stop = policy.child_token();
                     let mut state = State::new(page)?;
-                    let (changes, moderation_revision) = session
+                    let (changes, moderation_revision, private_list_revision) = session
                         .with_store(&operation, |store| {
-                            Ok((store.changes.subscribe(), store.moderation_revision.clone()))
+                            Ok((
+                                store.changes.subscribe(),
+                                store.moderation_revision.clone(),
+                                matches!(&source, WindowSource::Feed(Source::PrivateBookmarks(_)))
+                                    .then(|| store.private_list_revision.clone()),
+                            ))
                         })
                         .await?;
                     let window = Arc::new(Self {
@@ -396,6 +401,7 @@ impl SocialWindow {
                         permit: Mutex::new(Some(permit)),
                         state: Mutex::new(None),
                         moderation_revision,
+                        private_list_revision,
                         changed: watch::channel(0).0,
                         network_wake: Arc::new(Notify::new()),
                     });
@@ -751,6 +757,7 @@ impl SocialWindow {
         state.cache_epoch = store.cache_epoch();
         state.reset_epoch = store.reset_epoch;
         state.moderation_revision = self.moderation_revision.load(Ordering::Acquire);
+        state.private_list_revision = store.private_list_revision.load(Ordering::Acquire);
         state.request = request;
         if *state.plan != plan {
             state.plan = Arc::new(plan);
@@ -775,8 +782,8 @@ impl SocialWindow {
         self.check()?;
         let previous = guard.as_ref().ok_or(SocialError::Closed)?;
         let revision = state.snapshot.revision;
-        let changed = previous.snapshot.revision != revision
-            || previous.moderation_revision != state.moderation_revision;
+        let changed =
+            previous.snapshot.revision != revision || previous.visibility() != state.visibility();
         let network_changed =
             previous.request != state.request || !Arc::ptr_eq(&previous.plan, &state.plan);
         *guard = Some(state);
@@ -790,9 +797,18 @@ impl SocialWindow {
         Ok(revision)
     }
 
-    fn check_moderation(&self, revision: u64) -> Result<(), SocialError> {
-        if revision != self.moderation_revision.load(Ordering::Acquire) {
+    fn check_visibility(
+        &self,
+        (moderation, list, expiration): (u64, u64, Option<jiff::Timestamp>),
+    ) -> Result<(), SocialError> {
+        if moderation != self.moderation_revision.load(Ordering::Acquire) {
             return Err(SocialError::ModerationUnavailable);
+        }
+        if self.private_list_revision.as_ref().is_some_and(|revision| {
+            list != revision.load(Ordering::Acquire)
+                || expiration.is_some_and(|at| at <= crate::time::now())
+        }) {
+            return Err(SocialError::IdentityUnavailable);
         }
         Ok(())
     }
@@ -900,6 +916,14 @@ fn latest_history() -> History {
 }
 
 impl State {
+    fn visibility(&self) -> (u64, u64, Option<jiff::Timestamp>) {
+        (
+            self.moderation_revision,
+            self.private_list_revision,
+            self.next_expiration,
+        )
+    }
+
     fn new(page: usize) -> Result<Self, SocialError> {
         let generation = {
             let mut next = NEXT_GENERATION.lock().unwrap();
@@ -942,6 +966,7 @@ impl State {
             cache_epoch: 0,
             reset_epoch: 0,
             moderation_revision: 0,
+            private_list_revision: 0,
             view_revision: ViewRevision::default(),
         })
     }

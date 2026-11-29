@@ -661,8 +661,7 @@ impl<'a> ReadView<'a> {
     }
 
     pub(crate) fn private_list(&self, coordinate: &Coordinate, head: EventId) -> Option<&[Tag]> {
-        let (id, tags) = self.lists?.0.get(coordinate)?;
-        (head == *id).then_some(tags)
+        self.lists?.tags(coordinate, head)
     }
 
     pub(crate) fn permits_post(&self, event: &Event) -> bool {

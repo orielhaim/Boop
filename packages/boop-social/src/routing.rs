@@ -1,22 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use crate::relay::{Network, RequestPriority};
+use crate::runtime::Operation;
+use crate::{SocialCancellation, SocialSession, sync};
 
 use jiff::SignedDuration;
-use nostr::prelude::{Event, Kind, PublicKey};
+use nostr::prelude::{Coordinate, Event, Kind, PublicKey};
 use nostr_gossip::{BestRelaySelection, GossipAllowedRelays, NostrGossip};
 use nostr_gossip_memory::prelude::NostrGossipMemory;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use crate::SocialError;
 use crate::relay::canonical_url;
-use crate::storage::private_error as private_storage_error;
+use crate::storage::{AccountStore, private_error as private_storage_error};
 use crate::time;
 
 const MAX_CONFIGURED_RELAYS: usize = 64;
-const MAX_NIP65_DECLARATIONS: i64 = 20_000;
 const MAX_DISCOVERY_ATTEMPTS: i64 = 50_000;
 const MAX_DISCOVERY_AUTHORS_PER_RELAY: usize = 96;
-const MAX_READ_ROUTES: usize = 64;
 
 /// A relay selected by the account for public social traffic.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -27,27 +30,19 @@ pub struct RelayConfig {
     pub discovery: bool,
 }
 
-/// Create the encrypted-account tables used for relay configuration and verified NIP-65 data.
+/// Create account relay preferences and discovery cooldown state.
 pub(crate) fn migrate(conn: &Connection) -> Result<(), SocialError> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS relay_config (
+        "CREATE TABLE relay_config (
              url TEXT PRIMARY KEY NOT NULL,
              read INTEGER NOT NULL CHECK (read IN (0, 1)),
              write INTEGER NOT NULL CHECK (write IN (0, 1)),
              discovery INTEGER NOT NULL CHECK (discovery IN (0, 1))
          ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS nip65_declarations (
-             author TEXT PRIMARY KEY NOT NULL,
-             created_at INTEGER NOT NULL,
-             event_id TEXT NOT NULL,
-             event TEXT NOT NULL
-         ) WITHOUT ROWID;
          CREATE TABLE discovery_attempts (
              relay TEXT NOT NULL, author TEXT NOT NULL, expires INTEGER NOT NULL,
              PRIMARY KEY(relay, author)
-         ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS nip65_declarations_created_at
-             ON nip65_declarations(created_at, author);",
+         ) WITHOUT ROWID;",
     )
     .map_err(private_storage_error)
 }
@@ -115,24 +110,9 @@ pub(crate) fn configure(
     transaction.commit().map_err(private_storage_error)
 }
 
-pub(crate) fn record_declaration(conn: &Connection, event: &Event) -> Result<(), SocialError> {
-    debug_assert_eq!(event.kind, Kind::RelayList);
-    conn.execute(
-        "INSERT INTO nip65_declarations (author, created_at, event_id, event) VALUES (?1,?2,?3,?4)
-         ON CONFLICT(author) DO UPDATE SET created_at=excluded.created_at, event_id=excluded.event_id, event=excluded.event
-         WHERE excluded.created_at > created_at OR (excluded.created_at = created_at AND excluded.event_id < event_id)",
-        params![event.pubkey.to_hex(), event.created_at.as_secs() as i64, event.id.to_hex(), event.as_json()],
-    ).map_err(private_storage_error)?;
-    conn.execute(
-        "DELETE FROM nip65_declarations
-         WHERE author IN (
-             SELECT author FROM nip65_declarations
-             ORDER BY created_at ASC, author ASC
-             LIMIT max((SELECT count(*) FROM nip65_declarations) - ?1, 0)
-         )",
-        [MAX_NIP65_DECLARATIONS],
-    )
-    .map_err(private_storage_error)?;
+pub(crate) fn clear_discovery(conn: &Connection) -> Result<(), SocialError> {
+    conn.execute("DELETE FROM discovery_attempts", [])
+        .map_err(private_storage_error)?;
     Ok(())
 }
 
@@ -142,22 +122,25 @@ pub(crate) struct Routing {
 }
 
 impl Routing {
-    pub(crate) fn load(conn: &Connection, authors: &[PublicKey]) -> Result<Self, SocialError> {
-        let mut statement = conn
-            .prepare_cached("SELECT event FROM nip65_declarations WHERE author=?1")
-            .map_err(private_storage_error)?;
-        let mut declarations = Vec::new();
-        for author in authors {
-            let raw: Option<String> = statement
-                .query_row([author.to_hex()], |row| row.get(0))
-                .optional()
-                .map_err(private_storage_error)?;
-            if let Some(raw) = raw {
-                declarations.push(Event::from_json(raw).map_err(|_| SocialError::PrivateStorage)?);
-            }
+    pub(crate) fn load(store: &AccountStore, authors: &[PublicKey]) -> Result<Self, SocialError> {
+        let configured = relays(&store.private)?;
+        if authors.is_empty() {
+            return Ok(Self {
+                configured,
+                declarations: Vec::new(),
+            });
         }
+        let coordinates = authors
+            .iter()
+            .map(|key| Coordinate::new(Kind::RelayList, *key))
+            .collect::<Vec<_>>();
+        let read = store.read_view()?;
+        let mut declarations: Vec<_> = read.latest_many(&coordinates)?.into_values().collect();
+        let withdrawn = read.withdrawals(&declarations.iter().collect::<Vec<_>>())?;
+        let now = time::to_nostr(time::now());
+        declarations.retain(|event| !event.is_expired_at(now) && !withdrawn.contains(&event.id));
         Ok(Self {
-            configured: relays(conn)?,
+            configured,
             declarations,
         })
     }
@@ -190,11 +173,11 @@ impl Routing {
             .map(|relay| relay.url.clone())
             .collect::<Vec<_>>();
         let hints = canonical_candidates(hints, allow_loopback);
-        let mut candidates = BTreeMap::<PublicKey, Vec<String>>::new();
-        for author in authors {
+        let mut routes = BTreeMap::<String, Vec<PublicKey>>::new();
+        for author in authors.iter().copied().collect::<BTreeSet<_>>() {
             let mut selected = best(
                 &gossip,
-                author,
+                &author,
                 BestRelaySelection::Write { limit: 128 },
                 allow_loopback,
             )
@@ -222,53 +205,11 @@ impl Routing {
                 }
                 selected.truncate(4);
             }
-            selected.sort();
-            selected.dedup();
-            if !selected.is_empty() {
-                candidates.entry(*author).or_insert(selected);
+            for url in selected {
+                routes.entry(url).or_default().push(author);
             }
         }
 
-        let mut routes = BTreeMap::<String, Vec<PublicKey>>::new();
-        for (author, urls) in &candidates {
-            routes.entry(urls[0].clone()).or_default().push(*author);
-        }
-        if routes.len() > MAX_READ_ROUTES {
-            routes.clear();
-            let mut uncovered: BTreeSet<_> = candidates.keys().copied().collect();
-            while !uncovered.is_empty() && routes.len() < MAX_READ_ROUTES {
-                let mut by_url = BTreeMap::<_, Vec<_>>::new();
-                for author in &uncovered {
-                    for url in &candidates[author] {
-                        by_url.entry(url).or_default().push(*author);
-                    }
-                }
-                let (url, covered) = by_url
-                    .into_iter()
-                    .max_by_key(|(_, covered)| covered.len())
-                    .ok_or(SocialError::Busy)?;
-                for author in &covered {
-                    uncovered.remove(author);
-                }
-                routes.insert(url.clone(), covered);
-            }
-            if !uncovered.is_empty() {
-                return Err(SocialError::Busy);
-            }
-        }
-        // Keep every author on one relay, then spend the remaining route budget on
-        // additional mirrors. This bounds the mixed union without losing coverage.
-        for (author, urls) in &candidates {
-            for url in urls {
-                if !routes.contains_key(url) && routes.len() == MAX_READ_ROUTES {
-                    continue;
-                }
-                let route = routes.entry(url.clone()).or_default();
-                if !route.contains(author) {
-                    route.push(*author);
-                }
-            }
-        }
         Ok(routes)
     }
 
@@ -351,6 +292,82 @@ fn canonical_candidates(candidates: &[String], allow_loopback: bool) -> BTreeSet
         .iter()
         .filter_map(|candidate| canonical_url(candidate, allow_loopback).ok())
         .collect()
+}
+
+#[uniffi::export]
+impl SocialSession {
+    pub async fn configure_relays(
+        self: Arc<Self>,
+        relays: Vec<RelayConfig>,
+    ) -> Result<(), SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            |session, operation, _| async move {
+                session
+                    .with_store(&operation, |store| {
+                        configure(
+                            &store.private,
+                            &relays,
+                            session.options.allow_loopback_relay,
+                        )?;
+                        store.notify_views();
+                        Ok(())
+                    })
+                    .await
+            },
+        )
+        .await
+    }
+
+    pub async fn configured_relays(self: Arc<Self>) -> Result<Vec<RelayConfig>, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            |session, operation, _| async move {
+                session
+                    .with_store(&operation, |store| relays(&store.private))
+                    .await
+            },
+        )
+        .await
+    }
+}
+
+impl SocialSession {
+    pub(crate) async fn discover(
+        &self,
+        network: &Network,
+        authors: &[PublicKey],
+        operation: &Operation,
+    ) -> Result<(), SocialError> {
+        let targets = self
+            .with_store(operation, |store| {
+                discovery_targets(&store.private, authors)
+            })
+            .await?;
+        for (url, authors) in targets {
+            let _slot = network.slot(RequestPriority::Discovery, operation).await?;
+            // Reserve only the batch we are about to attempt. Marking all returned batches
+            // before taking a slot could cool down work skipped by a deadline or cancellation.
+            self.with_store(operation, |store| {
+                mark_discovered(&store.private, &url, &authors, false)
+            })
+            .await?;
+            let result = async {
+                let peer = network.peer(&url, operation).await?;
+                peer.connect(operation).await?;
+                sync::discover(self, &peer, authors.clone(), operation).await
+            }
+            .await;
+            if matches!(result, Ok(())) {
+                self.with_store(operation, |store| {
+                    mark_discovered(&store.private, &url, &authors, true)
+                })
+                .await?;
+            }
+            operation.check()?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn discovery_targets(
@@ -443,4 +460,39 @@ pub(crate) fn mark_discovered(
         )
         .map_err(private_storage_error)?;
     transaction.commit().map_err(private_storage_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn read_routes_keep_authors_across_more_than_sixty_four_relays() {
+        let declarations = (0..96)
+            .map(|index| {
+                let url = format!("wss://relay-{index}.example");
+                EventBuilder::new(Kind::RelayList, "")
+                    .tag(Tag::parse(["r", &url, "write"]).unwrap())
+                    .finalize(&Keys::generate())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let authors = declarations
+            .iter()
+            .map(|event| event.pubkey)
+            .collect::<Vec<_>>();
+        let router = Routing {
+            configured: Vec::new(),
+            declarations,
+        };
+        let routes = router.read_routes(&authors, &[], false).await.unwrap();
+
+        assert_eq!(routes.len(), 96);
+        assert_eq!(
+            routes.values().flatten().collect::<BTreeSet<_>>().len(),
+            authors.len()
+        );
+    }
 }

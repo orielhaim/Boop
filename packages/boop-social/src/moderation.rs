@@ -285,7 +285,7 @@ impl Moderation {
         self.set_mutes(None, &[], false);
     }
 
-    fn update_host(
+    pub(crate) fn update_host(
         &mut self,
         snapshot: crate::HostModerationSnapshot,
     ) -> Result<bool, SocialError> {
@@ -561,15 +561,7 @@ pub(crate) async fn refresh_mutes(
                     store.moderation_revision.load(Ordering::Acquire),
                 ));
             }
-            let public = store.public()?;
-            let head = match crate::lists::retained_head(
-                &store.private,
-                &coordinate,
-                public.latest(&coordinate)?,
-            )? {
-                Some(event) if !event.is_expired() && !store.withdrawn(&event)? => Some(event),
-                _ => None,
-            };
+            let head = crate::lists::visible_private_head(store, &coordinate)?;
             let changed = store.moderation.mute_head != head.as_ref().map(|event| event.id)
                 || !store.moderation.mutes_ready
                 || store
@@ -612,7 +604,7 @@ pub(crate) async fn refresh_mutes(
             let current = crate::lists::retained_head(
                 &store.private,
                 &coordinate,
-                store.public()?.latest(&coordinate)?,
+                store.read_view()?.latest(&coordinate)?,
             )?;
             if store.moderation.host_mute_list.is_none()
                 && store.moderation.mute_head == Some(head.id)
@@ -684,6 +676,7 @@ mod tests {
                 1,
                 Some(crate::HostMuteList {
                     event_id: None,
+                    created_at: None,
                     public_tags: Vec::new(),
                     private_tags: Vec::new(),
                 }),
@@ -712,6 +705,7 @@ mod tests {
                 1,
                 Some(crate::HostMuteList {
                     event_id: None,
+                    created_at: None,
                     public_tags: Vec::new(),
                     private_tags: vec![vec!["word".into(), "spam".into()]],
                 }),
@@ -733,6 +727,7 @@ mod tests {
                 1,
                 Some(crate::HostMuteList {
                     event_id: None,
+                    created_at: None,
                     public_tags: Vec::new(),
                     private_tags: vec![vec!["word".into(), "spam".into()]],
                 }),
@@ -746,6 +741,7 @@ mod tests {
                     2,
                     Some(crate::HostMuteList {
                         event_id: Some("bad-id".into()),
+                        created_at: Some(1),
                         public_tags: Vec::new(),
                         private_tags: vec![vec!["word".into(), "scam".into()]],
                     }),

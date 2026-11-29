@@ -37,15 +37,21 @@ pub(crate) struct PublicStore {
 #[derive(Default)]
 struct GraphRevision {
     subscription: AtomicU64,
-    revision: AtomicU64,
+    revision: Arc<AtomicU64>,
     pending: AtomicBool,
+}
+
+#[derive(Clone)]
+pub(crate) struct StoreSignals {
+    changes: watch::Sender<u64>,
+    notifications: watch::Sender<u64>,
 }
 
 impl PublicStore {
     pub(crate) fn open(
         path: &Path,
         cache_mib: u32,
-        changes: Option<watch::Sender<u64>>,
+        signals: Option<StoreSignals>,
     ) -> Result<Self, SocialError> {
         ensure_directory(path)?;
         regular_file_or_missing(&path.join("data.mdb"))?;
@@ -61,16 +67,21 @@ impl PublicStore {
                     && crate::presentation::event_from_note(note)
                         .is_ok_and(|event| crate::protocol::validate_cached_payload(&event).is_ok())
             });
-        let observed = changes.is_some();
+        let observed = signals.is_some();
         let graph_revision = Arc::new(GraphRevision::default());
-        if let Some(changes) = changes {
+        if let Some(signals) = signals {
             let graph_revision = graph_revision.clone();
             config = config.set_sub_callback(move |subscription| {
                 if subscription == graph_revision.subscription.load(Ordering::Acquire) {
                     graph_revision.revision.fetch_add(1, Ordering::Release);
                     graph_revision.pending.store(true, Ordering::Release);
+                    signals
+                        .notifications
+                        .send_modify(|revision| *revision = revision.wrapping_add(1));
                 }
-                changes.send_modify(|revision| *revision = revision.wrapping_add(1));
+                signals
+                    .changes
+                    .send_modify(|revision| *revision = revision.wrapping_add(1));
             });
         }
         let db = Ndb::new(path.to_str().ok_or(SocialError::Filesystem)?, &config)
@@ -111,6 +122,10 @@ impl PublicStore {
             self.graph_revision.revision.fetch_add(1, Ordering::Release);
         }
         self.graph_revision.revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn graph_revision_signal(&self) -> Arc<AtomicU64> {
+        self.graph_revision.revision.clone()
     }
 
     pub(crate) fn event(&self, id: EventId) -> Result<Option<String>, SocialError> {
@@ -164,9 +179,6 @@ impl PublicStore {
         event: &Event,
         relay: Option<&str>,
     ) -> Result<(), SocialError> {
-        if let Some(subscription) = self.graph_commits {
-            self.db.poll_for_notes(subscription, 64);
-        }
         let message = format!("[\"EVENT\",{}]", event.as_json());
         let mut meta = IngestMetadata::new().client(true);
         if let Some(relay) = relay {
@@ -224,34 +236,6 @@ impl PublicStore {
                 .collect(),
         ))
     }
-
-    pub(crate) fn latest(&self, coordinate: &Coordinate) -> Result<Option<Event>, SocialError> {
-        let mut filter = crate::protocol::replacement_filter(coordinate);
-        if coordinate.identifier.len() > 246 {
-            filter.generic_tags.clear();
-        }
-        let transaction = Transaction::new(&self.db).map_err(public_error)?;
-        let mut latest: Option<Event> = None;
-        let ndb = crate::presentation::native_filter(&filter)?;
-        let rows = self
-            .db
-            .query(&transaction, &[ndb], 4097)
-            .map_err(public_error)?;
-        if rows.len() == 4097 {
-            return Err(SocialError::PublicStorage);
-        }
-        for row in rows {
-            let event = crate::presentation::event_from_note(&row.note)?;
-            if event.coordinate().as_ref() == Some(coordinate)
-                && latest
-                    .as_ref()
-                    .is_none_or(|current| crate::protocol::wins(&event, current))
-            {
-                latest = Some(event);
-            }
-        }
-        Ok(latest)
-    }
 }
 
 pub(crate) fn public_error(error: nostrdb::Error) -> SocialError {
@@ -278,12 +262,12 @@ pub(crate) struct AccountStore {
     view_revision: AtomicU64,
     commit_sequence: u64,
     view_commits: VecDeque<NoteKey>,
-    notification_commits: VecDeque<EventId>,
     pub(crate) cache_generation: Arc<AtomicU64>,
     pub(crate) reset_epoch: u64,
     pub(crate) moderation: crate::moderation::Moderation,
     pub(crate) moderation_revision: Arc<AtomicU64>,
     pub(crate) lists: crate::lists::ListCache,
+    pub(crate) private_list_revision: Arc<AtomicU64>,
     pub(crate) notification_revision: watch::Sender<u64>,
 }
 
@@ -326,54 +310,30 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        if version > 8 {
+        const SCHEMA_VERSION: u32 = 9;
+        if version != 0 && version != SCHEMA_VERSION {
             return Err(SocialError::UnsupportedSchema);
         }
         private
             .pragma_update(None, "secure_delete", "ON")
             .map_err(private_error)?;
-        if version < 2 {
-            let transaction = private.transaction().map_err(private_error)?;
-            transaction.execute_batch(
-                "CREATE TABLE IF NOT EXISTS signed_events (id TEXT PRIMARY KEY, event TEXT NOT NULL) WITHOUT ROWID;",
+        if version == 0 {
+            let schema = private.transaction().map_err(private_error)?;
+            schema.execute_batch(
+                "CREATE TABLE signed_events (id TEXT PRIMARY KEY, event TEXT NOT NULL) WITHOUT ROWID;",
             ).map_err(private_error)?;
-            crate::routing::migrate(&transaction)?;
-            crate::publication::migrate(&transaction)?;
-            crate::identity::migrate(&transaction)?;
-            crate::sync::migrate(&transaction)?;
-            transaction
-                .pragma_update(None, "user_version", 2)
+            crate::routing::migrate(&schema)?;
+            crate::publication::migrate(&schema)?;
+            crate::identity::migrate(&schema)?;
+            crate::sync::migrate(&schema)?;
+            crate::moderation::migrate(&schema)?;
+            crate::notifications::migrate(&schema)?;
+            crate::lists::migrate(&schema)?;
+            crate::compose::migrate(&schema)?;
+            schema
+                .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(private_error)?;
-            transaction.commit().map_err(private_error)?;
-        }
-        if version < 3 {
-            let transaction = private.transaction().map_err(private_error)?;
-            transaction.execute_batch("CREATE INDEX publication_event ON publications(event_id) WHERE event_id IS NOT NULL;").map_err(private_error)?;
-            transaction
-                .pragma_update(None, "user_version", 3)
-                .map_err(private_error)?;
-            transaction.commit().map_err(private_error)?;
-        }
-        if version < 4 {
-            let transaction = private.transaction().map_err(private_error)?;
-            crate::moderation::migrate(&transaction)?;
-            crate::notifications::migrate(&transaction)?;
-            crate::lists::migrate(&transaction)?;
-            transaction
-                .pragma_update(None, "user_version", 4)
-                .map_err(private_error)?;
-            transaction.commit().map_err(private_error)?;
-        }
-        if version < 5 {
-            let transaction = private.transaction().map_err(private_error)?;
-            crate::compose::migrate(&transaction)?;
-            crate::publication::migrate_receipts(&transaction)?;
-            crate::notifications::migrate_delivery(&transaction)?;
-            crate::sync::migrate_progress(&transaction)?;
-            transaction
-                .pragma_update(None, "user_version", 5)
-                .map_err(private_error)?;
-            transaction.commit().map_err(private_error)?;
+            schema.commit().map_err(private_error)?;
         }
         let moderation = crate::moderation::Moderation::load(&private)?;
         // SQLite may retain a larger existing file until its free pages are reclaimed.
@@ -384,87 +344,33 @@ impl AccountStore {
         let backup = directory.join(BACKUP);
         if !public_dir.join("data.mdb").is_file() && backup.is_dir() {
             crate::sync::clear_coverage(&private)?;
+            crate::routing::clear_discovery(&private)?;
             remove_directory(&public_dir)?;
             std::fs::rename(&backup, &public_dir).map_err(|_| SocialError::Filesystem)?;
         }
         remove_directory(&directory.join(PRUNED))?;
         if !public_dir.join("data.mdb").is_file() {
             crate::sync::clear_coverage(&private)?;
+            crate::routing::clear_discovery(&private)?;
         }
-        let (changes, _) = watch::channel(0);
-        let public = match PublicStore::open(&public_dir, cache_mib, Some(changes.clone())) {
+        let changes = watch::channel(0).0;
+        let notification_revision = watch::channel(0).0;
+        let signals = StoreSignals {
+            changes: changes.clone(),
+            notifications: notification_revision.clone(),
+        };
+        let public = match PublicStore::open(&public_dir, cache_mib, Some(signals.clone())) {
             Ok(public) => public,
             Err(_) if backup.is_dir() => {
                 crate::sync::clear_coverage(&private)?;
+                crate::routing::clear_discovery(&private)?;
                 remove_directory(&public_dir)?;
                 std::fs::rename(&backup, &public_dir).map_err(|_| SocialError::Filesystem)?;
-                PublicStore::open(&public_dir, cache_mib, Some(changes.clone()))?
+                PublicStore::open(&public_dir, cache_mib, Some(signals))?
             }
             Err(error) => return Err(error),
         };
         let viewer = PublicKey::from_hex(account).map_err(|_| SocialError::InvalidConfiguration)?;
-        if version < 6 {
-            use std::ops::ControlFlow;
-            let update = private.transaction().map_err(private_error)?;
-            crate::lists::migrate_withdrawals(&update)?;
-            crate::notifications::migrate_resolution(&update)?;
-            crate::sync::migrate_stable_scopes(&update)?;
-            let read = Transaction::new(&public.db).map_err(public_error)?;
-            let filter = Filter::new()
-                .authors([viewer.as_bytes()])
-                .kinds(crate::protocol::supported_kinds().filter_map(|kind| {
-                    (kind == Kind::EventDeletion || crate::lists::is_list(kind))
-                        .then_some(u64::from(kind.as_u16()))
-                }))
-                .build();
-            public
-                .db
-                .try_fold(&read, &[filter], Ok(()), |_, note| {
-                    let result = crate::presentation::event_from_note(&note).and_then(|event| {
-                        if crate::protocol::validate(&event).is_err() {
-                            return Err(SocialError::PublicStorage);
-                        }
-                        crate::lists::retain_identity_event(&update, viewer, &event).map(|_| ())
-                    });
-                    match result {
-                        Ok(()) => ControlFlow::Continue(Ok(())),
-                        Err(error) => ControlFlow::Break(Err(error)),
-                    }
-                })
-                .map_err(public_error)??;
-            update
-                .pragma_update(None, "user_version", 6)
-                .map_err(private_error)?;
-            update.commit().map_err(private_error)?;
-        }
-        if version < 7 {
-            let update = private.transaction().map_err(private_error)?;
-            update.execute_batch(
-                "ALTER TABLE publication_relays
-                    ADD COLUMN local_pending INTEGER NOT NULL DEFAULT 0 CHECK (local_pending IN (0, 1));
-                 ALTER TABLE publication_relays ADD COLUMN local_due_at INTEGER;
-                 ALTER TABLE publication_relays ADD COLUMN local_attempts INTEGER NOT NULL DEFAULT 0;
-                 CREATE INDEX publication_local_due ON publication_relays(local_due_at)
-                    WHERE local_pending=1;
-                 UPDATE publication_relays SET local_pending=1, local_due_at=0
-                    WHERE state='acknowledged' AND EXISTS (
-                        SELECT 1 FROM publications p JOIN signed_events s ON s.id=p.event_id
-                        WHERE p.token=publication_relays.token
-                    );",
-            ).map_err(private_error)?;
-            update
-                .pragma_update(None, "user_version", 7)
-                .map_err(private_error)?;
-            update.commit().map_err(private_error)?;
-        }
-        if version < 8 {
-            let update = private.transaction().map_err(private_error)?;
-            crate::identity::migrate_receipt_ordering(&update)?;
-            update
-                .pragma_update(None, "user_version", 8)
-                .map_err(private_error)?;
-            update.commit().map_err(private_error)?;
-        }
         crate::publication::recover(&mut private)?;
         crate::publication::maintain(&private)?;
         remove_directory(&backup)?;
@@ -479,13 +385,13 @@ impl AccountStore {
             view_revision: AtomicU64::new(0),
             commit_sequence: 0,
             view_commits: VecDeque::new(),
-            notification_commits: VecDeque::new(),
             cache_generation: Default::default(),
             reset_epoch: 0,
             moderation,
             moderation_revision: Arc::new(AtomicU64::new(0)),
             lists: Default::default(),
-            notification_revision: watch::channel(0).0,
+            private_list_revision: Arc::default(),
+            notification_revision,
         })
     }
 
@@ -493,14 +399,12 @@ impl AccountStore {
         self.public.as_ref().ok_or(SocialError::PublicStorage)
     }
 
+    pub(crate) fn read_view(&self) -> Result<crate::presentation::ReadView<'_>, SocialError> {
+        crate::presentation::ReadView::new(&self.public()?.db, &self.private, self.viewer, false)
+    }
+
     pub(crate) fn withdrawn(&self, event: &Event) -> Result<bool, SocialError> {
-        let read = crate::presentation::ReadView::new(
-            &self.public()?.db,
-            &self.private,
-            self.viewer,
-            false,
-        )?;
-        Ok(read.withdrawals(&[event])?.contains(&event.id))
+        Ok(self.read_view()?.withdrawals(&[event])?.contains(&event.id))
     }
 
     pub(crate) fn retain_identity_event(&mut self, event: &Event) -> Result<bool, SocialError> {
@@ -513,6 +417,9 @@ impl AccountStore {
         let transaction = self.private.transaction().map_err(private_error)?;
         let changed = crate::lists::retain_identity_event(&transaction, self.viewer, event)?;
         transaction.commit().map_err(private_error)?;
+        if changed {
+            self.private_list_revision.fetch_add(1, Ordering::Release);
+        }
         Ok(changed)
     }
 
@@ -529,6 +436,7 @@ impl AccountStore {
 
     pub(crate) fn reset_cache(&mut self, cache_mib: u32) -> Result<(), SocialError> {
         crate::sync::clear_coverage(&self.private)?;
+        crate::routing::clear_discovery(&self.private)?;
         self.invalidate_cache()?;
         self.reset_epoch = self.cache_epoch();
         drop(self.public.take());
@@ -536,7 +444,7 @@ impl AccountStore {
         self.public = Some(PublicStore::open(
             &self.directory.join(PUBLIC),
             cache_mib,
-            Some(self.changes.clone()),
+            Some(self.signals()),
         )?);
         self.notify_views();
         Ok(())
@@ -555,7 +463,7 @@ impl AccountStore {
         remove_directory(&pruned)?;
         remove_directory(&backup)?;
         let own_contacts = self
-            .public()?
+            .read_view()?
             .latest(&Coordinate::new(Kind::ContactList, viewer))?;
         let retain_since = crate::time::shift(crate::time::now(), -crate::notifications::RETAIN);
         let cutoff = crate::time::to_nostr(retain_since).as_secs();
@@ -611,12 +519,13 @@ impl AccountStore {
             return Err(error);
         }
         crate::sync::clear_pruned_coverage(&self.private, retain_since)?;
+        crate::routing::clear_discovery(&self.private)?;
         self.invalidate_cache()?;
         drop(self.public.take());
         let replace = (|| -> Result<PublicStore, SocialError> {
             std::fs::rename(&active, &backup).map_err(|_| SocialError::Filesystem)?;
             std::fs::rename(&pruned, &active).map_err(|_| SocialError::Filesystem)?;
-            PublicStore::open(&active, cache_mib, Some(self.changes.clone()))
+            PublicStore::open(&active, cache_mib, Some(self.signals()))
         })();
         match replace {
             Ok(public) => {
@@ -629,11 +538,7 @@ impl AccountStore {
                     remove_directory(&active)?;
                     std::fs::rename(&backup, &active).map_err(|_| SocialError::Filesystem)?;
                 }
-                self.public = Some(PublicStore::open(
-                    &active,
-                    cache_mib,
-                    Some(self.changes.clone()),
-                )?);
+                self.public = Some(PublicStore::open(&active, cache_mib, Some(self.signals()))?);
                 self.notify_views();
                 Err(error)
             }
@@ -644,6 +549,13 @@ impl AccountStore {
         self.cache_generation.load(Ordering::Acquire)
     }
 
+    fn signals(&self) -> StoreSignals {
+        StoreSignals {
+            changes: self.changes.clone(),
+            notifications: self.notification_revision.clone(),
+        }
+    }
+
     fn invalidate_cache(&mut self) -> Result<(), SocialError> {
         let epoch = self
             .cache_epoch()
@@ -651,8 +563,9 @@ impl AccountStore {
             .ok_or(SocialError::Runtime)?;
         self.cache_generation.store(epoch, Ordering::Release);
         self.view_commits.clear();
-        self.notification_commits.clear();
+        self.commit_sequence += 1;
         self.lists.0.clear();
+        self.private_list_revision.fetch_add(1, Ordering::Release);
         self.moderation.invalidate_mutes();
         self.notify_moderation();
         Ok(())
@@ -672,8 +585,10 @@ impl AccountStore {
                 .db
                 .poll_for_notes(subscription, VIEW_COMMIT_LIMIT as u32);
             if notes.len() == VIEW_COMMIT_LIMIT {
-                self.changes
-                    .send_modify(|revision| *revision = revision.wrapping_add(1));
+                // A full native queue can drop commits without reporting the loss.
+                // Invalidate incremental cursors and wake the next drain.
+                self.commit_sequence += 1;
+                self.notify_views();
             }
             self.commit_sequence += notes.len() as u64;
             self.view_commits.extend(notes);
@@ -734,23 +649,11 @@ impl AccountStore {
                 .db
                 .get_note_by_key(&transaction, *key)
                 .map_err(public_error)?;
-            let id = EventId::from_byte_array(*note.id());
-            if interested(&note) && !self.notification_commits.contains(&id) {
+            if interested(&note) {
                 events.push(crate::presentation::event_from_note(&note)?);
             }
         }
         Ok((current, Some(events)))
-    }
-
-    pub(crate) fn process_notification_commit(&mut self, event: &Event) -> Result<(), SocialError> {
-        if !self.notification_commits.contains(&event.id) {
-            crate::notifications::committed(self, self.viewer, event)?;
-            if self.notification_commits.len() == VIEW_COMMIT_LIMIT {
-                self.notification_commits.pop_front();
-            }
-            self.notification_commits.push_back(event.id);
-        }
-        Ok(())
     }
 
     pub(crate) fn notify_notifications(&self) {
@@ -762,20 +665,6 @@ impl AccountStore {
         self.moderation_revision.fetch_add(1, Ordering::Release);
         self.notify_views();
         self.notify_notifications();
-    }
-
-    pub(crate) fn observe_graph_commit(&self, kind: nostr::prelude::Kind) {
-        if GRAPH_KINDS.contains(&u64::from(kind.as_u16()))
-            && let Some(public) = &self.public
-        {
-            public
-                .graph_revision
-                .revision
-                .fetch_add(1, Ordering::Release);
-            self.notify_views();
-            // Relationship changes can alter notification visibility without adding a row.
-            self.notify_notifications();
-        }
     }
 }
 
@@ -853,7 +742,12 @@ mod tests {
         let mut notifications = store.notification_revision.subscribe();
         let before = *notifications.borrow_and_update();
 
-        store.observe_graph_commit(Kind::ContactList);
+        let contacts = EventBuilder::new(Kind::ContactList, "")
+            .tag(Tag::public_key(Keys::generate().public_key()))
+            .finalize(&keys)
+            .unwrap();
+        // Only the native writer sees this commit. No session operation is waiting for it.
+        store.public().unwrap().enqueue(&contacts).unwrap();
 
         tokio::time::timeout(Duration::from_secs(1), notifications.changed())
             .await
@@ -862,11 +756,45 @@ mod tests {
         assert_ne!(*notifications.borrow_and_update(), before);
     }
 
-    #[rstest::rstest]
-    #[case::cancelled_before_public_ingestion(false)]
-    #[case::recovery_of_public_commit_from_version_five(true)]
     #[tokio::test]
-    async fn own_list_and_out_of_order_withdrawal_survive_cache_reset(#[case] legacy: bool) {
+    async fn saturated_commit_queue_invalidates_incremental_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::generate();
+        let mut store = AccountStore::open(
+            dir.path(),
+            &keys.public_key().to_hex(),
+            Zeroizing::new(vec![42; 32]),
+            16,
+        )
+        .unwrap();
+        let before = store.collect_view_commits();
+        let public = store.public().unwrap();
+        let mut commits = public
+            .db
+            .subscribe(&[Filter::new().build()])
+            .unwrap()
+            .stream(&public.db)
+            .notes_per_await(1);
+        for number in 0..=VIEW_COMMIT_LIMIT {
+            let event = EventBuilder::new(Kind::TextNote, number.to_string())
+                .finalize(&keys)
+                .unwrap();
+            public.enqueue(&event).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..=VIEW_COMMIT_LIMIT {
+                commits.next().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        drop(commits);
+        let (_, incremental) = store.committed_since(before, |_| true).unwrap();
+        assert!(incremental.is_none());
+    }
+
+    #[test]
+    fn own_list_and_out_of_order_withdrawal_survive_cache_reset() {
         use nostr::nips::nip44;
 
         let dir = tempfile::tempdir().unwrap();
@@ -888,46 +816,17 @@ mod tests {
             .finalize(&keys)
             .unwrap();
         let mut store = open();
-        if legacy {
+        assert!(store.retain_identity_event(&deletion).unwrap());
+        assert!(store.retain_identity_event(&list).unwrap());
+        assert!(!store.retain_identity_event(&list).unwrap());
+        assert!(
             store
-                .private
-                .execute_batch(
-                    "DROP TABLE own_withdrawals;
-                 DROP TABLE social_notification_pending;
-                 DROP TABLE social_notification_resolution_state;
-                 ALTER TABLE relay_coverage DROP COLUMN coverage_since;
-                 DROP INDEX publication_local_due;
-                 ALTER TABLE publication_relays DROP COLUMN local_pending;
-                 ALTER TABLE publication_relays DROP COLUMN local_due_at;
-                 ALTER TABLE publication_relays DROP COLUMN local_attempts;
-                 ALTER TABLE host_identity_receipts DROP COLUMN base_created_at;
-                 ALTER TABLE host_identity_receipts DROP COLUMN base_event_id;
-                 PRAGMA user_version=5;",
-                )
-                .unwrap();
-            let public = store.public().unwrap();
-            for event in [&deletion, &list] {
-                let mut stream = public.subscribe_event(event.id).unwrap();
-                public.enqueue(event).unwrap();
-                tokio::time::timeout(Duration::from_secs(2), stream.next())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(public.typed_event(event.id).unwrap().as_ref(), Some(event));
-            }
-        } else {
-            assert!(store.retain_identity_event(&deletion).unwrap());
-            assert!(store.retain_identity_event(&list).unwrap());
-            assert!(!store.retain_identity_event(&list).unwrap());
-            assert!(
-                store
-                    .public()
-                    .unwrap()
-                    .typed_event(list.id)
-                    .unwrap()
-                    .is_none()
-            );
-        }
+                .public()
+                .unwrap()
+                .typed_event(list.id)
+                .unwrap()
+                .is_none()
+        );
         drop(store);
         let mut store = open();
         store.reset_cache(16).unwrap();
@@ -950,6 +849,23 @@ mod tests {
             crate::lists::retained_head(&store.private, &coordinate, None).unwrap(),
             Some(replacement)
         );
+    }
+
+    #[test]
+    fn unsupported_private_schema_is_left_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let viewer = Keys::generate().public_key().to_hex();
+        let open = || AccountStore::open(dir.path(), &viewer, Zeroizing::new(vec![42; 32]), 16);
+        let store = open().unwrap();
+        store
+            .private
+            .pragma_update(None, "user_version", 8)
+            .unwrap();
+        let path = store.directory.join("private.sqlite3");
+        drop(store);
+        let original = std::fs::read(&path).unwrap();
+        assert!(matches!(open(), Err(SocialError::UnsupportedSchema)));
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 
     #[rstest::rstest]
