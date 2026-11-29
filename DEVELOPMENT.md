@@ -36,9 +36,9 @@ adb reverse tcp:19311 tcp:19311
 
 For attachments, run `bun scripts/marmot-test-blossom.ts`, forward its port, and add `-Pandroid.testInstrumentationRunnerArguments.blossom=<origin>`. The fixture checks explicit download, cancellation, and retry. Quote each instrumentation argument in PowerShell.
 
-### Social native foundation
+### Social SDK native integration
 
-The Social SDK builds independently under [packages/boop-social](packages/boop-social/README.md). The Marmot Expo library packages both native SDKs and links the Kotlin and Swift adapters against each SDK's own generated bindings.
+The [Social SDK developer guide](packages/boop-social/docs.md) covers standalone builds. The Marmot Expo library packages both native SDKs and links the Kotlin and Swift adapters against each SDK's own generated bindings.
 
 From the `android` directory, build the development APK and native test APK for the intended ABI.
 

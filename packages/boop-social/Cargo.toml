@@ -3,7 +3,9 @@ name = "boop-social"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-license = "GPL-3.0-only"
+description = "An offline-first Rust SDK for public Nostr social apps"
+license = "Apache-2.0"
+readme = "README.md"
 publish = false
 
 [lib]

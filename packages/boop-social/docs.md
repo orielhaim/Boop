@@ -1,0 +1,56 @@
+# Social SDK developer guide
+
+## Connect a host
+
+1. Create one `SocialEngine` per absolute, application-private storage root. The engine locks that root until shutdown.
+2. Call `activate` with a canonical lowercase hexadecimal Nostr public key, a `HostSigner`, and a random 32-byte account storage key. Keep the storage key in device-protected storage and reuse it when reopening that account.
+3. Bind the host callbacks to the returned session generation before enabling the session. Set `SessionPolicy` from the app's enabled, foreground, and unlocked state, then call `configure_relays` with public relay roles.
+4. Revoke access when the host policy changes. Serialize activation, retirement, and deletion with the host's account transitions. Use `retire` to end a generation, `remove_account` for an explicit wipe, and `shutdown` to close the engine. Shutdown drains work and releases the root lock even if its caller stops waiting.
+
+The host authorizes each callback against the active account and generation. Keep the Nostr secret key in the host. Return the Schnorr signature for the exact event in `SignEventRequest`. The SDK verifies it before use. If the host owns an identity record, supply its authoritative state and handle its mutations through `HostSigner`. Keep one writer for each identity record. Keep Social mutes separate from messaging blocks.
+
+## Observe and synchronize
+
+- Render typed views and honor their visibility and coverage states. The diagnostic JSON APIs return raw protocol data.
+- Apply window deltas in revision order. Reload the snapshot when the revision chain breaks. Use `set_activity` to report visible posts and suspend hidden windows.
+- Use `jump_to_start` to accept pending content. Anchoring and historical pagination preserve the presentation boundary. Moderation, expiry, and valid withdrawals can still remove rows.
+- Interpret coverage per relay, filter, and time range. A successful historical read confirms committed local results for that scope. An interrupted, truncated, or uncommitted response leaves a gap.
+- Reuse the original operation token for a publication retry. A missing acknowledgment after dispatch leaves the outcome uncertain. Cancellation cannot retract an event already sent to a relay.
+
+## Protect account state
+
+The SDK keeps the public event cache separate from encrypted drafts, receipts, list state, notification state, and checkpoints. Use cache maintenance APIs for the public cache. Preserve the encrypted store across routine cache resets. If private storage fills up, discard unused drafts or release completed receipts to reclaim space without dropping pending work.
+
+Keep private list references local. Use public Social relay configuration and media handles exclusively for public activity. Social media transfers check destinations and pin validated DNS addresses. A media fallback requires a known SHA-256 digest. Relay connections use public TLS endpoints without redirects or NIP-42 authentication. Enable plaintext loopback only for local relay fixtures.
+
+## Verify and build
+
+Use Rust 1.89 or newer and run these commands from the SDK directory.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets --features bindgen -- -D warnings
+cargo test --locked
+```
+
+Use Bun and an installed Android NDK. Set `ANDROID_NDK_HOME` to the NDK, or set `ANDROID_HOME` to an SDK containing it. On Windows, install native Perl for host OpenSSL and MSYS2 make, Perl, pkgconf, and diffutils for Android builds. Set `BOOP_MSYS2_BIN` to the MSYS2 `usr/bin` directory if needed.
+
+```sh
+rustup target add armv7-linux-androideabi aarch64-linux-android i686-linux-android x86_64-linux-android
+bun scripts/build-native.ts android armeabi-v7a,arm64-v8a,x86,x86_64
+```
+
+For standalone iOS packaging, use macOS with Xcode. Follow the consuming project's platform verification rules.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+bun scripts/build-native.ts ios
+```
+
+Use each build's generated bindings with its matching binary. Android outputs Kotlin bindings and `libboop_social.so` for each requested ABI. The iOS build outputs Swift bindings and `BoopSocialFFI.xcframework`. Keep the SDK's native library and symbols separate from other native SDKs in the app.
+
+## Redistribution
+
+The SDK source is Apache-2.0. Apache-2.0 source can be included in a GPL-3.0 application. [Apache Software Foundation compatibility guidance](https://www.apache.org/licenses/GPL-compatibility.html)
+
+The pinned NostrDB repository carries an MIT license file, and its Rust crate manifest declares GPL-3.0-or-later. Until that discrepancy is clarified upstream, treat linked artifacts as GPL-covered. When redistributing native binaries, comply with GPLv3's corresponding-source requirements and include the applicable third-party licenses and notices. [Pinned crate manifest](https://github.com/orielhaim/nostrdb-rs/blob/edb2835eb6f2ab3a609000007b730f4cbfee7983/nostrdb_rs/Cargo.toml) · [Repository license](https://github.com/orielhaim/nostrdb-rs/blob/edb2835eb6f2ab3a609000007b730f4cbfee7983/LICENSE)
