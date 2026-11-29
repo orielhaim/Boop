@@ -101,7 +101,6 @@ impl SocialEngine {
                 signing: Default::default(),
                 worker: Default::default(),
                 wake: Default::default(),
-                active_send: Default::default(),
                 active_search: Default::default(),
                 windows: Arc::new(Semaphore::new(8)),
             });

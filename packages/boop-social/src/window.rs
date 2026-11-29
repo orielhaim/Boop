@@ -13,6 +13,7 @@ use crate::presentation::ReadView;
 use crate::runtime::Operation;
 use crate::storage::{AccountStore, ViewRevision};
 use crate::sync::{HISTORY_STEP, History, WindowHistoryLane};
+use crate::thread::{ThreadCommand, ThreadLayout};
 use crate::time;
 use crate::{
     ContentTarget, FeedSource, PostView, SocialCancellation, SocialError, SocialSession,
@@ -22,7 +23,7 @@ use crate::{
 const MAX_WINDOW: usize = 120;
 const MAX_THREAD: usize = 80;
 const COALESCE: Duration = Duration::from_millis(40);
-const INITIAL_HISTORY: SignedDuration = SignedDuration::from_hours(24);
+pub(crate) const INITIAL_HISTORY: SignedDuration = SignedDuration::from_hours(24);
 static NEXT_GENERATION: Mutex<u64> = Mutex::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
@@ -43,8 +44,10 @@ pub enum WindowSync {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct WindowInfo {
     pub anchor: Option<String>,
-    pub newer_available: bool,
-    pub older_cached: bool,
+    /// More rows are cached before this slice in the window's display order.
+    pub previous_cached: bool,
+    /// More rows are cached after this slice in the window's display order.
+    pub next_cached: bool,
     pub sync: WindowSync,
     pub thread: Option<ThreadContext>,
 }
@@ -177,6 +180,7 @@ struct State {
     snapshot: Arc<WindowSnapshot>,
     delta: Option<Arc<WindowDelta>>,
     layout: Layout,
+    thread_layout: ThreadLayout,
     keys: Vec<Key>,
     page: usize,
     plan: Arc<Plan>,
@@ -328,18 +332,20 @@ impl SocialWindow {
         self.command(revision, Command::Anchor(id)).await
     }
 
-    pub async fn load_older(
+    /// Expand or move the window forward in display order.
+    pub async fn load_next(
         self: Arc<Self>,
         revision: WindowRevision,
     ) -> Result<WindowRevision, SocialError> {
-        self.command(revision, Command::Older).await
+        self.command(revision, Command::Next).await
     }
 
-    pub async fn load_newer(
+    /// Expand or move the window backward in display order.
+    pub async fn load_previous(
         self: Arc<Self>,
         revision: WindowRevision,
     ) -> Result<WindowRevision, SocialError> {
-        self.command(revision, Command::Newer).await
+        self.command(revision, Command::Previous).await
     }
 
     pub async fn refresh(
@@ -349,11 +355,12 @@ impl SocialWindow {
         self.command(revision, Command::Refresh).await
     }
 
-    pub async fn jump_to_latest(
+    /// Return to the live feed head or the start of a thread's reply order.
+    pub async fn jump_to_start(
         self: Arc<Self>,
         revision: WindowRevision,
     ) -> Result<WindowRevision, SocialError> {
-        self.command(revision, Command::Latest).await
+        self.command(revision, Command::Start).await
     }
 
     pub fn close_window(&self) {
@@ -371,10 +378,10 @@ impl Drop for SocialWindow {
 
 enum Command {
     Anchor(String),
-    Older,
-    Newer,
+    Next,
+    Previous,
     Refresh,
-    Latest,
+    Start,
 }
 
 impl SocialWindow {
@@ -493,34 +500,39 @@ impl SocialWindow {
     ) -> Result<WindowRevision, SocialError> {
         self.check()?;
         let session = self.session.clone();
-        session
-            .run(
-                SocialCancellation::new(),
-                move |session, operation, _| async move {
-                    self.check()?;
-                    if matches!(command, Command::Refresh) {
-                        session.ensure_blocks(&operation).await?;
-                        if let WindowSource::Feed(feed) = &self.source
-                            && let Some(coordinate) = private_list_coordinate(feed, self.viewer)
-                        {
-                            session.load_private_list(coordinate, &operation).await?;
-                        }
+        let stop = self.stop.clone();
+        let pending = session.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                self.check()?;
+                if matches!(command, Command::Refresh) {
+                    session.ensure_blocks(&operation).await?;
+                    if let WindowSource::Feed(feed) = &self.source
+                        && let Some(coordinate) = private_list_coordinate(feed, self.viewer)
+                    {
+                        session.load_private_list(coordinate, &operation).await?;
                     }
-                    session
-                        .with_store(&operation, |store| {
-                            let mut state = self.working_state()?;
-                            if state.snapshot.revision.generation != revision.generation
-                                || state.snapshot.revision.sequence < revision.sequence
-                            {
-                                return Err(SocialError::InvalidConfiguration);
-                            }
-                            self.project(&mut state, store, &operation, Some(command))?;
-                            self.install_state(state)
-                        })
-                        .await
-                },
-            )
-            .await
+                }
+                session
+                    .with_store(&operation, |store| {
+                        let mut state = self.working_state()?;
+                        if state.snapshot.revision.generation != revision.generation
+                            || state.snapshot.revision.sequence < revision.sequence
+                        {
+                            return Err(SocialError::InvalidConfiguration);
+                        }
+                        self.project(&mut state, store, &operation, Some(command))?;
+                        operation.check_cancelled()?;
+                        self.install_state(state)
+                    })
+                    .await
+            },
+        );
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(SocialError::Closed),
+            result = pending => result,
+        }
     }
 
     fn project(
@@ -539,7 +551,7 @@ impl SocialWindow {
         let mut sync = state.sync;
         let mut history_lane = state.history_lane;
         let mut history_complete = state.history_complete;
-        if matches!(command, Some(Command::Refresh | Command::Latest)) {
+        if matches!(command, Some(Command::Refresh | Command::Start)) {
             history = latest_history();
             history_lane = WindowHistoryLane::Latest;
             request += 1;
@@ -554,6 +566,7 @@ impl SocialWindow {
                     anchor: None,
                     count: state.page,
                 };
+                state.thread_layout = ThreadLayout::default();
                 seek_older = false;
                 history = latest_history();
                 history_lane = WindowHistoryLane::Latest;
@@ -606,11 +619,23 @@ impl SocialWindow {
                 .min();
             match &self.source {
                 WindowSource::Thread(target) => {
-                    if !matches!(command, None | Some(Command::Refresh)) {
-                        return Err(SocialError::InvalidConfiguration);
-                    }
-                    let projection = crate::thread::build(&read, target, state.page)?;
+                    let command = match command {
+                        Some(Command::Anchor(id)) => Some(ThreadCommand::Anchor(id)),
+                        Some(Command::Next) => Some(ThreadCommand::Next),
+                        Some(Command::Previous) => Some(ThreadCommand::Previous),
+                        Some(Command::Start) => Some(ThreadCommand::Start),
+                        Some(Command::Refresh) | None => None,
+                    };
+                    let projection = crate::thread::project(
+                        &read,
+                        target,
+                        state.page,
+                        &mut state.thread_layout,
+                        command,
+                        operation,
+                    )?;
                     let plan = Plan {
+                        local_filters: projection.watched,
                         related: projection.related,
                         missing: projection.missing,
                         poll_votes: projection.poll_votes,
@@ -622,9 +647,9 @@ impl SocialWindow {
                         projection.view.posts,
                         Vec::new(),
                         WindowInfo {
-                            anchor: None,
-                            newer_available: false,
-                            older_cached: false,
+                            anchor: state.thread_layout.anchor(),
+                            previous_cached: projection.previous_cached,
+                            next_cached: projection.next_cached,
                             sync,
                             thread: Some(projection.view.context),
                         },
@@ -656,7 +681,7 @@ impl SocialWindow {
                             layout.anchor = Some(key);
                             layout.ceiling = state.keys.first().copied();
                         }
-                        Some(Command::Latest) => {
+                        Some(Command::Start) => {
                             layout = Layout {
                                 ceiling: None,
                                 anchor: None,
@@ -664,7 +689,7 @@ impl SocialWindow {
                             };
                             seek_older = false;
                         }
-                        Some(Command::Newer) => {
+                        Some(Command::Previous) => {
                             seek_older = false;
                             if let Some(top) = state.keys.first().copied() {
                                 let newer = page(None, Some(top), state.page + 1, true)?;
@@ -676,7 +701,7 @@ impl SocialWindow {
                                 layout.count = (layout.count + state.page).min(MAX_WINDOW);
                             }
                         }
-                        Some(Command::Older) => {
+                        Some(Command::Next) => {
                             if layout.ceiling.is_none() {
                                 layout.ceiling = state.keys.first().copied();
                             }
@@ -691,9 +716,9 @@ impl SocialWindow {
                                         since: time::shift(until, -HISTORY_STEP),
                                         until,
                                     };
+                                    history_lane = WindowHistoryLane::Older;
                                 }
                                 request += 1;
-                                history_lane = WindowHistoryLane::Older;
                                 history_complete = false;
                                 sync = WindowSync::Syncing;
                             }
@@ -725,14 +750,14 @@ impl SocialWindow {
                         && rows
                             .get(layout.count)
                             .is_some_and(|(key, _)| *key >= anchor)
-                        && !matches!(command, Some(Command::Older | Command::Newer))
+                        && !matches!(command, Some(Command::Next | Command::Previous))
                     {
                         layout.ceiling = Some(anchor);
                         rows = page(layout.ceiling, None, layout.count + 1, false)?;
                     }
-                    let older_cached = rows.len() > layout.count;
+                    let next_cached = rows.len() > layout.count;
                     rows.truncate(layout.count);
-                    let newer_available = if let Some(ceiling) = layout.ceiling {
+                    let previous_cached = if let Some(ceiling) = layout.ceiling {
                         !page(None, Some(ceiling), 1, false)?.is_empty()
                     } else {
                         false
@@ -773,8 +798,8 @@ impl SocialWindow {
                         keys,
                         WindowInfo {
                             anchor: layout.anchor.map(|key| key.id.to_hex()),
-                            newer_available,
-                            older_cached,
+                            previous_cached,
+                            next_cached,
                             sync,
                             thread: None,
                         },
@@ -1016,8 +1041,8 @@ impl State {
                 },
                 info: WindowInfo {
                     anchor: None,
-                    newer_available: false,
-                    older_cached: false,
+                    previous_cached: false,
+                    next_cached: false,
                     sync: WindowSync::Syncing,
                     thread: None,
                 },
@@ -1029,6 +1054,7 @@ impl State {
                 anchor: None,
                 count: page,
             },
+            thread_layout: ThreadLayout::default(),
             keys: Vec::new(),
             plan: Arc::default(),
             page,

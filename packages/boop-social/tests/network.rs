@@ -248,7 +248,7 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
     assert!(
         session
             .clone()
-            .cached_event(stale.id.to_hex())
+            .cached_event_json(stale.id.to_hex())
             .await
             .unwrap()
             .is_none()
@@ -263,7 +263,7 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
         assert_eq!(
             session
                 .clone()
-                .cached_event(kept.id.to_hex())
+                .cached_event_json(kept.id.to_hex())
                 .await
                 .unwrap()
                 .as_deref(),
@@ -309,7 +309,7 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
     let event = Event::from_json(
         session
             .clone()
-            .cached_event(id.clone())
+            .cached_event_json(id.clone())
             .await
             .unwrap()
             .unwrap(),
@@ -495,7 +495,7 @@ async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
     .await;
     let raw = session
         .clone()
-        .cached_event(publication.event_id.unwrap())
+        .cached_event_json(publication.event_id.unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -1146,7 +1146,7 @@ async fn notification_resolution_fetches_an_uncached_old_parent_by_id(
     assert!(
         session
             .clone()
-            .cached_event(old_parent.id.to_hex())
+            .cached_event_json(old_parent.id.to_hex())
             .await
             .unwrap()
             .is_none()
@@ -1632,7 +1632,7 @@ async fn report_is_confirmed_bound_to_author_and_idempotent_after_cache_reset(
     .await;
     let json = session
         .clone()
-        .cached_event(acknowledged.event_id.clone().unwrap())
+        .cached_event_json(acknowledged.event_id.clone().unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -2164,11 +2164,11 @@ async fn cached_window_pages_colliding_ids_and_replays_after_cancel_or_gap(
         .await
         .unwrap();
     assert!(matches!(updated, WindowUpdate::Delta { delta } if
-        delta.upserted.is_empty() && delta.info.as_ref().is_some_and(|info| info.newer_available && info.anchor.as_deref() == Some(&ids[2]))));
+        delta.upserted.is_empty() && delta.info.as_ref().is_some_and(|info| info.previous_cached && info.anchor.as_deref() == Some(&ids[2]))));
     for _ in 0..7 {
         window
             .clone()
-            .load_older(window.snapshot().unwrap().revision)
+            .load_next(window.snapshot().unwrap().revision)
             .await
             .unwrap();
     }
@@ -2177,12 +2177,12 @@ async fn cached_window_pages_colliding_ids_and_replays_after_cancel_or_gap(
         last.posts.iter().map(|post| &post.id).collect::<Vec<_>>(),
         ids.iter().collect::<Vec<_>>()
     );
-    assert!(!last.info.older_cached);
+    assert!(!last.info.next_cached);
     assert!(
         matches!(window.observe(pinned.revision, SocialCancellation::new()).await.unwrap(),
         WindowUpdate::Snapshot { snapshot } if snapshot.revision == last.revision)
     );
-    window.clone().jump_to_latest(last.revision).await.unwrap();
+    window.clone().jump_to_start(last.revision).await.unwrap();
     assert_eq!(window.snapshot().unwrap().posts[0].id, new.id.to_hex());
     session.invalidate();
     assert!(matches!(window.snapshot(), Err(SocialError::Closed)));
@@ -2242,7 +2242,7 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
     })
     .await;
     assert_eq!(latest.posts.len(), 1);
-    window.clone().load_older(latest.revision).await.unwrap();
+    window.clone().load_next(latest.revision).await.unwrap();
     let past = wait_window(&window, |snapshot| {
         snapshot.posts.iter().any(|post| post.id == old.id.to_hex())
     })
@@ -2276,6 +2276,78 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
     })
     .await;
     assert_eq!(related.posts.len(), 2);
+    window.close_window();
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn related_history_advances_beyond_a_saturated_reply_page(
+    #[with(8000)]
+    #[future(awt)]
+    account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let start = now - 3 * 86_400;
+    let root = note(&author, start, "Long-running discussion");
+    let reply = |offset| {
+        EventBuilder::new(Kind::TextNote, format!("reply {offset}"))
+            .tag(Tag::event(root.id))
+            .custom_created_at(Timestamp::from_secs(start + offset))
+            .finalize(&author)
+            .unwrap()
+    };
+    let oldest = reply(1);
+    let quote = EventBuilder::new(Kind::TextNote, "older quote")
+        .tag(Tag::parse(["q", &root.id.to_hex()]).unwrap())
+        .custom_created_at(Timestamp::from_secs(start + 1))
+        .finalize(&author)
+        .unwrap();
+    let stored = (1..=180).rev().map(reply).chain([quote.clone()]).collect();
+    let relay = TestRelay::run(History::Eose, stored, false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(root.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let window = session
+        .clone()
+        .open_thread(
+            boop_social::ContentTarget::Event {
+                id: root.id.to_hex(),
+            },
+            15,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+
+    let snapshot = wait_window_for(&window, Duration::from_secs(24), |snapshot| {
+        snapshot.info.sync == WindowSync::Current
+    })
+    .await;
+    assert!(snapshot.info.next_cached);
+    for event in [oldest, quote] {
+        assert!(
+            session
+                .clone()
+                .cached_event_json(event.id.to_hex())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(snapshot.info.thread.unwrap().limited);
     window.close_window();
     engine.shutdown().await.unwrap();
     relay.shutdown().await;
@@ -2763,7 +2835,7 @@ async fn only_opted_in_search_queries_relays_and_rejects_off_topic_events(
     assert!(
         session
             .clone()
-            .cached_event(incoming.id.to_hex())
+            .cached_event_json(incoming.id.to_hex())
             .await
             .unwrap()
             .is_none()
@@ -2783,7 +2855,7 @@ async fn only_opted_in_search_queries_relays_and_rejects_off_topic_events(
         && from_both.remote_relays == [report.relay_url.clone()]));
     assert!(
         session
-            .cached_event(unrelated.id.to_hex())
+            .cached_event_json(unrelated.id.to_hex())
             .await
             .unwrap()
             .is_none()
@@ -3183,7 +3255,7 @@ async fn committed_eose_and_duplicate_history_are_distinct_from_a_disconnect(
     for event in [repeated, interrupted] {
         let cached = session
             .clone()
-            .cached_event(event.id.to_hex())
+            .cached_event_json(event.id.to_hex())
             .await
             .unwrap()
             .unwrap();
@@ -3285,7 +3357,7 @@ async fn saturated_second_preserves_the_gap_and_ingests_later_history(
     assert_eq!(reports.last().unwrap().complete_through, Some(second));
     assert!(
         session
-            .cached_event(last.id.to_hex())
+            .cached_event_json(last.id.to_hex())
             .await
             .unwrap()
             .is_some()
@@ -3341,7 +3413,7 @@ async fn relay_eose_cannot_checkpoint_an_event_when_the_lmdb_map_is_full(
     assert_eq!(report[0].complete_through, None);
     assert!(
         session
-            .cached_event(uncommitted.id.to_hex())
+            .cached_event_json(uncommitted.id.to_hex())
             .await
             .unwrap()
             .is_none()
@@ -3377,7 +3449,7 @@ async fn subscription_commits_an_event_sent_after_eose_and_cancels(
             interval.tick().await;
             if let Some(event) = session
                 .clone()
-                .cached_event(event.id.to_hex())
+                .cached_event_json(event.id.to_hex())
                 .await
                 .unwrap()
             {
@@ -3439,7 +3511,7 @@ async fn live_retries_the_unverified_stored_range(
     assert!(
         session
             .clone()
-            .cached_event(event.id.to_hex())
+            .cached_event_json(event.id.to_hex())
             .await
             .unwrap()
             .is_some()
@@ -3496,7 +3568,7 @@ async fn negentropy_download_does_not_republish_cache_only_events(
     assert_eq!(report[0].state, CoverageState::Complete);
     assert_eq!(report[0].complete_through, Some(now));
     let received = session
-        .cached_event(remote.id.to_hex())
+        .cached_event_json(remote.id.to_hex())
         .await
         .unwrap()
         .unwrap();
@@ -3590,7 +3662,7 @@ async fn nip65_discovery_routes_authors_to_their_outbox_as_one_scope(
         assert!(
             session
                 .clone()
-                .cached_event(event.id.to_hex())
+                .cached_event_json(event.id.to_hex())
                 .await
                 .unwrap()
                 .is_some()
@@ -3758,7 +3830,7 @@ async fn addressable_history_is_preserved_and_withdrawal_requires_the_author(
     assert_eq!(
         session
             .clone()
-            .cached_event(loser.id.to_hex())
+            .cached_event_json(loser.id.to_hex())
             .await
             .unwrap(),
         Some(loser.as_json())
@@ -3806,7 +3878,7 @@ async fn addressable_history_is_preserved_and_withdrawal_requires_the_author(
     assert_eq!(
         session
             .clone()
-            .cached_event(winner.id.to_hex())
+            .cached_event_json(winner.id.to_hex())
             .await
             .unwrap(),
         Some(winner.as_json())
@@ -3880,5 +3952,170 @@ async fn exact_withdrawal_survives_pruning_and_address_withdrawal_stops_at_its_t
             .unwrap();
         assert_eq!(info.withdrawn, withdrawn);
     }
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn thread_window_pages_past_equal_time_siblings_and_legacy_depth(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::ContentTarget;
+
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let time = Timestamp::now().as_secs() - 5;
+    let root = note(&author, time - 2, "root");
+    let make_reply = |parent: &Event, created_at, text: &str| {
+        EventBuilder::new(Kind::TextNote, text)
+            .tag(Tag::event(parent.id))
+            .custom_created_at(Timestamp::from_secs(created_at))
+            .finalize(&author)
+            .unwrap()
+    };
+    let mut siblings = (0..137)
+        .map(|index| make_reply(&root, time, &format!("sibling {index}")))
+        .collect::<Vec<_>>();
+    siblings.sort_unstable_by_key(|event| event.id);
+    let mut deep = Vec::new();
+    for index in 0..24 {
+        let parent = deep.last().unwrap_or(&siblings[0]);
+        deep.push(make_reply(parent, time, &format!("legacy depth {index}")));
+    }
+    for event in siblings
+        .iter()
+        .rev()
+        .chain(deep.iter().rev())
+        .chain([&root])
+    {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let target = |event: &Event| ContentTarget::Event {
+        id: event.id.to_hex(),
+    };
+    let window = session
+        .clone()
+        .open_thread(target(&root), 20, SocialCancellation::new())
+        .await
+        .unwrap();
+    let mut expected = vec![siblings[0].id.to_hex()];
+    expected.extend(
+        deep.iter()
+            .chain(siblings.iter().skip(1))
+            .map(|event| event.id.to_hex()),
+    );
+    let replies = |snapshot: &boop_social::WindowSnapshot| {
+        snapshot
+            .info
+            .thread
+            .as_ref()
+            .unwrap()
+            .replies
+            .iter()
+            .map(|reply| reply.post_id.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let initial = window.snapshot().unwrap();
+    assert_eq!(replies(&initial), expected[..20]);
+    assert!(initial.info.next_cached);
+    window
+        .clone()
+        .set_anchor(initial.revision, expected[2].clone())
+        .await
+        .unwrap();
+
+    let late = make_reply(&root, time - 1, "earlier sibling");
+    session
+        .clone()
+        .ingest_event(late.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let pinned = wait_window(&window, |snapshot| snapshot.info.previous_cached).await;
+    assert_eq!(replies(&pinned), expected[..20]);
+    assert_eq!(pinned.info.anchor.as_deref(), Some(expected[2].as_str()));
+
+    let mut reached = 20;
+    let mut snapshot = pinned;
+    for _ in 0..8 {
+        let previous = snapshot.revision;
+        window.clone().load_next(previous).await.unwrap();
+        snapshot = window.snapshot().unwrap();
+        let rows = replies(&snapshot);
+        assert!(rows.len() <= 120);
+        let start = expected.iter().position(|id| *id == rows[0]).unwrap();
+        assert!(start <= reached);
+        assert_eq!(rows, expected[start..start + rows.len()]);
+        reached = start + rows.len();
+        if !snapshot.info.next_cached {
+            break;
+        }
+    }
+    assert_eq!(reached, expected.len());
+    assert!(snapshot.info.previous_cached);
+    assert!(!snapshot.info.next_cached);
+    let last_page = replies(&snapshot);
+    window
+        .clone()
+        .load_previous(snapshot.revision)
+        .await
+        .unwrap();
+    let prior_page = window.snapshot().unwrap();
+    let prior_rows = replies(&prior_page);
+    let start = expected.iter().position(|id| *id == last_page[0]).unwrap();
+    assert_eq!(prior_rows, expected[start - 20..start - 20 + 120]);
+    window
+        .clone()
+        .jump_to_start(prior_page.revision)
+        .await
+        .unwrap();
+    assert_eq!(replies(&window.snapshot().unwrap())[0], late.id.to_hex());
+
+    let deep_focus = deep.last().unwrap();
+    let deep_window = session
+        .clone()
+        .open_thread(target(deep_focus), 40, SocialCancellation::new())
+        .await
+        .unwrap();
+    let deep_snapshot = deep_window.snapshot().unwrap();
+    let context = deep_snapshot.info.thread.unwrap();
+    assert_eq!(context.focus_id, Some(deep_focus.id.to_hex()));
+    assert_eq!(context.root_id, Some(root.id.to_hex()));
+    assert_eq!(context.ancestors.first(), Some(&root.id.to_hex()));
+    assert_eq!(
+        context
+            .replies
+            .iter()
+            .find(|reply| reply.post_id == deep_focus.id.to_hex())
+            .unwrap()
+            .depth,
+        25
+    );
+
+    let hidden = deep[4].id.to_hex();
+    session
+        .clone()
+        .set_moderation_settings(boop_social::ModerationSettings {
+            hidden_events: vec![hidden.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let moderated = wait_window(&deep_window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .any(|post| post.id == hidden && post.content.is_none())
+    })
+    .await;
+    assert!(replies(&moderated).contains(&hidden));
+    deep_window.close_window();
+    assert!(matches!(deep_window.snapshot(), Err(SocialError::Closed)));
     engine.shutdown().await.unwrap();
 }

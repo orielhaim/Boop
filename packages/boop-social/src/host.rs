@@ -10,7 +10,6 @@ use crate::{HostError, SocialError, protocol};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SigningPurpose {
-    PublicTextNote,
     PublicEvent,
     PublicIdentityState,
     PublicMediaUpload,
@@ -59,6 +58,7 @@ pub struct SignEventRequest {
 
 #[uniffi::export(with_foreign)]
 #[async_trait::async_trait]
+/// Account-scoped host capabilities. All callbacks refer to the activation's identity and generation.
 pub trait HostSigner: Send + Sync {
     async fn authorize(&self, account: String, generation: u64) -> Result<(), HostError>;
     async fn public_key(&self) -> Result<String, HostError>;
@@ -232,7 +232,6 @@ impl AsyncSignEvent for AccountSigner {
                 return Err(SocialError::Unauthorized);
             }
             let purpose = match unsigned.kind {
-                Kind::TextNote if unsigned.tags.is_empty() => SigningPurpose::PublicTextNote,
                 kind if crate::protocol::publishable_post(kind) => SigningPurpose::PublicEvent,
                 kind if kind.as_u16() == 1984 => SigningPurpose::PublicReport,
                 kind if crate::lists::is_list(kind) => {

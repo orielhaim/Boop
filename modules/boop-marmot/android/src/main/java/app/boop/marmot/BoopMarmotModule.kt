@@ -69,8 +69,9 @@ class BoopMarmotModule : Module() {
   private var session: Session? = null
   private var signerAccount: String? = null
   private var signerGeneration = 0L
-  private var socialSignerCalls = 0
-  private var socialSignerCallsDrained = CompletableDeferred(Unit)
+  private var signerTransitioning = false
+  private class SignerCalls(var count: Int = 0, val drained: CompletableDeferred<Unit> = CompletableDeferred())
+  private val socialSignerCalls = mutableMapOf<Long, SignerCalls>()
   @Volatile private var socialOwner: SocialNativeOwner? = null
   private var socialOwnerClosing = false // Guarded by this@BoopMarmotModule.
   private var marmotRuntime: Marmot? = null
@@ -259,7 +260,7 @@ class BoopMarmotModule : Module() {
       lifecycle.withLock {
         protocol {
           val kit = marmotRuntime ?: throw problem("AccountClosed")
-          if (closingAccount || key in transitioningAccounts || signerAccount?.let { it != key } == true)
+          if (closingAccount || signerTransitioning || key in transitioningAccounts || signerAccount?.let { it != key } == true)
             throw problem("AccountBusy")
           if (kit.listAccounts().none { it.accountIdHex == key && it.localSigning && !it.signedOut && !it.unlinked })
             throw problem("AccountSignedOut")
@@ -345,13 +346,11 @@ class BoopMarmotModule : Module() {
           if (closingAccount || signerAccount == key || session?.account == key || key in transitioningAccounts)
             throw problem("AccountBusy")
           if (marmotRuntime == null) throw problem("AccountClosed")
-          if (marmotRuntime == null) throw problem("AccountClosed")
           transitioningAccounts += key
         }
         try {
           protocol {
             socialOwner?.retire(key)
-            awaitSocialSignerCalls()
             markPendingSocialCleanup(key)
             lifecycle.withLock {
               val kit = marmotRuntime ?: throw problem("AccountClosed")
@@ -384,15 +383,16 @@ class BoopMarmotModule : Module() {
     }
     AsyncFunction("signOutAccount") Coroutine { key: String, deleteKeyPackages: Boolean ->
       socialLifecycle.withLock {
-        lifecycle.withLock {
+        val signerGenerationToDrain = lifecycle.withLock {
           if (session?.account == key || closingAccount || key in transitioningAccounts) throw problem("AccountBusy")
           if (marmotRuntime == null) throw problem("AccountClosed")
           transitioningAccounts += key
+          signerGeneration.takeIf { signerAccount == key }
         }
         try {
           protocol {
             socialOwner?.retire(key)
-            awaitSocialSignerCalls()
+            signerGenerationToDrain?.let { awaitSocialSignerCalls(it) }
             lifecycle.withLock {
               val outcome = (marmotRuntime ?: throw problem("AccountClosed")).signOut(key, deleteKeyPackages)
               securityObservations.filterValues { it.account == key }.keys.toList().forEach(::stopAccountSecurityEventsLocked)
@@ -407,16 +407,17 @@ class BoopMarmotModule : Module() {
     }
     AsyncFunction("signOutAndWipeAccount") Coroutine { key: String ->
       socialLifecycle.withLock {
-        lifecycle.withLock {
+        val signerGenerationToDrain = lifecycle.withLock {
           if ((session?.account != null && session?.account != key) || closingAccount || key in transitioningAccounts)
             throw problem("AccountBusy")
           if (marmotRuntime == null) throw problem("AccountClosed")
           transitioningAccounts += key
+          signerGeneration.takeIf { signerAccount == key }
         }
         try {
           protocol {
             socialOwner?.retire(key)
-            awaitSocialSignerCalls()
+            signerGenerationToDrain?.let { awaitSocialSignerCalls(it) }
             markPendingSocialCleanup(key)
             withContext(NonCancellable + Dispatchers.IO) { shutdownLocked(false, false) }
             val outcome = lifecycle.withLock {
@@ -456,18 +457,28 @@ class BoopMarmotModule : Module() {
     }
     AsyncFunction("releaseSignerAccount") Coroutine { key: String ->
       socialLifecycle.withLock {
-        lifecycle.withLock {
+        val retiringGeneration = lifecycle.withLock {
           if (session?.account == key || closingAccount || key in transitioningAccounts) throw problem("AccountBusy")
-          if (signerAccount == key) { signerAccount = null; signerGeneration++ }
+          if (signerTransitioning) throw problem("AccountBusy")
+          val generation = signerGeneration.takeIf { signerAccount == key }
+          if (generation != null) { signerAccount = null; signerGeneration++ }
+          signerTransitioning = generation != null
           transitioningAccounts += key
+          generation
         }
         try {
-          protocol {
-            socialOwner?.retire(key)
-            awaitSocialSignerCalls()
+          withContext(NonCancellable) {
+            try {
+              protocol { socialOwner?.retire(key) }
+            } finally {
+              if (retiringGeneration != null) awaitSocialSignerCalls(retiringGeneration)
+            }
           }
         } finally {
-          withContext(NonCancellable) { lifecycle.withLock { transitioningAccounts -= key } }
+          withContext(NonCancellable) { lifecycle.withLock {
+            signerTransitioning = false
+            transitioningAccounts -= key
+          } }
         }
       }
     }
@@ -1593,7 +1604,7 @@ class BoopMarmotModule : Module() {
       work.forEach { it.cancel() }
       try {
         work.joinAll()
-        awaitSocialSignerCalls()
+        if (closeRuntime || pauseMessaging) awaitSocialSignerCalls()
         drain(pauseMessaging, closeRuntime)
       } finally {
         accountAttachmentHistoryCursors.values.forEach { it.cursor.destroy() }
@@ -1794,7 +1805,7 @@ class BoopMarmotModule : Module() {
     protocol {
       if (closingAccount) throw problem("AccountBusy")
       val configuration = RuntimeConfiguration(general, discovery, mediaOrigin)
-      if (reconfigure && marmotRuntime != null && runtimeConfiguration != configuration && socialSignerCalls != 0)
+      if (reconfigure && marmotRuntime != null && runtimeConfiguration != configuration && socialSignerCalls.isNotEmpty())
         throw problem("AccountBusy")
       val kit = if (marmotRuntime != null && (!reconfigure || runtimeConfiguration == configuration)) {
         checkNotNull(marmotRuntime)
@@ -1814,7 +1825,7 @@ class BoopMarmotModule : Module() {
       kit.start()
       runtimeStarted = true
     } catch (error: Throwable) {
-      if (socialSignerCalls == 0) withContext(NonCancellable) {
+      if (socialSignerCalls.isEmpty()) withContext(NonCancellable) {
         val configuration = runtimeConfiguration
         runCatching { stopRuntime() }
         if (signerAccount != null && configuration != null) runCatching { makeRuntime(configuration) }
@@ -1908,9 +1919,12 @@ class BoopMarmotModule : Module() {
     }
   }
 
-  private suspend fun awaitSocialSignerCalls() {
-    val drained = lifecycle.withLock { socialSignerCallsDrained }
-    drained.await()
+  private suspend fun awaitSocialSignerCalls(generation: Long? = null) {
+    val drains = lifecycle.withLock {
+      if (generation == null) socialSignerCalls.values.map { it.drained }
+      else listOfNotNull(socialSignerCalls[generation]?.drained)
+    }
+    drains.forEach { it.await() }
   }
 
   private suspend fun cleanupSocialAccount(account: String) {
@@ -1993,8 +2007,9 @@ class BoopMarmotModule : Module() {
         if (closingAccount || account in transitioningAccounts || !downloadsForeground || signerAccount != account) throw problem("AccountClosed")
         val kit = marmotRuntime ?: throw problem("AccountClosed")
         requireEligibleAccount(kit, account)
-        if (socialSignerCalls++ == 0) socialSignerCallsDrained = CompletableDeferred()
-        SocialSignerLease(kit, signerGeneration)
+        val generation = signerGeneration
+        beginSocialSignerCallLocked(generation)
+        SocialSignerLease(kit, generation)
       }
     } catch (error: Throwable) {
       if (verifyAfter) throw error
@@ -2015,10 +2030,7 @@ class BoopMarmotModule : Module() {
       result
     } finally {
       withContext(NonCancellable) {
-        lifecycle.withLock {
-          socialSignerCalls--
-          if (socialSignerCalls == 0) socialSignerCallsDrained.complete(Unit)
-        }
+        endSocialSignerCall(lease.generation)
       }
     }
   }
@@ -2053,6 +2065,18 @@ class BoopMarmotModule : Module() {
         )
       }
     }
+
+  private fun beginSocialSignerCallLocked(generation: Long) {
+    socialSignerCalls.getOrPut(generation) { SignerCalls() }.count++
+  }
+
+  private suspend fun endSocialSignerCall(generation: Long) = lifecycle.withLock {
+    val calls = checkNotNull(socialSignerCalls[generation])
+    if (--calls.count == 0) {
+      socialSignerCalls.remove(generation)
+      calls.drained.complete(Unit)
+    }
+  }
 
   private suspend fun mutateSocialIdentityWithMdk(request: HostIdentityRequest, check: () -> Unit) {
     val expected = when (val base = request.base) {

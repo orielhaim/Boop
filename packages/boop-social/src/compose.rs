@@ -430,32 +430,37 @@ impl SocialSession {
                             session.options.allow_loopback_relay,
                         ))
                         .await?;
-                    let filters = [Filter::new()
+                    let filter = Filter::new()
                         .author(author)
-                        .kinds([Kind::Metadata, Kind::ContactList])];
+                        .kinds([Kind::Metadata, Kind::ContactList]);
                     relay_coverage = futures::stream::iter(targets.into_keys().take(4))
                         .map(|url| {
-                            let (session, network, operation, filters) =
-                                (&session, &network, &operation, &filters);
+                            let (session, network, operation, filter) =
+                                (&session, &network, &operation, &filter);
                             async move {
-                                let state = async {
-                                    let _slot = network
-                                        .slot(RequestPriority::Interactive, operation)
-                                        .await?;
-                                    let peer = network.peer(&url, operation).await?;
-                                    peer.connect(operation).await?;
-                                    crate::sync::related(session, &peer, &url, filters, operation)
+                                let state =
+                                    async {
+                                        let _slot = network
+                                            .slot(RequestPriority::Interactive, operation)
+                                            .await?;
+                                        let peer = network.peer(&url, operation).await?;
+                                        peer.connect(operation).await?;
+                                        crate::sync::read_matching(
+                                            session,
+                                            &peer,
+                                            &url,
+                                            std::slice::from_ref(filter),
+                                            operation,
+                                        )
                                         .await
-                                }
-                                .await
-                                .unwrap_or_else(
-                                    |error| match error {
+                                    }
+                                    .await
+                                    .unwrap_or_else(|error| match error {
                                         SocialError::Relay | SocialError::UnsafeRelay => {
                                             CoverageState::Unavailable
                                         }
                                         error => CoverageState::from_error(&error),
-                                    },
-                                );
+                                    });
                                 ProfileRelayCoverage {
                                     relay_url: url,
                                     state,

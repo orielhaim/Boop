@@ -74,17 +74,15 @@ internal class SocialHostSigner(
     val event = runCatching { JSONObject(request.unsignedJson) }.getOrElse {
       throw HostException.SigningFailed()
     }
-    val tags = event.optJSONArray("tags") ?: throw HostException.Unauthorized()
     val kind = event.optInt("kind", -1)
     val permitted = when (request.purpose) {
-      SigningPurpose.PUBLIC_TEXT_NOTE -> kind == 1 && tags.length() == 0
       SigningPurpose.PUBLIC_EVENT -> kind in setOf(1, 6, 7, 16, 20, 21, 22, 1018, 1068, 1111, 30023, 34235, 34236)
       SigningPurpose.PUBLIC_IDENTITY_STATE -> writeIdentity == null && kind in setOf(0, 3, 10002)
       SigningPurpose.PUBLIC_MEDIA_UPLOAD -> kind == 24242 && permitsPublicMediaUpload(event)
       SigningPurpose.PUBLIC_LIST -> kind in setOf(10001, 10003, 10015, 30000, 30003, 30004, 30005, 30006, 30007, 30015, 39089, 39092)
       SigningPurpose.PUBLIC_REPORT -> kind == 1984
     }
-    if (!permitted || event.optString("pubkey") != account ||
+    if (!permitted || event.optString("pubkey") != account || event.optJSONArray("tags") == null ||
       event.opt("id") !is String || event.opt("created_at") !is Number || event.opt("content") !is String) {
       throw HostException.Unauthorized()
     }

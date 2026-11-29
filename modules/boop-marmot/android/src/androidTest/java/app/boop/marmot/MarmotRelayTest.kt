@@ -130,23 +130,19 @@ class MarmotRelayTest {
       )
       social = owner
       val session = owner.activate(createdAccount, key, foreground = true)
-      assertTrue(runCatching { SocialCancellation().use { session.signNote("Denied while Social is disabled", it) } }.isFailure)
+      val authorizationProbe = DraftContent.Post(PostComposition(
+        text = "Authorization probe", hashtags = emptyList(), mentionedAuthors = emptyList(),
+        sensitive = false, attachments = emptyList(),
+      ))
+      assertTrue(runCatching { session.createDraft(authorizationProbe) }.isFailure)
       owner.setAuthorization(session, enabled = true, unlocked = false)
-      assertTrue(runCatching { SocialCancellation().use { session.signNote("Denied while the app is locked", it) } }.isFailure)
+      assertTrue(runCatching { session.createDraft(authorizationProbe) }.isFailure)
       owner.setAuthorization(session, enabled = true, unlocked = true)
 
       owner.setForeground(false, generation = 1)
       owner.setForeground(true, generation = 0)
-      assertTrue(runCatching { SocialCancellation().use { session.signNote("Denied after background", it) } }.isFailure)
+      assertTrue(runCatching { session.createDraft(authorizationProbe) }.isFailure)
       owner.setForeground(true, generation = 2)
-      val signed = SocialCancellation().use { session.signNote("Signed by the active MDK identity", it) }
-      val signedEvent = JSONObject(signed)
-      assertEquals(createdAccount, signedEvent.getString("pubkey"))
-      assertEquals(1, signedEvent.getInt("kind"))
-      assertEquals(128, signedEvent.getString("sig").length)
-      SocialCancellation().use { session.ingestEvent(signed, it) }
-      assertTrue(session.recentNotes(10u).any { JSONObject(it).getString("id") == signedEvent.getString("id") })
-
       SocialCancellation().use { cancellation ->
         session.beginPublicMediaUpload(cancellation).use { source ->
           assertEquals(4uL, session.appendPublicMedia(source, 0uL, "blob".encodeToByteArray(), cancellation))
@@ -186,11 +182,13 @@ class MarmotRelayTest {
             }
           }
         }
-        val cached = checkNotNull(session.cachedEvent(checkNotNull(publishedId)))
-        assertEquals(publishedId, JSONObject(cached).getString("id"))
-        assertEquals(createdAccount, JSONObject(cached).getString("pubkey"))
-        assertTrue(JSONObject(cached).getString("content").endsWith("https://cdn.example.org/fixture.png"))
-        assertTrue(session.recentNotes(10u).any { JSONObject(it).getString("id") == publishedId })
+        val cached = JSONObject(checkNotNull(session.cachedEventJson(checkNotNull(publishedId))))
+        assertEquals(publishedId, cached.getString("id"))
+        assertEquals(createdAccount, cached.getString("pubkey"))
+        assertEquals(1, cached.getInt("kind"))
+        assertEquals(128, cached.getString("sig").length)
+        assertTrue(cached.getString("content").endsWith("https://cdn.example.org/fixture.png"))
+        assertTrue(session.recentCachedNotesJson(10u).any { JSONObject(it).getString("id") == publishedId })
         session.discardDraft(draft.id, draft.revision)
         assertNull(session.readDraft(draft.id))
 
@@ -245,14 +243,14 @@ class MarmotRelayTest {
       }
 
       owner.retire(createdAccount)
-      assertTrue(runCatching { SocialCancellation().use { session.signNote("Denied after retirement", it) } }.isFailure)
+      assertTrue(runCatching { session.createDraft(authorizationProbe) }.isFailure)
       val later = JSONObject().put("pubkey", createdAccount).put("created_at", 1).put("kind", 1)
         .put("tags", org.json.JSONArray()).put("content", "MDK remains independently usable")
       assertEquals(128, kit.signNostrEvent(createdAccount, later.toString()).length)
 
       val replacement = owner.activate(createdAccount, key, foreground = true)
       owner.setAuthorization(session, enabled = true, unlocked = true)
-      assertTrue(runCatching { SocialCancellation().use { replacement.signNote("Stale authorization", it) } }.isFailure)
+      assertTrue(runCatching { replacement.createDraft(authorizationProbe) }.isFailure)
       owner.retire(createdAccount)
       kit.removeAccount(createdAccount)
       assertFalse(kit.listAccounts().any { it.accountIdHex == createdAccount })

@@ -82,6 +82,13 @@ impl Operation {
         }
     }
 
+    pub(crate) fn with_cancellation(&self, caller: &SocialCancellation) -> Self {
+        Self {
+            caller: caller.0.clone(),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn new(
         policy: CancellationToken,
         caller: Arc<SocialCancellation>,

@@ -1,17 +1,24 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::ops::ControlFlow;
 
-use nostr::prelude::{Event, EventId, Filter, Kind};
+use nostr::prelude::{Event, EventId, Filter, Kind, MatchEventOptions, Timestamp};
 
 use crate::SocialError;
+use crate::feed::Key;
 use crate::presentation::{
-    ContentTarget, PostView, ReadView, Reference, Target, post_kind, reference_filters,
-    reply_references, repost_reference, resolution_filters,
+    ContentTarget, MAX_TAG_INDEX_BYTES, PostView, ReadView, Reference, Target, post_kind,
+    reference_filters, reply_references, repost_reference, resolution_filters,
 };
+use crate::runtime::Operation;
+use crate::storage::{event_from_note, native_filter, public_error};
 
 const ANCESTOR_LIMIT: usize = 16;
-const DEPTH_LIMIT: usize = 16;
 const MAX_REPLIES: usize = 120;
 const MAX_HINTS: usize = 8;
+const SIBLING_BATCH: usize = 32;
+const SIBLING_CACHE_SIZE: usize = 8;
+const PARENT_TAGS: &[(char, &[u16])] = &[('e', &[1, 1111]), ('a', &[1111]), ('i', &[1111])];
+const ROOT_TAGS: &[(char, &[u16])] = &[('e', &[1]), ('E', &[1111]), ('A', &[1111]), ('I', &[1111])];
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ThreadView {
@@ -27,7 +34,9 @@ pub struct ThreadContext {
     pub root_id: Option<String>,
     pub ancestors: Vec<String>,
     pub replies: Vec<ThreadReply>,
+    /// A reference is missing or does not agree with the reconstructed ancestry.
     pub incomplete: bool,
+    /// Known ancestry or replies extend beyond the current projection.
     pub limited: bool,
 }
 
@@ -42,22 +51,48 @@ pub struct ThreadReply {
 pub(crate) struct ThreadProjection {
     pub(crate) view: ThreadView,
     pub(crate) related: Vec<Filter>,
+    pub(crate) watched: Vec<Filter>,
     pub(crate) poll_votes: Vec<crate::polls::VoteScope>,
     pub(crate) missing: Vec<Filter>,
     pub(crate) hints: Vec<String>,
     pub(crate) next_expiration: Option<jiff::Timestamp>,
+    pub(crate) next_cached: bool,
+    pub(crate) previous_cached: bool,
 }
 
-pub(crate) fn build(
+pub(crate) enum ThreadCommand {
+    Anchor(String),
+    Next,
+    Previous,
+    Start,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ThreadLayout {
+    start: Option<EventId>,
+    anchor: Option<EventId>,
+    count: usize,
+    pending_next: bool,
+    retained: Vec<EventId>,
+}
+
+impl ThreadLayout {
+    pub(crate) fn anchor(&self) -> Option<String> {
+        self.anchor.map(|id| id.to_hex())
+    }
+}
+
+pub(crate) fn project(
     view: &ReadView<'_>,
     target: &ContentTarget,
-    limit: usize,
+    page: usize,
+    layout: &mut ThreadLayout,
+    command: Option<ThreadCommand>,
+    operation: &Operation,
 ) -> Result<ThreadProjection, SocialError> {
-    if !(1..=MAX_REPLIES).contains(&limit) {
-        return Err(SocialError::InvalidConfiguration);
-    }
+    operation.check()?;
     let focus = Target::parse(target)?;
-    let mut context = Reconstruction::new(view);
+    let mut context = Reconstruction::new(view, operation);
     let focus_event = context.resolve(&focus)?;
     let focus_id = focus_event.as_ref().map(|event| event.id);
     let path = if let Some(repost) = focus_event.as_ref().and_then(repost_reference) {
@@ -75,40 +110,76 @@ pub(crate) fn build(
     } else {
         context.ancestry(&focus, focus_event.clone())?
     };
-    let (replies, mut posts) = context.replies(&path, limit)?;
-    for event in path.events.iter().rev() {
-        if !posts.iter().any(|post| post.id == event.id) {
+    let root = path
+        .events
+        .iter()
+        .find(|event| Some(event.id) == path.root_id);
+    let fixed = path
+        .events
+        .iter()
+        .chain(focus_event.iter())
+        .map(|event| event.id)
+        .collect::<HashSet<_>>();
+    let mut walk = Traversal::new(view, operation, &path.root, root);
+    let page = walk.page(layout, command, page, &fixed)?;
+    let mut replies = Vec::new();
+    let mut posts = Vec::new();
+    let mut retained = HashSet::new();
+    let mut child_targets = BTreeSet::new();
+    for position in &page.rows {
+        let event = walk.event(position.id)?;
+        let links = reply_references(&event);
+        let parent = links.parent.expect("reply position has a parent");
+        context.hint(&parent);
+        if let Some(root) = links.root {
+            context.hint(&root);
+        }
+        if position.detached && position.depth == 1 {
+            context.resolve(&parent.target)?;
+        }
+        replies.push(ThreadReply {
+            post_id: event.id.to_hex(),
+            parent: parent.target.view(),
+            depth: position.depth,
+            detached: position.detached,
+        });
+        child_targets.extend(Target::aliases(&event));
+        retained.insert(event.id);
+        posts.push(event);
+    }
+    for event in path.events.iter().rev().chain(focus_event.iter()) {
+        child_targets.extend(Target::aliases(event));
+        if retained.insert(event.id) {
             posts.push(event.clone());
         }
     }
-    if let Some(event) = focus_event
-        && !posts.iter().any(|post| post.id == event.id)
-    {
-        posts.push(event);
+    for alias in &walk.aliases {
+        child_targets.remove(alias);
+    }
+    for missing in &walk.watched {
+        context.resolve(missing)?;
     }
     let projected = view.posts(&posts)?;
-    context.related.extend(projected.related);
-    context
-        .missing
-        .extend(resolution_filters(context.unavailable.iter()));
-    context.missing.extend(projected.missing);
+    operation.check()?;
+    let related = walk
+        .root_filters()
+        .into_iter()
+        .chain(reference_filters(child_targets.iter(), PARENT_TAGS))
+        .chain(projected.related)
+        .collect();
+    let mut missing = resolution_filters(context.unavailable.iter());
+    missing.extend(projected.missing);
     context.hints.extend(projected.hints);
     context.hints.sort_unstable();
     context.hints.dedup();
     context.hints.truncate(MAX_HINTS);
-    let mut ancestors: Vec<_> = path
+    let ancestors = path
         .events
         .iter()
         .rev()
         .filter(|event| Some(event.id) != focus_id)
         .map(|event| event.id.to_hex())
         .collect();
-    if let Some(root_id) = path.root_id
-        && Some(root_id) != focus_id
-        && !ancestors.contains(&root_id.to_hex())
-    {
-        ancestors.insert(0, root_id.to_hex());
-    }
     Ok(ThreadProjection {
         view: ThreadView {
             posts: projected.posts,
@@ -119,44 +190,55 @@ pub(crate) fn build(
                 root_id: path.root_id.map(|id| id.to_hex()),
                 ancestors,
                 replies,
-                incomplete: context.inconsistent || !context.unavailable.is_empty(),
-                limited: context.limited,
+                incomplete: context.inconsistent
+                    || walk.inconsistent
+                    || !context.unavailable.is_empty(),
+                limited: context.limited || page.next_cached || page.previous_cached,
             },
         },
-        related: dedup_filters(context.related),
+        related: dedup_filters(related),
+        watched: {
+            let mut filters = resolution_filters(context.watched.iter());
+            if !context.address_kinds.is_empty() {
+                filters.push(Filter::new().kinds(context.address_kinds));
+            }
+            filters
+        },
         poll_votes: projected.poll_votes,
-        missing: dedup_filters(context.missing),
+        missing: dedup_filters(missing),
         hints: context.hints,
         next_expiration: projected.next_expiration,
+        next_cached: page.next_cached,
+        previous_cached: page.previous_cached,
     })
 }
 
 struct Path {
     root: Target,
     root_id: Option<EventId>,
-    // Focus first, followed by ancestors.
+    // Focus first, followed by retained ancestors and the root.
     events: Vec<Event>,
 }
 
 struct Reconstruction<'a, 'db> {
     view: &'a ReadView<'db>,
-    resolved: BTreeMap<Target, Option<Event>>,
+    operation: &'a Operation,
+    watched: BTreeSet<Target>,
+    address_kinds: BTreeSet<Kind>,
     unavailable: BTreeSet<Target>,
-    related: Vec<Filter>,
-    missing: Vec<Filter>,
     hints: Vec<String>,
     inconsistent: bool,
     limited: bool,
 }
 
 impl<'a, 'db> Reconstruction<'a, 'db> {
-    fn new(view: &'a ReadView<'db>) -> Self {
+    fn new(view: &'a ReadView<'db>, operation: &'a Operation) -> Self {
         Self {
             view,
-            resolved: BTreeMap::new(),
+            operation,
+            watched: BTreeSet::new(),
+            address_kinds: BTreeSet::new(),
             unavailable: BTreeSet::new(),
-            related: Vec::new(),
-            missing: Vec::new(),
             hints: Vec::new(),
             inconsistent: false,
             limited: false,
@@ -164,17 +246,22 @@ impl<'a, 'db> Reconstruction<'a, 'db> {
     }
 
     fn resolve(&mut self, target: &Target) -> Result<Option<Event>, SocialError> {
-        if let Some(result) = self.resolved.get(target) {
-            return Ok(result.clone());
-        }
+        self.operation.check()?;
         let result = self
             .view
             .resolve(target)?
             .filter(|event| post_kind(event.kind));
+        // Keep watches for retained ancestry and replaceable targets. An event ID
+        // cannot change after commit, so the omitted part of a deep path needs no
+        // exact-ID watch except for the first missing parent.
         if result.is_none() && !matches!(target, Target::External(_)) {
             self.unavailable.insert(target.clone());
         }
-        self.resolved.insert(target.clone(), result.clone());
+        if self.watched.len() < ANCESTOR_LIMIT {
+            self.watched.insert(target.clone());
+        } else if let Target::Address(address) = target {
+            self.address_kinds.insert(address.kind);
+        }
         Ok(result)
     }
 
@@ -197,15 +284,15 @@ impl<'a, 'db> Reconstruction<'a, 'db> {
             return Ok(path);
         };
         let mut preferred = None;
-        let mut seen = HashSet::new();
-        for _ in 0..ANCESTOR_LIMIT {
-            if !seen.insert(cursor.id) {
-                self.inconsistent = true;
-                break;
-            }
+        let mut cycle = Cycle::new(cursor.id);
+        loop {
             let links = reply_references(&cursor);
             let cursor_kind = cursor.kind;
-            path.events.push(cursor);
+            if path.events.len() < ANCESTOR_LIMIT {
+                path.events.push(cursor.clone());
+            } else {
+                self.limited = true;
+            }
             if let Some(root) = &links.root
                 && links.explicit_root
             {
@@ -215,6 +302,20 @@ impl<'a, 'db> Reconstruction<'a, 'db> {
                 }
             }
             let Some(parent) = links.parent else {
+                path.root = if path
+                    .events
+                    .first()
+                    .is_some_and(|event| event.id == cursor.id)
+                    && matches!(focus, Target::Address(_))
+                {
+                    focus.clone()
+                } else {
+                    Target::Event(cursor.id)
+                };
+                path.root_id = Some(cursor.id);
+                if path.events.last().is_none_or(|event| event.id != cursor.id) {
+                    path.events.push(cursor);
+                }
                 break;
             };
             self.hint(&parent);
@@ -226,37 +327,31 @@ impl<'a, 'db> Reconstruction<'a, 'db> {
                 path.root = parent.target;
                 break;
             };
-            if !parent.matches(&event) || !valid_parent(cursor_kind, event.kind) {
+            if !parent.matches(&event)
+                || !valid_parent(cursor_kind, event.kind)
+                || cycle.repeats(event.id)
+            {
                 self.inconsistent = true;
                 break;
             }
             cursor = event;
         }
-        self.limited |= path.events.len() == ANCESTOR_LIMIT;
-        if let Some(terminal) = path.events.last() {
-            let links = reply_references(terminal);
-            if links.parent.is_none() {
-                path.root = Target::Event(terminal.id);
-                path.root_id = Some(terminal.id);
-            }
-        }
         if let Some(root) = preferred {
             let checked = self.resolve(&root.target)?;
             match checked {
-                Some(event) if root.matches(&event) && !seen.contains(&event.id) => {
-                    self.inconsistent |= path.root_id.is_some();
-                    if path.root_id.is_none() {
-                        path.root = root.target;
-                        path.root_id = Some(event.id);
-                        path.events.push(event);
-                    }
-                }
                 Some(event) if root.matches(&event) => {
-                    if path.root_id.is_none() || path.root_id == Some(event.id) {
+                    if let Some(root_id) = path.root_id {
+                        if root_id == event.id {
+                            path.root = root.target;
+                        } else {
+                            self.inconsistent = true;
+                        }
+                    } else {
                         path.root = root.target;
                         path.root_id = Some(event.id);
-                    } else {
-                        self.inconsistent = true;
+                        if !path.events.iter().any(|ancestor| ancestor.id == event.id) {
+                            path.events.push(event);
+                        }
                     }
                 }
                 Some(_) => self.inconsistent = true,
@@ -264,233 +359,644 @@ impl<'a, 'db> Reconstruction<'a, 'db> {
                 None => self.inconsistent = true,
             }
         }
-        if path.root_id == path.events.first().map(|event| event.id)
-            && matches!(focus, Target::Address(_))
-        {
-            path.root = focus.clone();
-        }
         Ok(path)
-    }
-
-    fn replies(
-        &mut self,
-        path: &Path,
-        limit: usize,
-    ) -> Result<(Vec<ThreadReply>, Vec<Event>), SocialError> {
-        let mut root_aliases = BTreeSet::from([path.root.clone()]);
-        if let Some(root) = path
-            .events
-            .iter()
-            .find(|event| Some(event.id) == path.root_id)
-        {
-            root_aliases.extend(Target::aliases(root));
-        }
-        let mut discovered: HashMap<EventId, Event> = path
-            .events
-            .iter()
-            .filter(|event| Some(event.id) != path.root_id)
-            .map(|event| (event.id, event.clone()))
-            .collect();
-        let mut frontier = root_aliases.clone();
-        for event in discovered.values() {
-            frontier.extend(Target::aliases(event));
-        }
-        let root_filters = reference_filters(
-            root_aliases.iter(),
-            &[('E', &[1111]), ('A', &[1111]), ('I', &[1111])],
-        );
-        let mut filters = root_filters;
-        for level in 0..DEPTH_LIMIT {
-            filters.extend(reference_filters(
-                frontier.iter(),
-                &[('e', &[1, 1111]), ('a', &[1111]), ('i', &[1111])],
-            ));
-            frontier.clear();
-            let max_scan = (limit * 4).max(64);
-            let batch = dedup_filters(std::mem::take(&mut filters));
-            let (mut next, limited) = self.view.read_related(&batch, max_scan)?;
-            self.limited |= limited;
-            self.related.extend(batch);
-            next.sort_unstable_by_key(|event| (event.created_at, event.id));
-            for event in next {
-                if Some(event.id) == path.root_id || discovered.contains_key(&event.id) {
-                    continue;
-                }
-                let links = reply_references(&event);
-                if links.parent.is_none() {
-                    continue;
-                }
-                if event.kind == Kind::Comment
-                    && links
-                        .root
-                        .as_ref()
-                        .is_none_or(|root| !root_aliases.contains(&root.target))
-                {
-                    continue;
-                }
-                if discovered.len() >= max_scan {
-                    self.limited = true;
-                    break;
-                }
-                frontier.extend(Target::aliases(&event));
-                discovered.insert(event.id, event);
-            }
-            if frontier.is_empty() || self.limited {
-                break;
-            }
-            if level + 1 == DEPTH_LIMIT {
-                self.limited = true;
-            }
-        }
-        let edges: HashMap<_, _> = discovered
-            .values()
-            .filter_map(|event| {
-                let links = reply_references(event);
-                Some((
-                    event.id,
-                    Edge {
-                        parent: links.parent?,
-                        root: links.root,
-                        explicit_root: links.explicit_root,
-                    },
-                ))
-            })
-            .collect();
-        let mut children: BTreeMap<Target, Vec<&Event>> = BTreeMap::new();
-        for (id, edge) in &edges {
-            children
-                .entry(edge.parent.target.clone())
-                .or_default()
-                .push(&discovered[id]);
-        }
-        for events in children.values_mut() {
-            events.sort_unstable_by_key(|event| (event.created_at, event.id));
-        }
-
-        let mut anchors = HashMap::new();
-        for event in discovered.values().chain(path.events.iter()) {
-            anchors.insert(Target::Event(event.id), event);
-        }
-        let root = path
-            .events
-            .iter()
-            .find(|event| Some(event.id) == path.root_id);
-        for target in &root_aliases {
-            if let Some(root) = root {
-                anchors.insert(target.clone(), root);
-            }
-        }
-        let mut output = Vec::new();
-        let mut events = Vec::new();
-        let mut seen = HashSet::new();
-        if let Some(root_id) = path.root_id {
-            seen.insert(root_id);
-        }
-        let mut direct: Vec<_> = root_aliases
-            .iter()
-            .filter_map(|target| children.get(target))
-            .flatten()
-            .copied()
-            .collect();
-        direct.sort_unstable_by_key(|event| (event.created_at, event.id));
-        let mut stack: Vec<_> = direct
-            .into_iter()
-            .rev()
-            .map(|event| (event, 1_u32, false))
-            .collect();
-        let mut detached: Vec<_> = discovered
-            .values()
-            .filter(|event| {
-                edges.get(&event.id).is_some_and(|edge| {
-                    edge.root
-                        .as_ref()
-                        .is_some_and(|root| root_aliases.contains(&root.target))
-                        && !anchors.contains_key(&edge.parent.target)
-                        && !root_aliases.contains(&edge.parent.target)
-                })
-            })
-            .collect();
-        detached.sort_unstable_by_key(|event| (event.created_at, event.id));
-        let mut detached = detached.into_iter();
-        loop {
-            let Some((event, depth, detached_node)) = stack
-                .pop()
-                .or_else(|| detached.next().map(|event| (event, 1, true)))
-            else {
-                break;
-            };
-            if !seen.insert(event.id) {
-                continue;
-            }
-            if output.len() >= limit {
-                self.limited = true;
-                break;
-            }
-            let edge = &edges[&event.id];
-            if let Some(parent) = anchors.get(&edge.parent.target)
-                && (!edge.parent.matches(parent) || !valid_parent(event.kind, parent.kind))
-            {
-                self.inconsistent = true;
-                continue;
-            }
-            if edge.root.as_ref().is_some_and(|root| {
-                !root_aliases.contains(&root.target)
-                    && (edge.explicit_root || root.target != edge.parent.target)
-            }) {
-                self.inconsistent = true;
-                continue;
-            }
-            self.hint(&edge.parent);
-            if let Some(root) = &edge.root {
-                self.hint(root);
-            }
-            if detached_node && let Some(parent) = self.resolve(&edge.parent.target)? {
-                if !edge.parent.matches(&parent) || !valid_parent(event.kind, parent.kind) {
-                    self.inconsistent = true;
-                    continue;
-                }
-                let parent_path = self.ancestry(&edge.parent.target, Some(parent))?;
-                let same_root = match (path.root_id, parent_path.root_id) {
-                    (Some(root), Some(parent_root)) => root == parent_root,
-                    _ => root_aliases.contains(&parent_path.root),
-                };
-                if !same_root {
-                    self.inconsistent = true;
-                    continue;
-                }
-            }
-            output.push(ThreadReply {
-                post_id: event.id.to_hex(),
-                parent: edge.parent.target.view(),
-                depth,
-                detached: detached_node,
-            });
-            events.push(event.clone());
-            let mut descendants: Vec<_> = Target::aliases(event)
-                .filter_map(|target| children.get(&target))
-                .flatten()
-                .copied()
-                .collect();
-            if depth as usize >= DEPTH_LIMIT {
-                self.limited |= !descendants.is_empty();
-                continue;
-            }
-            descendants.sort_unstable_by_key(|event| (event.created_at, event.id));
-            stack.extend(
-                descendants
-                    .into_iter()
-                    .rev()
-                    .map(|event| (event, depth + 1, detached_node)),
-            );
-        }
-        Ok((output, events))
     }
 }
 
-struct Edge {
-    parent: Reference,
-    root: Option<Reference>,
-    explicit_root: bool,
+// Brent's cycle detection follows parent links using constant space even for
+// paths much deeper than the displayed ancestry.
+struct Cycle {
+    checkpoint: EventId,
+    power: usize,
+    distance: usize,
+}
+
+impl Cycle {
+    fn new(checkpoint: EventId) -> Self {
+        Self {
+            checkpoint,
+            power: 1,
+            distance: 0,
+        }
+    }
+
+    fn repeats(&mut self, next: EventId) -> bool {
+        self.distance += 1;
+        if next == self.checkpoint {
+            return true;
+        }
+        if self.distance == self.power {
+            self.checkpoint = next;
+            self.power = self.power.saturating_mul(2);
+            self.distance = 0;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Position {
+    id: EventId,
+    depth: u32,
+    detached: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Siblings {
+    Attached,
+    Detached,
+    Children(EventId),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Forward,
+    Backward,
+}
+
+struct SiblingBatch {
+    group: Siblings,
+    direction: Direction,
+    after: Option<Key>,
+    keys: VecDeque<Key>,
+}
+
+struct ReplyPage {
+    rows: Vec<Position>,
+    next_cached: bool,
+    previous_cached: bool,
+}
+
+struct Traversal<'a, 'db> {
+    read: &'a ReadView<'db>,
+    operation: &'a Operation,
+    aliases: BTreeSet<Target>,
+    root: Option<&'a Event>,
+    batches: VecDeque<SiblingBatch>,
+    watched: BTreeSet<Target>,
+    inconsistent: bool,
+}
+
+impl<'a, 'db> Traversal<'a, 'db> {
+    fn new(
+        read: &'a ReadView<'db>,
+        operation: &'a Operation,
+        target: &Target,
+        root: Option<&'a Event>,
+    ) -> Self {
+        let mut aliases = BTreeSet::from([target.clone()]);
+        aliases.extend(root.into_iter().flat_map(Target::aliases));
+        Self {
+            read,
+            operation,
+            aliases,
+            root,
+            batches: VecDeque::new(),
+            watched: BTreeSet::new(),
+            inconsistent: false,
+        }
+    }
+
+    fn root_filters(&self) -> Vec<Filter> {
+        let mut filters = reference_filters(self.aliases.iter(), PARENT_TAGS);
+        filters.extend(reference_filters(self.aliases.iter(), ROOT_TAGS));
+        dedup_filters(filters)
+    }
+
+    fn page(
+        &mut self,
+        layout: &mut ThreadLayout,
+        command: Option<ThreadCommand>,
+        size: usize,
+        fixed: &HashSet<EventId>,
+    ) -> Result<ReplyPage, SocialError> {
+        if matches!(command, Some(ThreadCommand::Start)) || layout.count == 0 {
+            *layout = ThreadLayout {
+                count: size,
+                ..ThreadLayout::default()
+            };
+        }
+        if let Some(ThreadCommand::Anchor(id)) = &command {
+            let id = EventId::from_hex(id).map_err(|_| SocialError::InvalidConfiguration)?;
+            if !layout.retained.contains(&id) && !fixed.contains(&id) {
+                return Err(SocialError::InvalidConfiguration);
+            }
+            layout.anchor = Some(id);
+            layout.start = layout.retained.first().copied();
+        }
+        if matches!(command, Some(ThreadCommand::Next)) {
+            layout.start = layout.start.or_else(|| layout.retained.first().copied());
+            layout.pending_next = true;
+        }
+        let mut first = None;
+        if let Some(start) = layout.start {
+            for id in std::iter::once(&start).chain(&layout.retained) {
+                if let Some(position) = self.position(*id)? {
+                    first = Some(position);
+                    break;
+                }
+            }
+            layout.start = first.map(|position| position.id);
+        }
+        if first.is_none() {
+            first = self.first()?;
+        }
+
+        if matches!(command, Some(ThreadCommand::Previous)) {
+            layout.pending_next = false;
+            let mut added = 0;
+            while let Some(top) = first {
+                let Some(previous) = self.prior(top)? else {
+                    layout.start = None;
+                    break;
+                };
+                first = Some(previous);
+                layout.start = Some(previous.id);
+                added += 1;
+                if added == size {
+                    break;
+                }
+            }
+            layout.count = (layout.count + added).min(MAX_REPLIES);
+        }
+
+        let shifting = layout.pending_next && layout.count == MAX_REPLIES;
+        let requested = if shifting {
+            MAX_REPLIES + size
+        } else if layout.pending_next {
+            (layout.count + size).min(MAX_REPLIES)
+        } else {
+            layout.count
+        };
+        let mut rows = self.collect(first, requested + 1)?;
+        let next_cached = rows.len() > requested;
+        rows.truncate(requested);
+        if layout.pending_next && rows.len() > layout.count {
+            if layout.count < MAX_REPLIES {
+                layout.count = requested.min(MAX_REPLIES);
+            }
+            layout.pending_next = false;
+        }
+        if rows.len() > layout.count {
+            rows.drain(..rows.len() - layout.count);
+            layout.start = rows.first().map(|position| position.id);
+        }
+        if let Some(anchor) = layout.anchor
+            && !rows.iter().any(|position| position.id == anchor)
+            && !fixed.contains(&anchor)
+        {
+            if !matches!(command, Some(ThreadCommand::Next | ThreadCommand::Previous))
+                && let Some(position) = self.position(anchor)?
+            {
+                rows = self.collect(Some(position), layout.count + 1)?;
+                let next_cached = rows.len() > layout.count;
+                rows.truncate(layout.count);
+                layout.start = Some(anchor);
+                return self.finish_page(layout, rows, next_cached);
+            }
+            layout.anchor = None;
+        }
+        self.finish_page(layout, rows, next_cached)
+    }
+
+    fn collect(
+        &mut self,
+        mut position: Option<Position>,
+        count: usize,
+    ) -> Result<Vec<Position>, SocialError> {
+        let mut rows = Vec::new();
+        while let Some(current) = position {
+            rows.push(current);
+            if rows.len() >= count {
+                break;
+            }
+            position = self.next(current)?;
+        }
+        Ok(rows)
+    }
+
+    fn finish_page(
+        &mut self,
+        layout: &mut ThreadLayout,
+        rows: Vec<Position>,
+        next_cached: bool,
+    ) -> Result<ReplyPage, SocialError> {
+        let previous_cached = if layout.start.is_some()
+            && let Some(first) = rows.first()
+        {
+            if first.depth > 1 {
+                true
+            } else {
+                let event = self.event(first.id)?;
+                let group = self.group(*first, &event)?;
+                self.sibling(group, Direction::Backward, Some(key(&event)))?
+                    .is_some()
+                    || (first.detached
+                        && self
+                            .sibling(Siblings::Attached, Direction::Backward, None)?
+                            .is_some())
+            }
+        } else {
+            false
+        };
+        layout.retained = rows.iter().map(|position| position.id).collect();
+        Ok(ReplyPage {
+            rows,
+            next_cached,
+            previous_cached,
+        })
+    }
+
+    fn first(&mut self) -> Result<Option<Position>, SocialError> {
+        if let Some(id) = self.sibling(Siblings::Attached, Direction::Forward, None)? {
+            return Ok(Some(Position {
+                id,
+                depth: 1,
+                detached: false,
+            }));
+        }
+        self.first_detached()
+    }
+
+    fn first_detached(&mut self) -> Result<Option<Position>, SocialError> {
+        Ok(self
+            .sibling(Siblings::Detached, Direction::Forward, None)?
+            .map(|id| Position {
+                id,
+                depth: 1,
+                detached: true,
+            }))
+    }
+
+    fn position(&mut self, id: EventId) -> Result<Option<Position>, SocialError> {
+        let Some(mut event) = self.read.event(id)? else {
+            return Ok(None);
+        };
+        let mut cycle = Cycle::new(id);
+        let mut depth: u32 = 1;
+        loop {
+            self.operation.check()?;
+            let links = reply_references(&event);
+            if !self.valid_root(&links) || self.root.is_some_and(|root| root.id == event.id) {
+                return Ok(None);
+            }
+            let Some(parent) = links.parent else {
+                return Ok(None);
+            };
+            if self.aliases.contains(&parent.target) {
+                return Ok(self.matches_root(&parent, event.kind).then_some(Position {
+                    id,
+                    depth,
+                    detached: false,
+                }));
+            }
+            let Some(next) = self.read.resolve(&parent.target)? else {
+                if self.watched.len() < MAX_REPLIES {
+                    self.watched.insert(parent.target);
+                }
+                return Ok(links
+                    .root
+                    .is_some_and(|root| self.aliases.contains(&root.target))
+                    .then_some(Position {
+                        id,
+                        depth,
+                        detached: true,
+                    }));
+            };
+            if !parent.matches(&next)
+                || !valid_parent(event.kind, next.kind)
+                || cycle.repeats(next.id)
+            {
+                return Ok(None);
+            }
+            event = next;
+            depth = depth.saturating_add(1);
+        }
+    }
+
+    fn event(&self, id: EventId) -> Result<Event, SocialError> {
+        self.operation.check()?;
+        self.read.event(id)?.ok_or(SocialError::PublicStorage)
+    }
+
+    fn group(&self, position: Position, event: &Event) -> Result<Siblings, SocialError> {
+        if position.depth == 1 {
+            return Ok(if position.detached {
+                Siblings::Detached
+            } else {
+                Siblings::Attached
+            });
+        }
+        let parent = reply_references(event)
+            .parent
+            .expect("reply position has a parent");
+        if let Target::Event(parent) = parent.target {
+            return Ok(Siblings::Children(parent));
+        }
+        let parent = self
+            .read
+            .resolve(&parent.target)?
+            .ok_or(SocialError::PublicStorage)?;
+        Ok(Siblings::Children(parent.id))
+    }
+
+    fn next(&mut self, mut position: Position) -> Result<Option<Position>, SocialError> {
+        if let Some(id) = self.sibling(Siblings::Children(position.id), Direction::Forward, None)? {
+            return Ok(Some(Position {
+                id,
+                depth: position.depth.saturating_add(1),
+                ..position
+            }));
+        }
+        loop {
+            let event = self.event(position.id)?;
+            let group = self.group(position, &event)?;
+            if let Some(id) = self.sibling(group, Direction::Forward, Some(key(&event)))? {
+                return Ok(Some(Position { id, ..position }));
+            }
+            match group {
+                Siblings::Children(parent) => {
+                    position = Position {
+                        id: parent,
+                        depth: position.depth - 1,
+                        ..position
+                    };
+                }
+                Siblings::Attached => return self.first_detached(),
+                Siblings::Detached => return Ok(None),
+            }
+        }
+    }
+
+    fn prior(&mut self, position: Position) -> Result<Option<Position>, SocialError> {
+        let event = self.event(position.id)?;
+        let group = self.group(position, &event)?;
+        if let Some(id) = self.sibling(group, Direction::Backward, Some(key(&event)))? {
+            return self.last_descendant(Position { id, ..position }).map(Some);
+        }
+        match group {
+            Siblings::Attached => Ok(None),
+            Siblings::Children(id) => Ok(Some(Position {
+                id,
+                depth: position.depth - 1,
+                ..position
+            })),
+            Siblings::Detached => {
+                let Some(id) = self.sibling(Siblings::Attached, Direction::Backward, None)? else {
+                    return Ok(None);
+                };
+                self.last_descendant(Position {
+                    id,
+                    depth: 1,
+                    detached: false,
+                })
+                .map(Some)
+            }
+        }
+    }
+
+    fn last_descendant(&mut self, mut position: Position) -> Result<Position, SocialError> {
+        while let Some(id) =
+            self.sibling(Siblings::Children(position.id), Direction::Backward, None)?
+        {
+            position = Position {
+                id,
+                depth: position.depth.saturating_add(1),
+                ..position
+            };
+        }
+        Ok(position)
+    }
+
+    fn sibling(
+        &mut self,
+        group: Siblings,
+        direction: Direction,
+        after: Option<Key>,
+    ) -> Result<Option<EventId>, SocialError> {
+        self.operation.check()?;
+        let mut batch = if let Some(index) = self.batches.iter().position(|batch| {
+            batch.group == group && batch.direction == direction && batch.after == after
+        }) {
+            self.batches.remove(index).expect("matching batch")
+        } else {
+            SiblingBatch {
+                group,
+                direction,
+                after,
+                keys: self.siblings(group, direction, after)?,
+            }
+        };
+        let next = batch.keys.pop_front();
+        if !batch.keys.is_empty() || next.is_none() {
+            batch.after = next.or(after);
+            self.batches.push_front(batch);
+            self.batches.truncate(SIBLING_CACHE_SIZE);
+        }
+        Ok(next.map(|key| key.id))
+    }
+
+    fn siblings(
+        &mut self,
+        group: Siblings,
+        direction: Direction,
+        after: Option<Key>,
+    ) -> Result<VecDeque<Key>, SocialError> {
+        let parent = match group {
+            Siblings::Children(id) => Some(self.event(id)?),
+            _ => None,
+        };
+        let filters = match group {
+            Siblings::Attached => reference_filters(self.aliases.iter(), PARENT_TAGS),
+            Siblings::Detached => reference_filters(self.aliases.iter(), ROOT_TAGS),
+            Siblings::Children(_) => {
+                let aliases =
+                    BTreeSet::from_iter(Target::aliases(parent.as_ref().expect("child parent")));
+                reference_filters(aliases.iter(), PARENT_TAGS)
+            }
+        };
+        let mut chosen = BTreeSet::new();
+        let mut scanned = 0usize;
+        for mut filter in filters {
+            if let Some(after) = after {
+                let timestamp = Timestamp::from_secs(after.time);
+                filter = match direction {
+                    Direction::Forward => filter.since(timestamp),
+                    Direction::Backward => filter.until(timestamp),
+                };
+            }
+            // NostrDB does not index long address or external tags. Match the
+            // original filter in Rust when scanning its indexed kind and time.
+            let mut indexed = filter.clone();
+            indexed.generic_tags.retain(|_, values| {
+                values
+                    .iter()
+                    .all(|value| value.len() <= MAX_TAG_INDEX_BYTES)
+            });
+            let unindexed = indexed != filter;
+            let native = native_filter(&indexed)?;
+            self.read
+                .db
+                .try_fold(&self.read.transaction, &[native], Ok(()), |_, note| {
+                    scanned += 1;
+                    if scanned.is_multiple_of(64)
+                        && let Err(error) = self.operation.check()
+                    {
+                        return ControlFlow::Break(Err(error));
+                    }
+                    let key = Key {
+                        time: note.created_at(),
+                        id: EventId::from_byte_array(*note.id()),
+                    };
+                    if after.is_some_and(|after| match direction {
+                        Direction::Forward => key <= after,
+                        Direction::Backward => key >= after,
+                    }) || chosen.contains(&key)
+                        || self.root.is_some_and(|root| root.id == key.id)
+                    {
+                        return ControlFlow::Continue(Ok(()));
+                    }
+                    if chosen.len() == SIBLING_BATCH {
+                        if direction == Direction::Forward
+                            && chosen.last().is_some_and(|end| key >= *end)
+                        {
+                            return ControlFlow::Continue(Ok(()));
+                        }
+                        if direction == Direction::Backward
+                            && let Some(end) = chosen.first()
+                        {
+                            if key.time < end.time {
+                                return ControlFlow::Break(Ok(()));
+                            }
+                            if key <= *end {
+                                return ControlFlow::Continue(Ok(()));
+                            }
+                        }
+                    }
+                    let event = match event_from_note(&note) {
+                        Ok(event) => event,
+                        Err(error) => return ControlFlow::Break(Err(error)),
+                    };
+                    if unindexed && !filter.match_event(&event, MatchEventOptions::default()) {
+                        return ControlFlow::Continue(Ok(()));
+                    }
+                    let valid = match self.candidate(&event, group, parent.as_ref()) {
+                        Ok(valid) => valid,
+                        Err(error) => return ControlFlow::Break(Err(error)),
+                    };
+                    if valid {
+                        chosen.insert(key);
+                        if chosen.len() > SIBLING_BATCH {
+                            match direction {
+                                Direction::Forward => chosen.pop_last(),
+                                Direction::Backward => chosen.pop_first(),
+                            };
+                        }
+                    }
+                    ControlFlow::Continue(Ok(()))
+                })
+                .map_err(public_error)??;
+        }
+        Ok(match direction {
+            Direction::Forward => chosen.into_iter().collect(),
+            Direction::Backward => chosen.into_iter().rev().collect(),
+        })
+    }
+
+    fn candidate(
+        &mut self,
+        event: &Event,
+        group: Siblings,
+        known_parent: Option<&Event>,
+    ) -> Result<bool, SocialError> {
+        let links = reply_references(event);
+        let Some(parent) = links.parent.as_ref() else {
+            return Ok(false);
+        };
+        let scoped = match group {
+            Siblings::Attached => self.aliases.contains(&parent.target),
+            Siblings::Children(_) => parent
+                .target
+                .matches(known_parent.expect("children have a parent")),
+            Siblings::Detached => {
+                !self.aliases.contains(&parent.target)
+                    && links
+                        .root
+                        .as_ref()
+                        .is_some_and(|root| self.aliases.contains(&root.target))
+            }
+        };
+        if !scoped {
+            return Ok(false);
+        }
+        if !self.valid_root(&links) {
+            self.inconsistent = true;
+            return Ok(false);
+        }
+        if group == Siblings::Attached {
+            return Ok(self.matches_root(parent, event.kind));
+        }
+        if let Some(parent_event) = known_parent {
+            let valid = parent.matches(parent_event) && valid_parent(event.kind, parent_event.kind);
+            self.inconsistent |= !valid;
+            return Ok(valid);
+        }
+        let Some(parent_event) = self.read.resolve(&parent.target)? else {
+            return Ok(true);
+        };
+        let parent_links = reply_references(&parent_event);
+        self.inconsistent |= !parent.matches(&parent_event)
+            || !valid_parent(event.kind, parent_event.kind)
+            || parent_links.parent.is_none()
+            || !self.valid_root(&parent_links)
+            || (!parent_links.explicit_root && self.position(parent_event.id)?.is_none());
+        Ok(false)
+    }
+
+    fn valid_root(&self, links: &crate::presentation::ReplyReferences) -> bool {
+        let Some(root) = &links.root else {
+            return !links.explicit_root;
+        };
+        if self.aliases.contains(&root.target) {
+            return self.root.is_none_or(|event| root.matches(event));
+        }
+        !links.explicit_root
+            && links
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.target == root.target)
+    }
+
+    fn matches_root(&mut self, parent: &Reference, kind: Kind) -> bool {
+        let valid = self
+            .root
+            .is_none_or(|root| parent.matches(root) && valid_parent(kind, root.kind));
+        self.inconsistent |= !valid;
+        valid
+    }
+}
+
+fn key(event: &Event) -> Key {
+    Key {
+        time: event.created_at.as_secs(),
+        id: event.id,
+    }
+}
+
+#[cfg(test)]
+fn build(
+    view: &ReadView<'_>,
+    target: &ContentTarget,
+    limit: usize,
+) -> Result<ThreadProjection, SocialError> {
+    project(
+        view,
+        target,
+        limit,
+        &mut ThreadLayout::default(),
+        None,
+        &Operation::background(&tokio_util::sync::CancellationToken::new(), None),
+    )
 }
 
 fn valid_parent(child_kind: Kind, parent_kind: Kind) -> bool {

@@ -358,6 +358,8 @@ pub(crate) struct AccountStore {
     commit_sequence: u64,
     view_commits: VecDeque<NoteKey>,
     pub(crate) cache_generation: Arc<AtomicU64>,
+    pub(crate) active_publication: Option<(String, Arc<crate::SocialCancellation>)>,
+    pub(crate) checkpoints: crate::sync::Checkpoints,
     pub(crate) reset_epoch: u64,
     pub(crate) moderation: crate::moderation::Moderation,
     pub(crate) moderation_revision: Arc<AtomicU64>,
@@ -405,26 +407,30 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        const SCHEMA_VERSION: u32 = 9;
-        if version != 0 && version != SCHEMA_VERSION {
+        const SCHEMA_VERSION: u32 = 10;
+        if !matches!(version, 0 | 9 | SCHEMA_VERSION) {
             return Err(SocialError::UnsupportedSchema);
         }
         private
             .pragma_update(None, "secure_delete", "ON")
             .map_err(private_error)?;
-        if version == 0 {
+        if version != SCHEMA_VERSION {
             let schema = private.transaction().map_err(private_error)?;
-            schema.execute_batch(
+            if version == 0 {
+                schema.execute_batch(
                 "CREATE TABLE signed_events (id TEXT PRIMARY KEY, event TEXT NOT NULL) WITHOUT ROWID;",
             ).map_err(private_error)?;
-            crate::routing::migrate(&schema)?;
-            crate::publication::migrate(&schema)?;
-            crate::identity::migrate(&schema)?;
-            crate::sync::migrate(&schema)?;
-            crate::moderation::migrate(&schema)?;
-            crate::notifications::migrate(&schema)?;
-            crate::lists::migrate(&schema)?;
-            crate::compose::migrate(&schema)?;
+                crate::routing::migrate(&schema)?;
+                crate::publication::migrate(&schema)?;
+                crate::identity::migrate(&schema)?;
+                crate::sync::migrate(&schema)?;
+                crate::moderation::migrate(&schema)?;
+                crate::notifications::migrate(&schema)?;
+                crate::lists::migrate(&schema)?;
+                crate::compose::migrate(&schema)?;
+            } else {
+                crate::sync::migrate_retention(&schema)?;
+            }
             schema
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(private_error)?;
@@ -482,6 +488,8 @@ impl AccountStore {
             view_commits: VecDeque::new(),
             cache_generation: Default::default(),
             reset_epoch: 0,
+            active_publication: None,
+            checkpoints: Default::default(),
             moderation,
             moderation_revision: Arc::new(AtomicU64::new(0)),
             lists: Default::default(),

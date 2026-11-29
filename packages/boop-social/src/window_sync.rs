@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use futures::future::{BoxFuture, join_all};
+use futures::{StreamExt, future::BoxFuture, stream};
 use jiff::{SignedDuration, Timestamp};
-use nostr::prelude::{Filter, Kind, PublicKey};
+use nostr::prelude::{Filter, PublicKey};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -18,10 +18,11 @@ use crate::window::Plan;
 use crate::{CoverageState, SocialError, SocialSession, SocialWindow, WindowSync};
 
 const MAX_HISTORY_ROUTES: usize = 24;
+const HISTORY_CONCURRENCY: usize = 2;
 const MAX_LIVE_ROUTES: usize = 2;
 const MAX_LIVE_FILTERS: usize = 16;
 const MAX_RELATED_BATCHES: usize = 6;
-const RELATED_BATCH: usize = 4;
+const EXACT_BATCH: usize = 4;
 const CATCH_UP: Duration = Duration::from_secs(30);
 const COVER_OVERLAP: SignedDuration = SignedDuration::from_mins(3);
 
@@ -33,7 +34,7 @@ struct HistorySync<'a> {
     network: &'a Network,
     operation: &'a Operation,
     routes: &'a Routes,
-    plan: &'a Plan,
+    selected: bool,
     history: History,
     lane: sync::WindowHistoryLane,
 }
@@ -114,13 +115,35 @@ struct SyncState {
     request: Option<(u64, History, sync::WindowHistoryLane)>,
     cache_epoch: Option<u64>,
     history_complete: bool,
-    latest_through: Option<Timestamp>,
+    live_through: Option<Timestamp>,
     history_attempts: Attempts,
     catch_up: Option<(History, Attempts)>,
     related_attempts: Attempts,
     live: Option<(Routes, DropGuard, Instant)>,
     live_offset: usize,
     more_unattempted: bool,
+}
+
+impl SyncState {
+    fn prepare_history(
+        &mut self,
+        requested: (u64, History, sync::WindowHistoryLane),
+        routes: &Routes,
+        replaced: bool,
+    ) {
+        if replaced {
+            self.related_attempts.clear();
+        }
+        if replaced || self.feed != *routes {
+            self.request = None;
+            self.catch_up = None;
+            self.live_through = None;
+        }
+        if self.request != Some(requested) {
+            self.history_attempts.clear();
+            self.history_complete = false;
+        }
+    }
 }
 
 async fn update(
@@ -142,6 +165,7 @@ async fn update(
         state.live = None;
         return Ok((false, WindowSync::Offline));
     }
+    let replaced = state.cache_epoch.replace(cache_epoch) != Some(cache_epoch);
     let rotate_live = state
         .live
         .as_ref()
@@ -150,9 +174,11 @@ async fn update(
         state.live_offset = state.live_offset.wrapping_add(1);
     }
     let live_routes = live_batch(&routes.live, state.live_offset);
-    if state.live.as_ref().is_none_or(|(existing, _, since)| {
-        *existing != live_routes && since.elapsed() >= Duration::from_secs(2)
-    }) {
+    if replaced
+        || state.live.as_ref().is_none_or(|(existing, _, since)| {
+            *existing != live_routes && since.elapsed() >= Duration::from_secs(2)
+        })
+    {
         state.live = None;
         let live_stop = stop.child_token();
         for (url, filters) in &live_routes {
@@ -171,84 +197,101 @@ async fn update(
     } else if rotate_live && let Some((_, _, since)) = &mut state.live {
         *since = Instant::now();
     }
-    if state.cache_epoch.replace(cache_epoch) != Some(cache_epoch) {
-        state.request = None;
-        state.related_attempts.clear();
-    }
-    let new_history = state.request != Some(requested) || state.feed != routes.feed;
-    if new_history {
-        state.history_attempts.clear();
-        state.history_complete = false;
-        state.catch_up = None;
-        state.latest_through = None;
-    }
-    let historical = !state.history_complete;
+    state.prepare_history(requested, &routes.feed, replaced);
+
     let now = time::now();
-    let mut incomplete = routes.unrouted;
-    if historical
-        || state.catch_up.is_some()
-        || state
-            .latest_through
-            .is_none_or(|time| now - time >= COVER_OVERLAP / 2)
+    let selected = matches!(plan.network, FeedNetwork::Selected(_));
+    let historical = !state.history_complete;
+    // An older page can extend the cache, but only work covering the live range
+    // can initialize or advance the live frontier.
+    let latest_pending = historical && lane == sync::WindowHistoryLane::Latest;
+    if (!latest_pending || state.live_through.is_some() || now - history.until >= COVER_OVERLAP)
+        && (state.catch_up.is_some()
+            || state
+                .live_through
+                .is_none_or(|through| now - through >= COVER_OVERLAP / 2))
     {
-        let (fetch, attempts) = if historical {
-            (history, &mut state.history_attempts)
-        } else {
-            let (fetch, attempts) = state.catch_up.get_or_insert_with(|| {
-                let through = state.latest_through.unwrap_or(history.until);
-                (
-                    History {
-                        since: time::shift(through, -COVER_OVERLAP),
-                        until: now,
-                    },
-                    Attempts::new(),
-                )
-            });
-            (*fetch, attempts)
-        };
-        let work = operation.reserve(Duration::from_millis(300));
-        let lane = if !historical {
-            sync::WindowHistoryLane::CatchUp
-        } else {
-            lane
-        };
-        let range_complete = sync_history(
-            HistorySync {
-                session,
-                network,
-                operation: &work,
-                routes: &routes.feed,
-                plan,
-                history: fetch,
-                lane,
-            },
-            attempts,
-        )
-        .await;
-        state.more_unattempted = attempts.len() < routes.feed.values().map(Vec::len).sum();
-        if historical {
-            state.feed = routes.feed;
-            state.request = Some(requested);
-            state.history_complete = range_complete;
-        }
-        if range_complete {
-            state.latest_through = Some(fetch.until);
-            if !historical {
-                state.catch_up = None;
-            }
-        }
-        incomplete |= !range_complete;
+        state.catch_up.get_or_insert_with(|| {
+            let since = state
+                .live_through
+                .or(latest_pending.then_some(history.until))
+                .map_or_else(
+                    || time::shift(now, -crate::window::INITIAL_HISTORY),
+                    |through| time::shift(through, -COVER_OVERLAP),
+                );
+            (History { since, until: now }, Attempts::new())
+        });
     }
-    let related_count = routes.related.values().map(Vec::len).sum::<usize>();
-    incomplete |= !sync_related(
+
+    let history_work = operation.reserve(Duration::from_millis(300));
+    let work = |range, lane| HistorySync {
         session,
         network,
-        operation,
-        routes.related,
-        &mut state.related_attempts,
-    )
-    .await;
-    state.more_unattempted |= state.related_attempts.len() < related_count;
+        operation: &history_work,
+        routes: &routes.feed,
+        selected,
+        history: range,
+        lane,
+    };
+    let (page, catch_up, related) = tokio::join!(
+        async {
+            if historical {
+                Some(sync_history(work(history, lane), &mut state.history_attempts).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if let Some((range, attempts)) = &mut state.catch_up {
+                Some(sync_history(work(*range, sync::WindowHistoryLane::CatchUp), attempts).await)
+            } else {
+                None
+            }
+        },
+        sync_related(
+            session,
+            network,
+            operation,
+            routes.related,
+            selected,
+            &mut state.related_attempts
+        ),
+    );
+    state.feed = routes.feed;
+    state.request = Some(requested);
+    let mut incomplete = routes.unrouted || !related.complete;
+    state.more_unattempted |= related.progressing;
+    if let Some(page) = page {
+        state.history_complete = page.complete;
+        state.more_unattempted |= page.progressing;
+        if latest_pending && page.complete {
+            state.live_through = Some(
+                state
+                    .live_through
+                    .map_or(history.until, |through| through.max(history.until)),
+            );
+        }
+    }
+    if let Some(catch_up) = catch_up {
+        state.more_unattempted |= catch_up.progressing;
+        incomplete |= !catch_up.complete;
+        if catch_up.complete {
+            let (range, _) = state.catch_up.take().unwrap();
+            state.live_through = Some(
+                state
+                    .live_through
+                    .map_or(range.until, |through| through.max(range.until)),
+            );
+        } else if !catch_up.progressing
+            && let Some((range, attempts)) = &mut state.catch_up
+        {
+            // Retry unresolved gaps while extending the pass to new relay activity.
+            if now > range.until {
+                range.until = now;
+                attempts.clear();
+            }
+        }
+    }
     if session
         .with_store(operation, |store| Ok(store.cache_epoch()))
         .await?
@@ -257,6 +300,7 @@ async fn update(
         return Err(SocialError::CommitUnconfirmed);
     }
     let complete = state.history_complete;
+    incomplete |= state.live_through.is_none();
     Ok((
         complete,
         if incomplete || !complete {
@@ -496,17 +540,22 @@ fn add(routes: &mut Routes, url: &str, filter: Filter) {
     }
 }
 
-async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> bool {
+#[derive(Default)]
+struct ReadProgress {
+    complete: bool,
+    progressing: bool,
+}
+
+async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> ReadProgress {
     let HistorySync {
         session,
         network,
         operation,
         routes,
-        plan,
+        selected,
         history,
         lane,
     } = work;
-    let selected = matches!(plan.network, FeedNetwork::Selected(_));
     let mut scopes: Vec<_> = routes
         .iter()
         .flat_map(|(url, filters)| {
@@ -518,24 +567,29 @@ async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> bool {
     let total = scopes.len();
     scopes.retain(|(key, _)| !attempts.get(key).is_some_and(|(_, complete)| *complete));
     scopes.sort_by_key(|(key, _)| attempts.get(key).map(|(last, _)| *last));
-    let reports = join_all(scopes.into_iter().take(MAX_HISTORY_ROUTES).map(
-        |(key, filter)| async move {
-            let mut scope = Scope::new(filter, history);
+    let reports = stream::iter(scopes.into_iter().take(MAX_HISTORY_ROUTES))
+        .map(|(key, filter)| async move {
+            operation.check().ok()?;
+            let started = Instant::now();
+            let mut scope = Scope::new(filter, history).stable_window(lane);
             scope.relay_specific = selected;
-            scope = scope.stable_window(lane);
-            let url = &key.0;
-            let result = read_history(session, network, url, &scope, operation).await;
-            (key, result.unwrap_or(false))
-        },
-    ))
-    .await;
-    let now = Instant::now();
-    attempts.extend(
-        reports
-            .into_iter()
-            .map(|(key, complete)| (key, (now, complete))),
-    );
-    attempts.values().filter(|(_, complete)| *complete).count() == total
+            let result = read_history(session, network, &key.0, &scope, operation)
+                .await
+                .unwrap_or_default();
+            Some((key, started, result))
+        })
+        .buffer_unordered(HISTORY_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let mut progressing = false;
+    for (key, started, result) in reports.into_iter().flatten() {
+        progressing |= result.progressing;
+        attempts.insert(key, (started, result.complete));
+    }
+    ReadProgress {
+        complete: attempts.values().filter(|(_, complete)| *complete).count() == total,
+        progressing: progressing || attempts.len() < total,
+    }
 }
 
 async fn sync_related(
@@ -543,10 +597,11 @@ async fn sync_related(
     network: &Network,
     operation: &Operation,
     routes: Routes,
+    selected: bool,
     attempted: &mut Attempts,
-) -> bool {
+) -> ReadProgress {
     let now = Instant::now();
-    let expected = routes.values().map(Vec::len).sum::<usize>();
+    let until = time::now();
     let keys: std::collections::HashSet<_> = routes
         .iter()
         .flat_map(|(url, filters)| {
@@ -557,90 +612,70 @@ async fn sync_related(
         .collect();
     attempted.retain(|key, _| keys.contains(key));
     let mut batches = Vec::new();
-    for (url, filters) in &routes {
-        let mut available: Vec<_> = filters
-            .iter()
+    for (url, filters) in routes {
+        let (mut exact, broad): (Vec<_>, Vec<_>) = filters
+            .into_iter()
             .filter_map(|filter| {
                 let key = (url.clone(), filter.as_json());
                 attempted
                     .get(&key)
-                    .is_none_or(|(at, _)| now.duration_since(*at) >= CATCH_UP)
-                    .then_some((key, filter.clone()))
+                    .is_none_or(|(at, _)| *at <= now)
+                    .then_some((key, filter))
             })
-            .collect();
-        available.sort_by_key(|(key, _)| attempted.get(key).map(|(at, _)| *at));
-        let (votes, generic): (Vec<_>, Vec<_>) = available
-            .into_iter()
-            .partition(|(_, filter)| is_vote_scope(filter));
-        let (exact, broad): (Vec<_>, Vec<_>) = generic
-            .into_iter()
             .partition(|(_, filter)| filter.ids.is_some());
-        batches.extend(
-            exact
-                .chunks(RELATED_BATCH)
-                .chain(broad.chunks(RELATED_BATCH))
-                .map(|batch| (url.clone(), batch.to_vec())),
-        );
-        batches.extend(votes.into_iter().map(|work| (url.clone(), vec![work])));
+        exact.sort_by_key(|(key, _)| attempted.get(key).map(|(at, _)| *at));
+        batches.extend(exact.chunks(EXACT_BATCH).map(<[_]>::to_vec));
+        batches.extend(broad.into_iter().map(|work| vec![work]));
     }
-    batches.sort_by_key(|(_, batch)| attempted.get(&batch[0].0).map(|(at, _)| *at));
-    let reports = join_all(batches.into_iter().take(MAX_RELATED_BATCHES).map(
-        |(url, batch)| async move {
+    batches.sort_by_key(|batch| attempted.get(&batch[0].0).map(|(at, _)| *at));
+    let reports = stream::iter(batches.into_iter().take(MAX_RELATED_BATCHES))
+        .map(|batch| async move {
+            operation.check().ok()?;
             let (keys, filters): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-            let url = url.as_str();
-            let complete = if let [filter] = filters.as_slice()
-                && is_vote_scope(filter)
-            {
-                let now = time::now();
-                let since = filter
-                    .since
-                    .and_then(|time| time::from_seconds(time.as_secs()));
-                let until = filter
-                    .until
-                    .and_then(|end| time::from_seconds(end.as_secs()))
-                    .map_or(now, |end| end.min(now));
-                if let Some(since) = since.filter(|since| *since <= until) {
-                    let scope = Scope::new(filter.clone(), History { since, until })
-                        .stable_window(sync::WindowHistoryLane::Latest);
-                    read_history(session, network, url, &scope, operation)
-                        .await
-                        .unwrap_or(false)
-                } else {
-                    false
-                }
-            } else {
-                let result = with_peer(network, url, operation, |peer| {
+            let url = keys[0].0.as_str();
+            let result = if filters[0].ids.is_some() {
+                let state = with_peer(network, url, operation, |peer| {
+                    let filters = &filters;
                     Box::pin(async move {
-                        sync::related(session, &peer, url, &filters, operation).await
+                        sync::exact_references(session, &peer, url, filters, operation).await
                     })
                 })
                 .await;
-                matches!(result, Ok(CoverageState::Complete))
+                ReadProgress {
+                    complete: matches!(state, Ok(CoverageState::Complete)),
+                    progressing: false,
+                }
+            } else if let Some(mut scope) =
+                Scope::related(filters.into_iter().next().unwrap(), until)
+            {
+                scope.relay_specific = selected;
+                read_history(session, network, url, &scope, operation)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                ReadProgress::default()
             };
-            (keys, complete)
-        },
-    ))
-    .await;
-    for (keys, complete) in reports {
-        attempted.extend(keys.into_iter().map(|key| (key, (now, complete))));
-    }
-    routes
-        .into_iter()
-        .flat_map(|(url, filters)| {
-            filters
-                .into_iter()
-                .map(move |filter| (url.clone(), filter.as_json()))
+            Some((keys, result))
         })
-        .filter(|key| attempted.get(key).is_some_and(|(_, complete)| *complete))
-        .count()
-        == expected
-}
-
-fn is_vote_scope(filter: &Filter) -> bool {
-    filter
-        .kinds
-        .as_ref()
-        .is_some_and(|kinds| kinds.len() == 1 && kinds.contains(&Kind::PollResponse))
+        .buffer_unordered(HISTORY_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let mut progressing = false;
+    let now = Instant::now();
+    for (keys, result) in reports.into_iter().flatten() {
+        progressing |= result.progressing;
+        let retry = if result.progressing {
+            now
+        } else {
+            now + CATCH_UP
+        };
+        attempted.extend(keys.into_iter().map(|key| (key, (retry, result.complete))));
+    }
+    ReadProgress {
+        complete: attempted.len() == keys.len()
+            && attempted.values().all(|(_, complete)| *complete),
+        progressing: progressing || attempted.len() < keys.len(),
+    }
 }
 
 async fn read_history(
@@ -649,15 +684,25 @@ async fn read_history(
     url: &str,
     scope: &Scope,
     operation: &Operation,
-) -> Result<bool, SocialError> {
+) -> Result<ReadProgress, SocialError> {
     with_peer(network, url, operation, |peer| {
         Box::pin(async move {
             let (_, reports) = sync::history(session, &peer, url, scope, operation).await?;
-            Ok(reports.last().is_some_and(|last| {
-                last.state == CoverageState::Complete
-                    && last.until == time::to_nostr(scope.range.until).as_secs()
-                    && last.complete_through == Some(last.until)
-            }))
+            let until = time::to_nostr(scope.range.until).as_secs();
+            Ok(reports
+                .last()
+                .map_or_else(ReadProgress::default, |last| ReadProgress {
+                    complete: last.state == CoverageState::Complete
+                        && last.until == until
+                        && last.complete_through == Some(until),
+                    progressing: match last.state {
+                        CoverageState::Complete => last.until < until,
+                        CoverageState::LimitTruncated => {
+                            last.until < until || last.since < last.until
+                        }
+                        _ => false,
+                    },
+                }))
         })
     })
     .await
@@ -708,5 +753,41 @@ pub(crate) async fn follow(
             () = tokio::time::sleep(delay) => {}
         }
         delay = (delay * 2).min(CATCH_UP);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sync::WindowHistoryLane::{Latest, Older};
+
+    #[test]
+    fn older_page_keeps_live_catch_up_until_routes_or_cache_change() {
+        let history = |since, until| History {
+            since: time::from_seconds(since).unwrap(),
+            until: time::from_seconds(until).unwrap(),
+        };
+        let routes = Routes::from([("wss://relay.example".into(), vec![Filter::new()])]);
+        let live = history(95, 125);
+        let mut state = SyncState {
+            feed: routes.clone(),
+            request: Some((1, history(50, 100), Latest)),
+            history_complete: true,
+            live_through: time::from_seconds(100),
+            catch_up: Some((live, Attempts::new())),
+            ..SyncState::default()
+        };
+        let older = (2, history(0, 50), Older);
+        state.prepare_history(older, &routes, false);
+        assert!(!state.history_complete);
+        assert_eq!(state.live_through, time::from_seconds(100));
+        assert!(
+            state
+                .catch_up
+                .as_ref()
+                .is_some_and(|(range, _)| *range == live)
+        );
+        state.prepare_history(older, &routes, true);
+        assert!(state.live_through.is_none() && state.catch_up.is_none());
     }
 }

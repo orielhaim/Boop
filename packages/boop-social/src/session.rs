@@ -2,15 +2,13 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nostr::event::AsyncSignEvent;
-use nostr::prelude::{Coordinate, Event, EventId, Kind, Timestamp, UnsignedEvent};
+use nostr::prelude::{Coordinate, EventId, Kind};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::PublicEventInfo;
-use crate::config::MAX_NOTE_BYTES;
 use crate::host::AccountSigner;
 use crate::protocol;
 use crate::relay::Network;
@@ -37,7 +35,6 @@ pub struct SocialSession {
     pub(crate) signing: AsyncMutex<()>,
     pub(crate) worker: AsyncMutex<()>,
     pub(crate) wake: Notify,
-    pub(crate) active_send: Mutex<Option<(String, Arc<SocialCancellation>)>>,
     pub(crate) active_search: Mutex<Option<Arc<SocialCancellation>>>,
     pub(crate) windows: Arc<Semaphore>,
 }
@@ -130,18 +127,6 @@ impl SocialSession {
         }
     }
 
-    pub async fn sign_note(
-        self: Arc<Self>,
-        content: String,
-        cancellation: Arc<SocialCancellation>,
-    ) -> Result<String, SocialError> {
-        self.run(cancellation, |session, operation, _network| async move {
-            let (_, event) = session.sign(content, &operation).await?;
-            Ok(event.as_json())
-        })
-        .await
-    }
-
     pub async fn ingest_event(
         self: Arc<Self>,
         event_json: String,
@@ -156,7 +141,11 @@ impl SocialSession {
         .await
     }
 
-    pub async fn cached_event(self: Arc<Self>, id: String) -> Result<Option<String>, SocialError> {
+    /// Diagnostic read of verified public wire JSON. Use windows and search for moderated content.
+    pub async fn cached_event_json(
+        self: Arc<Self>,
+        id: String,
+    ) -> Result<Option<String>, SocialError> {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _network| async move {
@@ -169,7 +158,11 @@ impl SocialSession {
         .await
     }
 
-    pub async fn recent_notes(self: Arc<Self>, limit: u32) -> Result<Vec<String>, SocialError> {
+    /// Diagnostic read of recent cached note JSON without presentation or moderation.
+    pub async fn recent_cached_notes_json(
+        self: Arc<Self>,
+        limit: u32,
+    ) -> Result<Vec<String>, SocialError> {
         self.run(
             SocialCancellation::new(),
             move |session, operation, _network| async move {
@@ -181,7 +174,8 @@ impl SocialSession {
         .await
     }
 
-    pub async fn retained_signed_event(
+    /// Diagnostic read of signed wire JSON retained by the publication ledger.
+    pub async fn retained_signed_event_json(
         self: Arc<Self>,
         id: String,
     ) -> Result<Option<String>, SocialError> {
@@ -371,37 +365,10 @@ impl SocialSession {
             store.notify_moderation();
         }
     }
-
-    async fn sign(
-        &self,
-        content: String,
-        operation: &Operation,
-    ) -> Result<(Arc<AccountSigner>, Event), SocialError> {
-        validate_note(&content)?;
-        let _signing = self.signing.try_lock().map_err(|_| SocialError::Busy)?;
-        let signer = self.account_signer()?;
-        let unsigned = UnsignedEvent::new(
-            signer.account,
-            Timestamp::now(),
-            Kind::TextNote,
-            [],
-            content,
-        );
-        let event = operation.wait(signer.sign_event_async(unsigned)).await?;
-        protocol::validate(&event)?;
-        Ok((signer, event))
-    }
 }
 
 fn parse_id(id: &str) -> Result<EventId, SocialError> {
     EventId::from_hex(id).map_err(|_| SocialError::InvalidEvent)
-}
-pub(crate) fn validate_note(content: &str) -> Result<(), SocialError> {
-    if content.trim().is_empty() || content.len() > MAX_NOTE_BYTES || content.contains('\0') {
-        Err(SocialError::InvalidEvent)
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -443,7 +410,6 @@ mod tests {
             signing: Default::default(),
             worker: Default::default(),
             wake: Default::default(),
-            active_send: Default::default(),
             active_search: Default::default(),
             windows: Arc::new(Semaphore::new(1)),
         });

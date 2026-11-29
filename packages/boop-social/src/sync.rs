@@ -1,6 +1,6 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::SocialCancellation;
@@ -30,7 +30,6 @@ const LIMIT: usize = 128;
 const MAX_NEG_ITEMS: usize = 2048;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RELAY_COVERAGE_SCOPES: i64 = 20_000;
-const MAX_STABLE_COVERAGE_SCOPES: i64 = 20_000;
 const NEG_FRAME_LIMIT: u64 = 16_384;
 
 #[derive(Clone, uniffi::Record)]
@@ -129,6 +128,17 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
            PRIMARY KEY (relay, scope)
          ) WITHOUT ROWID;",
     )
+    .map_err(private_error)?;
+    migrate_retention(db)
+}
+
+pub(crate) fn migrate_retention(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "ALTER TABLE relay_coverage ADD COLUMN last_used INTEGER NOT NULL DEFAULT 0;
+         CREATE INDEX relay_coverage_lru ON relay_coverage (
+             (scope IN ('notifications:p','notifications:P','notifications:own-posts')), last_used
+         );",
+    )
     .map_err(private_error)
 }
 
@@ -202,9 +212,41 @@ struct ProgressUpdate {
     through: Option<u64>,
     resume: Option<Continuation>,
     coverage_since: UtcTimestamp,
-    stable: bool,
     clear_resume: Option<Continuation>,
     max_scopes: i64,
+}
+
+type CheckpointKey = (String, String);
+type ActiveCheckpoints = Arc<Mutex<HashMap<CheckpointKey, usize>>>;
+
+#[derive(Default)]
+pub(crate) struct Checkpoints(ActiveCheckpoints);
+
+struct CheckpointLease {
+    active: ActiveCheckpoints,
+    key: CheckpointKey,
+}
+
+impl Checkpoints {
+    fn lease(&self, relay: &str, scope: &str) -> CheckpointLease {
+        let key = (relay.to_owned(), scope.to_owned());
+        *self.0.lock().unwrap().entry(key.clone()).or_default() += 1;
+        CheckpointLease {
+            active: self.0.clone(),
+            key,
+        }
+    }
+}
+
+impl Drop for CheckpointLease {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap();
+        let count = active.get_mut(&self.key).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            active.remove(&self.key);
+        }
+    }
 }
 
 type ProgressRow = (i64, Option<i64>, Option<i64>, Option<i64>);
@@ -248,6 +290,11 @@ fn prepare_progress(
     requested_since: UtcTimestamp,
     stable: bool,
 ) -> Result<PreparedProgress, SocialError> {
+    db.execute(
+        "UPDATE relay_coverage SET last_used=?3 WHERE relay=?1 AND scope=?2",
+        (relay, scope, UtcTimestamp::now().as_microsecond()),
+    )
+    .map_err(private_error)?;
     let stored = read_progress(db, relay, scope)?;
     let mut through = stored.through;
     let mut resume = stored.resume;
@@ -297,19 +344,73 @@ fn prepare_progress(
     })
 }
 
-fn save_progress(
+fn save_checkpoint(
     db: &Connection,
     relay: &str,
     scope: &str,
     update: ProgressUpdate,
+    checkpoints: &Checkpoints,
 ) -> Result<Option<i64>, SocialError> {
-    db.query_row(
-        "INSERT INTO relay_coverage(relay,scope,through,next_since,slice_seconds,coverage_since)
-         SELECT ?1,?2,?3,?4,?5,?6
-         WHERE EXISTS (SELECT 1 FROM relay_coverage WHERE relay=?1 AND scope=?2)
-            OR (SELECT count(*) FROM relay_coverage
-                WHERE (scope LIKE 'window:%' OR scope LIKE 'relay:window:%'
-                       OR scope IN ('notifications:p','notifications:P','notifications:own-posts'))=?7) < ?10
+    let transaction = db.unchecked_transaction().map_err(private_error)?;
+    let exists = transaction
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM relay_coverage WHERE relay=?1 AND scope=?2)",
+            (relay, scope),
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(private_error)?;
+    if !exists {
+        let durable = matches!(
+            scope,
+            "notifications:p" | "notifications:P" | "notifications:own-posts"
+        );
+        let count = transaction
+            .query_row(
+                "SELECT count(*) FROM relay_coverage
+             WHERE (scope IN ('notifications:p','notifications:P','notifications:own-posts'))=?1",
+                [durable],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(private_error)?;
+        if count >= update.max_scopes {
+            let active = checkpoints.0.lock().unwrap();
+            let mut candidates = transaction
+                .prepare(
+                    "SELECT relay,scope FROM relay_coverage
+                 WHERE (scope IN ('notifications:p','notifications:P','notifications:own-posts'))=?1
+                 ORDER BY last_used LIMIT ?2",
+                )
+                .map_err(private_error)?;
+            let mut excess = count - update.max_scopes + 1;
+            let candidates = candidates
+                .query_map((durable, active.len() as i64 + excess), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(private_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(private_error)?;
+            for candidate in candidates {
+                if !active.contains_key(&candidate) {
+                    transaction
+                        .execute(
+                            "DELETE FROM relay_coverage WHERE relay=?1 AND scope=?2",
+                            candidate,
+                        )
+                        .map_err(private_error)?;
+                    excess -= 1;
+                    if excess == 0 {
+                        break;
+                    }
+                }
+            }
+            if excess != 0 {
+                return Ok(None);
+            }
+        }
+    }
+    let result = transaction.query_row(
+        "INSERT INTO relay_coverage(relay,scope,through,next_since,slice_seconds,coverage_since,last_used)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(relay,scope) DO UPDATE SET through=max(through,excluded.through),
             next_since=CASE
                 WHEN ?8 IS NOT NULL AND next_since=?8 AND slice_seconds<=?9 THEN NULL
@@ -327,7 +428,7 @@ fn save_progress(
                     THEN excluded.slice_seconds
                 WHEN excluded.next_since IS NULL AND excluded.through>through THEN NULL
                 ELSE slice_seconds END,
-            coverage_since=excluded.coverage_since
+            coverage_since=excluded.coverage_since, last_used=excluded.last_used
          WHERE relay_coverage.coverage_since IS excluded.coverage_since
          RETURNING through",
         (
@@ -337,19 +438,16 @@ fn save_progress(
             update.resume.map(|next| next.since.as_second()),
             update.resume.map(|next| next.width.as_secs()),
             update.coverage_since.as_second(),
-            i64::from(update.stable),
+            UtcTimestamp::now().as_microsecond(),
             update.clear_resume.map(|next| next.since.as_second()),
             update.clear_resume.map(|next| next.width.as_secs()),
-            if update.stable {
-                MAX_STABLE_COVERAGE_SCOPES
-            } else {
-                update.max_scopes
-            },
         ),
         |row| row.get::<_, i64>(0),
     )
     .optional()
-    .map_err(private_error)
+    .map_err(private_error)?;
+    transaction.commit().map_err(private_error)?;
+    Ok(result)
 }
 
 fn narrower_continuation(since: UtcTimestamp, until: UtcTimestamp) -> Option<Continuation> {
@@ -550,62 +648,56 @@ mod tests {
         through: Option<u64>,
         resume: Option<Continuation>,
         coverage_since: UtcTimestamp,
-        stable: bool,
+        _stable: bool,
         max_scopes: i64,
     ) -> ProgressUpdate {
         ProgressUpdate {
             through,
             resume,
             coverage_since,
-            stable,
             clear_resume: None,
             max_scopes,
         }
     }
 
+    fn save_progress(
+        db: &Connection,
+        relay: &str,
+        scope: &str,
+        update: ProgressUpdate,
+    ) -> Result<Option<i64>, SocialError> {
+        save_checkpoint(db, relay, scope, update, &Checkpoints::default())
+    }
+
     #[test]
-    fn checkpoint_budget_preserves_existing_coverage_and_rejects_new_scopes() {
+    fn checkpoint_budget_evicts_inactive_scopes_and_keeps_notification_coverage() {
         let db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
+        let checkpoints = Checkpoints::default();
+        let relay = "wss://relay.example";
+        let since = UtcTimestamp::UNIX_EPOCH;
+        let save = |scope, through| {
+            save_checkpoint(
+                &db,
+                relay,
+                scope,
+                update(Some(through), None, since, false, 1),
+                &checkpoints,
+            )
+            .unwrap()
+        };
+        assert_eq!(save("first", 10), Some(10));
+        assert_eq!(save("notifications:p", 15), Some(15));
 
-        assert_eq!(
-            save_progress(
-                &db,
-                "wss://relay.example",
-                "first",
-                update(Some(10), None, time::from_seconds(0).unwrap(), false, 1)
-            )
-            .unwrap(),
-            Some(10)
-        );
-        assert_eq!(
-            save_progress(
-                &db,
-                "wss://relay.example",
-                "second",
-                update(Some(20), None, time::from_seconds(0).unwrap(), false, 1)
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            save_progress(
-                &db,
-                "wss://relay.example",
-                "first",
-                update(Some(30), None, time::from_seconds(0).unwrap(), false, 1)
-            )
-            .unwrap(),
-            Some(30)
-        );
-        assert_eq!(
-            checkpoint(&db, "wss://relay.example", "first").unwrap(),
-            Some(30)
-        );
-        assert_eq!(
-            checkpoint(&db, "wss://relay.example", "second").unwrap(),
-            None
-        );
+        let active = checkpoints.lease(relay, "first");
+        assert_eq!(save("second", 20), None);
+        assert_eq!(checkpoint(&db, relay, "first").unwrap(), Some(10));
+        drop(active);
+
+        assert_eq!(save("second", 20), Some(20));
+        assert_eq!(checkpoint(&db, relay, "first").unwrap(), None);
+        assert_eq!(checkpoint(&db, relay, "second").unwrap(), Some(20));
+        assert_eq!(checkpoint(&db, relay, "notifications:p").unwrap(), Some(15));
     }
 
     #[test]
@@ -676,7 +768,6 @@ mod tests {
                 through: None,
                 resume: None,
                 coverage_since,
-                stable: false,
                 clear_resume: Some(resume(101, 1)),
                 max_scopes: 10,
             },
@@ -976,7 +1067,9 @@ pub(crate) async fn req_matching(
                         Ok(RelayMessage::Closed {
                             subscription_id, ..
                         }) if *subscription_id == id => return Ok(CoverageState::Partial),
-                        Err(_) => response.invalid = response.invalid.saturating_add(1),
+                        Err(_) if event_envelope_matches(&raw.text, &id) => {
+                            response.invalid = response.invalid.saturating_add(1);
+                        }
                         _ => {}
                     },
                     Ok(Frame::Overflow) => return Ok(CoverageState::Interrupted),
@@ -1167,6 +1260,7 @@ pub(crate) enum WindowHistoryLane {
     Latest,
     CatchUp,
     Older,
+    Related,
 }
 
 impl Scope {
@@ -1188,6 +1282,24 @@ impl Scope {
         self
     }
 
+    pub(crate) fn related(mut filter: Filter, now: UtcTimestamp) -> Option<Self> {
+        let since = filter
+            .since
+            .take()
+            .map_or(Some(UtcTimestamp::UNIX_EPOCH), |since| {
+                time::from_seconds(since.as_secs())
+            })?;
+        let until = filter
+            .until
+            .take()
+            .and_then(|until| time::from_seconds(until.as_secs()))
+            .map_or(now, |until| until.min(now));
+        filter.limit = None;
+        (since <= until).then(|| {
+            Self::new(filter, History { since, until }).stable_window(WindowHistoryLane::Related)
+        })
+    }
+
     fn stable(&self) -> bool {
         !matches!(self.identity, ScopeIdentity::ExactRange)
     }
@@ -1204,6 +1316,7 @@ impl Scope {
                 let lane = match lane {
                     WindowHistoryLane::Latest => "history".to_owned(),
                     WindowHistoryLane::CatchUp => "catch-up".to_owned(),
+                    WindowHistoryLane::Related => "related".to_owned(),
                     WindowHistoryLane::Older => format!(
                         "older:{}",
                         self.range
@@ -1237,7 +1350,7 @@ pub(crate) async fn history(
     operation: &Operation,
 ) -> Result<(u64, Vec<Coverage>), SocialError> {
     let key = scope.key();
-    let (progress, cache_epoch) = session
+    let (progress, cache_epoch, _checkpoint) = session
         .with_store(operation, |store| {
             Ok((
                 prepare_progress(
@@ -1248,6 +1361,7 @@ pub(crate) async fn history(
                     scope.stable(),
                 )?,
                 store.cache_epoch(),
+                store.checkpoints.lease(relay_url, &key),
             ))
         })
         .await?;
@@ -1265,10 +1379,19 @@ pub(crate) async fn history(
             })
         })
         .unwrap_or(scope.range.since);
-    let mut width = resume.map_or(HISTORY_STEP, |resume| resume.width);
+    let max_width = if matches!(
+        scope.identity,
+        ScopeIdentity::Window(WindowHistoryLane::Related)
+    ) {
+        scope.range.until - scope.range.since
+    } else {
+        HISTORY_STEP
+    };
+    let mut width = resume.map_or(max_width, |resume| resume.width);
     let requested_until = time::to_nostr(scope.range.until).as_secs();
     let mut complete_through = previous.map(|through| through.min(requested_until));
     let mut reports = Vec::new();
+    let mut try_negentropy = true;
     for _ in 0..8 {
         let until = time::shift(since, width).min(scope.range.until);
         let filter = scope
@@ -1281,26 +1404,34 @@ pub(crate) async fn history(
                 if store.cache_epoch() != cache_epoch {
                     return Err(SocialError::CommitUnconfirmed);
                 }
-                store.public()?.reconcile_items_from(
-                    &filter,
-                    MAX_NEG_ITEMS as i32,
-                    scope.relay_specific.then_some(relay_url),
-                )
+                if try_negentropy {
+                    store.public()?.reconcile_items_from(
+                        &filter,
+                        MAX_NEG_ITEMS as i32,
+                        scope.relay_specific.then_some(relay_url),
+                    )
+                } else {
+                    Ok(None)
+                }
             })
             .await?;
         let (response, negotiated) = match local {
             Some(items) => match negotiate(peer, &filter, items, operation).await {
                 Ok(ids) => (download(peer, &filter, ids, operation).await, true),
-                Err(_) => (
-                    req(peer, &filter.clone().limit(LIMIT), LIMIT, operation).await,
-                    false,
-                ),
+                Err(_) => {
+                    try_negentropy = false;
+                    (
+                        req(peer, &filter.limit(LIMIT), LIMIT, operation).await,
+                        false,
+                    )
+                }
             },
             None => (
                 req(peer, &filter.limit(LIMIT), LIMIT, operation).await,
                 false,
             ),
         };
+        let oldest = response.events.iter().map(|event| event.created_at).min();
         let mut report = Coverage {
             relay_url: relay_url.to_owned(),
             scope: key.clone(),
@@ -1329,13 +1460,24 @@ pub(crate) async fn history(
                 width: if width.is_zero() {
                     time::SECOND
                 } else {
-                    (width * 2).min(HISTORY_STEP)
+                    (width * 2).min(max_width)
                 },
             })
         };
         let resume = match report.state {
             CoverageState::Complete => advance(),
-            CoverageState::LimitTruncated => narrower_continuation(since, until).or_else(advance),
+            CoverageState::LimitTruncated => narrower_continuation(since, until)
+                .map(|mut next| {
+                    // On a newest-first relay this skips the already downloaded page.
+                    // Coverage still requires querying both sides of the split.
+                    if let Some(oldest) = oldest.and_then(|at| time::from_seconds(at.as_secs()))
+                        && oldest - since > next.width + time::SECOND
+                    {
+                        next.width = oldest - since - time::SECOND;
+                    }
+                    next
+                })
+                .or_else(advance),
             _ => None,
         };
         let clear_resume = resume.is_none().then_some(Continuation { since, width });
@@ -1349,7 +1491,7 @@ pub(crate) async fn history(
                     if store.cache_epoch() != cache_epoch {
                         return Err(SocialError::CommitUnconfirmed);
                     }
-                    save_progress(
+                    save_checkpoint(
                         &store.private,
                         relay_url,
                         &key,
@@ -1357,10 +1499,10 @@ pub(crate) async fn history(
                             through: (complete && contiguous).then_some(report.until),
                             resume,
                             coverage_since,
-                            stable: scope.stable(),
                             clear_resume,
                             max_scopes: MAX_RELAY_COVERAGE_SCOPES,
                         },
+                        &store.checkpoints,
                     )
                 })
                 .await
@@ -1372,8 +1514,7 @@ pub(crate) async fn history(
                     report.complete_through = complete_through;
                 }
                 Ok(None) => {
-                    // Keep existing checkpoints intact; report incomplete coverage when the
-                    // account has reached its bounded checkpoint budget.
+                    // All eviction candidates may be in use by other synchronization tasks.
                     report.state = CoverageState::Partial;
                     report.complete_through = complete_through;
                 }
@@ -1587,7 +1728,7 @@ pub(crate) async fn live_filters(
     }
 }
 
-pub(crate) async fn related(
+pub(crate) async fn exact_references(
     session: &SocialSession,
     peer: &Peer,
     relay_url: &str,
@@ -1597,44 +1738,52 @@ pub(crate) async fn related(
     let mut batches = Vec::new();
     let mut exact = Vec::new();
     let mut slots = 0;
-    let mut broad = Vec::new();
     for filter in filters {
-        if let Some(ids) = &filter.ids {
-            let ids: Vec<_> = ids.iter().copied().collect();
-            for ids in ids.chunks(LIMIT - 1) {
-                // Leave room for EOSE before the relay response limit.
-                if slots + ids.len() >= LIMIT {
-                    batches.push(std::mem::take(&mut exact));
-                    slots = 0;
-                }
-                let mut part = filter.clone();
-                part.ids = Some(ids.iter().copied().collect());
-                slots += ids.len();
-                exact.push(part.limit(ids.len()));
+        let ids = filter
+            .ids
+            .as_ref()
+            .ok_or(SocialError::InvalidConfiguration)?;
+        let ids: Vec<_> = ids.iter().copied().collect();
+        for ids in ids.chunks(LIMIT - 1) {
+            // Leave room for EOSE before the relay response limit.
+            if slots + ids.len() >= LIMIT {
+                batches.push(std::mem::take(&mut exact));
+                slots = 0;
             }
-        } else {
-            broad.push(
-                filter
-                    .clone()
-                    .limit(filter.limit.unwrap_or(LIMIT).min(LIMIT)),
-            );
+            let mut part = filter.clone();
+            part.ids = Some(ids.iter().copied().collect());
+            slots += ids.len();
+            exact.push(part.limit(ids.len()));
         }
     }
-    batches.extend([exact, broad].into_iter().filter(|batch| !batch.is_empty()));
+    if !exact.is_empty() {
+        batches.push(exact);
+    }
     let mut state = CoverageState::Complete;
     for filters in batches {
-        operation.check()?;
-        let response = req_many(peer, &filters, LIMIT, operation).await;
-        for event in response.events {
-            session
-                .commit_from(event, Some(relay_url), operation)
-                .await?;
-        }
+        let response = read_matching(session, peer, relay_url, &filters, operation).await?;
         if state == CoverageState::Complete {
-            state = response.state;
+            state = response;
         }
     }
     Ok(state)
+}
+
+pub(crate) async fn read_matching(
+    session: &SocialSession,
+    peer: &Peer,
+    relay_url: &str,
+    filters: &[Filter],
+    operation: &Operation,
+) -> Result<CoverageState, SocialError> {
+    operation.check()?;
+    let response = req_many(peer, filters, LIMIT, operation).await;
+    for event in response.events {
+        session
+            .commit_from(event, Some(relay_url), operation)
+            .await?;
+    }
+    Ok(response.state)
 }
 
 pub(crate) fn unavailable(relay_url: String, scope: &Scope) -> Coverage {

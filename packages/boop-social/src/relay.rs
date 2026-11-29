@@ -7,8 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures::stream::SplitSink;
-use futures::{Sink, SinkExt, StreamExt};
+use futures::{Sink, SinkExt, Stream, StreamExt};
 use ipnet::IpNet;
 use nostr::prelude::{ClientMessage, Event, EventId, Filter, RelayMessage};
 use nostr::types::Url;
@@ -156,20 +155,20 @@ impl WebSocketTransport for CheckedTransport {
                 .await
                 .map_err(Error::transport)?;
             operation.check().map_err(Error::transport)?;
-            let (sink, stream) = socket.split();
             let incoming = Incoming(channel.clone(), self.frame_bytes.clone());
+            let (sink, stream) = CheckedSocket {
+                socket,
+                policy: self.policy.clone(),
+                channel,
+                pending_event: None,
+            }
+            .split();
             Ok((
-                Box::pin(CheckedSink {
-                    sink,
-                    policy: self.policy.clone(),
-                    channel,
-                    pending_event: None,
-                }) as WebSocketSink,
+                Box::pin(sink) as WebSocketSink,
                 Box::pin(
                     stream
                         .take_until(self.policy.clone().cancelled_owned())
-                        .map(move |frame| {
-                            let message = native_message(frame);
+                        .map(move |message| {
                             if let Ok(Message::Text(raw)) = &message {
                                 incoming.observe(raw);
                             }
@@ -181,32 +180,48 @@ impl WebSocketTransport for CheckedTransport {
     }
 }
 
-struct CheckedSink {
-    sink: SplitSink<TungsteniteStream<MaybeTlsStream<TcpStream>>, NativeMessage>,
+struct CheckedSocket {
+    socket: TungsteniteStream<MaybeTlsStream<TcpStream>>,
     policy: CancellationToken,
     channel: Arc<RelayChannel>,
-    pending_event: Option<(EventId, Operation)>,
+    pending_event: Option<Operation>,
 }
 
-impl Sink<Message> for CheckedSink {
-    type Error = Error;
-
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        if self.policy.is_cancelled() {
-            return Poll::Ready(Err(Error::transport(SocialError::Cancelled)));
-        }
-        if let Some((_, operation)) = &self.pending_event
-            && let Err(error) = operation.check()
-        {
-            return Poll::Ready(Err(Error::transport(error)));
-        }
-        self.sink.poll_ready_unpin(cx).map_err(Error::transport)
-    }
-
-    fn start_send(mut self: Pin<&mut Self>, frame: Message) -> Result<(), Error> {
+impl CheckedSocket {
+    fn check(&self) -> Result<(), Error> {
         if self.policy.is_cancelled() {
             return Err(Error::transport(SocialError::Cancelled));
         }
+        self.pending_event
+            .as_ref()
+            .map_or(Ok(()), Operation::check)
+            .map_err(Error::transport)
+    }
+}
+
+impl Stream for CheckedSocket {
+    type Item = Result<Message, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Err(error) = self.check() {
+            return Poll::Ready(Some(Err(error)));
+        }
+        self.socket
+            .poll_next_unpin(cx)
+            .map(|frame| frame.map(native_message))
+    }
+}
+
+impl Sink<Message> for CheckedSocket {
+    type Error = Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        self.check()?;
+        self.socket.poll_ready_unpin(cx).map_err(Error::transport)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, frame: Message) -> Result<(), Error> {
+        self.check()?;
         if let Message::Text(text) = &frame {
             match ClientMessage::from_json(text) {
                 Ok(ClientMessage::Event(event)) => {
@@ -215,19 +230,19 @@ impl Sink<Message> for CheckedSink {
                     {
                         return Err(Error::transport(SocialError::InvalidEvent));
                     }
-                    let operation = self
-                        .channel
-                        .sends
-                        .lock()
-                        .unwrap()
-                        .get(&event.id)
-                        .map(|pending| pending.operation.clone())
+                    let channel = self.channel.clone();
+                    let mut sends = channel.sends.lock().unwrap();
+                    let pending = sends
+                        .get_mut(&event.id)
                         .ok_or_else(|| Error::transport(SocialError::PublicationConflict))?;
+                    let operation = pending.operation.clone();
                     operation.check().map_err(Error::transport)?;
-                    self.sink
+                    // Tungstenite can write to the socket inside start_send.
+                    pending.dispatched = true;
+                    self.socket
                         .start_send_unpin(frame.into())
                         .map_err(Error::transport)?;
-                    self.pending_event = Some((event.id, operation));
+                    self.pending_event = Some(operation);
                     return Ok(());
                 }
                 Ok(ClientMessage::Auth(_)) => return Ok(()),
@@ -237,58 +252,29 @@ impl Sink<Message> for CheckedSink {
                 _ => {}
             }
         }
-        self.sink
+        self.socket
             .start_send_unpin(frame.into())
             .map_err(Error::transport)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        if self.policy.is_cancelled() {
-            return Poll::Ready(Err(Error::transport(SocialError::Cancelled)));
-        }
-        if let Some((_, operation)) = &self.pending_event
-            && let Err(error) = operation.check()
-        {
-            return Poll::Ready(Err(Error::transport(error)));
-        }
-        let channel = self.channel.clone();
-        let flushing = self
-            .pending_event
-            .as_ref()
-            .map(|(id, _)| (*id, channel.sends.lock().unwrap()));
-        let flushed = self.sink.poll_flush_unpin(cx);
-        if let Some((id, mut sends)) = flushing
-            && let Some(pending) = sends.get_mut(&id)
-        {
-            pending.dispatched = true;
-        }
-        match flushed {
+        self.check()?;
+        match self.socket.poll_flush_unpin(cx) {
             Poll::Ready(Ok(())) => {
                 self.pending_event = None;
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(Error::transport(error))),
             Poll::Pending => {
-                if let Some((_, operation)) = &self.pending_event
-                    && let Err(error) = operation.check()
-                {
-                    return Poll::Ready(Err(Error::transport(error)));
-                }
+                self.check()?;
                 Poll::Pending
             }
         }
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        if self.policy.is_cancelled() {
-            return Poll::Ready(Err(Error::transport(SocialError::Cancelled)));
-        }
-        if let Some((_, operation)) = &self.pending_event
-            && let Err(error) = operation.check()
-        {
-            return Poll::Ready(Err(Error::transport(error)));
-        }
-        self.sink.poll_close_unpin(cx).map_err(Error::transport)
+        self.check()?;
+        self.socket.poll_close_unpin(cx).map_err(Error::transport)
     }
 }
 
@@ -435,7 +421,9 @@ impl Incoming {
         if self.0.frames.receiver_count() == 0 {
             return;
         }
-        if let Ok(RelayMessage::Ok { event_id, .. }) = RelayMessage::from_json(raw.as_bytes()) {
+        let acknowledgement = if let Ok(RelayMessage::Ok { event_id, .. }) =
+            RelayMessage::from_json(raw.as_bytes())
+        {
             let sends = self.0.sends.lock().unwrap();
             if !sends
                 .get(&event_id)
@@ -443,7 +431,10 @@ impl Incoming {
             {
                 return;
             }
-        }
+            Some(sends)
+        } else {
+            None
+        };
         let Ok(permit) = self.1.clone().try_acquire_many_owned(raw.len() as u32) else {
             let _ = self.0.frames.send(Frame::Overflow);
             return;
@@ -453,6 +444,7 @@ impl Incoming {
             _permit: permit,
         });
         let _ = self.0.frames.send(Frame::Text(text));
+        drop(acknowledgement);
     }
 }
 
@@ -719,27 +711,36 @@ impl Peer {
         event: &Event,
         operation: &Operation,
         before_send: impl std::future::Future<Output = Result<(), SocialError>>,
-    ) -> Result<(bool, String), SocialError> {
-        let _sending = operation
+    ) -> SendOutcome {
+        let Ok(_sending) = operation
             .wait(async { Ok(self.sending.lock().await) })
-            .await?;
-        operation.wait(before_send).await?;
+            .await
+        else {
+            return SendOutcome::NotDispatched;
+        };
+        if operation.wait(before_send).await.is_err() {
+            return SendOutcome::NotDispatched;
+        }
         // Subscribe only after authorization, then register the pending event before
         // dispatch. This captures an immediate ACK without accepting an old one.
-        let mut incoming = self.frames();
-        let guard = Sending {
+        let mut guard = Sending {
             channel: &self.channel,
-            event: event.id,
+            event: Some(event.id),
         };
-        self.channel.sends.lock().unwrap().insert(
-            event.id,
-            PendingSend {
-                operation: operation.clone(),
-                dispatched: false,
-            },
-        );
+        let mut incoming = {
+            let mut sends = self.channel.sends.lock().unwrap();
+            let incoming = self.frames();
+            sends.insert(
+                event.id,
+                PendingSend {
+                    operation: operation.clone(),
+                    dispatched: false,
+                },
+            );
+            incoming
+        };
         let mut acknowledged = None;
-        let result = operation
+        let _ = operation
             .wait(async {
                 self.relay
                     .send_msg(ClientMessage::event(event.clone()))
@@ -765,8 +766,13 @@ impl Peer {
                 }
             })
             .await;
-        drop(guard);
-        acknowledged.ok_or_else(|| result.err().unwrap_or(SocialError::Relay))
+        let dispatched = guard.remove().is_some_and(|pending| pending.dispatched);
+        match acknowledged {
+            Some((true, _)) => SendOutcome::Accepted,
+            Some((false, message)) => SendOutcome::Rejected(message),
+            None if dispatched => SendOutcome::Unacknowledged,
+            None => SendOutcome::NotDispatched,
+        }
     }
 
     pub(crate) async fn fetch_exact(
@@ -793,12 +799,26 @@ impl Peer {
 
 struct Sending<'a> {
     channel: &'a RelayChannel,
-    event: EventId,
+    event: Option<EventId>,
+}
+
+pub(crate) enum SendOutcome {
+    Accepted,
+    Rejected(String),
+    Unacknowledged,
+    NotDispatched,
+}
+
+impl Sending<'_> {
+    fn remove(&mut self) -> Option<PendingSend> {
+        let event = self.event.take()?;
+        self.channel.sends.lock().unwrap().remove(&event)
+    }
 }
 
 impl Drop for Sending<'_> {
     fn drop(&mut self) {
-        self.channel.sends.lock().unwrap().remove(&self.event);
+        self.remove();
     }
 }
 
@@ -884,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn acknowledgement_is_ignored_until_the_event_flush_starts() {
+    fn acknowledgement_is_ignored_until_dispatch() {
         let frames = broadcast::channel(4).0;
         let mut received = frames.subscribe();
         let channel = Arc::new(RelayChannel {
@@ -924,5 +944,82 @@ mod tests {
             .dispatched = true;
         incoming.observe(&acknowledgement);
         assert!(matches!(received.try_recv(), Ok(Frame::Text(_))));
+    }
+
+    #[rstest::rstest]
+    #[case::cancelled_while_buffered(true)]
+    #[case::forwarded_to_tungstenite(false)]
+    #[tokio::test]
+    async fn queued_event_is_unexposed_until_the_checked_socket_writes(#[case] cancelled: bool) {
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut socket = accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                match socket.next().await {
+                    Some(Ok(NativeMessage::Text(text))) => {
+                        match ClientMessage::from_json(text.as_str()).unwrap() {
+                            ClientMessage::Event(event) => Some(event.id),
+                            _ => panic!("unexpected client message"),
+                        }
+                    }
+                    _ => None,
+                }
+            });
+            let tcp = TcpStream::connect(address).await.unwrap();
+            let (socket, _) =
+                client_async_tls_with_config(format!("ws://{address}"), tcp, None, None)
+                    .await
+                    .unwrap();
+            let policy = CancellationToken::new();
+            let event = EventBuilder::new(Kind::TextNote, "buffered check")
+                .finalize(&Keys::generate())
+                .unwrap();
+            let cancellation = crate::SocialCancellation::new();
+            let channel = Arc::new(RelayChannel {
+                frames: broadcast::channel(4).0,
+                sends: Mutex::new(BTreeMap::from([(
+                    event.id,
+                    PendingSend {
+                        operation: Operation::new(
+                            policy.clone(),
+                            cancellation.clone(),
+                            CancellationToken::new(),
+                            None,
+                        ),
+                        dispatched: false,
+                    },
+                )])),
+            });
+            let (mut sink, stream) = CheckedSocket {
+                socket,
+                policy,
+                channel: channel.clone(),
+                pending_event: None,
+            }
+            .split();
+            sink.feed(Message::Text(ClientMessage::event(event.clone()).as_json()))
+                .await
+                .unwrap();
+            assert!(!channel.sends.lock().unwrap()[&event.id].dispatched);
+            if cancelled {
+                cancellation.cancel();
+            }
+            assert_eq!(sink.flush().await.is_ok(), !cancelled);
+            assert_eq!(
+                channel.sends.lock().unwrap()[&event.id].dispatched,
+                !cancelled
+            );
+            drop((sink, stream));
+            assert_eq!(server.await.unwrap(), (!cancelled).then_some(event.id));
+        })
+        .await
+        .unwrap();
     }
 }

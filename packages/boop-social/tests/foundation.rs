@@ -162,7 +162,7 @@ impl HostSigner for TestSigner {
 
     async fn sign_event(&self, request: SignEventRequest) -> Result<String, HostError> {
         assert_eq!(request.version, 1);
-        assert_eq!(request.purpose, SigningPurpose::PublicTextNote);
+        assert_eq!(request.purpose, SigningPurpose::PublicEvent);
         self.authorize(request.account, request.generation).await?;
         let mut unsigned = UnsignedEvent::from_json(request.unsigned_json).unwrap();
         assert_eq!(unsigned.id, Some(unsigned.compute_id()));
@@ -194,11 +194,26 @@ impl HostSigner for TestSigner {
     }
 }
 
-async fn sign(session: &Arc<SocialSession>) -> Result<String, SocialError> {
+async fn queue(
+    session: &Arc<SocialSession>,
+    token: &str,
+) -> Result<boop_social::Publication, SocialError> {
     session
         .clone()
-        .sign_note("standalone test".into(), SocialCancellation::new())
+        .publish_post(
+            token.into(),
+            common::text_post(token),
+            SocialCancellation::new(),
+        )
         .await
+}
+
+async fn writing(session: &Arc<SocialSession>) {
+    session
+        .clone()
+        .configure_relays(vec![write_relay("ws://127.0.0.1:9")])
+        .await
+        .unwrap();
 }
 
 #[rstest]
@@ -293,7 +308,7 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(r
     .await;
     let returned = session
         .clone()
-        .retained_signed_event(job.event_id.unwrap())
+        .retained_signed_event_json(job.event_id.unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -304,16 +319,16 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(r
 
     let id = event.id.to_hex();
     assert_eq!(
-        session.clone().cached_event(id.clone()).await.unwrap(),
+        session.clone().cached_event_json(id.clone()).await.unwrap(),
         Some(returned.clone())
     );
     assert_eq!(
-        session.clone().recent_notes(10).await.unwrap(),
+        session.clone().recent_cached_notes_json(10).await.unwrap(),
         vec![returned]
     );
     let private = session
         .clone()
-        .retained_signed_event(id.clone())
+        .retained_signed_event_json(id.clone())
         .await
         .unwrap()
         .unwrap();
@@ -329,13 +344,13 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(r
 
     session.clone().reset_cache().await.unwrap();
     assert_eq!(
-        session.clone().cached_event(id.clone()).await.unwrap(),
+        session.clone().cached_event_json(id.clone()).await.unwrap(),
         None
     );
     assert!(
         session
             .clone()
-            .retained_signed_event(id.clone())
+            .retained_signed_event_json(id.clone())
             .await
             .unwrap()
             .is_some()
@@ -353,7 +368,7 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(r
     assert!(
         reopened
             .clone()
-            .retained_signed_event(id)
+            .retained_signed_event_json(id)
             .await
             .unwrap()
             .is_some()
@@ -364,7 +379,10 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(r
         .await
         .unwrap();
     assert!(!file.exists());
-    assert!(matches!(sign(&reopened).await, Err(SocialError::Retired)));
+    assert!(matches!(
+        queue(&reopened, "retired").await,
+        Err(SocialError::Retired)
+    ));
     engine.shutdown().await.unwrap();
     relay.shutdown();
 }
@@ -374,19 +392,25 @@ async fn local_relay_round_trip_retains_private_state_across_reset_and_reopens(r
 #[case::substituted_content(Signing::Substituted)]
 #[tokio::test]
 async fn refuses_invalid_signatures(root: TempDir, #[case] signing: Signing) {
-    let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
+    let engine = SocialEngine::new(options(&root, 5000, true)).unwrap();
     let session = enable(&engine, &TestSigner::new(signing)).await;
-    assert!(matches!(
-        sign(&session).await,
-        Err(SocialError::InvalidSignature)
-    ));
+    writing(&session).await;
+    queue(&session, "invalid-signature").await.unwrap();
+    let rejected = await_publication(
+        &session,
+        "invalid-signature",
+        Duration::from_secs(5),
+        |job| job.state == PublicationState::Rejected,
+    )
+    .await;
+    assert!(rejected.event_id.is_none());
     engine.shutdown().await.unwrap();
 }
 
 #[rstest]
 #[tokio::test]
 async fn refuses_mismatched_identity(root: TempDir) {
-    let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
+    let engine = SocialEngine::new(options(&root, 5000, true)).unwrap();
     let account = TestSigner::new(Signing::Correct);
     let other = TestSigner::new(Signing::Correct);
     let session = engine
@@ -395,107 +419,123 @@ async fn refuses_mismatched_identity(root: TempDir) {
         .await
         .unwrap();
     assert!(matches!(
-        sign(&session).await,
+        queue(&session, "denied").await,
         Err(SocialError::Unauthorized)
     ));
     session.clone().set_policy(ENABLED).unwrap();
-    assert!(matches!(
-        sign(&session).await,
-        Err(SocialError::IdentityMismatch)
-    ));
+    writing(&session).await;
+    queue(&session, "denied").await.unwrap();
+    let rejected = await_publication(&session, "denied", Duration::from_secs(5), |job| {
+        job.state == PublicationState::Rejected
+    })
+    .await;
+    assert!(rejected.event_id.is_none());
     engine.shutdown().await.unwrap();
 }
 
 #[rstest]
 #[tokio::test]
 async fn cancellation_lock_and_switch_revoke_in_flight_signing(root: TempDir) {
-    async fn wait_for_signer(
-        signer: &TestSigner,
-        operation: &mut tokio::task::JoinHandle<Result<String, SocialError>>,
-    ) {
-        tokio::select! {
-            () = signer.entered.notified() => {}
-            result = operation => panic!("signing ended before reaching the signer: {result:?}"),
-            () = tokio::time::sleep(Duration::from_secs(4)) => panic!("signer was never reached"),
-        }
+    async fn wait_for_signer(signer: &TestSigner) {
+        tokio::time::timeout(Duration::from_secs(4), signer.entered.notified())
+            .await
+            .unwrap();
     }
-    let engine = SocialEngine::new(options(&root, 5000, false)).unwrap();
+
+    let engine = SocialEngine::new(options(&root, 10_000, true)).unwrap();
     let old_signer = TestSigner::new(Signing::Pending);
     let old = enable(&engine, &old_signer).await;
-    let cancel = SocialCancellation::new();
-    let mut operation = tokio::spawn(old.clone().sign_note("cancel".into(), cancel.clone()));
-    wait_for_signer(&old_signer, &mut operation).await;
-    assert!(matches!(sign(&old).await, Err(SocialError::Busy)));
-    cancel.cancel();
-    assert!(matches!(
-        operation.await.unwrap(),
-        Err(SocialError::Cancelled)
-    ));
-
-    let mut operation = tokio::spawn(
+    writing(&old).await;
+    queue(&old, "cancel").await.unwrap();
+    wait_for_signer(&old_signer).await;
+    assert_eq!(
         old.clone()
-            .sign_note("lock".into(), SocialCancellation::new()),
+            .cancel_publication("cancel".into())
+            .await
+            .unwrap()
+            .state,
+        PublicationState::Cancelled
     );
-    wait_for_signer(&old_signer, &mut operation).await;
+
+    queue(&old, "lock").await.unwrap();
+    wait_for_signer(&old_signer).await;
     old.clone()
         .set_policy(SessionPolicy {
             unlocked: false,
             ..ENABLED
         })
         .unwrap();
-    old.clone().set_policy(ENABLED).unwrap();
     assert!(matches!(
-        operation.await.unwrap(),
-        Err(SocialError::Cancelled)
+        queue(&old, "locked").await,
+        Err(SocialError::Unauthorized)
     ));
+    old.clone().set_policy(ENABLED).unwrap();
 
-    let mut operation = tokio::spawn(
-        old.clone()
-            .sign_note("switch".into(), SocialCancellation::new()),
-    );
-    wait_for_signer(&old_signer, &mut operation).await;
+    queue(&old, "switch").await.unwrap();
+    wait_for_signer(&old_signer).await;
     let new_signer = TestSigner::new(Signing::Correct);
     let active = enable(&engine, &new_signer).await;
-    assert!(matches!(
-        operation.await.unwrap(),
-        Err(SocialError::Cancelled)
-    ));
+    writing(&active).await;
     assert!(matches!(
         old.clone().set_policy(ENABLED),
         Err(SocialError::Retired)
     ));
+    assert!(matches!(
+        queue(&old, "old").await,
+        Err(SocialError::Retired)
+    ));
     engine.clone().retire(old.generation()).await.unwrap();
+
+    queue(&active, "current").await.unwrap();
+    let signed = await_publication(&active, "current", Duration::from_secs(5), |job| {
+        job.event_id.is_some()
+    })
+    .await;
+    let json = active
+        .clone()
+        .retained_signed_event_json(signed.event_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        Event::from_json(sign(&active).await.unwrap())
-            .unwrap()
-            .pubkey,
+        Event::from_json(json).unwrap().pubkey,
         new_signer.keys.public_key()
     );
 
     active.invalidate();
-    assert!(matches!(sign(&active).await, Err(SocialError::Retired)));
+    assert!(matches!(
+        queue(&active, "retired").await,
+        Err(SocialError::Retired)
+    ));
     engine.shutdown().await.unwrap();
 }
 
 #[rstest]
 #[tokio::test]
 async fn host_deadline_and_mdk_style_authorization_revocation(root: TempDir) {
-    let engine = SocialEngine::new(options(&root, 300, false)).unwrap();
+    let engine = SocialEngine::new(options(&root, 300, true)).unwrap();
     let blocked = TestSigner::new(Signing::Pending);
     let session = enable(&engine, &blocked).await;
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), sign(&session))
-            .await
-            .unwrap(),
-        Err(SocialError::Deadline)
-    ));
+    writing(&session).await;
+    queue(&session, "deadline").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), blocked.entered.notified())
+        .await
+        .unwrap();
+    let retry = await_publication(&session, "deadline", Duration::from_secs(3), |job| {
+        job.state == PublicationState::RetryPending
+    })
+    .await;
+    assert!(retry.event_id.is_none());
     let signer = TestSigner::new(Signing::Correct);
     let session = enable(&engine, &signer).await;
     signer.scope.store(false, Ordering::Release);
-    assert!(matches!(
-        sign(&session).await,
-        Err(SocialError::Unauthorized)
-    ));
+    writing(&session).await;
+    queue(&session, "denied").await.unwrap();
+    let retry = await_publication(&session, "denied", Duration::from_secs(3), |job| {
+        job.state == PublicationState::RetryPending
+    })
+    .await;
+    assert!(retry.event_id.is_none());
     engine.shutdown().await.unwrap();
 }
 
@@ -519,7 +559,7 @@ async fn rejects_private_events_and_requires_opt_in_for_loopback(root: TempDir) 
         assert!(
             session
                 .clone()
-                .cached_event(event.id.to_hex())
+                .cached_event_json(event.id.to_hex())
                 .await
                 .unwrap()
                 .is_none()
@@ -532,7 +572,13 @@ async fn rejects_private_events_and_requires_opt_in_for_loopback(root: TempDir) 
             .await,
         Err(SocialError::UnsafeRelay)
     ));
-    assert!(session.recent_notes(5).await.unwrap().is_empty());
+    assert!(
+        session
+            .recent_cached_notes_json(5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     engine.shutdown().await.unwrap();
 }
 
@@ -562,14 +608,26 @@ async fn corrupt_cache_can_be_reset_and_root_lock_releases_after_shutdown(root: 
         .unwrap();
     assert!(account_dir.join("private.sqlite3").exists());
     let session = enable(&engine, &signer).await;
-    assert!(session.recent_notes(20).await.unwrap().is_empty());
+    assert!(
+        session
+            .recent_cached_notes_json(20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     engine.clone().shutdown().await.unwrap();
     engine.clone().shutdown().await.unwrap();
     let replacement = SocialEngine::new(options(&root, 5000, false)).unwrap();
     drop(engine);
     let restored = enable(&replacement, &signer).await;
-    assert!(restored.recent_notes(20).await.unwrap().is_empty());
+    assert!(
+        restored
+            .recent_cached_notes_json(20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     replacement.shutdown().await.unwrap();
 }
 

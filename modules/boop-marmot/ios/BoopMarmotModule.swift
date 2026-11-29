@@ -1636,13 +1636,13 @@ public final class BoopMarmotModule: Module {
   private func withSigner<T>(_ key: String, foreground: Bool = true, _ call: (Marmot) async throws -> T) async throws -> T {
     try await protocolCall {
       guard !foreground || attachmentLock.withLock({ isForeground }) else { throw problem("AccountClosed") }
-      let kit = try await runtime.beginSignerCall(key)
+      let lease = try await runtime.beginSignerCall(key)
       do {
-        let result = try await call(kit)
-        await runtime.endCall()
+        let result = try await call(lease.kit)
+        await runtime.endCall(signerGeneration: lease.generation)
         return result
       } catch {
-        await runtime.endCall()
+        await runtime.endCall(signerGeneration: lease.generation)
         throw error
       }
     }
@@ -1760,13 +1760,13 @@ public final class BoopMarmotModule: Module {
   private func withSecurityAccount<T>(_ key: String, _ call: (Marmot) async throws -> T) async throws -> T {
     try await protocolCall {
       guard self.attachmentLock.withLock({ self.isForeground }) else { throw problem("AccountClosed") }
-      let kit = try await self.runtime.beginSecurityAccountCall(key)
+      let lease = try await self.runtime.beginSignerCall(key)
       do {
-        let result = try await call(kit)
-        await self.runtime.endCall()
+        let result = try await call(lease.kit)
+        await self.runtime.endCall(signerGeneration: lease.generation)
         return result
       } catch {
-        await self.runtime.endCall()
+        await self.runtime.endCall(signerGeneration: lease.generation)
         throw error
       }
     }
@@ -2012,6 +2012,11 @@ private func groupImageInput(_ path: String) throws -> Data {
 }
 
 actor Runtime {
+  struct SignerLease {
+    let kit: Marmot
+    let generation: UUID
+  }
+
   struct Account {
     let generation = UUID()
     let key: String
@@ -2029,8 +2034,12 @@ actor Runtime {
   private var cancelledImport: String?
   private var configuration: Configuration?
   private var started = false
-  private var activeCalls = 0
+  private var accountCalls = 0
+  private var accountDrained: [CheckedContinuation<Void, Never>] = []
   private var drained: [CheckedContinuation<Void, Never>] = []
+  private var signerGeneration = UUID()
+  private var signerCalls: [UUID: Int] = [:]
+  private var signerDrained: [UUID: [CheckedContinuation<Void, Never>]] = [:]
   private var active: Account?
   private var signerAccount: String?
   private var transitioningAccounts = Set<String>()
@@ -2049,7 +2058,7 @@ actor Runtime {
 
   func beginAccountCall() throws -> Account {
     let current = try account()
-    activeCalls += 1
+    accountCalls += 1
     return current
   }
 
@@ -2084,7 +2093,10 @@ actor Runtime {
     guard try availableSigner(kit, key) else { throw problem("AccountSignedOut") }
     _ = try kit.localAccountKeyPackages(accountRef: key)
     let profile = try kit.userProfile(accountIdHex: key)
-    signerAccount = key
+    if signerAccount != key {
+      signerAccount = key
+      signerGeneration = UUID()
+    }
     return ["name": bridgeValue(profile?.displayName ?? profile?.name), "about": bridgeValue(profile?.about)]
   }
 
@@ -2092,13 +2104,13 @@ actor Runtime {
     try kit.listAccounts().contains { $0.accountIdHex == key && $0.localSigning && !$0.signedOut && !$0.unlinked }
   }
 
-  func beginSignerCall(_ key: String) throws -> Marmot {
+  func beginSignerCall(_ key: String) throws -> SignerLease {
     guard !transitioningAccounts.contains(key) else { throw problem("AccountClosed") }
     guard signerAccount == key else { throw problem("AccountClosed") }
     let kit = try existingRuntime()
     guard try availableSigner(kit, key) else { throw problem("AccountSignedOut") }
-    activeCalls += 1
-    return kit
+    signerCalls[signerGeneration, default: 0] += 1
+    return SignerLease(kit: kit, generation: signerGeneration)
   }
 
   func socialEligible(_ key: String) throws -> Bool {
@@ -2238,30 +2250,21 @@ actor Runtime {
     _ account: String, foreground: @Sendable () -> Bool, verifyAfter: Bool = true,
     action: @Sendable (Marmot) async throws -> T
   ) async throws -> T {
-    let kit: Marmot
+    let lease: SignerLease
     do {
       try Task.checkCancellation()
       guard foreground() else { throw HostError.Unauthorized }
-      kit = try beginSignerCall(account)
+      lease = try beginSignerCall(account)
     } catch {
       if verifyAfter { throw error }
       throw HostError.IdentityUnavailable
     }
-    defer { endCall() }
-    let result = try await action(kit)
+    defer { endCall(signerGeneration: lease.generation) }
+    let result = try await action(lease.kit)
     if verifyAfter {
       guard foreground(), try socialEligible(account) else { throw problem("AccountClosed") }
     }
     return result
-  }
-
-  func beginSecurityAccountCall(_ key: String) throws -> Marmot {
-    guard !transitioningAccounts.contains(key) else { throw problem("AccountClosed") }
-    guard signerAccount == key else { throw problem("AccountClosed") }
-    let kit = try existingRuntime()
-    guard try availableSigner(kit, key) else { throw problem("AccountSignedOut") }
-    activeCalls += 1
-    return kit
   }
 
   func beginSecurityEvents(_ key: String) throws -> (EventsSubscription, Bool) {
@@ -2280,13 +2283,34 @@ actor Runtime {
     return summary.unlinked
   }
 
-  func endCall() {
-    activeCalls -= 1
-    if activeCalls == 0 {
+  func endCall(signerGeneration generation: UUID? = nil) {
+    if let generation {
+      let count = signerCalls[generation, default: 0]
+      if count <= 1 {
+        signerCalls.removeValue(forKey: generation)
+        let waiters = signerDrained.removeValue(forKey: generation) ?? []
+        waiters.forEach { $0.resume() }
+      } else {
+        signerCalls[generation] = count - 1
+      }
+    } else {
+      accountCalls -= 1
+      if accountCalls == 0 {
+        let waiters = accountDrained
+        accountDrained.removeAll()
+        waiters.forEach { $0.resume() }
+      }
+    }
+    if accountCalls == 0 && signerCalls.isEmpty {
       let waiters = drained
       drained.removeAll()
       waiters.forEach { $0.resume() }
     }
+  }
+
+  private func awaitSignerCalls(_ generation: UUID) async {
+    guard signerCalls[generation, default: 0] > 0 else { return }
+    await withCheckedContinuation { signerDrained[generation, default: []].append($0) }
   }
 
   private func existingRuntime() throws -> Marmot {
@@ -2314,7 +2338,7 @@ actor Runtime {
     }
     guard transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     guard active == nil else { throw problem("AccountBusy") }
-    if activeCalls > 0 { await withCheckedContinuation { drained.append($0) } }
+    if accountCalls > 0 || !signerCalls.isEmpty { await withCheckedContinuation { drained.append($0) } }
     try await stopRuntime()
     let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
     var root = base.appendingPathComponent("marmot-accounts", isDirectory: true)
@@ -2489,7 +2513,6 @@ actor Runtime {
     }
     changingAccount = true
     defer { endTransition() }
-    if activeCalls > 0 { await withCheckedContinuation { drained.append($0) } }
     try await kit.removeAccount(accountRef: key)
   }
 
@@ -2506,7 +2529,7 @@ actor Runtime {
     guard active?.key != key else { throw problem("AccountBusy") }
     changingAccount = true
     defer { endTransition() }
-    if activeCalls > 0 { await withCheckedContinuation { drained.append($0) } }
+    if signerAccount == key { await awaitSignerCalls(signerGeneration) }
     let outcome = try await kit.signOut(accountRef: key, deleteKeyPackages: deleteKeyPackages)
     if signerAccount == key { signerAccount = nil }
     return outcome
@@ -2517,7 +2540,7 @@ actor Runtime {
     guard active?.key != key else { throw problem("AccountBusy") }
     changingAccount = true
     defer { endTransition() }
-    if activeCalls > 0 { await withCheckedContinuation { drained.append($0) } }
+    if signerAccount == key { await awaitSignerCalls(signerGeneration) }
     let outcome = try await kit.signOutAndWipe(accountRef: key)
     if signerAccount == key { signerAccount = nil }
     return outcome
@@ -2526,8 +2549,9 @@ actor Runtime {
   func releaseSigner(_ key: String) async throws {
     guard active?.key != key else { throw problem("AccountBusy") }
     guard signerAccount == key else { return }
+    let generation = signerGeneration
     signerAccount = nil
-    if activeCalls > 0 { await withCheckedContinuation { drained.append($0) } }
+    await awaitSignerCalls(generation)
   }
 
   func signIn(_ key: String) async throws {
@@ -2568,7 +2592,11 @@ actor Runtime {
       await closeWindow(id)
       notify(id)
     }
-    if activeCalls > 0 { await withCheckedContinuation { drained.append($0) } }
+    if closeRuntime || (pauseMessaging && started) {
+      if accountCalls > 0 || !signerCalls.isEmpty { await withCheckedContinuation { drained.append($0) } }
+    } else if accountCalls > 0 {
+      await withCheckedContinuation { accountDrained.append($0) }
+    }
     if closeRuntime {
       signerAccount = nil
       try await stopRuntime()

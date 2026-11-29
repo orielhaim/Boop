@@ -84,14 +84,13 @@ actor SocialHostSigner: HostSigner {
       let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       event["pubkey"] as? String == account,
       let kind = event["kind"] as? Int,
-      let tags = event["tags"] as? [Any],
+      event["tags"] is [Any],
       event["id"] as? String != nil,
       event["created_at"] as? Int != nil,
       event["content"] as? String != nil else {
       throw HostError.Unauthorized
     }
     switch request.purpose {
-    case .publicTextNote where kind == 1 && tags.isEmpty: break
     case .publicEvent where [1, 6, 7, 16, 20, 21, 22, 1018, 1068, 1111, 30023, 34235, 34236].contains(kind): break
     case .publicMediaUpload where kind == 24242 && permitsPublicMediaUpload(event): break
     case .publicList where [10001, 10003, 10015, 30000, 30003, 30004, 30005, 30006, 30007, 30015, 39089, 39092].contains(kind): break

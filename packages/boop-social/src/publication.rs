@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::MAX_NOTE_BYTES;
 use crate::host::AccountSigner;
-use crate::relay::{self, Network, RequestPriority};
+use crate::relay::{self, Network, RequestPriority, SendOutcome};
 use crate::runtime::Operation;
 use crate::{SocialCancellation, SocialSession, identity, protocol, routing};
 
@@ -1163,16 +1163,16 @@ impl SocialSession {
                 let publication = session
                     .with_store(&operation, |store| {
                         let publication = cancel(&mut store.private, &token)?;
+                        if let Some((active_token, cancellation)) =
+                            store.active_publication.as_ref()
+                            && active_token == &token
+                        {
+                            cancellation.cancel();
+                        }
                         store.notify_views();
                         Ok(publication)
                     })
                     .await?;
-                if let Some((active_token, cancellation)) =
-                    session.active_send.lock().unwrap().as_ref()
-                    && active_token == &token
-                {
-                    cancellation.cancel();
-                }
                 Ok(publication)
             },
         )
@@ -1292,7 +1292,7 @@ impl SocialSession {
                 let step = match recovery {
                     Ok(()) => {
                         needs_recovery = false;
-                        self.worker_step(&token, &network, &operation).await
+                        self.worker_step(&network, &operation).await
                     }
                     Err(error) => Err(error),
                 };
@@ -1330,7 +1330,6 @@ impl SocialSession {
 
     async fn worker_step(
         &self,
-        policy: &CancellationToken,
         network: &Network,
         operation: &Operation,
     ) -> Result<bool, SocialError> {
@@ -1365,25 +1364,35 @@ impl SocialSession {
             let _signing = operation
                 .wait(async { Ok(self.signing.lock().await) })
                 .await?;
+            let cancellation = SocialCancellation::new();
             let unsigned = self
-                .with_store(operation, |store| claim_signing(&store.private, token))
+                .with_store(operation, |store| {
+                    let unsigned = claim_signing(&store.private, token)?;
+                    if unsigned.is_some() {
+                        store.active_publication = Some((token.clone(), cancellation.clone()));
+                    }
+                    Ok(unsigned)
+                })
                 .await?;
             if let Some(unsigned) = unsigned {
                 let result = operation
+                    .with_cancellation(&cancellation)
                     .wait(signer.sign_event_async(unsigned))
                     .await
                     .and_then(|event| protocol::validate(&event).map(|_| event));
                 signed = self
                     .with_store_unchecked(|store| {
+                        store.active_publication.take();
                         let db = &mut store.private;
                         match result {
-                            Ok(event) => {
-                                if let Err(error) = finish_signing(db, token, &event) {
+                            Ok(event) => match finish_signing(db, token, &event) {
+                                Ok(_) => Ok(true),
+                                Err(SocialError::Cancelled) => Ok(false),
+                                Err(error) => {
                                     release_signing(db, token)?;
-                                    return Err(error);
+                                    Err(error)
                                 }
-                                Ok(true)
-                            }
+                            },
                             Err(
                                 SocialError::InvalidSignature
                                 | SocialError::InvalidEvent
@@ -1414,10 +1423,12 @@ impl SocialSession {
         let _slot = network
             .slot(RequestPriority::Interactive, operation)
             .await?;
+        let cancellation = SocialCancellation::new();
         let attempt = self
             .with_store(operation, |store| {
                 let attempt = claim_attempt(&mut store.private)?;
-                if attempt.is_some() {
+                if let Some(attempt) = &attempt {
+                    store.active_publication = Some((attempt.token.clone(), cancellation.clone()));
                     store.notify_views();
                 }
                 Ok(attempt)
@@ -1426,22 +1437,12 @@ impl SocialSession {
         let Some(attempt) = attempt else {
             return Ok(signed);
         };
-        let cancellation = SocialCancellation::new();
-        {
-            let mut sending = self.active_send.lock().unwrap();
-            *sending = Some((attempt.token.clone(), cancellation.clone()));
-        }
-        let operation = Operation::new(
-            policy.clone(),
-            cancellation,
-            CancellationToken::new(),
-            Some(self.options.deadline()),
-        );
+        let operation = operation.with_cancellation(&cancellation);
         let outcome = self
             .send_attempt(network, &signer, &attempt, &operation)
             .await;
-        self.active_send.lock().unwrap().take();
         self.with_store_unchecked(|store| {
+            store.active_publication.take();
             finish_attempt(&mut store.private, &attempt, outcome)?;
             store.notify_views();
             Ok(())
@@ -1470,7 +1471,6 @@ impl SocialSession {
         if peer.connect(operation).await.is_err() {
             return AttemptOutcome::Retry;
         }
-        let mut exposed = false;
         let result = peer
             .send(&attempt.event, operation, async {
                 if !self
@@ -1481,27 +1481,25 @@ impl SocialSession {
                 {
                     return Err(SocialError::Cancelled);
                 }
-                signer.authorize().await?;
-                exposed = true;
-                Ok(())
+                signer.authorize().await
             })
             .await;
         match result {
-            Ok((true, _)) => AttemptOutcome::Accepted,
-            Ok((false, message)) if message.starts_with("duplicate:") => {
+            SendOutcome::Accepted => AttemptOutcome::Accepted,
+            SendOutcome::Rejected(message) if message.starts_with("duplicate:") => {
                 match peer.fetch_exact(attempt.event.id, operation).await {
                     Ok(event) if protocol::validate(&event).is_ok() => AttemptOutcome::Accepted,
                     _ => AttemptOutcome::Unknown,
                 }
             }
-            Ok((false, message))
+            SendOutcome::Rejected(message)
                 if message.starts_with("rate-limited:") || message.starts_with("error:") =>
             {
                 AttemptOutcome::Retry
             }
-            Ok((false, _)) => AttemptOutcome::Rejected,
-            Err(_) if exposed => AttemptOutcome::Unknown,
-            Err(_) => AttemptOutcome::Retry,
+            SendOutcome::Rejected(_) => AttemptOutcome::Rejected,
+            SendOutcome::Unacknowledged => AttemptOutcome::Unknown,
+            SendOutcome::NotDispatched => AttemptOutcome::Retry,
         }
     }
 }
