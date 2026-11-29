@@ -118,6 +118,7 @@ pub(crate) struct Plan {
     pub(crate) thread_author: Option<PublicKey>,
     pub(crate) engagement: BTreeMap<String, Vec<Filter>>,
     pub(crate) engagement_hints: BTreeMap<String, Vec<String>>,
+    pub(crate) reference_demands: BTreeMap<String, Vec<(Target, Option<String>)>>,
     pub(crate) poll_votes: Vec<crate::polls::VoteScope>,
     pub(crate) hints: Vec<String>,
 }
@@ -136,6 +137,7 @@ impl Default for Plan {
             thread_author: None,
             engagement: BTreeMap::new(),
             engagement_hints: BTreeMap::new(),
+            reference_demands: BTreeMap::new(),
             poll_votes: Vec::new(),
             hints: Vec::new(),
         }
@@ -897,6 +899,11 @@ impl SocialWindow {
                         related: graph_inputs,
                         poll_votes: projection.poll_votes,
                         engagement_hints,
+                        reference_demands: if has_private_members {
+                            BTreeMap::new()
+                        } else {
+                            projection.missing_by_post
+                        },
                         hints: projection.hints,
                         ..Plan::default()
                     };
@@ -1292,6 +1299,14 @@ impl SocialWindow {
                         if self.project(&mut state, store, &operation, None).is_err() {
                             store.notify_views();
                             return Ok(());
+                        }
+                        if state.seek_older
+                            && matches!(self.source, WindowSource::Thread(_))
+                            && state.request == request
+                            && state.history_complete
+                        {
+                            state.thread_layout.finish_page_request();
+                            state.seek_older = false;
                         }
                     } else if state.snapshot.info.sync != sync {
                         let mut info = state.snapshot.info.clone();

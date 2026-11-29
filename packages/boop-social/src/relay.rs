@@ -523,6 +523,8 @@ pub enum RequestPriority {
 }
 
 pub(crate) struct Network {
+    pub(crate) policy: CancellationToken,
+    pub(crate) live_subscriptions: crate::window_sync::LiveSubscriptions,
     client: Client,
     streams: Arc<Mutex<BTreeMap<String, Arc<RelayChannel>>>>,
     leases: AsyncMutex<BTreeMap<String, (Arc<Peer>, tokio::time::Instant)>>,
@@ -547,7 +549,7 @@ impl Network {
             .connect_timeout(Duration::from_secs(5))
             .verify_subscriptions(true)
             .websocket_transport(CheckedTransport {
-                policy,
+                policy: policy.clone(),
                 dns,
                 allow_loopback,
                 frame_bytes,
@@ -555,6 +557,8 @@ impl Network {
             })
             .build();
         Self {
+            policy,
+            live_subscriptions: Default::default(),
             client,
             streams,
             leases: AsyncMutex::default(),

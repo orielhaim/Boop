@@ -39,20 +39,14 @@ pub struct SocialSession {
     pub(crate) network_changes: watch::Sender<u64>,
     pub(crate) active_search: Mutex<Option<Arc<SocialCancellation>>>,
     pub(crate) windows: Arc<Semaphore>,
-    pub(crate) live_subscriptions: crate::window_sync::LiveSubscriptions,
     pub(crate) history_gates: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
-    pub(crate) engagement_samples: Mutex<HashMap<String, tokio::time::Instant>>,
+    pub(crate) read_samples: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 #[derive(Default)]
 pub(crate) struct Authorization {
     pub(crate) retired: bool,
-    active: Option<Active>,
-}
-
-struct Active {
-    token: CancellationToken,
-    network: Arc<Network>,
+    active: Option<Arc<Network>>,
 }
 
 impl SocialSession {
@@ -67,14 +61,14 @@ impl SocialSession {
         gate
     }
 
-    pub(crate) fn engagement_sample_cached(&self, key: &str, now: tokio::time::Instant) -> bool {
-        let mut samples = self.engagement_samples.lock().unwrap();
+    pub(crate) fn read_sample_cached(&self, key: &str, now: tokio::time::Instant) -> bool {
+        let mut samples = self.read_samples.lock().unwrap();
         samples.retain(|_, expires| *expires > now);
         samples.contains_key(key)
     }
 
-    pub(crate) fn remember_engagement_sample(&self, key: String, expires: tokio::time::Instant) {
-        let mut samples = self.engagement_samples.lock().unwrap();
+    pub(crate) fn remember_read_sample(&self, key: String, expires: tokio::time::Instant) {
+        let mut samples = self.read_samples.lock().unwrap();
         samples.retain(|_, expiration| *expiration > tokio::time::Instant::now());
         if samples.len() >= 512
             && let Some(oldest) = samples
@@ -120,10 +114,7 @@ impl SocialSession {
                     self.dns.clone(),
                     self.options.allow_loopback_relay,
                 ));
-                authorization.active = Some(Active {
-                    token: token.clone(),
-                    network: network.clone(),
-                });
+                authorization.active = Some(network.clone());
                 let session = self.clone();
                 let worker_token = token.clone();
                 let worker_network = network.clone();
@@ -147,8 +138,7 @@ impl SocialSession {
                 );
             }
         } else if let Some(active) = authorization.active.take() {
-            active.token.cancel();
-            self.live_subscriptions.clear();
+            active.policy.cancel();
             self.purge_policy_state.store(true, Ordering::Release);
             let session = self.clone();
             self.tasks.spawn_on(
@@ -171,9 +161,8 @@ impl SocialSession {
         let mut authorization = self.authorization.lock().unwrap();
         authorization.retired = true;
         if let Some(active) = authorization.active.take() {
-            active.token.cancel();
+            active.policy.cancel();
         }
-        self.live_subscriptions.clear();
     }
 
     pub async fn ingest_event(
@@ -303,7 +292,7 @@ impl SocialSession {
             .active
             .as_ref()
             .ok_or(SocialError::Unauthorized)?;
-        Ok((active.token.clone(), active.network.clone()))
+        Ok((active.policy.clone(), active.clone()))
     }
 
     pub(crate) async fn close(&self) {
@@ -366,7 +355,7 @@ impl SocialSession {
                     .clone()
                     .try_acquire_owned()
                     .map_err(|_| SocialError::Busy)?;
-                (permit, active.token.clone(), active.network.clone())
+                (permit, active.policy.clone(), active.clone())
             };
             let _permit = permit;
             let operation = Operation::new(token, cancellation, dropped, budget);
@@ -462,9 +451,8 @@ mod tests {
             network_changes: watch::channel(0).0,
             active_search: Default::default(),
             windows: Arc::new(Semaphore::new(1)),
-            live_subscriptions: Default::default(),
             history_gates: Default::default(),
-            engagement_samples: Default::default(),
+            read_samples: Default::default(),
         });
         let operation = |cancel| {
             Operation::new(

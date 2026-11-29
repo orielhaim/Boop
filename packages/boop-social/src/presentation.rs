@@ -526,6 +526,7 @@ pub(crate) struct ProjectedPosts {
     pub(crate) related: Vec<Filter>,
     pub(crate) poll_votes: Vec<crate::polls::VoteScope>,
     pub(crate) missing: Vec<Filter>,
+    pub(crate) missing_by_post: BTreeMap<String, Vec<(Target, Option<String>)>>,
     pub(crate) hints: Vec<String>,
     pub(crate) next_expiration: Option<jiff::Timestamp>,
 }
@@ -816,6 +817,7 @@ impl<'a> ReadView<'a> {
             related: Vec::new(),
             poll_votes: Vec::new(),
             missing: Vec::new(),
+            missing_by_post: BTreeMap::new(),
             hints: Vec::new(),
             next_expiration: None,
         };
@@ -852,14 +854,14 @@ impl<'a> ReadView<'a> {
         }
         let latest = self.latest_many(&needed_coordinates.into_iter().collect::<Vec<_>>())?;
         let mut resolved: BTreeMap<Target, Event> = BTreeMap::new();
-        let mut missing = Vec::new();
+        let mut missing = BTreeSet::new();
         for (target, known) in targets {
             match target {
                 Target::Address(ref coordinate) => {
                     if let Some(event) = latest.get(coordinate) {
                         resolved.insert(target, event.clone());
                     } else {
-                        missing.push(target);
+                        missing.insert(target);
                     }
                 }
                 Target::Event(_) if known.is_some() => {
@@ -869,7 +871,7 @@ impl<'a> ReadView<'a> {
                     if let Some(event) = self.event(id)? {
                         resolved.insert(target, event);
                     } else {
-                        missing.push(target);
+                        missing.insert(target);
                     }
                 }
                 Target::External(_) => {}
@@ -1039,6 +1041,23 @@ impl<'a> ReadView<'a> {
         for (event, input) in events.into_iter().zip(post_inputs) {
             let state = visibility(event);
             let is_public_content = state.visible();
+            if is_public_content {
+                let dependencies: Vec<_> = input
+                    .references()
+                    .filter(|reference| missing.contains(&reference.target))
+                    .map(|reference| {
+                        (
+                            reference.target.clone(),
+                            reference.hint(self.allow_loopback),
+                        )
+                    })
+                    .collect();
+                if !dependencies.is_empty() {
+                    projected
+                        .missing_by_post
+                        .insert(event.id.to_hex(), dependencies);
+                }
+            }
             let relationship = AuthorRelationship {
                 is_self: event.pubkey == self.viewer,
                 follows: viewer_follows

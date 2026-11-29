@@ -105,6 +105,10 @@ impl ThreadLayout {
         self.pending_page.is_some()
     }
 
+    pub(crate) fn finish_page_request(&mut self) {
+        self.pending_page = None;
+    }
+
     pub(crate) fn discard_missing(&mut self, view: &ReadView<'_>) {
         let cached = |id: EventId| {
             view.db
@@ -201,7 +205,8 @@ pub(crate) fn project(
     };
     context_ids.extend(supplemental.iter().copied());
     let reply_limit = MAX_THREAD_ITEMS.saturating_sub(context_ids.len()).max(page);
-    let was_waiting_for_page = passive && layout.pending_page.is_some();
+    let was_waiting_for_page = layout.pending_page.is_some()
+        || matches!(command, Some(ThreadCommand::Next | ThreadCommand::Previous));
     let previously_retained: HashSet<_> =
         layout.retained.iter().map(|position| position.id).collect();
     let page = walk.page(layout, command, page, &fixed, navigation_id, reply_limit)?;
@@ -347,7 +352,7 @@ pub(crate) fn project(
             .iter()
             .any(|id| !previous.ancestors.contains(id))
             || (current_context.root_id.is_some() && current_context.root_id != previous.root_id);
-        if pagination_completed || !passive {
+        if pagination_completed {
             previous.replies = current_context.replies;
             previous.limited = current_context.limited;
         } else {
@@ -879,38 +884,34 @@ impl<'a, 'db> Traversal<'a, 'db> {
             first = self.first()?;
         }
 
-        let resuming_previous = layout.pending_page == Some(PageDirection::Previous);
-        if resuming_previous {
-            let current_count = if layout.initialized {
-                layout.retained.len()
-            } else {
-                layout.count
-            };
-            let mut added = 0;
-            while let Some(top) = first {
-                let Some(previous) = self.prior(top)? else {
-                    if added == 0 {
-                        layout.start = Some(top.id);
-                    }
-                    break;
-                };
-                first = Some(previous);
-                layout.start = Some(previous.id);
-                added += 1;
-                if added == size {
-                    break;
-                }
+        if layout.pending_page == Some(PageDirection::Previous) && layout.initialized {
+            let mut preceding = Vec::new();
+            let mut cursor = first;
+            while preceding.len() < size {
+                let Some(top) = cursor else { break };
+                cursor = self.prior(top)?;
+                let Some(previous) = cursor else { break };
+                preceding.push(previous);
             }
-            layout.count = (current_count + added).min(limit);
-            if added > 0 {
-                layout.pending_page = None;
+            if preceding.is_empty() {
+                return self.finish_page(layout, layout.retained.clone(), layout.next_cached);
             }
+            preceding.reverse();
+            preceding.extend_from_slice(&layout.retained);
+            let next_cached = layout.next_cached || preceding.len() > limit;
+            preceding.truncate(limit);
+            layout.count = preceding.len();
+            layout.start = preceding.first().map(|position| position.id);
+            layout.pending_page = None;
+            if layout.anchor.is_some_and(|anchor| {
+                !fixed.contains(&anchor) && !preceding.iter().any(|position| position.id == anchor)
+            }) {
+                layout.anchor = None;
+            }
+            return self.finish_page(layout, preceding, next_cached);
         }
 
-        let current_count = if matches!(command, Some(ThreadCommand::Previous)) || resuming_previous
-        {
-            layout.count
-        } else if layout.initialized {
+        let current_count = if layout.initialized {
             layout.retained.len()
         } else {
             layout.count
@@ -918,7 +919,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
         let shifting = layout.pending_page == Some(PageDirection::Next) && current_count == limit;
         let requested = if shifting {
             limit + size
-        } else if layout.pending_page.is_some() {
+        } else if layout.pending_page == Some(PageDirection::Next) {
             (current_count + size).min(limit)
         } else {
             current_count

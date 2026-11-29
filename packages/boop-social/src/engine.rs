@@ -104,9 +104,8 @@ impl SocialEngine {
                 network_changes: tokio::sync::watch::channel(0).0,
                 active_search: Default::default(),
                 windows: Arc::new(Semaphore::new(8)),
-                live_subscriptions: Default::default(),
                 history_gates: Default::default(),
-                engagement_samples: Default::default(),
+                read_samples: Default::default(),
             });
             state.active = Some(session.clone());
             Ok(session)

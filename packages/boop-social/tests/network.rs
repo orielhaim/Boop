@@ -2616,6 +2616,101 @@ async fn identical_windows_share_live_demand_and_release_it_after_suspend(
 
 #[rstest]
 #[tokio::test]
+async fn reactivating_policy_replaces_live_demand_while_old_discovery_is_pending(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::SessionPolicy;
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let mut discovery = TestRelay::run(History::WithholdEose, Vec::new(), false).await;
+    let mut read = TestRelay::run(History::Eose, Vec::new(), false).await;
+    let author = Keys::generate().public_key();
+    session
+        .clone()
+        .configure_relays(vec![
+            write_relay(&read.url),
+            RelayConfig {
+                url: discovery.url.clone(),
+                read: false,
+                write: false,
+                discovery: true,
+            },
+        ])
+        .await
+        .unwrap();
+    let source = FeedSource::Profile {
+        public_key: author.to_hex(),
+    };
+    let open = || {
+        session
+            .clone()
+            .open_feed(source.clone(), 5, SocialCancellation::new())
+    };
+    let mut old = open().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let request = discovery.requests.recv().await.unwrap();
+            if request
+                .authors
+                .is_some_and(|authors| authors.contains(&author))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    for denied in [
+        SessionPolicy {
+            unlocked: false,
+            ..common::ENABLED
+        },
+        SessionPolicy {
+            foreground: false,
+            ..common::ENABLED
+        },
+        SessionPolicy {
+            enabled: false,
+            ..common::ENABLED
+        },
+    ] {
+        session.clone().set_policy(denied).unwrap();
+        session.clone().set_policy(common::ENABLED).unwrap();
+        assert!(matches!(old.snapshot(), Err(SocialError::Closed)));
+        let current = open().await.unwrap();
+        wait_window(&current, |snapshot| {
+            snapshot.info.sync == WindowSync::Current
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let request = read.requests.recv().await.unwrap();
+                if request.limit == Some(0)
+                    && request
+                        .authors
+                        .is_some_and(|authors| authors.contains(&author))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        old.close_window();
+        old = current;
+    }
+    session.invalidate();
+    assert!(matches!(old.snapshot(), Err(SocialError::Closed)));
+    assert!(matches!(open().await, Err(SocialError::Retired)));
+    engine.shutdown().await.unwrap();
+    discovery.shutdown().await;
+    read.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_live_gap_recovers_missed_posts_without_moving_the_reading_position(
     #[future(awt)] account: TestAccount,
 ) {
@@ -2970,6 +3065,199 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
     assert_eq!(shown.target, early_target);
     assert_eq!(author_feed.snapshot().unwrap().info.pending.count, 2);
     engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn previous_thread_page_keeps_unrelated_pending_replies_out_of_its_context(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let root = note(&author, now - 3 * 86400, "root");
+    let reply = |at, text| {
+        EventBuilder::new(Kind::TextNote, text)
+            .tag(Tag::event(root.id))
+            .custom_created_at(Timestamp::from_secs(at))
+            .finalize(&author)
+            .unwrap()
+    };
+    let older = reply(now - 2 * 86400, "historical predecessor");
+    let pending = reply(now - 90000, "available before older page");
+    let presented = reply(now - 5, "presented reply");
+    let forward = reply(now - 4, "next cached reply");
+    let relay = TestRelay::run(History::Eose, vec![older.clone(), pending.clone()], false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    for event in [&root, &presented, &forward] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let window = session
+        .clone()
+        .open_thread(
+            boop_social::ContentTarget::Event {
+                id: root.id.to_hex(),
+            },
+            1,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let initial = wait_window(&window, |snapshot| {
+        snapshot.info.sync == WindowSync::Current
+    })
+    .await;
+    let initial_replies = &initial.info.thread.unwrap().replies;
+    assert_eq!(initial_replies.len(), 1);
+    assert_eq!(initial_replies[0].post_id, presented.id.to_hex());
+    session
+        .ingest_event(pending.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let showing = wait_window(&window, |snapshot| snapshot.info.pending.count == 1).await;
+    window
+        .clone()
+        .load_previous(showing.revision)
+        .await
+        .unwrap();
+    let paged = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .any(|post| post.id == older.id.to_hex())
+    })
+    .await;
+    assert_eq!(paged.info.pending.count, 1);
+    let ids = [older.id.to_hex(), presented.id.to_hex()];
+    assert_eq!(
+        paged
+            .info
+            .thread
+            .unwrap()
+            .replies
+            .into_iter()
+            .map(|reply| reply.post_id)
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(
+        paged
+            .posts
+            .iter()
+            .filter(|post| post.id != root.id.to_hex())
+            .map(|post| &post.id)
+            .collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
+    );
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn settled_feed_posts_resolve_only_their_shared_missing_previews(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::WindowActivity;
+
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let quoted_author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let passing = note(&quoted_author, now - 3, "offscreen quote");
+    let settled = note(&quoted_author, now - 2, "visible quote");
+    let mut hints =
+        TestRelay::run(History::Eose, vec![passing.clone(), settled.clone()], false).await;
+    let relay = TestRelay::run(History::Eose, Vec::new(), false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let quotes: Vec<_> = [&passing, &settled]
+        .into_iter()
+        .map(|target| {
+            EventBuilder::new(Kind::TextNote, "quote")
+                .tag(Tag::parse(["q", &target.id.to_hex(), &hints.url]).unwrap())
+                .finalize(&author)
+                .unwrap()
+        })
+        .collect();
+    for event in &quotes {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let source = FeedSource::Profile {
+        public_key: author.public_key().to_hex(),
+    };
+    let first = session
+        .clone()
+        .open_feed(source.clone(), 5, SocialCancellation::new())
+        .await
+        .unwrap();
+    let second = session
+        .clone()
+        .open_feed(source, 5, SocialCancellation::new())
+        .await
+        .unwrap();
+    let initial = wait_window(&first, |snapshot| snapshot.info.sync == WindowSync::Current).await;
+    assert_eq!(initial.posts.len(), 2);
+    assert!(
+        initial
+            .posts
+            .iter()
+            .all(|post| post.quote.as_ref().unwrap().preview.is_none())
+    );
+    assert!(hints.requests.try_recv().is_err());
+    let visible = quotes[1].id.to_hex();
+    for window in [&first, &second] {
+        window
+            .set_activity(WindowActivity::Visible, vec![visible.clone()])
+            .unwrap();
+    }
+    for window in [first, second] {
+        let resolved = wait_window(&window, |snapshot| {
+            snapshot.posts.iter().any(|post| {
+                post.id == visible
+                    && post
+                        .quote
+                        .as_ref()
+                        .is_some_and(|quote| quote.preview.is_some())
+            })
+        })
+        .await;
+        assert!(
+            resolved
+                .posts
+                .iter()
+                .filter(|post| post.id != visible)
+                .all(|post| post.quote.as_ref().unwrap().preview.is_none())
+        );
+    }
+    let request = hints.requests.try_recv().unwrap();
+    assert_eq!(
+        request.ids.unwrap().into_iter().collect::<Vec<_>>(),
+        vec![settled.id]
+    );
+    assert!(hints.requests.try_recv().is_err());
+    engine.shutdown().await.unwrap();
+    hints.shutdown().await;
     relay.shutdown().await;
 }
 
@@ -5007,9 +5295,15 @@ async fn thread_window_pages_past_equal_time_siblings_and_legacy_depth(
     assert_eq!(replies(&pinned), expected[..20]);
     assert_eq!(pinned.info.anchor.as_deref(), Some(expected[2].as_str()));
     assert!(!pinned.info.previous_cached);
+    window.clone().load_previous(pinned.revision).await.unwrap();
+    let at_start = window.snapshot().unwrap();
+    assert_eq!(at_start.posts, pinned.posts);
+    assert_eq!(at_start.info.thread, pinned.info.thread);
+    assert_eq!(at_start.info.anchor, pinned.info.anchor);
+    assert_eq!(at_start.info.pending, pinned.info.pending);
 
     let mut reached = 20;
-    let mut snapshot = pinned;
+    let mut snapshot = at_start;
     for _ in 0..8 {
         let previous = snapshot.revision;
         window.clone().load_next(previous).await.unwrap();
