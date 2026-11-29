@@ -1,5 +1,9 @@
 [fmt]
-ignorePatterns = ["src/db/migrations/", "modules/boop-marmot/sdk/"]
+ignorePatterns = [
+  "src/db/migrations/",
+  "modules/boop-marmot/sdk/",
+  "packages/boop-social/vendor/",
+]
 
 [test]
 root = "tests"

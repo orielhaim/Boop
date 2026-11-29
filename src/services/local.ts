@@ -146,7 +146,11 @@ type AccountLifecycleState = {
   action: AccountLifecycleAction | null;
   outcome: SignOutOutcome | WipeOutcome | null;
   deleteKeyPackages: boolean | null;
-  error: "operation_failed" | "local_cleanup_failed" | null;
+  error:
+    | "operation_failed"
+    | "local_cleanup_failed"
+    | "social_cleanup_failed"
+    | null;
   localDataPurged: boolean;
 };
 
@@ -1437,6 +1441,24 @@ async function start() {
             : await marmotAccounts.signOutAndWipe(account.key);
         let localDataPurged = false;
         if (outcome.localAccountRemoved) {
+          if (!outcome.socialCleanup.completed) {
+            try {
+              await marmotAccounts.retrySocialCleanup(account.key);
+              outcome = {
+                ...outcome,
+                socialCleanup: { completed: true, reason: null },
+              };
+            } catch {
+              accountLifecycle.setState({
+                phase: "failed",
+                action: "remove",
+                outcome,
+                error: "social_cleanup_failed",
+                localDataPurged: false,
+              });
+              return outcome;
+            }
+          }
           try {
             await purgeRemovedAccountData();
             localDataPurged = true;
@@ -1483,6 +1505,7 @@ async function start() {
         (!state.outcome ||
           !("localAccountRemoved" in state.outcome) ||
           !state.outcome.localAccountRemoved ||
+          !state.outcome.socialCleanup.completed ||
           !state.localDataPurged)
       )
         return false;

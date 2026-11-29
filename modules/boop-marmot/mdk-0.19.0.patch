@@ -33,30 +33,44 @@ index f8ee05e..76b9ce2 100644
          } else if let Some(target) = &self.reply_to {
              AppMessageIntent::Reply {
 diff --git a/crates/marmot-app/src/profile_publication.rs b/crates/marmot-app/src/profile_publication.rs
-index 53adb01..108b61e 100644
+index 53adb01..daf4d0c 100644
 --- a/crates/marmot-app/src/profile_publication.rs
 +++ b/crates/marmot-app/src/profile_publication.rs
-@@ -33,7 +33,8 @@ impl MarmotApp {
+@@ -33,7 +33,9 @@ impl MarmotApp {
          );
          self.publish_user_profile_to_endpoints_and_indexers(
              &account.label,
 -            profile,
++            Vec::new(),
 +            serde_json::to_string(&profile_content_json(&profile))?,
 +            0,
              endpoints,
              bootstrap.indexer_relays,
              bootstrap
-@@ -54,7 +55,8 @@ impl MarmotApp {
+@@ -41,6 +43,7 @@ impl MarmotApp {
+                 .into_iter()
+                 .chain(bootstrap.bootstrap_relays)
+                 .collect(),
++            false,
+         )
+         .await
+         .map(|_| ())
+@@ -54,10 +57,13 @@ impl MarmotApp {
      pub(crate) async fn publish_user_profile_to_endpoints_and_indexers(
          &self,
          label: &str,
 -        profile: UserProfileMetadata,
++        tags: Vec<Vec<String>>,
 +        content: String,
 +        minimum_created_at: u64,
          endpoints: Vec<TransportEndpoint>,
          indexer_relays: Vec<TransportEndpoint>,
          declared_relays: Vec<TransportEndpoint>,
-@@ -67,12 +69,12 @@ impl MarmotApp {
++        inline_replication: bool,
+     ) -> Result<u64, AppError> {
+         let observed = self.product_analytics.observed(
+             crate::ProductFamily::Directory,
+@@ -67,12 +73,12 @@ impl MarmotApp {
          let work = async move {
              let account = self.account_home().account(label)?;
              let signer = self.account_signer_for_summary(&account)?;
@@ -65,12 +79,113 @@ index 53adb01..108b61e 100644
 +            let mut event = NostrTransportEvent::new_unsigned_at(
                  account.account_id_hex.clone(),
                  KIND_NOSTR_METADATA,
-                 Vec::new(),
+-                Vec::new(),
++                tags,
                  content,
 +                crate::unix_now_seconds().max(minimum_created_at),
              );
              let indexers = self.public_indexer_publish_endpoints(
                  &indexer_relays,
+@@ -97,15 +103,26 @@ impl MarmotApp {
+                     "no account relay acknowledged profile metadata".into(),
+                 ));
+             }
++            self.account_home().remember_verified_replaceable_head(
++                label,
++                event.kind,
++                event.created_at,
++                &event.id,
++            )?;
+             let mut completion =
+                 crate::QuorumCancelledDelivery::new(relay_client.clone(), account_id.clone());
+             completion.add(&event, &endpoints, &outcome);
+-            self.spawn_quorum_cancelled_delivery(completion);
++            self.complete_identity_publication(completion, inline_replication)
++                .await;
+             let created_at = event.created_at;
+             if let Some(copy) =
+                 crate::PublicIndexerCopy::new(relay_client, account_id, vec![event], indexers)
+             {
+-                self.spawn_public_indexer_copy(copy);
++                if inline_replication {
++                    copy.run().await;
++                } else {
++                    self.spawn_public_indexer_copy(copy);
++                }
+             }
+             Ok(created_at)
+         };
+@@ -173,8 +190,10 @@ impl MarmotApp {
+             label,
+             tags,
+             String::new(),
++            0,
+             cached_follows,
+             bootstrap,
++            false,
+         )
+         .await
+     }
+@@ -215,8 +234,10 @@ impl MarmotApp {
+             &account.label,
+             tags,
+             current.content,
++            current.created_at.saturating_add(1),
+             follows.clone(),
+             bootstrap,
++            false,
+         )
+         .await?;
+         Ok(follows)
+@@ -229,8 +250,10 @@ impl MarmotApp {
+         label: &str,
+         tags: Vec<Vec<String>>,
+         content: String,
++        minimum_created_at: u64,
+         cached_follows: Vec<String>,
+         bootstrap: AccountRelayListBootstrap,
++        inline_replication: bool,
+     ) -> Result<(), AppError> {
+         let account = self.account_home().account(label)?;
+         let signer = self.account_signer_for_summary(&account)?;
+@@ -244,22 +267,35 @@ impl MarmotApp {
+             .sign_replaceable_identity_event(
+                 label,
+                 nostr_signer.clone(),
+-                &NostrTransportEvent::new_unsigned(
++                &NostrTransportEvent::new_unsigned_at(
+                     account.account_id_hex.clone(),
+                     KIND_NOSTR_CONTACT_LIST,
+                     tags,
+                     content,
++                    crate::unix_now_seconds().max(minimum_created_at),
+                 ),
+             )
+             .await?;
+         let relay_client = self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
+         let outcome = relay_client.publish_event(&endpoints, &event, 1).await?;
++        if outcome.accepted.is_empty() {
++            return Err(AppError::Publish(
++                "no relay acknowledged follow list".into(),
++            ));
++        }
++        self.account_home().remember_verified_replaceable_head(
++            label,
++            event.kind,
++            event.created_at,
++            &event.id,
++        )?;
+         let mut completion = crate::QuorumCancelledDelivery::new(
+             relay_client,
+             MemberId::new(hex::decode(&account.account_id_hex)?),
+         );
+         completion.add(&event, &endpoints, &outcome);
+-        self.spawn_quorum_cancelled_delivery(completion);
++        self.complete_identity_publication(completion, inline_replication)
++            .await;
+         // Publishing a local kind-3 list must make its own cached edge set
+         // immediately available to the bindings, without admitting every
+         // followed account as a watched directory entry.
 diff --git a/crates/marmot-app/src/runtime/account_worker.rs b/crates/marmot-app/src/runtime/account_worker.rs
 index 98d9197..94b6bfb 100644
 --- a/crates/marmot-app/src/runtime/account_worker.rs
@@ -324,37 +439,47 @@ index c518bd3..053ecc3 100644
              },
              Some(LocalDraftAdmission::Source(revision)),
 diff --git a/crates/marmot-app/src/runtime/mod.rs b/crates/marmot-app/src/runtime/mod.rs
-index dda3ab8..6b2cb12 100644
+index dda3ab8..c7cc0f9 100644
 --- a/crates/marmot-app/src/runtime/mod.rs
 +++ b/crates/marmot-app/src/runtime/mod.rs
-@@ -192,6 +192,7 @@ pub struct MarmotAppRuntime {
+@@ -123,6 +123,7 @@ mod event_routing;
+ mod local_submission_queue;
+ mod local_submissions;
+ mod nip46;
++mod social_identity;
+ mod onboarding;
+ mod presentation;
+ mod presented_chat_list;
+@@ -192,6 +193,8 @@ pub struct MarmotAppRuntime {
      accounts: AccountManager,
      setup: onboarding::SetupState,
      follow_list_updates: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
++    social_relay_updates: Arc<Mutex<()>>,
 +    profile_updates: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
      initial_directory_sync: Arc<Mutex<Option<JoinHandle<()>>>>,
      #[cfg(test)]
      shutdown_test_hook: Arc<StdMutex<Option<ShutdownTestHook>>>,
-@@ -1668,6 +1669,7 @@ impl MarmotAppRuntime {
+@@ -1668,6 +1671,8 @@ impl MarmotAppRuntime {
              accounts,
              setup,
              follow_list_updates: Arc::new(Mutex::new(HashMap::new())),
++            social_relay_updates: Arc::new(Mutex::new(())),
 +            profile_updates: Arc::new(Mutex::new(HashMap::new())),
              initial_directory_sync: Arc::new(Mutex::new(None)),
              #[cfg(test)]
              shutdown_test_hook: Arc::new(StdMutex::new(None)),
-@@ -1902,6 +1904,7 @@ impl MarmotAppRuntime {
+@@ -1902,6 +1907,7 @@ impl MarmotAppRuntime {
      }
- 
+
      pub async fn catch_up_accounts(&self) -> Result<(), AppError> {
 +        self.resume_generated_account_setup().await?;
          let result = self.accounts.catch_up_accounts().await.map(|_| ());
          self.spawn_moderation_report_retries();
          result
-@@ -2474,6 +2477,20 @@ impl MarmotAppRuntime {
+@@ -2474,6 +2480,20 @@ impl MarmotAppRuntime {
              .await
      }
- 
+
 +    /// Access the account's signer without exporting its credential.
 +    pub fn account_nostr_signer(
 +        &self,
@@ -372,7 +497,7 @@ index dda3ab8..6b2cb12 100644
      /// See [`MarmotApp::reveal_nsec`]. mdk#543. `caller_context` is the
      /// privacy-safe surface label recorded in the reveal audit entry.
      pub fn reveal_nsec(
-@@ -5517,7 +5534,7 @@ impl MarmotAppRuntime {
+@@ -5517,7 +5537,7 @@ impl MarmotAppRuntime {
          );
          self.publish_user_profile_to_selected_endpoints(
              &account,
@@ -381,7 +506,7 @@ index dda3ab8..6b2cb12 100644
              &merge_source_relays,
              publish_endpoints,
              bootstrap.indexer_relays,
-@@ -5552,6 +5569,30 @@ impl MarmotAppRuntime {
+@@ -5552,6 +5572,30 @@ impl MarmotAppRuntime {
          account_ref: &str,
          profile: UserProfileMetadata,
          indexer_relays: Vec<TransportEndpoint>,
@@ -412,7 +537,7 @@ index dda3ab8..6b2cb12 100644
      ) -> Result<UserProfileMetadata, AppError> {
          self.shared.lifecycle().ensure_running()?;
          let account = self.accounts.resolve(account_ref)?;
-@@ -5569,7 +5610,7 @@ impl MarmotAppRuntime {
+@@ -5569,7 +5613,7 @@ impl MarmotAppRuntime {
              .account_profile_publish_endpoints(&relay_lists)?;
          self.publish_user_profile_to_selected_endpoints(
              &account,
@@ -421,7 +546,7 @@ index dda3ab8..6b2cb12 100644
              &endpoints,
              endpoints.clone(),
              indexer_relays,
-@@ -5592,18 +5633,51 @@ impl MarmotAppRuntime {
+@@ -5592,18 +5636,51 @@ impl MarmotAppRuntime {
      async fn publish_user_profile_to_selected_endpoints(
          &self,
          account: &AccountSummary,
@@ -443,7 +568,7 @@ index dda3ab8..6b2cb12 100644
 +            .or_default()
 +            .clone();
 +        let _update = lock.lock().await;
-+        let (mut profile, content, minimum_created_at) = match publication {
++        let (mut profile, tags, content, minimum_created_at) = match publication {
 +            ProfilePublication::Replace(profile) => {
 +                let current = self
 +                    .latest_known_user_profile_for_publish(&account.account_id_hex, merge_source_relays)
@@ -453,11 +578,11 @@ index dda3ab8..6b2cb12 100644
 +                    None => profile,
 +                };
 +                let content = serde_json::to_string(&nostr_directory::profile_content_json(&profile))?;
-+                (profile, content, 0)
++                (profile, Vec::new(), content, 0)
 +            }
 +            ProfilePublication::Edit(edits) => {
 +                let directory = self.accounts.app.directory();
-+                let (created_at, fields) = directory
++                let (created_at, tags, fields) = directory
 +                    .fetch_current_profile_document(
 +                        &account.account_id_hex, merge_source_relays.to_vec(),
 +                    ).await?.unwrap_or_default();
@@ -474,26 +599,55 @@ index dda3ab8..6b2cb12 100644
 +                }
 +                let profile = nostr_directory::project_profile_document(&document)
 +                    .ok_or_else(|| AppError::RelayDirectory("invalid profile document".into()))?;
-+                (profile, content, created_at.saturating_add(1))
++                (profile, tags, content, created_at.saturating_add(1))
 +            }
 +        };
          // Cache the published event's own `created_at`. FFI callers pass
          // `created_at == 0` (see `UserProfileMetadataFfi -> UserProfileMetadata`),
          // which loses to any fetched kind-0 in `remember_directory_profile_if_newer`,
-@@ -5616,7 +5690,8 @@ impl MarmotAppRuntime {
+@@ -5616,10 +5693,13 @@ impl MarmotAppRuntime {
              .app
              .publish_user_profile_to_endpoints_and_indexers(
                  &account.label,
 -                profile.clone(),
++                tags,
 +                content,
 +                minimum_created_at,
                  publish_endpoints,
                  indexer_relays,
                  declared_relays,
-@@ -10435,6 +10510,39 @@ fn newest_user_profile(
++                false,
+             )
+             .await?;
+         self.accounts
+@@ -5981,6 +6061,7 @@ impl MarmotAppRuntime {
+         relays: Vec<TransportEndpoint>,
+         bootstrap_relays: Vec<TransportEndpoint>,
+     ) -> Result<AccountRelayListStatus, AppError> {
++        let _update = self.social_relay_updates.lock().await;
+         let account = self.accounts.resolve(account_ref)?;
+         self.accounts
+             .app
+@@ -5995,6 +6076,7 @@ impl MarmotAppRuntime {
+         write_relays: Vec<TransportEndpoint>,
+         bootstrap_relays: Vec<TransportEndpoint>,
+     ) -> Result<AccountRelayListStatus, AppError> {
++        let _update = self.social_relay_updates.lock().await;
+         let account = self.accounts.resolve(account_ref)?;
+         self.accounts
+             .app
+@@ -6039,6 +6121,7 @@ impl MarmotAppRuntime {
+         bootstrap_relays: Vec<TransportEndpoint>,
+         indexer_relays: Vec<TransportEndpoint>,
+     ) -> Result<AccountRelayListStatus, AppError> {
++        let _update = self.social_relay_updates.lock().await;
+         let account = self.accounts.resolve(account_ref)?;
+         self.accounts
+             .app
+@@ -10435,6 +10518,39 @@ fn newest_user_profile(
      }
  }
- 
+
 +enum ProfilePublication {
 +    Replace(UserProfileMetadata),
 +    Edit(std::collections::HashMap<String, String>),
@@ -531,39 +685,27 @@ index dda3ab8..6b2cb12 100644
      mut current: UserProfileMetadata,
      update: UserProfileMetadata,
 diff --git a/crates/marmot-app/src/runtime/tests.rs b/crates/marmot-app/src/runtime/tests.rs
-index 9d398fb..05ab530 100644
+index 05ab530..94af162 100644
 --- a/crates/marmot-app/src/runtime/tests.rs
 +++ b/crates/marmot-app/src/runtime/tests.rs
-@@ -1435,6 +1435,29 @@ fn stamp_published_profile_created_at_preserves_existing_stamp() {
-     assert_eq!(profile.created_at, 42);
+@@ -1679,7 +1679,7 @@ fn direct_conversation_group_system_projection_does_not_claim_new_chat_list_acti
  }
  
-+#[test]
-+fn sparse_profile_edit_preserves_unprojected_fields() {
-+    let extension = "x".repeat(5000);
-+    let fields = serde_json::json!({
-+        "name": "handle", "display_name": "Previous",
-+        "banner": "https://example.test/banner",
-+        "about": "  line with preserved whitespace  ",
-+        "picture": "https://example.test/picture", "lud16": "user@example.test",
-+        "custom": {"nested": [1, 2], "long": extension}
-+    }).as_object().unwrap().clone();
-+    let actual = super::apply_profile_edits(fields, [
-+        ("display_name".into(), "Updated".into()),
-+        ("banner".into(), String::new()),
-+        ("website".into(), "https://example.test".into()),
-+    ].into()).unwrap();
-+    assert_eq!(actual, serde_json::json!({
-+        "name": "handle", "display_name": "Updated",
-+        "about": "  line with preserved whitespace  ",
-+        "picture": "https://example.test/picture", "lud16": "user@example.test",
-+        "custom": {"nested": [1, 2], "long": extension}, "website": "https://example.test"
-+    }));
-+}
-+
  #[test]
- fn merge_user_profile_update_preserves_unknown_kind0_fields() {
-     let current = UserProfileMetadata {
+-fn unrelated_group_system_projection_does_not_claim_new_chat_list_activity() {
++fn metadata_group_system_projection_advances_chat_list_activity() {
+     let mut record = timeline_test_record("rename", 10);
+     record.kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM;
+     record.tags = vec![vec![
+@@ -1693,7 +1693,7 @@ fn unrelated_group_system_projection_does_not_claim_new_chat_list_activity() {
+
+     assert_eq!(
+         ChatListUpdateTrigger::from_timeline_changes(&[change], true),
+-        ChatListUpdateTrigger::SnapshotRefresh,
++        ChatListUpdateTrigger::NewLastMessage,
+     );
+ }
+
 diff --git a/crates/marmot-c/src/subscriptions/conversation_window.rs b/crates/marmot-c/src/subscriptions/conversation_window.rs
 index 3797bad..8f280e7 100644
 --- a/crates/marmot-c/src/subscriptions/conversation_window.rs
@@ -577,13 +719,13 @@ index 3797bad..8f280e7 100644
                  )),
                  out,
 diff --git a/crates/marmot-uniffi/src/commands/account.rs b/crates/marmot-uniffi/src/commands/account.rs
-index 2a2d2d4..222020d 100644
+index 2a2d2d4..38b238b 100644
 --- a/crates/marmot-uniffi/src/commands/account.rs
 +++ b/crates/marmot-uniffi/src/commands/account.rs
-@@ -634,6 +634,53 @@ impl Marmot {
+@@ -634,6 +634,90 @@ impl Marmot {
              .await?)
      }
- 
+
 +    /// Sign an unsigned Nostr event with the active account's signer.
 +    pub async fn sign_nostr_event(
 +        &self,
@@ -605,6 +747,43 @@ index 2a2d2d4..222020d 100644
 +            .await
 +            .map(|event| event.sig.to_string())
 +            .map_err(|_| invalid())
++    }
++
++    /// Apply a Social identity edit through this account's authoritative
++    /// writer. A missing result means the current relay state was unavailable.
++    pub async fn publish_social_identity_event(
++        &self,
++        account_ref: String,
++        expected_id: Option<String>,
++        unsigned_json: String,
++    ) -> Result<Option<bool>, MarmotKitError> {
++        let invalid = || MarmotKitError::InvalidIdentity {
++            details: "invalid Social identity proposal".into(),
++        };
++        const MAX_UNPARSED_SOCIAL_EVENT_BYTES: usize = 1024 * 1024;
++        if unsigned_json.len() > MAX_UNPARSED_SOCIAL_EVENT_BYTES {
++            return Err(invalid());
++        }
++        let event: transport_nostr_peeler::NostrTransportEvent = serde_json::from_str(&unsigned_json).map_err(|_| invalid())?;
++        let max_event_bytes = if event.kind == 3 { 512 * 1024 } else { 32 * 1024 };
++        if unsigned_json.len() > max_event_bytes {
++            return Err(invalid());
++        }
++        Ok(self.runtime.publish_social_identity_event(
++            &account_ref,
++            expected_id.as_deref(),
++            event,
++            self.app.discovery_indexer_relays(),
++        ).await?)
++    }
++
++    /// Read the current complete, verified public replaceable-record head.
++    pub async fn social_identity_head(
++        &self,
++        account_ref: String,
++        kind: u64,
++    ) -> Result<Option<String>, MarmotKitError> {
++        Ok(self.runtime.social_identity_head(&account_ref, kind).await?)
 +    }
 +
 +    /// Encrypt or decrypt a Nostr payload without exposing the credential.
@@ -634,10 +813,10 @@ index 2a2d2d4..222020d 100644
      /// Export the active account's raw private key in canonical `nsec1...`
      /// bech32 form for an in-app key-backup display (mdk#543).
      ///
-@@ -730,6 +777,17 @@ impl Marmot {
+@@ -730,6 +800,17 @@ impl Marmot {
          Ok(pushed.into())
      }
- 
+
 +    /// Publish sparse edits against the latest profile on the account's relays.
 +    pub async fn update_user_profile_using_account_relays(
 +        &self,
@@ -960,13 +1139,13 @@ index c7d4221..c208c37 100644
  pub use store::hydrate_directory_record;
  pub use sync::{DirectorySyncHandle, DirectorySyncRunSummary};
 diff --git a/crates/nostr-directory/src/methods.rs b/crates/nostr-directory/src/methods.rs
-index d21b5cf..dad84c3 100644
+index d21b5cf..3d31dd2 100644
 --- a/crates/nostr-directory/src/methods.rs
 +++ b/crates/nostr-directory/src/methods.rs
-@@ -445,6 +445,31 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
+@@ -445,6 +445,44 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
          result
      }
- 
+
 +    /// Read the current signed kind-0 document for a sparse local edit.
 +    /// The directory ignores out-of-window events and verifies relay input
 +    /// through the standard profile fetch. Unprojectable content fails closed.
@@ -974,13 +1153,26 @@ index d21b5cf..dad84c3 100644
 +        &self,
 +        account_id_hex: &str,
 +        bootstrap_relays: Vec<TransportEndpoint>,
-+    ) -> Result<Option<(u64, serde_json::Map<String, serde_json::Value>)>, DirectoryError> {
++    ) -> Result<Option<(u64, Vec<Vec<String>>, serde_json::Map<String, serde_json::Value>)>, DirectoryError> {
 +        let key = parse_account_id_hex(account_id_hex)?;
 +        let source_relays = self.directory_source_relays(&bootstrap_relays);
 +        let freshness = self.directory_freshness();
-+        let mut records = self.fetch_events_for_account_ids(
-+            std::slice::from_ref(&key), KIND_NOSTR_METADATA, &source_relays,
-+        ).await?;
++        let outcome = self
++            .relay_plane
++            .fetch_directory_events_with_completion(
++                source_relays,
++                vec![DirectoryEventQuery::new(KIND_NOSTR_METADATA, vec![key.clone()], 8)],
++            )
++            .await
++            .map_err(|error| DirectoryError::RelayDirectory(error.to_string()))?;
++        if !outcome.complete {
++            return Err(DirectoryError::DirectoryLookupIncomplete(key));
++        }
++        let mut records = outcome.records;
++        if records.iter().any(|record| record.event.kind == KIND_NOSTR_METADATA
++            && record.event.pubkey == key && !freshness.accepts(record)) {
++            return Err(DirectoryError::DirectoryLookupIncomplete(key));
++        }
 +        records.retain(|record| record.event.kind == KIND_NOSTR_METADATA
 +            && record.event.pubkey == key && freshness.accepts(record));
 +        crate::published_records::sort_directory_records(&mut records);
@@ -989,17 +1181,25 @@ index d21b5cf..dad84c3 100644
 +            return Err(DirectoryError::RelayDirectory("current profile exceeds 16 KiB".into()));
 +        }
 +        let fields = serde_json::from_str(&record.event.content)?;
-+        Ok(Some((record.event.created_at, fields)))
++        Ok(Some((record.event.created_at, record.event.tags, fields)))
 +    }
 +
      async fn fetch_current_user_profile_for_account_id_unobserved(
          &self,
          account_id_hex: &str,
 diff --git a/crates/nostr-directory/src/records.rs b/crates/nostr-directory/src/records.rs
-index fa2e16e..194673d 100644
+index fa2e16e..273ced6 100644
 --- a/crates/nostr-directory/src/records.rs
 +++ b/crates/nostr-directory/src/records.rs
-@@ -361,23 +361,27 @@ pub(crate) fn profile_from_record(
+@@ -203,6 +203,7 @@ pub struct CurrentFollowList {
+     pub follow_list: FetchedFollowList,
+     pub tags: Vec<Vec<String>>,
+     pub content: String,
++    pub created_at: u64,
+ }
+
+ impl CurrentFollowList {
+@@ -361,23 +362,27 @@ pub(crate) fn profile_from_record(
      record: RelayEventRecord,
  ) -> Option<(String, UserProfileMetadata)> {
      let content = serde_json::from_str::<serde_json::Value>(&record.event.content).ok()?;
@@ -1041,86 +1241,99 @@ index fa2e16e..194673d 100644
 +        ..UserProfileMetadata::default()
 +    })
  }
- 
+
  /// Inclusive maximum number of unknown kind:0 fields retained on ingest.
+@@ -728,6 +733,7 @@ pub(crate) fn latest_current_follow_list_from_records(
+             },
+             tags: record.event.tags,
+             content: record.event.content,
++            created_at: record.event.created_at,
+         }),
+         rejected_future: selection.rejected_future,
+     }
 diff --git a/crates/storage-sqlite/src/app/timeline.rs b/crates/storage-sqlite/src/app/timeline.rs
-index 63d562a..0106a18 100644
+index 63d562a..12d0c7b 100644
 --- a/crates/storage-sqlite/src/app/timeline.rs
 +++ b/crates/storage-sqlite/src/app/timeline.rs
-@@ -2456,7 +2456,9 @@ fn project_single_message_timeline_tx(
-         | MARMOT_APP_EVENT_KIND_EDIT
-         | MARMOT_APP_EVENT_KIND_REPORT
-         | MARMOT_APP_EVENT_KIND_REVIEW
--        | MARMOT_APP_EVENT_KIND_REMOVE => return Ok(None),
-+        | MARMOT_APP_EVENT_KIND_REMOVE
-+        | 24884
-+        | 24885 => return Ok(None),
-         _ => timeline_row_from_custom_event(&event),
-     };
- 
-@@ -4264,7 +4266,10 @@ fn project_group_events(
-             | MARMOT_APP_EVENT_KIND_EDIT
-             | MARMOT_APP_EVENT_KIND_REPORT
-             | MARMOT_APP_EVENT_KIND_REVIEW
--            | MARMOT_APP_EVENT_KIND_REMOVE => {}
-+            | MARMOT_APP_EVENT_KIND_REMOVE
-+            // Boop control events are delivered via the raw messages API.
-+            | 24884
-+            | 24885 => {}
-             _ => {
-                 let mut row = timeline_row_from_custom_event(event);
-                 if event.invalidated {
+@@ -376,6 +376,9 @@ pub struct TimelineReplyPreview {
+     /// can resolve its `imeta` media into downloadable attachment references.
+     /// `None` for local sends not yet committed to an epoch.
+     pub source_epoch: Option<u64>,
++    /// Exact pinned expiration timestamp of the previewed message, when finite.
++    #[serde(default)]
++    pub retention_expires_at: Option<u64>,
+     pub media: Option<Value>,
+     pub deleted: bool,
+     #[serde(default)]
+@@ -5219,10 +5222,14 @@ fn load_reply_previews(
+                 .collect::<Vec<_>>()
+                 .join(", ");
+             let sql = format!(
+-                "SELECT message_id_hex, sender, plaintext, kind, tags_json, media_json, deleted, source_epoch,
+-                        invalidation_status, deletion_source, reply_to_message_id_hex
+-                 FROM visible_message_timeline
+-                 WHERE group_id_hex = ? AND message_id_hex IN ({placeholders})"
++                "SELECT timeline.message_id_hex, timeline.sender, timeline.plaintext, timeline.kind, timeline.tags_json,
++                        timeline.media_json, timeline.deleted, timeline.source_epoch, timeline.invalidation_status,
++                        timeline.deletion_source, timeline.reply_to_message_id_hex, source.retention_expires_at
++                 FROM visible_message_timeline AS timeline
++                 LEFT JOIN app_events AS source
++                   ON source.group_id_hex = timeline.group_id_hex
++                  AND source.message_id_hex = timeline.message_id_hex
++                 WHERE timeline.group_id_hex = ? AND timeline.message_id_hex IN ({placeholders})"
+             );
+             let mut params = Vec::<rusqlite::types::Value>::with_capacity(chunk.len() + 1);
+             params.push(rusqlite::types::Value::Text(group_id_hex.clone()));
+@@ -5276,6 +5283,9 @@ fn reply_preview_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineR
+         source_epoch: row
+             .get::<_, Option<i64>>(7)?
+             .and_then(|value| value.try_into().ok()),
++        retention_expires_at: row
++            .get::<_, Option<i64>>(11)?
++            .and_then(|value| value.try_into().ok()),
+         invalidation_status: row.get(8)?,
+         deletion_source: DeletionSource::from_storage(&row.get::<_, String>(9)?),
+         thread: None,
 diff --git a/crates/storage-sqlite/src/app/timeline/tests.rs b/crates/storage-sqlite/src/app/timeline/tests.rs
-index a2df2df..9a77e38 100644
+index a2df2df..61ac3a6 100644
 --- a/crates/storage-sqlite/src/app/timeline/tests.rs
 +++ b/crates/storage-sqlite/src/app/timeline/tests.rs
-@@ -6150,3 +6150,46 @@ fn discarding_a_send_updates_the_replies_that_quote_it() {
-         "the update carries the reply as it now reads"
-     );
+@@ -2537,7 +2537,12 @@ fn reply_preview_is_hydrated_even_when_parent_is_outside_page() {
+         "m image/png".to_owned(),
+         "filename diagram.png".to_owned(),
+     ]];
+-    store.record_app_event(&parent).unwrap();
++    store
++        .record_app_event_with_retention(
++            &parent,
++            Some(AppMessageRetentionDecision::new(parent.recorded_at, 300)),
++        )
++        .unwrap();
+     // Same epoch, so the page orders the two by time and the reply is newest.
+     let mut child = reply("reply", "bob", "parent", 2, "answer");
+     child.source_epoch = Some(5);
+@@ -2564,11 +2569,13 @@ fn reply_preview_is_hydrated_even_when_parent_is_outside_page() {
+     assert_eq!(preview.plaintext, "the original");
+     assert!(!preview.deleted);
+     assert_eq!(preview.source_epoch, Some(5));
++    assert_eq!(preview.retention_expires_at, Some(301));
+     let parent_row = store
+         .timeline_message(&"11".repeat(32), "parent")
+         .unwrap()
+         .unwrap();
+     assert!(parent_row.media.is_some());
++    assert_eq!(parent_row.retention_expires_at, Some(301));
+     assert_eq!(preview.media, parent_row.media);
  }
-+
-+#[test]
-+fn boop_control_events_never_occupy_timeline_positions() {
-+    let store = SqliteAccountStorage::in_memory().unwrap();
-+    let app = store.app_storage();
-+    let group = "11".repeat(32);
-+    app.record_app_event(&chat("before", "alice", 10, "before"))
-+        .unwrap();
-+    for (id, kind) in [("call", 24884), ("support", 24885)] {
-+        let mut control = chat(id, "alice", 20, "raw control");
-+        control.kind = kind;
-+        app.record_app_event(&control).unwrap();
-+    }
-+    app.record_app_event(&chat("after", "alice", 30, "after"))
-+        .unwrap();
-+
-+    let verify = || {
-+        for hidden in ["call", "support"] {
-+            assert!(app.timeline_message(&group, hidden).unwrap().is_none());
-+            assert!(matches!(
-+                timeline_order_cursor_tx(&store.lock().unwrap(), &group, hidden),
-+                Err(StorageError::TimelineCursorExpired)
-+            ));
-+        }
-+        let page = app
-+            .message_timeline(TimelineMessageQuery {
-+                group_id_hex: Some(group.clone()),
-+                pagination: TimelinePagination {
-+                    before: Some(30),
-+                    before_message_id: Some("after".into()),
-+                    limit: Some(1),
-+                    ..Default::default()
-+                },
-+                ..Default::default()
-+            })
-+            .unwrap();
-+        assert_eq!(ids(&page), ["before"]);
-+        assert!(!page.has_more_before);
-+    };
-+    verify();
-+    app.rebuild_message_timeline_for_group(&group).unwrap();
-+    verify();
-+}
+
+@@ -5390,6 +5397,7 @@ fn reply_preview_without_tags_still_deserializes() {
+     });
+     let preview: TimelineReplyPreview = serde_json::from_value(legacy).unwrap();
+     assert!(preview.tags.is_empty());
++    assert_eq!(preview.retention_expires_at, None);
+     assert_eq!(preview.deletion_source, DeletionSource::default());
+ }
+
 
 diff --git a/crates/marmot-app/src/conversation_presentation/tests.rs b/crates/marmot-app/src/conversation_presentation/tests.rs
 index 2f84e54..acd42c8 100644
@@ -1231,90 +1444,6 @@ index 6b8ef37..53d3aa1 100644
          media: Some(serde_json::json!({ "imeta": [tag] })),
          deleted: false,
          deletion_source: Default::default(),
-diff --git a/crates/storage-sqlite/src/app/timeline.rs b/crates/storage-sqlite/src/app/timeline.rs
-index 63d562a..12d0c7b 100644
---- a/crates/storage-sqlite/src/app/timeline.rs
-+++ b/crates/storage-sqlite/src/app/timeline.rs
-@@ -376,6 +376,9 @@ pub struct TimelineReplyPreview {
-     /// can resolve its `imeta` media into downloadable attachment references.
-     /// `None` for local sends not yet committed to an epoch.
-     pub source_epoch: Option<u64>,
-+    /// Exact pinned expiration timestamp of the previewed message, when finite.
-+    #[serde(default)]
-+    pub retention_expires_at: Option<u64>,
-     pub media: Option<Value>,
-     pub deleted: bool,
-     #[serde(default)]
-@@ -5219,10 +5222,14 @@ fn load_reply_previews(
-                 .collect::<Vec<_>>()
-                 .join(", ");
-             let sql = format!(
--                "SELECT message_id_hex, sender, plaintext, kind, tags_json, media_json, deleted, source_epoch,
--                        invalidation_status, deletion_source, reply_to_message_id_hex
--                 FROM visible_message_timeline
--                 WHERE group_id_hex = ? AND message_id_hex IN ({placeholders})"
-+                "SELECT timeline.message_id_hex, timeline.sender, timeline.plaintext, timeline.kind, timeline.tags_json,
-+                        timeline.media_json, timeline.deleted, timeline.source_epoch, timeline.invalidation_status,
-+                        timeline.deletion_source, timeline.reply_to_message_id_hex, source.retention_expires_at
-+                 FROM visible_message_timeline AS timeline
-+                 LEFT JOIN app_events AS source
-+                   ON source.group_id_hex = timeline.group_id_hex
-+                  AND source.message_id_hex = timeline.message_id_hex
-+                 WHERE timeline.group_id_hex = ? AND timeline.message_id_hex IN ({placeholders})"
-             );
-             let mut params = Vec::<rusqlite::types::Value>::with_capacity(chunk.len() + 1);
-             params.push(rusqlite::types::Value::Text(group_id_hex.clone()));
-@@ -5276,6 +5283,9 @@ fn reply_preview_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineR
-         source_epoch: row
-             .get::<_, Option<i64>>(7)?
-             .and_then(|value| value.try_into().ok()),
-+        retention_expires_at: row
-+            .get::<_, Option<i64>>(11)?
-+            .and_then(|value| value.try_into().ok()),
-         invalidation_status: row.get(8)?,
-         deletion_source: DeletionSource::from_storage(&row.get::<_, String>(9)?),
-         thread: None,
-diff --git a/crates/storage-sqlite/src/app/timeline/tests.rs b/crates/storage-sqlite/src/app/timeline/tests.rs
-index a2df2df..61ac3a6 100644
---- a/crates/storage-sqlite/src/app/timeline/tests.rs
-+++ b/crates/storage-sqlite/src/app/timeline/tests.rs
-@@ -2537,7 +2537,12 @@ fn reply_preview_is_hydrated_even_when_parent_is_outside_page() {
-         "m image/png".to_owned(),
-         "filename diagram.png".to_owned(),
-     ]];
--    store.record_app_event(&parent).unwrap();
-+    store
-+        .record_app_event_with_retention(
-+            &parent,
-+            Some(AppMessageRetentionDecision::new(parent.recorded_at, 300)),
-+        )
-+        .unwrap();
-     // Same epoch, so the page orders the two by time and the reply is newest.
-     let mut child = reply("reply", "bob", "parent", 2, "answer");
-     child.source_epoch = Some(5);
-@@ -2564,11 +2569,13 @@ fn reply_preview_is_hydrated_even_when_parent_is_outside_page() {
-     assert_eq!(preview.plaintext, "the original");
-     assert!(!preview.deleted);
-     assert_eq!(preview.source_epoch, Some(5));
-+    assert_eq!(preview.retention_expires_at, Some(301));
-     let parent_row = store
-         .timeline_message(&"11".repeat(32), "parent")
-         .unwrap()
-         .unwrap();
-     assert!(parent_row.media.is_some());
-+    assert_eq!(parent_row.retention_expires_at, Some(301));
-     assert_eq!(preview.media, parent_row.media);
- }
- 
-@@ -5390,6 +5397,7 @@ fn reply_preview_without_tags_still_deserializes() {
-     });
-     let preview: TimelineReplyPreview = serde_json::from_value(legacy).unwrap();
-     assert!(preview.tags.is_empty());
-+    assert_eq!(preview.retention_expires_at, None);
-     assert_eq!(preview.deletion_source, DeletionSource::default());
- }
-
-
 diff --git a/crates/marmot-app/src/runtime/subscriptions.rs b/crates/marmot-app/src/runtime/subscriptions.rs
 index c9ee604..63dfb45 100644
 --- a/crates/marmot-app/src/runtime/subscriptions.rs
@@ -1339,28 +1468,6 @@ index c9ee604..63dfb45 100644
                              )
                          })
                  })
-diff --git a/crates/marmot-app/src/runtime/tests.rs b/crates/marmot-app/src/runtime/tests.rs
-index 05ab530..94af162 100644
---- a/crates/marmot-app/src/runtime/tests.rs
-+++ b/crates/marmot-app/src/runtime/tests.rs
-@@ -1679,7 +1679,7 @@ fn direct_conversation_group_system_projection_does_not_claim_new_chat_list_acti
- }
- 
- #[test]
--fn unrelated_group_system_projection_does_not_claim_new_chat_list_activity() {
-+fn metadata_group_system_projection_advances_chat_list_activity() {
-     let mut record = timeline_test_record("rename", 10);
-     record.kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM;
-     record.tags = vec![vec![
-@@ -1693,7 +1693,7 @@ fn unrelated_group_system_projection_does_not_claim_new_chat_list_activity() {
- 
-     assert_eq!(
-         ChatListUpdateTrigger::from_timeline_changes(&[change], true),
--        ChatListUpdateTrigger::SnapshotRefresh,
-+        ChatListUpdateTrigger::NewLastMessage,
-     );
- }
- 
 diff --git a/crates/marmot-uniffi/src/conversions/chat_list.rs b/crates/marmot-uniffi/src/conversions/chat_list.rs
 index 5fb31d4..84a16e0 100644
 --- a/crates/marmot-uniffi/src/conversions/chat_list.rs
@@ -1505,3 +1612,1350 @@ index f725088..8e0fe2e 100644
          ("direct-admin", REMOTE, admin, None, true, false, 0),
      ]);
      for (id, sender, system_type, subject, direct, signals, unread) in cases {
+diff --git a/crates/marmot-app/src/lib.rs b/crates/marmot-app/src/lib.rs
+index 2c75f46..d2677ef 100644
+--- a/crates/marmot-app/src/lib.rs
++++ b/crates/marmot-app/src/lib.rs
+@@ -3266,10 +3266,40 @@ impl MarmotApp {
+                 .with_indexer_relays(indexer_relays),
+             &[NostrAccountRelayListKind::Nip65],
+             Some(&relay_set),
++            None,
+         )
+         .await
+     }
+
++    pub(crate) async fn publish_social_nip65_event(
++        &self,
++        label: &str,
++        event: NostrTransportEvent,
++        bootstrap_relays: Vec<TransportEndpoint>,
++        indexer_relays: Vec<TransportEndpoint>,
++    ) -> Result<(), AppError> {
++        let relay_set = transport_nostr_adapter::parse_nip65_relay_set(&event);
++        let safe_new_outbox = self.retain_safe_discovered_endpoints(
++            relay_set.write_relays.clone(),
++            "social public relay declaration",
++        );
++        let preferred = if safe_new_outbox.is_empty() {
++            bootstrap_relays.clone()
++        } else {
++            safe_new_outbox
++        };
++        self.publish_selected_account_relay_lists_with_nip65(
++            label,
++            AccountRelayListBootstrap::new(preferred, bootstrap_relays)
++                .with_indexer_relays(indexer_relays),
++            &[NostrAccountRelayListKind::Nip65],
++            Some(&relay_set),
++            Some(event),
++        )
++        .await?;
++        Ok(())
++    }
++
+     pub async fn set_account_inbox_relays(
+         &self,
+         label: &str,
+@@ -3320,8 +3350,10 @@ impl MarmotApp {
+         bootstrap: AccountRelayListBootstrap,
+         list_kinds: &[NostrAccountRelayListKind],
+     ) -> Result<AccountRelayListStatus, AppError> {
+-        self.publish_selected_account_relay_lists_with_nip65(label, bootstrap, list_kinds, None)
+-            .await
++        self.publish_selected_account_relay_lists_with_nip65(
++            label, bootstrap, list_kinds, None, None,
++        )
++        .await
+     }
+
+     async fn publish_selected_account_relay_lists_with_nip65(
+@@ -3330,14 +3362,23 @@ impl MarmotApp {
+         bootstrap: AccountRelayListBootstrap,
+         list_kinds: &[NostrAccountRelayListKind],
+         nip65_relay_set: Option<&NostrNip65RelaySet>,
++        mut preserved_nip65: Option<NostrTransportEvent>,
+     ) -> Result<AccountRelayListStatus, AppError> {
++        let inline_replication = preserved_nip65.is_some();
+         let has_directional_nip65_relays = nip65_relay_set.is_some_and(|relays| {
+             !relays.read_relays.is_empty() || !relays.write_relays.is_empty()
+         });
+         if bootstrap.default_relays.is_empty() && !has_directional_nip65_relays {
+             return Err(AppError::MissingDefaultRelays);
+         }
+-        self.validate_account_relay_list_declarations(&bootstrap, nip65_relay_set)?;
++        self.validate_account_relay_list_declarations(
++            &bootstrap,
++            if inline_replication {
++                None
++            } else {
++                nip65_relay_set
++            },
++        )?;
+         let account = self.account_home().account(label)?;
+         let signer = self.account_signer_for_summary(&account)?;
+         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
+@@ -3386,6 +3427,10 @@ impl MarmotApp {
+         let mut requests = Vec::with_capacity(list_kinds.len());
+         for list_kind in list_kinds {
+             let event = if *list_kind == NostrAccountRelayListKind::Nip65
++                && let Some(event) = preserved_nip65.take()
++            {
++                event
++            } else if *list_kind == NostrAccountRelayListKind::Nip65
+                 && let Some(relays) = nip65_relay_set
+             {
+                 NostrNip65RelayListPublication {
+@@ -3431,6 +3476,14 @@ impl MarmotApp {
+         for (outcome, request) in outcomes.into_iter().zip(&requests) {
+             match outcome {
+                 Ok(outcome) if !outcome.accepted.is_empty() => {
++                    if request.event.kind == KIND_NIP65_RELAY_LIST {
++                        self.account_home().remember_verified_replaceable_head(
++                            label,
++                            request.event.kind,
++                            request.event.created_at,
++                            &request.event.id,
++                        )?;
++                    }
+                     completion.add(&request.event, &request.endpoints, &outcome);
+                 }
+                 Ok(_) => {
+@@ -3443,7 +3496,8 @@ impl MarmotApp {
+                 }
+             }
+         }
+-        self.spawn_quorum_cancelled_delivery(completion);
++        self.complete_identity_publication(completion, inline_replication)
++            .await;
+         if let Some(failure) = failure {
+             return Err(failure);
+         }
+@@ -3519,7 +3573,11 @@ impl MarmotApp {
+         if let Some(copy) =
+             PublicIndexerCopy::new(relay_client, account_id, indexer_events, indexer_endpoints)
+         {
+-            self.spawn_public_indexer_copy(copy);
++            if inline_replication {
++                copy.run().await;
++            } else {
++                self.spawn_public_indexer_copy(copy);
++            }
+         }
+         Ok(status)
+     }
+@@ -3695,6 +3753,11 @@ impl MarmotApp {
+                 .unwrap_or(0),
+         };
+         let created_at = event.created_at.max(floor.saturating_add(1));
++        if created_at > crate::unix_now_seconds().saturating_add(300) {
++            return Err(AppError::RelayDirectory(
++                "replaceable identity timestamp exceeds the permitted clock skew".into(),
++            ));
++        }
+         self.account_home()
+             .advance_replaceable_record_floor(account_ref, kind, created_at)?;
+         latest.insert(key, created_at);
+@@ -3709,6 +3772,20 @@ impl MarmotApp {
+         self.spawn_account_publication_copy(account_id_hex, delivery.run());
+     }
+
++    async fn complete_identity_publication(
++        &self,
++        delivery: QuorumCancelledDelivery,
++        inline_replication: bool,
++    ) {
++        if inline_replication {
++            if !delivery.requests.is_empty() {
++                delivery.run().await;
++            }
++        } else {
++            self.spawn_quorum_cancelled_delivery(delivery);
++        }
++    }
++
+     /// Track a best-effort copy of already-acknowledged public records so
+     /// account removal and shutdown abort it with the indexer copies.
+     fn spawn_account_publication_copy(
+diff --git a/crates/marmot-app/Cargo.toml b/crates/marmot-app/Cargo.toml
+index 6a4228e..0d3a498 100644
+--- a/crates/marmot-app/Cargo.toml
++++ b/crates/marmot-app/Cargo.toml
+@@ -66,7 +66,9 @@ tracing.workspace = true
+ transport-nostr.workspace = true
+ transport-nostr-adapter = { workspace = true, features = ["sdk"] }
+ transport-nostr-peeler.workspace = true
++caseless = "=0.2.2"
+ unicode-segmentation.workspace = true
++unicode-normalization = "0.1"
+ url.workspace = true
+ zeroize.workspace = true
+
+diff --git a/Cargo.lock b/Cargo.lock
+index bf7cf53..85b210b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -819,6 +819,15 @@ dependencies = [
+  "thiserror 2.0.18",
+ ]
+
++[[package]]
++name = "caseless"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
++dependencies = [
++ "unicode-normalization",
++]
++
+ [[package]]
+ name = "cast"
+ version = "0.3.0"
+@@ -3470,6 +3479,7 @@ dependencies = [
+  "base64",
+  "bip39",
+  "bytes",
++ "caseless",
+  "cgka-engine",
+  "cgka-traits",
+  "chacha20poly1305 0.10.1",
+@@ -3522,6 +3532,7 @@ dependencies = [
+  "transport-nostr",
+  "transport-nostr-adapter",
+  "transport-nostr-peeler",
++ "unicode-normalization",
+  "unicode-segmentation",
+  "url",
+  "zeroize",
+diff --git a/crates/marmot-app/src/runtime/social_identity.rs b/crates/marmot-app/src/runtime/social_identity.rs
+new file mode 100644
+index 0000000..aece97a
+--- /dev/null
++++ b/crates/marmot-app/src/runtime/social_identity.rs
+@@ -0,0 +1,311 @@
++use cgka_traits::TransportEndpoint;
++use transport_nostr::DirectoryEventQuery;
++use transport_nostr_peeler::NostrTransportEvent;
++
++use super::{
++    AccountRelayListBootstrap, AppError, MarmotAppRuntime, refuse_unlinked, unix_now_seconds,
++};
++use crate::{KIND_NIP65_RELAY_LIST, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA};
++
++enum SocialIdentityHeadRead {
++    Unavailable,
++    Complete(Option<NostrTransportEvent>),
++}
++
++impl MarmotAppRuntime {
++    /// Read a complete, verified replaceable-record head from the account route.
++    pub async fn social_identity_head(
++        &self,
++        account_ref: &str,
++        kind: u64,
++    ) -> Result<Option<String>, AppError> {
++        self.shared.lifecycle().ensure_running()?;
++        let account = self.accounts.resolve(account_ref)?;
++        refuse_unlinked(&account)?;
++        if account.signed_out
++            || ![
++                KIND_NOSTR_METADATA,
++                KIND_NOSTR_CONTACT_LIST,
++                KIND_NIP65_RELAY_LIST,
++            ]
++            .contains(&kind)
++        {
++            return Err(AppError::RelayDirectory(
++                "invalid Social identity query".into(),
++            ));
++        }
++        let app = &self.accounts.app;
++        let relay_lists = app
++            .directory()
++            .account_relay_list_status_for_account_id(&account.account_id_hex)?;
++        let outbox = app.account_profile_publish_endpoints(&relay_lists)?;
++        let source = app.directory().directory_source_relays(&outbox);
++        let unavailable =
++            || AppError::RelayDirectory("current Social identity head unavailable".into());
++        let SocialIdentityHeadRead::Complete(event) = self
++            .read_social_identity_head(&account.account_id_hex, kind, source, unix_now_seconds())
++            .await?
++        else {
++            return Err(unavailable());
++        };
++        let cached = self.cached_social_identity_timestamp(
++            &account.account_id_hex,
++            kind,
++            relay_lists.nip65.created_at,
++        )?;
++        if !self.accept_social_identity_observation(&account.label, kind, event.as_ref(), cached)? {
++            return Err(unavailable());
++        }
++        event
++            .map(|event| serde_json::to_string(&event).map_err(AppError::from))
++            .transpose()
++    }
++
++    /// Compare the proposal with an independent read on the account's public
++    /// route under the same lock as the native writer for its kind.
++    pub async fn publish_social_identity_event(
++        &self,
++        account_ref: &str,
++        expected_id: Option<&str>,
++        event: NostrTransportEvent,
++        indexer_relays: Vec<TransportEndpoint>,
++    ) -> Result<Option<bool>, AppError> {
++        self.shared.lifecycle().ensure_running()?;
++        let account = self.accounts.resolve(account_ref)?;
++        refuse_unlinked(&account)?;
++        let now = unix_now_seconds();
++        if account.signed_out
++            || event.pubkey != account.account_id_hex
++            || event.sig.is_some()
++            || event.created_at > now.saturating_add(300)
++            || event.id != event.computed_id()
++        {
++            return Err(AppError::RelayDirectory(
++                "invalid Social identity proposal".into(),
++            ));
++        }
++        let kind = event.kind;
++        let _update = match kind {
++            KIND_NOSTR_METADATA => {
++                let lock = self
++                    .profile_updates
++                    .lock()
++                    .await
++                    .entry(account.account_id_hex.clone())
++                    .or_default()
++                    .clone();
++                lock.lock_owned().await
++            }
++            KIND_NOSTR_CONTACT_LIST => {
++                self.follow_list_update_lock(&account.account_id_hex)
++                    .await
++                    .lock_owned()
++                    .await
++            }
++            KIND_NIP65_RELAY_LIST => self.social_relay_updates.clone().lock_owned().await,
++            _ => {
++                return Err(AppError::RelayDirectory(
++                    "unsupported Social identity kind".into(),
++                ));
++            }
++        };
++
++        let app = &self.accounts.app;
++        let directory = app.directory();
++        let relay_lists =
++            directory.account_relay_list_status_for_account_id(&account.account_id_hex)?;
++        let outbox = app.account_profile_publish_endpoints(&relay_lists)?;
++        let source = directory.directory_source_relays(&outbox);
++        let latest = match self
++            .read_social_identity_head(&account.account_id_hex, kind, source, now)
++            .await?
++        {
++            SocialIdentityHeadRead::Unavailable => return Ok(None),
++            SocialIdentityHeadRead::Complete(latest) => latest,
++        };
++        let cached_timestamp = self.cached_social_identity_timestamp(
++            &account.account_id_hex,
++            kind,
++            relay_lists.nip65.created_at,
++        )?;
++        let latest_timestamp = latest.as_ref().map_or(0, |current| current.created_at);
++        if !self.accept_social_identity_observation(
++            &account.label,
++            kind,
++            latest.as_ref(),
++            cached_timestamp,
++        )? {
++            return Ok(None);
++        }
++        if expected_id != latest.as_ref().map(|current| current.id.as_str())
++            || event.created_at <= latest_timestamp
++        {
++            return Ok(Some(false));
++        }
++        let next_created_at = app.next_replaceable_identity_created_at(&account.label, &event)?;
++        if next_created_at > unix_now_seconds().saturating_add(300) {
++            return Ok(Some(false));
++        }
++
++        let current = self.accounts.resolve(account_ref)?;
++        if current.signed_out
++            || current.unlinked
++            || current.account_id_hex != account.account_id_hex
++        {
++            return Ok(None);
++        }
++
++        match kind {
++            KIND_NOSTR_METADATA => {
++                let document = serde_json::from_str(&event.content)?;
++                let mut profile = nostr_directory::project_profile_document(&document)
++                    .ok_or_else(|| AppError::RelayDirectory("invalid profile document".into()))?;
++                profile.created_at = app
++                    .publish_user_profile_to_endpoints_and_indexers(
++                        &account.label,
++                        event.tags,
++                        event.content,
++                        event.created_at,
++                        outbox.clone(),
++                        indexer_relays,
++                        outbox,
++                        true,
++                    )
++                    .await?;
++                directory.remember_directory_profile(&account.account_id_hex, &profile)?;
++            }
++            KIND_NOSTR_CONTACT_LIST => {
++                let follows = nostr_directory::follows_from_tags(&event.tags);
++                app.publish_account_follow_list_event(
++                    &account.label,
++                    event.tags,
++                    event.content,
++                    event.created_at,
++                    follows,
++                    AccountRelayListBootstrap::new(outbox.clone(), outbox),
++                    true,
++                )
++                .await?;
++            }
++            KIND_NIP65_RELAY_LIST => {
++                app.publish_social_nip65_event(&account.label, event, outbox, indexer_relays)
++                    .await?;
++            }
++            _ => unreachable!(),
++        }
++        Ok(Some(true))
++    }
++
++    fn cached_social_identity_timestamp(
++        &self,
++        account: &str,
++        kind: u64,
++        relay_list_timestamp: u64,
++    ) -> Result<u64, AppError> {
++        Ok(match kind {
++            KIND_NOSTR_METADATA => self
++                .accounts
++                .app
++                .directory()
++                .directory_entry_for_account_id(account)?
++                .and_then(|entry| entry.profile)
++                .map_or(0, |profile| profile.created_at),
++            KIND_NIP65_RELAY_LIST => relay_list_timestamp,
++            KIND_NOSTR_CONTACT_LIST => 0,
++            _ => unreachable!(),
++        })
++    }
++
++    fn accept_social_identity_observation(
++        &self,
++        label: &str,
++        kind: u64,
++        event: Option<&NostrTransportEvent>,
++        cached_timestamp: u64,
++    ) -> Result<bool, AppError> {
++        let home = self.accounts.app.account_home();
++        let cached = home.verified_replaceable_head(label, kind)?;
++        let Some(event) = event else {
++            return Ok(cached.is_none() && cached_timestamp == 0);
++        };
++        if cached_timestamp > event.created_at
++            || cached.is_some_and(|(timestamp, id)| {
++                timestamp > event.created_at || (timestamp == event.created_at && id < event.id)
++            })
++        {
++            return Ok(false);
++        }
++        home.remember_verified_replaceable_head(label, kind, event.created_at, &event.id)?;
++        // An independent read or a concurrent writer may have advanced the head.
++        Ok(home.verified_replaceable_head(label, kind)?
++            == Some((event.created_at, event.id.clone())))
++    }
++
++    async fn read_social_identity_head(
++        &self,
++        account: &str,
++        kind: u64,
++        source: Vec<TransportEndpoint>,
++        now: u64,
++    ) -> Result<SocialIdentityHeadRead, AppError> {
++        if source.is_empty() {
++            return Ok(SocialIdentityHeadRead::Unavailable);
++        }
++        let outcome = match self
++            .accounts
++            .app
++            .relay_plane
++            .fetch_directory_events_with_completion(
++                source,
++                vec![DirectoryEventQuery::new(kind, vec![account.to_owned()], 8)],
++            )
++            .await
++        {
++            Ok(outcome) if outcome.complete => outcome,
++            _ => return Ok(SocialIdentityHeadRead::Unavailable),
++        };
++        let mut latest: Option<NostrTransportEvent> = None;
++        for record in outcome.records {
++            let received = record.event;
++            if received.pubkey != account || received.kind != kind {
++                continue;
++            }
++            if received.created_at > now.saturating_add(300)
++                || received.to_verified_nostr_event().is_err()
++            {
++                return Ok(SocialIdentityHeadRead::Unavailable);
++            }
++            if latest.as_ref().is_none_or(|current| {
++                received.created_at > current.created_at
++                    || (received.created_at == current.created_at && received.id < current.id)
++            }) {
++                latest = Some(received);
++            }
++        }
++        Ok(SocialIdentityHeadRead::Complete(latest))
++    }
++}
++
++impl crate::MarmotApp {
++    fn next_replaceable_identity_created_at(
++        &self,
++        account_ref: &str,
++        event: &NostrTransportEvent,
++    ) -> Result<u64, AppError> {
++        let key = (event.pubkey.clone(), event.kind);
++        let latest = self
++            .replaceable_identity_created_at
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        let floor = match latest.get(&key) {
++            Some(floor) => *floor,
++            None => self
++                .account_home()
++                .replaceable_record_floors(account_ref)?
++                .get(&event.kind)
++                .copied()
++                .unwrap_or(0),
++        };
++        Ok(event.created_at.max(floor.saturating_add(1)))
++    }
++}
+diff --git a/crates/marmot-app/src/runtime/user_blocks.rs b/crates/marmot-app/src/runtime/user_blocks.rs
+index bdeb529..135f2cb 100644
+--- a/crates/marmot-app/src/runtime/user_blocks.rs
++++ b/crates/marmot-app/src/runtime/user_blocks.rs
+@@ -56,6 +56,66 @@ impl MarmotAppRuntime {
+             .set_user_blocked(&account.label, user_account_id_hex, false)
+             .await
+     }
++    pub async fn set_social_mute(
++        &self,
++        account_ref: &str,
++        target: &str,
++        muted: bool,
++        expected_id: Option<&str>,
++    ) -> Result<Option<bool>, AppError> {
++        self.shared.lifecycle().ensure_running()?;
++        let account = self.accounts.resolve(account_ref)?;
++        self.accounts
++            .app
++            .set_user_blocked_if_current(&account.label, target, muted, Some(expected_id))
++            .await
++    }
++    pub async fn refresh_social_mute_list(
++        &self,
++        account_ref: &str,
++    ) -> Result<BlockListSnapshot, AppError> {
++        self.shared.lifecycle().ensure_running()?;
++        let account = self.accounts.resolve(account_ref)?;
++        super::refuse_unlinked(&account)?;
++        if account.signed_out {
++            return Err(AppError::BlockListUnavailable);
++        }
++        self.accounts
++            .app
++            .refresh_social_mute_list(&account.label)
++            .await
++    }
++    pub async fn set_social_mute_entry(
++        &self,
++        account_ref: &str,
++        name: &str,
++        value: &str,
++        is_private: bool,
++        present: bool,
++        expected_id: Option<&str>,
++    ) -> Result<Option<bool>, AppError> {
++        self.shared.lifecycle().ensure_running()?;
++        let account = self.accounts.resolve(account_ref)?;
++        if account.signed_out || account.unlinked {
++            return Ok(None);
++        }
++        match self
++            .accounts
++            .app
++            .set_social_mute_entry_if_current(
++                &account.label,
++                name,
++                value,
++                is_private,
++                present,
++                expected_id,
++            )
++            .await
++        {
++            Err(AppError::BlockListUnavailable) => Ok(None),
++            result => result,
++        }
++    }
+     pub fn get_blocked_users(&self, account_ref: &str) -> Result<Vec<BlockedUser>, AppError> {
+         self.shared.lifecycle().ensure_running()?;
+         let account = self.accounts.resolve(account_ref)?;
+diff --git a/crates/marmot-app/src/tests/follow_list_edits.rs b/crates/marmot-app/src/tests/follow_list_edits.rs
+index 4faa90c..5567ad0 100644
+--- a/crates/marmot-app/src/tests/follow_list_edits.rs
++++ b/crates/marmot-app/src/tests/follow_list_edits.rs
+@@ -53,8 +53,10 @@ impl Fixture {
+                 &self.label,
+                 tags,
+                 content.to_owned(),
++                0,
+                 follows,
+                 self.bootstrap(),
++                false,
+             )
+             .await
+             .expect("seed follow list");
+diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_blocks.rs
+index f3d3dab..3c735a2 100644
+--- a/crates/marmot-app/src/user_blocks.rs
++++ b/crates/marmot-app/src/user_blocks.rs
+@@ -1,5 +1,6 @@
+ //! Account-private block policy and NIP-51 synchronization.
+ use crate::{AppError, MarmotApp};
++use caseless::Caseless;
+ use cgka_traits::{TransportEndpoint, TransportEndpointFailureKind};
+ use futures::{StreamExt, stream};
+ use nostr::prelude::{EventBuilder, FinalizeEventAsync, Kind, PublicKey, Tag, Timestamp};
+@@ -9,6 +10,7 @@ use std::sync::Arc;
+ use storage_sqlite::{PendingBlockPublication, StoredBlockList};
+ use transport_nostr::DirectoryEventQuery;
+ use transport_nostr_peeler::{NostrTransportEvent, SdkSigner};
++use unicode_normalization::UnicodeNormalization;
+
+ use nostr_directory::MUTE_LIST_KIND;
+ pub use storage_sqlite::{BlockListSnapshot, BlockedUser};
+@@ -115,24 +117,7 @@ impl MarmotApp {
+         if !event_is_newer(event, &current) {
+             return Ok(());
+         }
+-        let signer = self.account_signer_for_summary(&account)?.as_nostr_signer();
+-        let own = PublicKey::from_hex(&account.account_id_hex)
+-            .map_err(|_| AppError::BlockListUnavailable)?;
+-        let private_tags = async {
+-            if event.content.is_empty() {
+-                return Ok(Vec::new());
+-            }
+-            let plaintext = match signer.nip44_decrypt(&own, &event.content).await {
+-                Ok(text) => text,
+-                Err(_) => signer
+-                    .nip04_decrypt(&own, &event.content)
+-                    .await
+-                    .map_err(|_| AppError::BlockListUnavailable)?,
+-            };
+-            serde_json::from_str::<Vec<Vec<String>>>(&plaintext)
+-                .map_err(|_| AppError::BlockListUnavailable)
+-        }
+-        .await;
++        let private_tags = self.decrypt_block_tags(&account, event).await;
+         let private_tags = match private_tags {
+             Ok(tags) => tags,
+             Err(error) => {
+@@ -179,6 +164,70 @@ impl MarmotApp {
+         Ok(())
+     }
+
++    async fn decrypt_block_tags(
++        &self,
++        account: &crate::AccountSummary,
++        event: &NostrTransportEvent,
++    ) -> Result<Vec<Vec<String>>, AppError> {
++        let signer = self.account_signer_for_summary(account)?.as_nostr_signer();
++        let own = PublicKey::from_hex(&account.account_id_hex)
++            .map_err(|_| AppError::BlockListUnavailable)?;
++        if event.content.is_empty() {
++            return Ok(Vec::new());
++        }
++        let plaintext = match signer.nip44_decrypt(&own, &event.content).await {
++            Ok(text) => text,
++            Err(_) => signer
++                .nip04_decrypt(&own, &event.content)
++                .await
++                .map_err(|_| AppError::BlockListUnavailable)?,
++        };
++        serde_json::from_str(&plaintext).map_err(|_| AppError::BlockListUnavailable)
++    }
++
++    pub(crate) async fn refresh_social_mute_list(
++        &self,
++        label: &str,
++    ) -> Result<crate::BlockListSnapshot, AppError> {
++        let lock = self.block_update_lock(label).await;
++        let _guard = lock.lock().await;
++        let observed = self.read_block_list(label).await?;
++        let storage = self.account_storage(label)?.app_storage();
++        if let Some(pending) = storage.pending_block_publication()?
++            && pending.target.starts_with("social:")
++        {
++            let account = self.account_home.account(label)?;
++            let event = Self::pending_block_event(&account, &pending)?;
++            // An incomplete retry leaves the signed event recoverable. Observe
++            // the last authoritative state so Social can reconcile its receipt.
++            match self.publish_block_event(&account, &event, true).await {
++                Ok(()) => return Ok(storage.block_list_snapshot()?),
++                Err(AppError::BlockPublicationUncertain) => {}
++                Err(error) => return Err(error),
++            }
++        }
++        let snapshot = storage.block_list_snapshot()?;
++        if snapshot.mute_list_event_id != observed {
++            return Err(AppError::BlockListUnavailable);
++        }
++        Ok(snapshot)
++    }
++
++    fn pending_block_event(
++        account: &crate::AccountSummary,
++        pending: &PendingBlockPublication,
++    ) -> Result<NostrTransportEvent, AppError> {
++        let event: NostrTransportEvent = serde_json::from_str(&pending.event_json)
++            .map_err(|_| AppError::BlockListUnavailable)?;
++        if event.kind != MUTE_LIST_KIND
++            || event.pubkey != account.account_id_hex
++            || event.to_verified_nostr_event().is_err()
++        {
++            return Err(AppError::BlockListUnavailable);
++        }
++        Ok(event)
++    }
++
+     fn reconcile_block_pending(&self, label: &str) -> Result<(), AppError> {
+         let storage = self.account_storage(label)?.app_storage();
+         if let Some(pending) = storage.pending_block_publication()? {
+@@ -192,6 +241,10 @@ impl MarmotApp {
+     }
+
+     pub(crate) async fn fetch_block_list(&self, label: &str) -> Result<(), AppError> {
++        self.read_block_list(label).await.map(drop)
++    }
++
++    async fn read_block_list(&self, label: &str) -> Result<Option<String>, AppError> {
+         let account = self.account_home.account(label)?;
+         let outcome = self
+             .relay_plane
+@@ -226,7 +279,8 @@ impl MarmotApp {
+         {
+             return Err(AppError::BlockListUnavailable);
+         }
+-        self.reconcile_block_pending(label)
++        self.reconcile_block_pending(label)?;
++        Ok(events.first().map(|event| event.id.clone()))
+     }
+
+     pub(crate) async fn set_user_blocked(
+@@ -235,32 +289,63 @@ impl MarmotApp {
+         target: &str,
+         blocked: bool,
+     ) -> Result<(), AppError> {
++        self.set_user_blocked_if_current(label, target, blocked, None)
++            .await?;
++        Ok(())
++    }
++
++    pub(crate) async fn set_user_blocked_if_current(
++        &self,
++        label: &str,
++        target: &str,
++        blocked: bool,
++        expected: Option<Option<&str>>,
++    ) -> Result<Option<bool>, AppError> {
+         let target = crate::parse_account_id_hex(target)?;
+         let account = self.account_home.account(label)?;
+         if target == account.account_id_hex {
+-            return Ok(());
++            return Ok(Some(true));
+         }
+         let lock = self.block_update_lock(label).await;
+         let _guard = lock.lock().await;
+         let storage = self.account_storage(label)?.app_storage();
+-        if storage.pending_block_publication()?.is_none()
++        if expected.is_none()
++            && storage.pending_block_publication()?.is_none()
+             && storage.is_user_blocked(&target)? == blocked
+         {
+-            return Ok(());
++            return Ok(Some(true));
++        }
++        match self.fetch_block_list(label).await {
++            Ok(()) => {}
++            Err(AppError::BlockListUnavailable) if expected.is_some() => return Ok(None),
++            Err(error) => return Err(error),
++        }
++        let mut list = storage.stored_block_list()?;
++        if let Some(expected) = expected {
++            let actual = (!list.event_id.is_empty()).then_some(list.event_id.as_str());
++            if expected != actual {
++                return Ok(Some(false));
++            }
+         }
+-        self.fetch_block_list(label).await?;
+-        let list = storage.stored_block_list()?;
+         let pending = storage.pending_block_publication()?;
+         let retrying_uncertain = pending.is_some();
+-        let event = if let Some(pending) = pending {
++        let event = if let Some(pending) = pending
++            .as_ref()
++            .filter(|pending| !pending.target.starts_with("social:"))
++        {
+             if pending.target != target || pending.blocked != blocked {
+                 return Err(AppError::BlockPublicationUncertain);
+             }
+-            serde_json::from_str::<NostrTransportEvent>(&pending.event_json)
+-                .map_err(|_| AppError::BlockListUnavailable)?
++            Self::pending_block_event(&account, pending)?
+         } else {
+             if storage.is_user_blocked(&target)? == blocked {
+-                return Ok(());
++                return Ok(Some(true));
++            }
++            if let Some(pending) = &pending {
++                let event = Self::pending_block_event(&account, pending)?;
++                list.private_tags = self.decrypt_block_tags(&account, &event).await?;
++                list.public_tags = event.tags;
++                list.event_created_at = event.created_at;
+             }
+             let mut public = list.public_tags;
+             let mut private = list.private_tags;
+@@ -312,18 +397,37 @@ impl MarmotApp {
+             })?;
+             event
+         };
+-        let signer = self.account_signer_for_summary(&account)?.as_nostr_signer();
++        self.publish_block_event(&account, &event, retrying_uncertain)
++            .await?;
++        Ok(Some(true))
++    }
++
++    async fn publish_block_event(
++        &self,
++        account: &crate::AccountSummary,
++        event: &NostrTransportEvent,
++        retrying_uncertain: bool,
++    ) -> Result<(), AppError> {
++        let current = self.account_home.account(&account.label)?;
++        if current.signed_out
++            || current.unlinked
++            || current.account_id_hex != account.account_id_hex
++        {
++            return Err(AppError::BlockListUnavailable);
++        }
++        let storage = self.account_storage(&account.label)?.app_storage();
++        let signer = self.account_signer_for_summary(account)?.as_nostr_signer();
+         let endpoints = self.outbox_endpoints(
+             &account.account_id_hex,
+             self.block_list_endpoints(&account.account_id_hex),
+         );
+         let result = self
+             .relay_client_for_account_id(&account.account_id_hex, signer)
+-            .publish_event(&endpoints, &event, 1)
++            .publish_event(&endpoints, event, 1)
+             .await;
+         match result {
+             Ok(outcome) if !outcome.accepted.is_empty() => {
+-                self.adopt_block_event(label, &event)
++                self.adopt_block_event(&account.label, event)
+                     .await
+                     .map_err(|_| AppError::BlockPublicationUncertain)?;
+                 storage
+@@ -357,6 +461,148 @@ impl MarmotApp {
+             }
+         }
+     }
++
++    pub(crate) async fn set_social_mute_entry_if_current(
++        &self,
++        label: &str,
++        name: &str,
++        value: &str,
++        is_private: bool,
++        present: bool,
++        expected_id: Option<&str>,
++    ) -> Result<Option<bool>, AppError> {
++        let entry = social_mute_entry(name, value)?;
++        let account = self.account_home.account(label)?;
++        let lock = self.block_update_lock(label).await;
++        let _guard = lock.lock().await;
++        let storage = self.account_storage(label)?.app_storage();
++        let observed = self.read_block_list(label).await?;
++        let list = storage.stored_block_list()?;
++        let actual = (!list.event_id.is_empty()).then_some(list.event_id.as_str());
++        if observed.as_deref() != actual {
++            return Ok(None);
++        }
++        if expected_id != actual {
++            return Ok(Some(false));
++        }
++
++        let operation = format!(
++            "social:{}:{}:{}",
++            entry[0],
++            if is_private { "private" } else { "public" },
++            entry[1],
++        );
++        let pending = storage.pending_block_publication()?;
++        let retrying_uncertain = pending.is_some();
++        let event = if let Some(pending) = pending {
++            if pending.target != operation || pending.blocked != present {
++                return Ok(None);
++            }
++            Self::pending_block_event(&account, &pending)?
++        } else {
++            let (mut public, mut private) = (list.public_tags, list.private_tags);
++            if present && (public.len() > 512 || private.len() > 512) {
++                return Err(AppError::BlockListUnavailable);
++            }
++            let entries = if is_private {
++                &mut private
++            } else {
++                &mut public
++            };
++            let existed = entries
++                .iter()
++                .any(|tag| social_mute_tag_matches(tag, &entry));
++            if existed == present {
++                return Ok(Some(true));
++            }
++            if present {
++                if !social_mute_entry_count_allowed(entries.len()) {
++                    return Err(AppError::BlockListUnavailable);
++                }
++                entries.push(entry);
++            } else {
++                entries.retain(|tag| !social_mute_tag_matches(tag, &entry));
++            }
++            let signer = self.account_signer_for_summary(&account)?.as_nostr_signer();
++            let own = PublicKey::from_hex(&account.account_id_hex)
++                .map_err(|_| AppError::BlockListUnavailable)?;
++            let content = if private.is_empty() {
++                String::new()
++            } else {
++                signer
++                    .nip44_encrypt(&own, &serde_json::to_string(&private)?)
++                    .await
++                    .map_err(|_| AppError::BlockListUnavailable)?
++            };
++            let tags = public
++                .into_iter()
++                .map(Tag::parse)
++                .collect::<Result<Vec<_>, _>>()
++                .map_err(|_| AppError::BlockListUnavailable)?;
++            let now = crate::unix_now_seconds();
++            let at = now.max(list.event_created_at.saturating_add(1));
++            if at > now.saturating_add(300) {
++                return Err(AppError::BlockListUnavailable);
++            }
++            let signed = EventBuilder::new(Kind::from(MUTE_LIST_KIND as u16), content)
++                .tags(tags)
++                .custom_created_at(Timestamp::from_secs(at))
++                .finalize_async(&SdkSigner(signer.clone()))
++                .await
++                .map_err(|_| AppError::BlockListUnavailable)?;
++            let event = NostrTransportEvent::from_nostr_event(&signed)
++                .map_err(|_| AppError::BlockListUnavailable)?;
++            storage.stage_block_publication(&PendingBlockPublication {
++                target: operation,
++                blocked: present,
++                event_json: serde_json::to_string(&event)?,
++            })?;
++            event
++        };
++        self.publish_block_event(&account, &event, retrying_uncertain)
++            .await?;
++        Ok(Some(true))
++    }
++}
++
++fn social_mute_entry(name: &str, value: &str) -> Result<Vec<String>, AppError> {
++    if value.is_empty() || value.len() > 180 || value.chars().any(char::is_control) {
++        return Err(AppError::BlockListUnavailable);
++    }
++    let value = normalized_social_mute_value(name, value)
++        .filter(|value| !value.is_empty())
++        .filter(|value| value.len() <= 180)
++        .ok_or(AppError::BlockListUnavailable)?;
++    if name == "t" && value.chars().any(char::is_whitespace) {
++        return Err(AppError::BlockListUnavailable);
++    }
++    Ok(vec![name.to_owned(), value])
++}
++
++fn social_mute_entry_count_allowed(entries: usize) -> bool {
++    entries < 512
++}
++
++fn normalized_social_mute_value(name: &str, value: &str) -> Option<String> {
++    match name {
++        "t" => Some(social_fold(value).trim_start_matches('#').to_owned()),
++        "word" => Some(social_fold(value.trim()).trim().to_owned()),
++        "e" => nostr::prelude::EventId::from_hex(value)
++            .ok()
++            .map(|event| event.to_hex()),
++        _ => None,
++    }
++}
++
++fn social_fold(value: &str) -> String {
++    value.nfkc().default_case_fold().nfc().collect()
++}
++
++fn social_mute_tag_matches(tag: &[String], entry: &[String]) -> bool {
++    if tag.len() < 2 || entry.len() != 2 || tag[0] != entry[0] {
++        return false;
++    }
++    normalized_social_mute_value(&tag[0], &tag[1]).is_some_and(|normalized| normalized == entry[1])
+ }
+
+ fn event_is_newer(event: &NostrTransportEvent, current: &StoredBlockList) -> bool {
+@@ -401,6 +647,157 @@ mod tests {
+     use super::*;
+     use nostr::prelude::FinalizeEvent;
+     use transport_nostr_peeler::MarmotNostrSigner;
++
++    #[test]
++    fn social_mute_tags_use_folded_canonical_values_and_a_total_limit() {
++        assert_eq!(
++            social_mute_entry("t", "＃Straße").unwrap(),
++            vec!["t".to_owned(), "strasse".to_owned()]
++        );
++        assert_eq!(
++            social_mute_entry("word", "  Straße  ").unwrap(),
++            vec!["word".to_owned(), "strasse".to_owned()]
++        );
++        assert!(social_mute_entry_count_allowed(511));
++        assert!(!social_mute_entry_count_allowed(512));
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn social_mute_removal_matches_folded_foreign_entries() {
++        use nostr_relay_builder::{LocalRelay, RelayBuilder};
++
++        storage_sqlite::relax_storage_for_test_process();
++        let dir = tempfile::tempdir().unwrap();
++        let relay = LocalRelay::new(RelayBuilder::default());
++        relay.run().await.unwrap();
++        let app = MarmotApp::with_relay_and_config(
++            dir.path(),
++            relay.url().await.to_string(),
++            crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
++        );
++        app.account_home().create_account("alice").unwrap();
++        let keys = app.account_home().load_signing_keys("alice").unwrap();
++        let retained = ["ordinary", "two  spaces"];
++        let event = EventBuilder::new(Kind::MuteList, "")
++            .tags(
++                ["´mute", retained[0], retained[1]].map(|word| Tag::parse(["word", word]).unwrap()),
++            )
++            .finalize(&keys)
++            .unwrap();
++        let account = app.account_home().account("alice").unwrap();
++        let transport = NostrTransportEvent::from_nostr_event(&event).unwrap();
++        let signer = app
++            .account_signer_for_summary(&account)
++            .unwrap()
++            .as_nostr_signer();
++        let outcome = app
++            .relay_client_for_account_id(&account.account_id_hex, signer)
++            .publish_event(
++                &app.block_list_endpoints(&account.account_id_hex),
++                &transport,
++                1,
++            )
++            .await
++            .unwrap();
++        assert!(!outcome.accepted.is_empty());
++        let runtime = app.runtime();
++        let id = event.id.to_hex();
++        assert_eq!(
++            runtime
++                .set_social_mute_entry("alice", "word", "\u{301}mute", false, false, Some(&id))
++                .await
++                .unwrap(),
++            Some(true)
++        );
++        let list = app
++            .account_storage("alice")
++            .unwrap()
++            .app_storage()
++            .stored_block_list()
++            .unwrap();
++        assert_eq!(
++            list.public_tags,
++            retained.map(|word| vec!["word".to_owned(), word.to_owned()])
++        );
++        runtime.shutdown().await;
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn social_mute_recovery_reuses_its_event_and_cannot_block_messaging() {
++        use nostr_relay_builder::{LocalRelay, RelayBuilder};
++
++        storage_sqlite::relax_storage_for_test_process();
++        let dir = tempfile::tempdir().unwrap();
++        let relay = LocalRelay::new(RelayBuilder::default());
++        relay.run().await.unwrap();
++        let app = MarmotApp::with_relay_and_config(
++            dir.path(),
++            relay.url().await.to_string(),
++            crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
++        );
++        app.account_home().create_account("alice").unwrap();
++        let keys = app.account_home().load_signing_keys("alice").unwrap();
++        let store = app.account_storage("alice").unwrap().app_storage();
++        let runtime = app.runtime();
++        let now = crate::unix_now_seconds();
++        for (offset, word) in [(0, "resume"), (1, "carry forward")] {
++            let event = EventBuilder::new(Kind::MuteList, "")
++                .tag(Tag::parse(["word", word]).unwrap())
++                .custom_created_at(Timestamp::from_secs(now + offset))
++                .finalize(&keys)
++                .unwrap();
++            store
++                .stage_block_publication(&PendingBlockPublication {
++                    target: format!("social:word:public:{word}"),
++                    blocked: true,
++                    event_json: serde_json::to_string(
++                        &NostrTransportEvent::from_nostr_event(&event).unwrap(),
++                    )
++                    .unwrap(),
++                })
++                .unwrap();
++            if offset == 0 {
++                assert_eq!(
++                    runtime
++                        .set_social_mute_entry(
++                            "alice",
++                            "word",
++                            "different mutation",
++                            false,
++                            true,
++                            None
++                        )
++                        .await
++                        .unwrap(),
++                    None
++                );
++                let previous = EventBuilder::new(Kind::MuteList, "")
++                    .custom_created_at(Timestamp::from_secs(now - 1))
++                    .finalize(&keys)
++                    .unwrap();
++                app.ingest_block_list_event(
++                    NostrTransportEvent::from_nostr_event(&previous).unwrap(),
++                )
++                .await
++                .unwrap();
++                let recovered = runtime.refresh_social_mute_list("alice").await.unwrap();
++                assert_eq!(recovered.mute_list_event_id, Some(event.id.to_hex()));
++            } else {
++                let blocked = nostr::prelude::Keys::generate().public_key().to_hex();
++                runtime.block_user("alice", &blocked).await.unwrap();
++                let latest = runtime.refresh_social_mute_list("alice").await.unwrap();
++                assert_eq!(
++                    latest.public_mutes,
++                    [vec!["word".to_owned(), word.to_owned()]]
++                );
++                assert!(runtime.is_user_blocked("alice", &blocked).unwrap());
++                assert!(latest.mute_list_created_at.unwrap() > event.created_at.as_secs());
++            }
++            assert!(store.pending_block_publication().unwrap().is_none());
++        }
++        runtime.shutdown().await;
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn user_blocks_private_legacy_interop_and_unreadable_event_preserves_state() {
+         let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/marmot-uniffi/src/commands/user_blocks.rs b/crates/marmot-uniffi/src/commands/user_blocks.rs
+index 51e1a37..bfabf0b 100644
+--- a/crates/marmot-uniffi/src/commands/user_blocks.rs
++++ b/crates/marmot-uniffi/src/commands/user_blocks.rs
+@@ -22,12 +22,20 @@ impl From<marmot_app::BlockedUser> for BlockedUserFfi {
+ pub struct BlockListSnapshotFfi {
+     pub revision: u64,
+     pub users: Vec<BlockedUserFfi>,
++    pub mute_list_event_id: Option<String>,
++    pub mute_list_created_at: Option<u64>,
++    pub public_mutes: Vec<Vec<String>>,
++    pub private_mutes: Vec<Vec<String>>,
+ }
+ impl From<marmot_app::BlockListSnapshot> for BlockListSnapshotFfi {
+     fn from(value: marmot_app::BlockListSnapshot) -> Self {
+         Self {
+             revision: value.revision,
+             users: value.users.into_iter().map(Into::into).collect(),
++            mute_list_event_id: value.mute_list_event_id,
++            mute_list_created_at: value.mute_list_created_at,
++            public_mutes: value.public_mutes,
++            private_mutes: value.private_mutes,
+         }
+     }
+ }
+@@ -50,6 +58,52 @@ impl BlockListSubscription {
+ #[marmot_uniffi_macros::on_tokio_runtime]
+ #[uniffi::export]
+ impl Marmot {
++    pub async fn set_social_mute(
++        &self,
++        account_ref: String,
++        target: String,
++        muted: bool,
++        expected_id: Option<String>,
++    ) -> Result<Option<bool>, MarmotKitError> {
++        Ok(self
++            .runtime
++            .set_social_mute(&account_ref, &target, muted, expected_id.as_deref())
++            .await?)
++    }
++
++    pub async fn refresh_social_mute_list(
++        &self,
++        account_ref: String,
++    ) -> Result<BlockListSnapshotFfi, MarmotKitError> {
++        Ok(self
++            .runtime
++            .refresh_social_mute_list(&account_ref)
++            .await?
++            .into())
++    }
++
++    pub async fn set_social_mute_entry(
++        &self,
++        account_ref: String,
++        name: String,
++        value: String,
++        is_private: bool,
++        present: bool,
++        expected_id: Option<String>,
++    ) -> Result<Option<bool>, MarmotKitError> {
++        Ok(self
++            .runtime
++            .set_social_mute_entry(
++                &account_ref,
++                &name,
++                &value,
++                is_private,
++                present,
++                expected_id.as_deref(),
++            )
++            .await?)
++    }
++
+     pub async fn block_user(
+         &self,
+         account_ref: String,
+diff --git a/crates/storage-sqlite/src/app/transport/user_blocks.rs b/crates/storage-sqlite/src/app/transport/user_blocks.rs
+--- a/crates/storage-sqlite/src/app/transport/user_blocks.rs
++++ b/crates/storage-sqlite/src/app/transport/user_blocks.rs
+@@ -17,6 +17,10 @@
+ pub struct BlockListSnapshot {
+     pub revision: u64,
+     pub users: Vec<BlockedUser>,
++    pub mute_list_event_id: Option<String>,
++    pub mute_list_created_at: Option<u64>,
++    pub public_mutes: Vec<Vec<String>>,
++    pub private_mutes: Vec<Vec<String>>,
+ }
+ 
+ #[derive(Clone, Default)]
+@@ -54,8 +57,11 @@
+ 
+     pub fn block_list_snapshot(&self) -> StorageResult<BlockListSnapshot> {
+         let conn = self.lock()?;
+-        let revision: i64 = conn
+-            .query_row("SELECT revision FROM user_block_list", [], |r| r.get(0))
++        let (revision, event_id, event_created_at, public, private): (i64, String, i64, String, String) = conn
++            .query_row(
++                "SELECT revision,event_id,event_created_at,public_tags,private_tags FROM user_block_list", [],
++                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
++            )
+             .storage()?;
+         let mut stmt = conn.prepare("SELECT public_key, is_private, created_at_ms FROM user_blocks ORDER BY created_at_ms DESC, public_key").storage()?;
+         let users = stmt
+@@ -72,6 +78,11 @@
++        let mute_list_created_at = if event_id.is_empty() { None } else { Some(crate::i64_to_u64(event_created_at)?) };
+         Ok(BlockListSnapshot {
+             revision: crate::i64_to_u64(revision)?,
+             users,
++            mute_list_event_id: (!event_id.is_empty()).then_some(event_id),
++            mute_list_created_at,
++            public_mutes: serde_json::from_str(&public).map_err(json_error)?,
++            private_mutes: serde_json::from_str(&private).map_err(json_error)?,
+         })
+     }
+ 
+diff --git a/crates/marmot-account/src/home.rs b/crates/marmot-account/src/home.rs
+index f3866d8..1956b61 100644
+--- a/crates/marmot-account/src/home.rs
++++ b/crates/marmot-account/src/home.rs
+@@ -822,6 +822,48 @@ impl AccountHome {
+         write_private_json(self.replaceable_record_floors_path(&account.label), &floors)
+     }
+
++    /// Highest verified replaceable event observed or acknowledged for this account and kind.
++    pub fn verified_replaceable_head(
++        &self,
++        account_ref: &str,
++        kind: u64,
++    ) -> AccountHomeResult<Option<(u64, String)>> {
++        let account = self.account(account_ref)?;
++        let path = self
++            .account_dir(&account.label)
++            .join(format!("verified-head-{kind}.json"));
++        match read_json(path) {
++            Ok(head) => Ok(Some(head)),
++            Err(AccountHomeError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
++                Ok(None)
++            }
++            Err(err) => Err(err),
++        }
++    }
++
++    pub fn remember_verified_replaceable_head(
++        &self,
++        account_ref: &str,
++        kind: u64,
++        created_at: u64,
++        event_id: &str,
++    ) -> AccountHomeResult<()> {
++        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
++        let account = self.account(account_ref)?;
++        if self
++            .verified_replaceable_head(&account.label, kind)?
++            .is_some_and(|(time, id)| {
++                time > created_at || (time == created_at && id.as_str() <= event_id)
++            })
++        {
++            return Ok(());
++        }
++        let path = self
++            .account_dir(&account.label)
++            .join(format!("verified-head-{kind}.json"));
++        write_private_json(path, &(created_at, event_id))
++    }
++
+     /// Retain the last cancelled checkpoint while removing its active gate.
+     /// The caller must first durably sign out and retain any setup journal.
+     /// A later cancellation replaces this evidence even if publication is uncertain.

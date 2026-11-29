@@ -1,6 +1,6 @@
 # Development
 
-Use Bun and a native Expo development build. Android requires API 34 or later. Build with JDK 17, the Android SDK and NDK, rustup, `cargo-ndk` 4.1.2, and Rust targets for the selected ABIs.
+Use Bun and a native Expo development build. Android requires API 34 or later. Build with JDK 17, the Android SDK and NDK, rustup, `cargo-ndk` 4.1.2, and Rust targets for the selected ABIs. The standalone Social SDK requires Rust 1.89 or later.
 
 ```sh
 bun install --frozen-lockfile
@@ -35,6 +35,18 @@ adb reverse tcp:19311 tcp:19311
 ```
 
 For attachments, run `bun scripts/marmot-test-blossom.ts`, forward its port, and add `-Pandroid.testInstrumentationRunnerArguments.blossom=<origin>`. The fixture checks explicit download, cancellation, and retry. Quote each instrumentation argument in PowerShell.
+
+### Social SDK native integration
+
+The [Social SDK developer guide](packages/boop-social/docs.md) covers standalone builds. The Marmot Expo library packages both native SDKs and links the Kotlin and Swift adapters against each SDK's own generated bindings.
+
+From the `android` directory, build the development APK and native test APK for the intended ABI.
+
+```sh
+./gradlew :app:assembleDebug :boop-marmot:assembleDebugAndroidTest -PreactNativeArchitectures=x86_64
+```
+
+The `MarmotRelayTest#socialBindingsSignAndVerifyThroughTheMdkHostWithoutSharingRuntime` fixture uses a generated MDK account. It exercises Social policy transitions and MDK signing after Social retirement. Set the `relay` runner argument to a literal loopback WebSocket URL to exercise the generated Kotlin signing callback, publication receipts, verified cache reads and explicit acceptance of pending feed content.
 
 ### Account devices
 

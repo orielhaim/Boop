@@ -3,19 +3,36 @@ package app.boop.marmot
 import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.ipf.marmotkit.*
+import app.boop.social.ffi.DraftContent
+import app.boop.social.ffi.FeedSource
+import app.boop.social.ffi.IdentityBase
+import app.boop.social.ffi.IdentityChange
+import app.boop.social.ffi.IdentityKind
+import app.boop.social.ffi.IdentityMutationOutcome
+import app.boop.social.ffi.ListEntry
+import app.boop.social.ffi.ListPrivacy
+import app.boop.social.ffi.PostAttachment
+import app.boop.social.ffi.PostComposition
+import app.boop.social.ffi.SocialCancellation
+import app.boop.social.ffi.PublicationState
+import app.boop.social.ffi.RelayConfig
+import app.boop.social.ffi.WindowActivity
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URI
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.URI
 import java.net.HttpURLConnection
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.Assert.*
@@ -23,6 +40,267 @@ import org.junit.Test
 import org.json.JSONObject
 
 class MarmotRelayTest {
+  @Test fun socialBindingsSignAndVerifyThroughTheMdkHostWithoutSharingRuntime() = runBlocking {
+    val context = InstrumentationRegistry.getInstrumentation().targetContext
+    BoopMarmotModule.initializeBindings(context)
+    val root = File(context.noBackupFilesDir, "social-host-${UUID.randomUUID()}").apply { mkdirs() }
+    val relay = InstrumentationRegistry.getArguments().getString("relay")?.let(::controlledLoopbackRelay)
+    val setupRelays = listOf(relay ?: "ws://127.0.0.1:1")
+    val kit = Marmot.newWithConfiguration(
+      File(root, "mdk").canonicalPath,
+      setupRelays,
+      MarmotOptions(
+        relayPolicy = RelayPolicyFfi.ALLOW_LOOPBACK,
+        deployment = marmotDeploymentNeutral().copy(keychainService = "app.boop.test.${root.name}"),
+      ),
+    )
+    val profile = UserProfileMetadataFfi("Social host fixture", "Social host fixture", null, null, null, null, null)
+    var social: SocialNativeOwner? = null
+    var account: String? = null
+    var storageKey: ByteArray? = null
+    try {
+      kit.start()
+      val createdAccount = kit.createIdentityWithInitialProfile(profile, setupRelays, setupRelays, setupRelays).account.accountIdHex
+      account = createdAccount
+      val key = SocialStorageKey.load(context, createdAccount)
+      storageKey = key
+      val roundTrip = SocialStorageKey.load(context, createdAccount)
+      assertArrayEquals(key, roundTrip)
+      roundTrip.fill(0)
+      fun moderation(snapshot: BlockListSnapshotFfi) = app.boop.social.ffi.HostModerationSnapshot(
+        snapshot.revision,
+        snapshot.users.map { it.publicKey },
+        app.boop.social.ffi.HostMuteList(
+          snapshot.muteListEventId, snapshot.muteListCreatedAt, snapshot.publicMutes,
+          snapshot.privateMutes,
+        ),
+      )
+      class MutationBarrier {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Boolean>()
+      }
+      val mutationBarrier = java.util.concurrent.atomic.AtomicReference<MutationBarrier?>()
+      val owner = SocialNativeOwner(
+        storageRoot = File(root, "social").canonicalPath,
+        allowLoopbackRelay = relay != null,
+        accountEligible = { requested ->
+          kit.listAccounts().any { it.accountIdHex == requested && it.localSigning && !it.signedOut && !it.unlinked }
+        },
+        signWithMdk = { requested, event -> kit.signNostrEvent(requested, event) },
+        cipherWithMdk = { requested, payload, encrypt ->
+          kit.nostrCipher(requested, requested, payload, encrypt || !payload.contains("?iv="), encrypt)
+        },
+        readBlockList = { requested ->
+          kit.subscribeBlockedUsers(requested).use { stream -> moderation(checkNotNull(stream.snapshot())) }
+        },
+        waitForBlockListChange = { requested, revision ->
+          kit.subscribeBlockedUsers(requested).use { stream ->
+            var snapshot = checkNotNull(stream.snapshot())
+            while (snapshot.revision == revision) snapshot = checkNotNull(stream.next())
+            moderation(snapshot)
+          }
+        },
+        readAuthoritativeMutes = { requested, check ->
+          check()
+          checkNotNull(moderation(kit.refreshSocialMuteList(requested)).muteList)
+        },
+        writeIdentity = { request, check ->
+          val barrier = mutationBarrier.get()
+          var reachedMdk = false
+          try {
+            barrier?.let {
+              withContext(NonCancellable) {
+                it.entered.complete(Unit)
+                it.release.await()
+              }
+            }
+            check()
+            val change = request.change as IdentityChange.SetMuteListEntry
+            val entry = change.entry as ListEntry.Word
+            val expected = (request.base as? IdentityBase.Current)?.eventId
+            reachedMdk = true
+            assertEquals(true, kit.setSocialMuteEntry(
+              request.account, "word", entry.word, change.privacy == ListPrivacy.PRIVATE,
+              change.present, expected,
+            ))
+          } finally {
+            barrier?.finished?.complete(reachedMdk)
+          }
+        },
+        postNotification = { _, _ -> },
+      )
+      social = owner
+      val session = owner.activate(createdAccount, key, foreground = true)
+      val authorizationProbe = DraftContent.Post(PostComposition(
+        text = "Authorization probe", hashtags = emptyList(), mentionedAuthors = emptyList(),
+        sensitive = false, attachments = emptyList(),
+      ))
+      assertTrue(runCatching { session.createDraft(authorizationProbe) }.isFailure)
+      owner.setAuthorization(session, enabled = true, unlocked = false)
+      assertTrue(runCatching { session.createDraft(authorizationProbe) }.isFailure)
+      owner.setAuthorization(session, enabled = true, unlocked = true)
+
+      owner.setForeground(false, generation = 1)
+      owner.setForeground(true, generation = 0)
+      assertTrue(runCatching { session.createDraft(authorizationProbe) }.isFailure)
+      owner.setForeground(true, generation = 2)
+      SocialCancellation().use { cancellation ->
+        session.beginPublicMediaUpload(cancellation).use { source ->
+          assertEquals(4uL, session.appendPublicMedia(source, 0uL, "blob".encodeToByteArray(), cancellation))
+          assertEquals(4uL, source.stagedBytes())
+          source.release()
+          assertTrue(runCatching { source.stagedBytes() }.isFailure)
+        }
+      }
+
+      if (relay != null) {
+        session.configureRelays(listOf(RelayConfig(url = relay, read = true, write = true, discovery = false)))
+        val token = UUID.randomUUID().toString()
+        val draft = session.createDraft(DraftContent.Post(PostComposition(
+          text = "Published through the controlled local relay",
+          hashtags = emptyList(),
+          mentionedAuthors = emptyList(),
+          sensitive = false,
+          attachments = listOf(PostAttachment(
+            url = "https://cdn.example.org/fixture.png",
+            mimeType = "image/png",
+            sha256 = "a".repeat(64),
+            size = 4uL,
+            width = null,
+            height = null,
+            alt = null,
+          )),
+        )))
+        SocialCancellation().use { session.publishDraft(token, draft.id, draft.revision, it) }
+        var publishedId: String? = null
+        withTimeout(10_000) {
+          while (publishedId == null) {
+            val status = checkNotNull(session.publicationStatus(token))
+            if (!status.localCachePending && (status.state == PublicationState.ACKNOWLEDGED || status.state == PublicationState.REPLICATED)) {
+              publishedId = checkNotNull(status.eventId)
+            } else {
+              delay(20)
+            }
+          }
+        }
+        val cached = JSONObject(checkNotNull(session.cachedEventJson(checkNotNull(publishedId))))
+        assertEquals(publishedId, cached.getString("id"))
+        assertEquals(createdAccount, cached.getString("pubkey"))
+        assertEquals(1, cached.getInt("kind"))
+        assertEquals(128, cached.getString("sig").length)
+        assertTrue(cached.getString("content").endsWith("https://cdn.example.org/fixture.png"))
+        assertTrue(session.recentCachedNotesJson(10u).any { JSONObject(it).getString("id") == publishedId })
+        session.discardDraft(draft.id, draft.revision)
+        assertNull(session.readDraft(draft.id))
+
+        SocialCancellation().use { cancellation ->
+          session.openFeed(FeedSource.Profile(createdAccount), 10u, cancellation).use { window ->
+            window.setActivity(WindowActivity.FOCUSED, listOf(checkNotNull(publishedId)))
+            session.publishPost(UUID.randomUUID().toString(), authorizationProbe, cancellation)
+            val pending = withTimeout(10_000) {
+              var snapshot = window.snapshot()
+              while (snapshot.info.pending.count == 0u) {
+                window.observe(snapshot.revision, cancellation)
+                snapshot = window.snapshot()
+              }
+              snapshot
+            }
+            assertEquals(listOf(publishedId), pending.posts.map { it.id })
+            val revealed = window.jumpToStart(pending.revision)
+            assertNotEquals(publishedId, checkNotNull(revealed.target))
+            assertEquals(0u, window.snapshot().info.pending.count)
+            window.closeWindow()
+          }
+        }
+
+        SocialCancellation().use { cancellation ->
+          val initial = session.currentIdentity(IdentityKind.MUTES, cancellation)
+          val base = initial?.let { IdentityBase.Current(it.eventId) } ?: IdentityBase.Initialize
+          val entry = ListEntry.Word("atomic native snapshot fixture")
+          val add = IdentityChange.SetMuteListEntry(entry, ListPrivacy.PRIVATE, true)
+          val mutation = UUID.randomUUID().toString()
+          assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(mutation, base, add, cancellation))
+          val head = checkNotNull(session.currentIdentity(IdentityKind.MUTES, cancellation))
+          kit.subscribeBlockedUsers(createdAccount).use { stream ->
+            val snapshot = checkNotNull(stream.snapshot())
+            assertEquals(head.eventId, snapshot.muteListEventId)
+            assertEquals(head.createdAt, snapshot.muteListCreatedAt)
+            assertTrue(snapshot.users.isEmpty())
+            assertTrue(snapshot.privateMutes.contains(listOf("word", entry.word)))
+          }
+          session.resetCache()
+          assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(
+            UUID.randomUUID().toString(), IdentityBase.Current(head.eventId),
+            IdentityChange.SetMuteListEntry(entry, ListPrivacy.PRIVATE, false), cancellation,
+          ))
+          assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(mutation, base, add, cancellation))
+        }
+
+        val barrier = MutationBarrier()
+        mutationBarrier.set(barrier)
+        val head = SocialCancellation().use { checkNotNull(session.currentIdentity(IdentityKind.MUTES, it)) }
+        val revokedWord = ListEntry.Word("revoked mutation fixture")
+        val mutation = async {
+          runCatching {
+            SocialCancellation().use {
+              session.mutateIdentity(
+                UUID.randomUUID().toString(), IdentityBase.Current(head.eventId),
+                IdentityChange.SetMuteListEntry(revokedWord, ListPrivacy.PRIVATE, true), it,
+              )
+            }
+          }
+        }
+        try {
+          withTimeout(10_000) { barrier.entered.await() }
+          owner.setAuthorization(session, enabled = true, unlocked = false)
+          owner.setAuthorization(session, enabled = true, unlocked = true)
+        } finally {
+          barrier.release.complete(Unit)
+        }
+        assertTrue(withTimeout(10_000) { mutation.await() }.isFailure)
+        assertFalse(withTimeout(10_000) { barrier.finished.await() })
+        mutationBarrier.set(null)
+        assertFalse(kit.refreshSocialMuteList(createdAccount).privateMutes.contains(listOf("word", revokedWord.word)))
+      }
+
+      owner.retire(createdAccount)
+      assertTrue(runCatching { session.createDraft(authorizationProbe) }.isFailure)
+      val later = JSONObject().put("pubkey", createdAccount).put("created_at", 1).put("kind", 1)
+        .put("tags", org.json.JSONArray()).put("content", "MDK remains independently usable")
+      assertEquals(128, kit.signNostrEvent(createdAccount, later.toString()).length)
+
+      val replacement = owner.activate(createdAccount, key, foreground = true)
+      owner.setAuthorization(session, enabled = true, unlocked = true)
+      assertTrue(runCatching { replacement.createDraft(authorizationProbe) }.isFailure)
+      owner.retire(createdAccount)
+      kit.removeAccount(createdAccount)
+      assertFalse(kit.listAccounts().any { it.accountIdHex == createdAccount })
+      owner.removeAccount(createdAccount)
+      owner.removeAccount(createdAccount)
+      assertFalse(File(root, "social/$createdAccount").exists())
+    } finally {
+      try { social?.shutdown() } finally {
+        storageKey?.fill(0)
+        account?.let { runCatching { SocialStorageKey.remove(context, it) } }
+        try { kit.shutdownAndClose() } finally { root.deleteRecursively() }
+      }
+    }
+  }
+
+  private fun controlledLoopbackRelay(value: String): String {
+    val uri = URI(value)
+    val host = checkNotNull(uri.host) { "Invalid controlled relay URL" }
+    val octets = host.split('.')
+    val ipv4Loopback = octets.size == 4 && octets.first() == "127" &&
+      octets.all { octet -> octet.toIntOrNull()?.let { it in 0..255 && it.toString() == octet } == true }
+    assertTrue("relay runner argument must use a literal loopback address", ipv4Loopback || host == "[::1]" || host == "::1")
+    assertTrue("relay runner argument must use ws on an explicit port", uri.scheme == "ws" && uri.port in 1..65535)
+    assertNull(uri.userInfo)
+    assertNull(uri.fragment)
+    return value
+  }
+
   @Test fun attachmentHandoffProviderOpensOnlyRegisteredReadOnlyLeases() {
     val context = InstrumentationRegistry.getInstrumentation().targetContext
     val directory = File(context.noBackupFilesDir, "handoff-test-${UUID.randomUUID()}").apply { mkdir() }
@@ -523,6 +801,7 @@ class MarmotRelayTest {
         }
         alice.kit.editMessage(alice.key, direct, first.messageIdHex, "edited by Alice")
         await("edit history") { bob.kit.messageEditHistory(bob.key, direct, first.messageIdHex, null, null, 20u).versions.isNotEmpty() }
+        bob.kit.chatListRow(bob.key, direct)?.lastMessage?.let { waitForNextTimelineSecond(it.timelineAt) }
         val applicationEvent = """{"latitude":0,"longitude":0}"""
         val location = alice.kit.submitCustomEventWithClientToken(
           alice.key, direct, 24883uL, emptyList(), applicationEvent, "location-1",
@@ -847,8 +1126,7 @@ class MarmotRelayTest {
     assertEquals(lastRead.messageIdHex, marked?.lastReadMessageIdHex)
     // Keep the next send past the read marker even when the relay fixture can
     // deliver multiple messages within the same protocol timestamp second.
-    val nextSecond = (lastRead.timelineAt.toLong() + 1) * 1_000
-    delay((nextSecond - System.currentTimeMillis()).coerceAtLeast(0))
+    waitForNextTimelineSecond(lastRead.timelineAt)
     val seed = "unread prefetch fixture"
     sender.kit.sendTextWithClientToken(sender.key, group, seed, "unread-prefetch-fixture")
     recipient.receives(group, sender.key, seed)
@@ -1064,6 +1342,7 @@ class MarmotRelayTest {
         listOf("e", directReply, "", "reply"),
       ),
     )
+    recipient.kit.chatListRow(recipient.key, group)?.lastMessage?.let { waitForNextTimelineSecond(it.timelineAt) }
     val sent = MediaFileTransferControlFfi().use {
       sender.kit.uploadMediaFilesWithClientToken(sender.key, group, request, it, "fixture-media")
     }
@@ -1071,6 +1350,9 @@ class MarmotRelayTest {
     recipient.receives(group, sender.key, caption)
     val row = recipient.kit.timelineMessages(recipient.key, TimelineMessageQueryFfi(group, caption, null, null, null,
       cursorGroupId = null, before = null, beforeMessageId = null, after = null, afterMessageId = null, limit = 30u)).messages.single()
+    await("file becomes the latest chat preview") {
+      recipient.kit.chatListRow(recipient.key, group)?.lastMessage?.messageIdHex == row.messageIdHex
+    }
     val preview = checkNotNull(recipient.kit.chatList(recipient.key, false)
       .single { it.groupIdHex == group }.lastMessage)
     assertEquals(row.messageIdHex, preview.messageIdHex)
@@ -1320,6 +1602,11 @@ class MarmotRelayTest {
       assertNotNull(persisted.sourceMessageIdHex)
       assertEquals(persisted.sourceMessageIdHex, message["sourceId"])
     } finally { anchored.stop() }
+  }
+
+  private suspend fun waitForNextTimelineSecond(timelineAt: ULong) {
+    val nextSecond = (timelineAt.toLong() + 1) * 1_000
+    delay((nextSecond - System.currentTimeMillis()).coerceAtLeast(0))
   }
 
   private fun latestTimeline(group: String, search: String? = null) =

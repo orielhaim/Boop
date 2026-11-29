@@ -325,7 +325,8 @@ function AccountLifecycleGate({
     (state.action === "remove" &&
       state.outcome !== null &&
       "localAccountRemoved" in state.outcome &&
-      !state.outcome.localAccountRemoved);
+      (!state.outcome.localAccountRemoved ||
+        !state.outcome.socialCleanup.completed));
   const title =
     state.action === "remove" ? t("devices:wipe") : t("devices:signOut");
   return (
