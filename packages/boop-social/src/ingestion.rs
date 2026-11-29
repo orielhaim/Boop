@@ -3,6 +3,7 @@ use nostr::prelude::{Event, Kind};
 use nostrdb::SubscriptionStream;
 
 use crate::runtime::Operation;
+use crate::storage::PageAdmission;
 use crate::{SocialError, SocialSession};
 
 enum Write {
@@ -25,12 +26,37 @@ impl SocialSession {
         relay: Option<&str>,
         operation: &Operation,
     ) -> Result<(Event, bool), SocialError> {
+        self.commit(event, relay, None, operation).await
+    }
+
+    pub(crate) async fn commit_history(
+        &self,
+        event: Event,
+        relay: &str,
+        page: Option<&PageAdmission>,
+        epoch: u64,
+        operation: &Operation,
+    ) -> Result<(Event, bool), SocialError> {
+        self.commit(event, Some(relay), Some((epoch, page)), operation)
+            .await
+    }
+
+    async fn commit(
+        &self,
+        event: Event,
+        relay: Option<&str>,
+        history: Option<(u64, Option<&PageAdmission>)>,
+        operation: &Operation,
+    ) -> Result<(Event, bool), SocialError> {
         let _ingest = operation
             .wait(async { Ok(self.ingestion.lock().await) })
             .await?;
         let id = event.id;
         let write = self
             .with_store(operation, |store| {
+                if history.is_some_and(|(epoch, _)| epoch != store.cache_epoch()) {
+                    return Err(SocialError::CommitUnconfirmed);
+                }
                 // Identity and withdrawal evidence must survive a cache reset before
                 // the asynchronous writer confirms a commit.
                 if store.retain_identity_event(&event)? {
@@ -42,14 +68,16 @@ impl SocialSession {
                     }
                 }
                 if let Some(observed) = store.public()?.typed_event(id)? {
+                    store.committed_post(id);
                     return Ok(Write::Committed(observed));
                 }
                 let stream = store.public()?.subscribe_event(id)?;
                 if let Some(observed) = store.public()?.typed_event(id)? {
+                    store.committed_post(id);
                     return Ok(Write::Committed(observed));
                 }
                 store.collect_view_commits();
-                store.public()?.enqueue_from(&event, relay)?;
+                store.enqueue_event(&event, relay, history.and_then(|(_, page)| page))?;
                 Ok(Write::Pending(stream))
             })
             .await?;
@@ -65,7 +93,13 @@ impl SocialSession {
                     .await
                     .map_err(unconfirmed)?;
                 let event = self
-                    .with_store(operation, |store| store.public()?.typed_event(id))
+                    .with_store(operation, |store| {
+                        let observed = store.public()?.typed_event(id)?;
+                        if observed.is_some() {
+                            store.committed_post(id);
+                        }
+                        Ok(observed)
+                    })
                     .await
                     .map_err(unconfirmed)?
                     .ok_or(SocialError::CommitUnconfirmed)?;

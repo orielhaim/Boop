@@ -375,7 +375,19 @@ impl SocialWindow {
         revision: WindowRevision,
         id: String,
     ) -> Result<WindowRevision, SocialError> {
-        Ok(self.command(revision, Command::Anchor(id)).await?.revision)
+        let anchor = EventId::from_hex(&id).map_err(|_| SocialError::InvalidConfiguration)?;
+        self.edit(revision, false, move |window, state, _, _| {
+            window.check_visibility(&state.visibility)?;
+            if !state.snapshot.posts.iter().any(|post| post.id == id) {
+                return Err(SocialError::InvalidConfiguration);
+            }
+            let mut info = state.snapshot.info.clone();
+            info.anchor = Some(id);
+            state.thread_layout.set_anchor(anchor);
+            Self::publish_info(state, info);
+            Ok(state.snapshot.revision)
+        })
+        .await
     }
 
     /// Expand or move the window forward in display order.
@@ -471,7 +483,6 @@ impl Drop for SocialWindow {
 }
 
 enum Command {
-    Anchor(String),
     Next,
     Previous,
     Refresh,
@@ -605,6 +616,44 @@ impl SocialWindow {
         revision: WindowRevision,
         command: Command,
     ) -> Result<WindowNavigation, SocialError> {
+        let refresh = matches!(command, Command::Refresh);
+        self.edit(revision, refresh, move |window, state, store, operation| {
+            let reveal = match &command {
+                Command::Reveal(target) => Some(*target),
+                _ => None,
+            };
+            if let Some(target) = reveal
+                && let Some((sequence, previous_target, result)) = &state.navigation
+                && revision.sequence <= *sequence
+            {
+                return if revision.sequence == *sequence && target == *previous_target {
+                    window.check_visibility(&state.visibility)?;
+                    Ok(result.clone())
+                } else {
+                    Err(SocialError::InvalidConfiguration)
+                };
+            }
+            window.project(state, store, operation, Some(command))?;
+            let result = WindowNavigation {
+                revision: state.snapshot.revision,
+                target: state.navigation_target.take(),
+            };
+            if let Some(target) = reveal {
+                state.navigation = Some((revision.sequence, target, result.clone()));
+            }
+            Ok(result)
+        })
+        .await
+    }
+
+    async fn edit<T: Send + 'static>(
+        self: Arc<Self>,
+        revision: WindowRevision,
+        refresh: bool,
+        edit: impl FnOnce(&Self, &mut State, &mut AccountStore, &Operation) -> Result<T, SocialError>
+        + Send
+        + 'static,
+    ) -> Result<T, SocialError> {
         self.check()?;
         let session = self.session.clone();
         let stop = self.stop.clone();
@@ -612,7 +661,7 @@ impl SocialWindow {
             SocialCancellation::new(),
             move |session, operation, _| async move {
                 self.check()?;
-                if matches!(command, Command::Refresh) {
+                if refresh {
                     session.ensure_blocks(&operation).await?;
                     if let WindowSource::Feed(feed) = &self.source
                         && let Some(coordinate) = private_list_coordinate(feed, self.viewer)
@@ -628,30 +677,8 @@ impl SocialWindow {
                         {
                             return Err(SocialError::InvalidConfiguration);
                         }
-                        let reveal = match &command {
-                            Command::Reveal(target) => Some(*target),
-                            _ => None,
-                        };
-                        if let Some(target) = reveal
-                            && let Some((sequence, previous_target, result)) = &state.navigation
-                            && revision.sequence <= *sequence
-                        {
-                            return if revision.sequence == *sequence && target == *previous_target {
-                                self.check_visibility(&state.visibility)?;
-                                Ok(result.clone())
-                            } else {
-                                Err(SocialError::InvalidConfiguration)
-                            };
-                        }
-                        self.project(&mut state, store, &operation, Some(command))?;
+                        let result = edit(&self, &mut state, store, &operation)?;
                         operation.check_cancelled()?;
-                        let result = WindowNavigation {
-                            revision: state.snapshot.revision,
-                            target: state.navigation_target.take(),
-                        };
-                        if let Some(target) = reveal {
-                            state.navigation = Some((revision.sequence, target, result.clone()));
-                        }
                         self.install_state(state)?;
                         Ok(result)
                     })
@@ -772,7 +799,6 @@ impl SocialWindow {
                         state.thread_layout.discard_missing(&read);
                     }
                     let command = match command {
-                        Some(Command::Anchor(id)) => Some(ThreadCommand::Anchor(id)),
                         Some(Command::Next) => Some(ThreadCommand::Next),
                         Some(Command::Previous) => Some(ThreadCommand::Previous),
                         Some(Command::Reveal(target)) => Some(ThreadCommand::Reveal(target)),
@@ -1010,12 +1036,6 @@ impl SocialWindow {
                     rows.push((*key, event));
                 }
             }
-            if let Some(Command::Anchor(id)) = &command {
-                if !rows.iter().any(|(key, _)| key.id.to_hex() == *id) {
-                    return Err(SocialError::InvalidConfiguration);
-                }
-                anchor = Some(id.clone());
-            }
             if matches!(command, Some(Command::Previous)) {
                 state.seek_older = false;
                 if let Some((first, _)) = rows.first() {
@@ -1165,6 +1185,24 @@ impl SocialWindow {
         });
     }
 
+    fn publish_info(state: &mut State, info: WindowInfo) {
+        if state.snapshot.info == info {
+            return;
+        }
+        let snapshot = Arc::make_mut(&mut state.snapshot);
+        let previous_sequence = snapshot.revision.sequence;
+        snapshot.revision.sequence += 1;
+        snapshot.info = info;
+        state.delta = Some(Arc::new(WindowDelta {
+            revision: snapshot.revision,
+            previous_sequence,
+            info: Some(snapshot.info.clone()),
+            upserted: Vec::new(),
+            removed: Vec::new(),
+            order: None,
+        }));
+    }
+
     fn update_reactions(
         &self,
         state: &mut State,
@@ -1258,8 +1296,7 @@ impl SocialWindow {
                     } else if state.snapshot.info.sync != sync {
                         let mut info = state.snapshot.info.clone();
                         info.sync = sync;
-                        let posts = state.snapshot.posts.clone();
-                        self.publish(&mut state, posts, info);
+                        Self::publish_info(&mut state, info);
                     }
                     self.install_state(state)?;
                 }

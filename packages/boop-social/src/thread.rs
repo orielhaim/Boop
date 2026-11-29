@@ -67,7 +67,6 @@ pub(crate) struct ThreadProjection {
 }
 
 pub(crate) enum ThreadCommand {
-    Anchor(String),
     Next,
     Previous,
     Reveal(Option<EventId>),
@@ -94,6 +93,10 @@ pub(crate) struct ThreadLayout {
 }
 
 impl ThreadLayout {
+    pub(crate) fn set_anchor(&mut self, id: EventId) {
+        self.anchor = Some(id);
+    }
+
     pub(crate) fn anchor(&self) -> Option<String> {
         self.anchor.map(|id| id.to_hex())
     }
@@ -167,6 +170,7 @@ pub(crate) fn project(
         _ => None,
     };
     let passive = command.is_none();
+    let frozen_context = (!revealing).then(|| layout.context.clone()).flatten();
     let navigation_target = navigation_id.map(|id| id.to_hex());
     let supplemental = if let Some(id) = navigation_id {
         let target = Target::Event(id);
@@ -185,7 +189,7 @@ pub(crate) fn project(
     } else {
         layout.supplemental.clone()
     };
-    let mut context_ids = if passive && let Some(context) = &layout.context {
+    let mut context_ids = if let Some(context) = &frozen_context {
         context
             .ancestors
             .iter()
@@ -261,7 +265,6 @@ pub(crate) fn project(
     }
     supplemental_replies.append(&mut replies);
     let mut replies = supplemental_replies;
-    let frozen_context = passive.then(|| layout.context.clone()).flatten();
     let context_events = if let Some(context) = &frozen_context {
         let mut ids = context.ancestors.clone();
         ids.extend(layout.supplemental.iter().map(EventId::to_hex));
@@ -338,18 +341,20 @@ pub(crate) fn project(
         incomplete: context.inconsistent || walk.inconsistent || !context.unavailable.is_empty(),
         limited: context.limited || page.next_cached || page.previous_cached,
     };
-    let (thread_context, unresolved_context) = if passive
-        && !pagination_completed
-        && let Some(mut previous) = layout.context.clone()
-    {
+    let (thread_context, unresolved_context) = if let Some(mut previous) = frozen_context {
         let unresolved = current_context
             .ancestors
             .iter()
             .any(|id| !previous.ancestors.contains(id))
             || (current_context.root_id.is_some() && current_context.root_id != previous.root_id);
-        previous
-            .replies
-            .retain(|reply| visible.contains(reply.post_id.as_str()));
+        if pagination_completed || !passive {
+            previous.replies = current_context.replies;
+            previous.limited = current_context.limited;
+        } else {
+            previous
+                .replies
+                .retain(|reply| visible.contains(reply.post_id.as_str()));
+        }
         previous
             .ancestors
             .retain(|id| visible.contains(id.as_str()));
@@ -681,18 +686,18 @@ impl<'a, 'db> Traversal<'a, 'db> {
         let now = crate::time::to_nostr(crate::time::now());
         let mut chunk = Vec::with_capacity(64);
         let mut pending = Vec::new();
+        let mut traversal = Self {
+            read: self.read,
+            operation: self.operation,
+            aliases: self.aliases.clone(),
+            root: self.root,
+            batches: VecDeque::new(),
+            watched: BTreeSet::new(),
+            inconsistent: false,
+            include_pending: true,
+        };
         if indexed {
             let mut newest = None;
-            let mut traversal = Self {
-                read: self.read,
-                operation: self.operation,
-                aliases: self.aliases.clone(),
-                root: self.root,
-                batches: VecDeque::new(),
-                watched: BTreeSet::new(),
-                inconsistent: false,
-                include_pending: true,
-            };
             let mut position = traversal.first()?;
             while let Some(current) = position {
                 self.operation.check()?;
@@ -745,7 +750,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
                 {
                     continue;
                 }
-                if self.position(event.id)?.is_some() {
+                if traversal.position(event.id)?.is_some() {
                     chunk.push(event);
                     if chunk.len() >= 64 {
                         self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
@@ -828,14 +833,6 @@ impl<'a, 'db> Traversal<'a, 'db> {
             }
             layout.start = Some(id);
             layout.anchor = Some(id);
-        }
-        if let Some(ThreadCommand::Anchor(id)) = &command {
-            let id = EventId::from_hex(id).map_err(|_| SocialError::InvalidConfiguration)?;
-            if !layout.retained.iter().any(|position| position.id == id) && !fixed.contains(&id) {
-                return Err(SocialError::InvalidConfiguration);
-            }
-            layout.anchor = Some(id);
-            layout.start = layout.retained.first().map(|position| position.id);
         }
         if matches!(command, Some(ThreadCommand::Next)) {
             layout.start = layout
@@ -1050,7 +1047,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
                     detached: false,
                 }));
             }
-            let Some(next) = self.read.resolve(&parent.target)? else {
+            let Some(next) = self.parent_event(&parent.target)? else {
                 if self.watched.len() < MAX_REPLIES {
                     self.watched.insert(parent.target);
                 }
@@ -1077,6 +1074,21 @@ impl<'a, 'db> Traversal<'a, 'db> {
     fn event(&self, id: EventId) -> Result<Event, SocialError> {
         self.operation.check()?;
         self.read.event(id)?.ok_or(SocialError::PublicStorage)
+    }
+
+    fn parent_event(&self, target: &Target) -> Result<Option<Event>, SocialError> {
+        let Some(event) = self.read.resolve(target)? else {
+            return Ok(None);
+        };
+        if self.include_pending {
+            return Ok(Some(event));
+        }
+        let note = self
+            .read
+            .db
+            .get_note_by_id(&self.read.transaction, event.id.as_bytes())
+            .map_err(public_error)?;
+        Ok(self.read.allows_history(&note).then_some(event))
     }
 
     fn group(&self, position: Position, event: &Event) -> Result<Siblings, SocialError> {
@@ -1344,7 +1356,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
             self.inconsistent |= !valid;
             return Ok(valid);
         }
-        let Some(parent_event) = self.read.resolve(&parent.target)? else {
+        let Some(parent_event) = self.parent_event(&parent.target)? else {
             return Ok(true);
         };
         let parent_links = reply_references(&parent_event);

@@ -2393,6 +2393,13 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
     let pending = wait_window(&other, |snapshot| snapshot.info.pending.count == 1).await;
     assert_eq!(pending.posts.len(), 1);
     assert_eq!(pending.posts[0].id, live.id.to_hex());
+    other
+        .set_activity(boop_social::WindowActivity::Focused, Vec::new())
+        .unwrap();
+    other.clone().load_next(pending.revision).await.unwrap();
+    let paged = wait_window(&other, |snapshot| snapshot.info.sync == WindowSync::Current).await;
+    assert_eq!(paged.info.pending.count, 1);
+    assert_eq!(paged.posts, pending.posts);
     if !selected {
         session
             .clone()
@@ -2432,6 +2439,89 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
     window.close_window();
     engine.shutdown().await.unwrap();
     relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn moving_thread_anchor_does_not_attach_a_newly_resolved_parent(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let root = note(&author, now - 3, "root");
+    let reply = |parent: &Event, at, content| {
+        EventBuilder::new(Kind::TextNote, content)
+            .tags([
+                Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
+                Tag::parse(["e", &parent.id.to_hex(), "", "reply"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from_secs(at))
+            .finalize(&author)
+            .unwrap()
+    };
+    let parent = reply(&root, now - 2, "parent");
+    let child = reply(&parent, now - 1, "child");
+    for event in [&root, &child] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let window = session
+        .clone()
+        .open_thread(
+            boop_social::ContentTarget::Event {
+                id: child.id.to_hex(),
+            },
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let initial = window.snapshot().unwrap();
+    assert!(
+        !initial
+            .posts
+            .iter()
+            .any(|post| post.id == parent.id.to_hex())
+    );
+    session
+        .ingest_event(parent.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let pending = wait_window(&window, |snapshot| snapshot.info.pending.more).await;
+    assert_eq!(pending.info.thread, initial.info.thread);
+    window
+        .clone()
+        .set_anchor(pending.revision, child.id.to_hex())
+        .await
+        .unwrap();
+    let anchored = window.snapshot().unwrap();
+    assert_eq!(anchored.info.anchor, Some(child.id.to_hex()));
+    assert_eq!(anchored.info.thread, pending.info.thread);
+    assert_eq!(anchored.posts, pending.posts);
+    assert_eq!(anchored.info.pending, pending.info.pending);
+    window.clone().load_next(anchored.revision).await.unwrap();
+    let paged = window.snapshot().unwrap();
+    assert_eq!(
+        paged.info.thread.unwrap().ancestors,
+        pending.info.thread.unwrap().ancestors
+    );
+    window.clone().jump_to_start(paged.revision).await.unwrap();
+    let revealed = window.snapshot().unwrap();
+    assert!(
+        revealed
+            .info
+            .thread
+            .unwrap()
+            .ancestors
+            .contains(&parent.id.to_hex())
+    );
+    engine.shutdown().await.unwrap();
 }
 
 #[rstest]

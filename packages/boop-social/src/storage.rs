@@ -24,6 +24,7 @@ const PUBLIC: &str = "public";
 const PRUNED: &str = "public-pruned";
 const BACKUP: &str = "public-before-prune";
 const VIEW_COMMIT_LIMIT: usize = 256;
+const MAX_UNCONFIRMED_POSTS: usize = VIEW_COMMIT_LIMIT * 4;
 pub(crate) const MAX_RELAY_PROVENANCE_BYTES: usize = 232;
 
 pub(crate) struct PublicStore {
@@ -357,6 +358,7 @@ pub(crate) struct AccountStore {
     view_revision: AtomicU64,
     commit_sequence: u64,
     view_commits: VecDeque<NoteKey>,
+    queued_posts: Option<BTreeSet<EventId>>,
     pub(crate) window_boundaries: Vec<Weak<Mutex<WindowArrivals>>>,
     pub(crate) cache_generation: Arc<AtomicU64>,
     pub(crate) active_publication: Option<(String, Arc<crate::SocialCancellation>)>,
@@ -417,108 +419,43 @@ pub(crate) struct PageAdmission {
 }
 
 impl PageAdmission {
-    pub(crate) fn observe(
+    fn enqueue(
         &self,
-        store: &AccountStore,
-        ids: impl IntoIterator<Item = EventId>,
+        public: &PublicStore,
+        event: &Event,
+        relay: Option<&str>,
     ) -> Result<(), SocialError> {
         let Some(window) = self.window.upgrade() else {
-            return Ok(());
+            return public.enqueue_from(event, relay);
         };
         let mut window = window.lock().unwrap();
         let Some(boundary) = window
             .boundary
             .filter(|_| window.request == Some(self.request))
         else {
-            return Ok(());
+            return public.enqueue_from(event, relay);
         };
-        let db = &store.public()?.db;
-        let txn = Transaction::new(db).map_err(public_error)?;
-        let mut staged = std::mem::take(&mut window.staged);
-        staged.retain(|id| {
-            if let Ok(key) = db.get_notekey_by_id(&txn, id.as_bytes()) {
-                if key.as_u64() > boundary {
-                    window.mark(key);
-                }
-                false
-            } else {
-                true
-            }
-        });
-        let mut overflow = false;
-        let mut changed = false;
-        for id in ids {
-            match db.get_notekey_by_id(&txn, id.as_bytes()) {
-                Ok(key) => {
+        if window.staged.len() >= MAX_UNCONFIRMED_POSTS {
+            let txn = Transaction::new(&public.db).map_err(public_error)?;
+            let mut staged = std::mem::take(&mut window.staged);
+            staged.retain(|id| {
+                if let Ok(key) = public.db.get_notekey_by_id(&txn, id.as_bytes()) {
                     if key.as_u64() > boundary {
-                        changed |= window.mark(key);
+                        window.mark(key);
                     }
+                    false
+                } else {
+                    true
                 }
-                Err(nostrdb::Error::NotFound) if staged.contains(&id) => {}
-                Err(nostrdb::Error::NotFound) if staged.len() < VIEW_COMMIT_LIMIT * 4 => {
-                    staged.insert(id);
-                }
-                Err(nostrdb::Error::NotFound) => overflow = true,
-                Err(error) => {
-                    window.staged = staged;
-                    return Err(public_error(error));
-                }
-            }
+            });
+            window.staged = staged;
         }
-        window.staged = staged;
-        if changed {
-            store.notify_views();
+        if window.staged.len() >= MAX_UNCONFIRMED_POSTS {
+            return Err(SocialError::CommitUnconfirmed);
         }
-        if overflow {
-            Err(SocialError::CommitUnconfirmed)
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn observe_cached(
-        &self,
-        store: &AccountStore,
-        filter: &NostrFilter,
-        relay: &str,
-        operation: &crate::runtime::Operation,
-    ) -> Result<(), SocialError> {
-        let Some(window) = self.window.upgrade() else {
-            return Ok(());
-        };
-        let mut window = window.lock().unwrap();
-        let Some(boundary) = window
-            .boundary
-            .filter(|_| window.request == Some(self.request))
-        else {
-            return Ok(());
-        };
-        let db = &store.public()?.db;
-        let txn = Transaction::new(db).map_err(public_error)?;
-        let filter = Filter::copy_from(&native_filter(filter)?)
-            .relays([relay])
-            .build();
-        let mut scanned = 0usize;
-        let mut changed = false;
-        let result = db
-            .try_fold(&txn, &[filter], Ok(()), |_, note| {
-                scanned += 1;
-                if scanned.is_multiple_of(64)
-                    && let Err(error) = operation.check()
-                {
-                    return std::ops::ControlFlow::Break(Err(error));
-                }
-                let key = note.key().expect("transactional note");
-                if key.as_u64() > boundary {
-                    changed |= window.mark(key);
-                }
-                std::ops::ControlFlow::Continue(Ok(()))
-            })
-            .map_err(public_error)?;
-        if changed {
-            store.notify_views();
-        }
-        result
+        public.enqueue_from(event, relay)?;
+        window.staged.insert(event.id);
+        Ok(())
     }
 }
 
@@ -670,6 +607,7 @@ impl AccountStore {
             view_revision: AtomicU64::new(0),
             commit_sequence: 0,
             view_commits: VecDeque::new(),
+            queued_posts: Some(BTreeSet::new()),
             window_boundaries: Vec::new(),
             cache_generation: Default::default(),
             reset_epoch: 0,
@@ -681,6 +619,55 @@ impl AccountStore {
             private_list_revision: Arc::default(),
             notification_revision,
         })
+    }
+
+    pub(crate) fn committed_post(&mut self, id: EventId) {
+        if let Some(queued) = &mut self.queued_posts {
+            queued.remove(&id);
+        }
+    }
+
+    pub(crate) fn enqueue_event(
+        &mut self,
+        event: &Event,
+        relay: Option<&str>,
+        page: Option<&PageAdmission>,
+    ) -> Result<(), SocialError> {
+        let public = self.public.as_ref().ok_or(SocialError::PublicStorage)?;
+        if !crate::presentation::POST_KINDS.contains(&event.kind.as_u16()) {
+            return public.enqueue_from(event, relay);
+        }
+        let Some(queued) = &mut self.queued_posts else {
+            return if page.is_some() {
+                Err(SocialError::CommitUnconfirmed)
+            } else {
+                public.enqueue_from(event, relay)
+            };
+        };
+        if queued.contains(&event.id) {
+            return public.enqueue_from(event, relay);
+        }
+        if queued.len() >= MAX_UNCONFIRMED_POSTS {
+            let txn = Transaction::new(&public.db).map_err(public_error)?;
+            queued.retain(|id| public.db.get_notekey_by_id(&txn, id.as_bytes()).is_err());
+            if queued.len() >= MAX_UNCONFIRMED_POSTS {
+                if page.is_some() {
+                    return Err(SocialError::CommitUnconfirmed);
+                }
+                // A write no longer fits in the ledger. Until cache replacement, a
+                // missing note cannot prove that this is its first enqueue.
+                public.enqueue_from(event, relay)?;
+                self.queued_posts = None;
+                return Ok(());
+            }
+        }
+        if let Some(page) = page {
+            page.enqueue(public, event, relay)?;
+        } else {
+            public.enqueue_from(event, relay)?;
+        }
+        queued.insert(event.id);
+        Ok(())
     }
 
     pub(crate) fn public(&self) -> Result<&PublicStore, SocialError> {
@@ -903,6 +890,7 @@ impl AccountStore {
             .ok_or(SocialError::Runtime)?;
         self.cache_generation.store(epoch, Ordering::Release);
         self.view_commits.clear();
+        self.queued_posts = Some(BTreeSet::new());
         self.commit_sequence += 1;
         self.lists.0.clear();
         self.private_list_revision.fetch_add(1, Ordering::Release);
