@@ -351,10 +351,7 @@ impl ListEntry {
                 Nip51Tag::Hashtag(value).into()
             }
             Self::Word { word } if kind == Mutes => {
-                let value = crate::content::unicode_fold(word.trim());
-                if !safe_text(&value, 180) {
-                    return Err(SocialError::InvalidEvent);
-                }
+                let value = normalize_mute_word(word).ok_or(SocialError::InvalidEvent)?;
                 Nip51Tag::Word(value).into()
             }
             _ => return Err(SocialError::InvalidEvent),
@@ -459,6 +456,36 @@ pub(crate) fn safe_text(text: &str, max: usize) -> bool {
         && text.len() <= max
         && !text.chars().any(char::is_control)
         && !crate::content::contains_secret_identifier(text)
+}
+
+pub(crate) fn normalize_mute_word(word: &str) -> Option<String> {
+    let value = crate::content::unicode_fold(word.trim()).trim().to_owned();
+    safe_text(&value, 180).then_some(value)
+}
+
+fn mutation_request(
+    coordinate: &Coordinate,
+    base: &IdentityBase,
+    change: &ListChange,
+    kind: ListKind,
+) -> String {
+    match (change, kind) {
+        (
+            ListChange::SetEntry {
+                privacy,
+                entry,
+                present,
+            },
+            ListKind::Mutes,
+        ) => format!(
+            "host-mute-list:{}",
+            sha256::Hash::hash(format!("{base:?}:{entry:?}:{privacy:?}:{present}").as_bytes())
+        ),
+        _ => format!(
+            "list:{}",
+            sha256::Hash::hash(format!("{coordinate}:{base:?}:{change:?}").as_bytes())
+        ),
+    }
 }
 
 pub(crate) fn encrypted_payload(data: &str, legacy: bool) -> bool {
@@ -619,6 +646,22 @@ mod tests {
         .tag(ListKind::Mutes)
         .unwrap();
         assert_eq!(tag.as_slice(), ["t", "strasse"]);
+    }
+
+    #[test]
+    fn mute_words_trim_after_unicode_folding_and_keep_internal_spaces() {
+        let tag = ListEntry::Word {
+            word: "　Straße　 mute phrase　".to_owned(),
+        }
+        .tag(ListKind::Mutes)
+        .unwrap();
+        assert_eq!(tag.as_slice(), ["word", "strasse  mute phrase"]);
+        assert_eq!(
+            ListEntry::from_tag(&tag, ListKind::Mutes),
+            Some(ListEntry::Word {
+                word: "strasse  mute phrase".to_owned()
+            })
+        );
     }
 }
 
@@ -824,24 +867,15 @@ impl SocialSession {
                     },
                     change => change,
                 };
-                let host_request = match (&change, address.kind) {
-                    (
-                        ListChange::SetEntry {
-                            privacy,
-                            entry,
-                            present,
-                        },
-                        ListKind::Mutes,
-                    ) => Some(format!(
-                        "host-mute-list:{}",
-                        sha256::Hash::hash(
-                            format!("{base:?}:{entry:?}:{privacy:?}:{present}").as_bytes()
-                        )
-                    )),
-                    _ => None,
-                };
+                // Keep private mutation details out of receipt and publication records.
+                let request = mutation_request(&coordinate, &base, &change, address.kind);
+                let host_request = matches!(
+                    (&change, address.kind),
+                    (ListChange::SetEntry { .. }, ListKind::Mutes)
+                )
+                .then_some(request.as_str());
                 let mut pending_host = false;
-                if let Some(request) = host_request.as_deref() {
+                if let Some(request) = host_request {
                     match session
                         .with_store(&operation, |store| {
                             crate::identity::identity_receipt(&store.private, &token, request)
@@ -879,9 +913,7 @@ impl SocialSession {
                     if matches!(entry, ListEntry::Author { .. }) {
                         return Err(SocialError::Unauthorized);
                     }
-                    let request = host_request
-                        .as_ref()
-                        .ok_or(SocialError::IdentityUnavailable)?;
+                    let request = host_request.ok_or(SocialError::IdentityUnavailable)?;
                     let change = crate::IdentityChange::SetMuteListEntry {
                         entry: entry.clone(),
                         privacy,
@@ -936,11 +968,6 @@ impl SocialSession {
                 if pending_host {
                     return Err(SocialError::IdentityMutationUncertain);
                 }
-                // Keep private mutation details out of publication request records.
-                let request = format!(
-                    "list:{}",
-                    sha256::Hash::hash(format!("{coordinate}:{base:?}:{change:?}").as_bytes())
-                );
                 match session
                     .with_store(&operation, |store| {
                         crate::identity::identity_receipt(&store.private, &token, &request)

@@ -121,7 +121,7 @@ impl Query {
             SearchQuery::Text { text, scope } => {
                 let original = query_text(&text, 2048)?;
                 if scope != SearchScope::Profiles
-                    && original.starts_with('#')
+                    && original.starts_with(content::HASHTAG_MARKERS)
                     && let Some(hashtag) = content::normalize_hashtag(original)
                 {
                     return Ok(Self::Hashtag(hashtag));
@@ -906,7 +906,7 @@ mod tests {
     fn both_hashtag_query_forms_share_unicode_normalization() {
         for query in [
             SearchQuery::Text {
-                text: "#ＳＴＲＡＳＳＥ".into(),
+                text: "＃ＳＴＲＡＳＳＥ".into(),
                 scope: SearchScope::Posts,
             },
             SearchQuery::Hashtag {
@@ -927,5 +927,17 @@ mod tests {
             })
             .is_err()
         );
+        for (text, scope) in [
+            ("topic", SearchScope::Posts),
+            ("＃topic", SearchScope::Profiles),
+        ] {
+            assert!(matches!(
+                Query::parse(SearchQuery::Text {
+                    text: text.into(),
+                    scope
+                }),
+                Ok(Query::Text { .. })
+            ));
+        }
     }
 }

@@ -327,7 +327,7 @@ async fn route(
         .collect::<Vec<_>>();
     if !authors.is_empty() && !matches!(plan.network, FeedNetwork::Selected(_)) {
         let discover = operation.limited_to(Duration::from_millis(750));
-        let _ = session.discover(network, &authors, &discover).await;
+        let _ = session.discover(network, &authors, &discover, None).await;
     }
     let (routing, configured) = session
         .with_store(operation, |store| {

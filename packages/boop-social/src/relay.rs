@@ -142,16 +142,15 @@ impl WebSocketTransport for CheckedTransport {
                 .map_err(Error::transport)?;
             let socket = operation
                 .wait(async {
-                    let attempt_budget = if addresses.len() > 4 {
-                        Duration::from_secs(1)
-                    } else {
-                        Duration::from_secs(5)
-                    };
+                    let attempt_started = tokio::time::Instant::now();
+                    let address_count = addresses.len();
                     let attempts = futures::stream::iter(addresses.into_iter().enumerate())
                         .map(|(index, address)| async move {
-                            if (1..4).contains(&index) {
-                                tokio::time::sleep(Duration::from_millis(150 * index as u64)).await;
-                            }
+                            tokio::time::sleep_until(
+                                attempt_started + connection_attempt_offset(index),
+                            )
+                            .await;
+                            let attempt_budget = connection_attempt_budget(address_count, index);
                             tokio::time::timeout(attempt_budget, async {
                                 let tcp = TcpStream::connect(address).await.ok()?;
                                 let config = WebSocketConfig::default()
@@ -498,6 +497,20 @@ const MAX_CONNECTIONS: usize = 12;
 const MAX_FRAME_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DNS_ADDRESSES: usize = 16;
 
+fn connection_attempt_offset(index: usize) -> Duration {
+    Duration::from_millis(150 * index as u64)
+}
+
+fn connection_attempt_budget(address_count: usize, index: usize) -> Duration {
+    if index + 4 >= address_count {
+        Duration::from_secs(5)
+    } else if index < 4 {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(800)
+    }
+}
+
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum RequestPriority {
     Interactive,
@@ -781,6 +794,16 @@ impl Drop for Sending<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_attempts_preserve_slow_single_address_and_reach_later_dns_results() {
+        assert_eq!(connection_attempt_budget(1, 0), Duration::from_secs(5));
+        assert_eq!(connection_attempt_budget(16, 0), Duration::from_secs(2));
+        assert_eq!(connection_attempt_budget(16, 4), Duration::from_millis(800));
+        assert_eq!(connection_attempt_budget(16, 12), Duration::from_secs(5));
+        assert_eq!(connection_attempt_budget(8, 4), Duration::from_secs(5));
+        assert_eq!(connection_attempt_offset(4), Duration::from_millis(600));
+    }
 
     #[test]
     fn incoming_observer_preserves_acknowledgement_reason() {

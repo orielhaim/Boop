@@ -163,13 +163,15 @@ fn redact_encoded(text: Cow<'_, str>) -> Cow<'_, str> {
     Cow::Owned(redacted)
 }
 
+pub(crate) const HASHTAG_MARKERS: [char; 3] = ['#', '＃', '﹟'];
+
 pub(crate) fn normalize_hashtag(text: &str) -> Option<String> {
-    if text.len() > 128 || contains_secret_identifier(text) {
+    let name = text.strip_prefix(HASHTAG_MARKERS).unwrap_or(text);
+    if name.chars().take(129).count() > 128 || contains_secret_identifier(text) {
         return None;
     }
-    let folded = unicode_fold(text);
-    let value = folded.strip_prefix('#').unwrap_or(&folded);
-    (value.len() <= 128 && HASHTAG.is_match(value)).then(|| value.to_owned())
+    let folded = unicode_fold(name);
+    (folded.len() <= 128 && HASHTAG.is_match(&folded)).then_some(folded)
 }
 
 pub(crate) fn unicode_fold(text: &str) -> String {
@@ -516,6 +518,19 @@ mod tests {
         assert_eq!(normalize_hashtag("#עברית_2"), Some("עברית_2".to_owned()));
         assert_eq!(normalize_hashtag("##topic"), None);
         assert_eq!(normalize_hashtag("topic name"), None);
+        let name = "a".repeat(128);
+        for marker in HASHTAG_MARKERS {
+            assert_eq!(
+                normalize_hashtag(&format!("{marker}{name}")),
+                Some(name.clone())
+            );
+        }
+        assert_eq!(
+            normalize_hashtag(&format!("＃{}", "ａ".repeat(128))),
+            Some(name.clone())
+        );
+        assert_eq!(normalize_hashtag(&format!("#{name}a")), None);
+        assert_eq!(normalize_hashtag(&format!("#İ{}", &name[..126])), None);
     }
 
     #[test]

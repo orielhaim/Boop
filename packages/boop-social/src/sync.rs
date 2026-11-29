@@ -500,7 +500,8 @@ impl SocialSession {
         network: &Network,
     ) -> Result<Vec<(String, Scope)>, SocialError> {
         let (authors, kinds, range) = query.parse()?;
-        self.discover(network, &authors, operation).await?;
+        self.discover(network, &authors, operation, Some(|relay| relay.read))
+            .await?;
         let routing = self
             .with_store(operation, |store| routing::Routing::load(store, &authors))
             .await?;
@@ -1405,14 +1406,13 @@ pub(crate) async fn discover(
         .kind(Kind::RelayList)
         .limit(LIMIT);
     let response = req(peer, &filter, LIMIT, operation).await;
+    if response.state != CoverageState::Complete {
+        return Err(SocialError::Relay);
+    }
     for event in response.events {
         session.commit_event(event, operation).await?;
     }
-    if response.state == CoverageState::Complete {
-        Ok(())
-    } else {
-        Err(SocialError::Relay)
-    }
+    Ok(())
 }
 
 pub(crate) async fn identity_snapshot(
@@ -1473,6 +1473,7 @@ pub(crate) async fn live_filters(
     let mut reached_eose = false;
     let mut stored_complete = false;
     let mut stored_head = *since;
+    let mut rejected_stored_event = false;
     let mut stored_counts = vec![0usize; filters.len()];
     let mut committing = false;
     let result = operation
@@ -1498,7 +1499,11 @@ pub(crate) async fn live_filters(
                                     }
                                 }
                             }
-                            if !matches || protocol::validate(&event).is_err() {
+                            if !matches {
+                                continue;
+                            }
+                            if protocol::validate(&event).is_err() {
+                                rejected_stored_event |= !reached_eose;
                                 continue;
                             }
                             let now = time::now();
@@ -1515,7 +1520,7 @@ pub(crate) async fn live_filters(
                             committing = false;
                             if stored_complete {
                                 *since = (*since).max(timestamp);
-                            } else {
+                            } else if !reached_eose {
                                 stored_head = stored_head.max(timestamp);
                             }
                         }
@@ -1523,8 +1528,8 @@ pub(crate) async fn live_filters(
                             if *subscription_id == id && !reached_eose =>
                         {
                             reached_eose = true;
-                            stored_complete =
-                                filters.iter().zip(&stored_counts).all(|(filter, count)| {
+                            stored_complete = !rejected_stored_event
+                                && filters.iter().zip(&stored_counts).all(|(filter, count)| {
                                     filter.limit.is_none_or(|limit| *count < limit)
                                 });
                             if stored_complete {

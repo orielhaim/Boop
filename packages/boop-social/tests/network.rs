@@ -642,6 +642,113 @@ async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
 
 #[rstest]
 #[tokio::test]
+async fn standalone_mute_edit_replays_unchanged_receipt_without_relays(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::{
+        IdentityBase, IdentityMutationOutcome, ListAddress, ListChange, ListEntry, ListKind,
+        ListPrivacy,
+    };
+
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let relay = TestRelay::run(History::Eose, Vec::new(), false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(relay.url.clone())])
+        .await
+        .unwrap();
+    let edit = |present| {
+        session.clone().edit_list(
+            "mute-retry".into(),
+            ListAddress {
+                kind: ListKind::Mutes,
+                identifier: None,
+            },
+            IdentityBase::Initialize,
+            ListChange::SetEntry {
+                privacy: ListPrivacy::Public,
+                entry: ListEntry::Word {
+                    word: "muted phrase".into(),
+                },
+                present,
+            },
+            SocialCancellation::new(),
+        )
+    };
+    assert!(matches!(
+        edit(false).await,
+        Ok(IdentityMutationOutcome::Unchanged)
+    ));
+    session.clone().configure_relays(Vec::new()).await.unwrap();
+    assert!(matches!(
+        edit(false).await,
+        Ok(IdentityMutationOutcome::Unchanged)
+    ));
+    assert!(matches!(
+        edit(true).await,
+        Err(SocialError::PublicationConflict)
+    ));
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn uncached_public_follow_set_fetches_its_head(#[future(awt)] account: TestAccount) {
+    use nostr::prelude::Coordinate;
+
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let owner = Keys::generate();
+    let member = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let post = note(&member, now, "public follow-set member");
+    let coordinate = Coordinate::new(Kind::from(30000), owner.public_key()).identifier("public");
+    let head = EventBuilder::new(coordinate.kind, "")
+        .tags([
+            Tag::identifier(coordinate.identifier.clone()),
+            Tag::public_key(member.public_key()),
+        ])
+        .finalize(&owner)
+        .unwrap();
+    let relay = TestRelay::run(History::Eose, vec![head, post.clone()], false).await;
+    session
+        .clone()
+        .configure_relays(vec![RelayConfig {
+            url: relay.url.clone(),
+            read: true,
+            write: false,
+            discovery: false,
+        }])
+        .await
+        .unwrap();
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::FollowSet {
+                coordinate: coordinate.to_string(),
+            },
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .any(|item| item.id == post.id.to_hex())
+    })
+    .await;
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
 async fn private_follow_set_stays_local_and_revokes_posts_when_head_changes(
     #[future(awt)] account: TestAccount,
 ) {
@@ -1295,6 +1402,7 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
     let relay = LocalRelay::builder().build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
+    let ends_at = Timestamp::now().as_secs() + 120;
     session
         .clone()
         .publish_poll(
@@ -1312,7 +1420,7 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
                     },
                 ],
                 multiple: false,
-                ends_at: Some(Timestamp::now().as_secs() + 60),
+                ends_at: Some(ends_at),
                 relays: vec![url.clone()],
             },
             SocialCancellation::new(),
@@ -1343,9 +1451,10 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
         .try_connect_relay(url.as_str(), Duration::from_secs(2))
         .await
         .unwrap();
+    let poll_id = nostr::prelude::EventId::from_hex(&poll).unwrap();
     let remote_vote = EventBuilder::new(Kind::PollResponse, "")
         .tags([
-            Tag::event(nostr::prelude::EventId::from_hex(&poll).unwrap()),
+            Tag::event(poll_id),
             Tag::parse(["response", "one"]).unwrap(),
         ])
         .finalize(&Keys::generate())
@@ -1355,6 +1464,22 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
         .to([url.as_str()])
         .await
         .unwrap();
+    let late_voter = Keys::generate();
+    for i in 0..513 {
+        let late_vote = EventBuilder::new(Kind::PollResponse, i.to_string())
+            .tags([
+                Tag::event(poll_id),
+                Tag::parse(["response", "two"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(ends_at + 1))
+            .finalize(&late_voter)
+            .unwrap();
+        session
+            .clone()
+            .ingest_event(late_vote.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
     let window = session
         .clone()
         .open_feed(
@@ -1370,7 +1495,7 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
         .clone()
         .vote_in_poll(
             "choice".into(),
-            poll,
+            poll.clone(),
             vec!["two".into()],
             SocialCancellation::new(),
         )
@@ -1387,6 +1512,31 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
     let result = snapshot.posts[0].poll.as_ref().unwrap();
     assert_eq!(result.choices[0].known_votes, 1);
     assert_eq!(result.choices[1].known_votes, 1);
+    assert!(!result.scan_limited);
+    let no_route = EventBuilder::new(Kind::Poll, "No admitted relay")
+        .tags([
+            Tag::parse(["option", "one", "First"]).unwrap(),
+            Tag::parse(["option", "two", "Second"]).unwrap(),
+        ])
+        .finalize(&signer.0)
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(no_route.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        session
+            .clone()
+            .vote_in_poll(
+                "no-route".into(),
+                no_route.id.to_hex(),
+                vec!["one".into()],
+                SocialCancellation::new(),
+            )
+            .await,
+        Err(SocialError::UnsafeRelay)
+    ));
     session
         .clone()
         .set_moderation_settings(boop_social::ModerationSettings {
@@ -1407,6 +1557,16 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
             .await,
         Err(SocialError::ContentUnavailable)
     ));
+    session
+        .clone()
+        .vote_in_poll(
+            "choice".into(),
+            poll,
+            vec!["two".into()],
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
     engine.shutdown().await.unwrap();
 }
 
@@ -2125,6 +2285,7 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
 enum History {
     Eose,
     Disconnect,
+    CloseAfterEose,
     Live(Arc<Event>),
     IgnoresSearch,
     Hold(Arc<tokio::sync::Notify>),
@@ -2225,6 +2386,21 @@ impl TestRelay {
                                                 RelayMessage::eose((*subscription_id).clone())
                                             }
                                             History::Disconnect => return,
+                                            History::CloseAfterEose => {
+                                                let eose =
+                                                    RelayMessage::eose((*subscription_id).clone());
+                                                if socket
+                                                    .send(Message::text(eose.as_json()))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                                RelayMessage::closed(
+                                                    (*subscription_id).clone(),
+                                                    "test relay closed subscription",
+                                                )
+                                            }
                                             History::Hold(entered) => {
                                                 entered.notify_one();
                                                 std::future::pending().await
@@ -2664,6 +2840,67 @@ fn query(author: &Keys, since: u64, until: u64) -> SyncQuery {
 
 #[rstest]
 #[tokio::test]
+async fn slow_relay_discovery_leaves_time_for_configured_sync_and_publication(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let event = note(&author, now, "configured relay history");
+    let mut configured = TestRelay::run(History::Eose, vec![event.clone()], false).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let discovery = TestRelay::run(History::Hold(entered.clone()), Vec::new(), false).await;
+    session
+        .clone()
+        .configure_relays(vec![
+            write_relay(&configured.url),
+            RelayConfig {
+                url: discovery.url.clone(),
+                read: false,
+                write: false,
+                discovery: true,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let coverage = session
+        .clone()
+        .synchronize(query(&author, now - 2, now), SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(coverage.len(), 1);
+    assert_eq!(coverage[0].state, CoverageState::Complete);
+    assert_eq!(coverage[0].received, 1);
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+
+    session
+        .clone()
+        .publish_extended_post(
+            "extended-fallback".into(),
+            30023,
+            "article".into(),
+            vec![vec!["d".into(), "article".into()]],
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let sent = tokio::time::timeout(Duration::from_secs(5), configured.received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.content, "article");
+    engine.shutdown().await.unwrap();
+    discovery.shutdown().await;
+    configured.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
 async fn committed_eose_and_duplicate_history_are_distinct_from_a_disconnect(
     #[future(awt)] account: TestAccount,
 ) {
@@ -2928,9 +3165,13 @@ async fn subscription_commits_an_event_sent_after_eose_and_cancels(
 }
 
 #[rstest]
+#[case::disconnect_before_eose(History::Disconnect, false)]
+#[case::rejected_stored_event_at_eose(History::CloseAfterEose, true)]
 #[tokio::test]
-async fn live_disconnect_before_eose_retries_the_unverified_range(
+async fn live_retries_the_unverified_stored_range(
     #[future(awt)] account: TestAccount,
+    #[case] history: History,
+    #[case] reject_event: bool,
 ) {
     let TestAccount {
         engine, session, ..
@@ -2938,7 +3179,11 @@ async fn live_disconnect_before_eose_retries_the_unverified_range(
     let author = Keys::generate();
     let now = Timestamp::now().as_secs();
     let event = note(&author, now, "stored event before an interrupted EOSE");
-    let mut relay = TestRelay::run(History::Disconnect, vec![event.clone()], false).await;
+    let mut stored = vec![event.clone()];
+    if reject_event {
+        stored.insert(0, note(&author, now - 200, "rejected\0note"));
+    }
+    let mut relay = TestRelay::run(history, stored, false).await;
     session
         .clone()
         .configure_relays(vec![write_relay(&relay.url)])

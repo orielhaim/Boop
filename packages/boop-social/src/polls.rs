@@ -105,15 +105,8 @@ pub(crate) fn parse(event: &Event) -> Option<Poll> {
 }
 
 pub(crate) fn vote_scope(event: &Event, poll: &Poll) -> VoteScope {
-    let mut filter = Filter::new()
-        .kind(Kind::PollResponse)
-        .event(event.id)
-        .since(event.created_at);
-    if let Some(ends) = poll.ends_at {
-        filter = filter.until(ends);
-    }
     VoteScope {
-        filter,
+        filter: vote_filter(event, poll),
         relays: poll.relays.clone(),
         all_relays_parsed: event
             .tags
@@ -122,6 +115,17 @@ pub(crate) fn vote_scope(event: &Event, poll: &Poll) -> VoteScope {
             .count()
             == poll.relays.len(),
     }
+}
+
+pub(crate) fn vote_filter(event: &Event, poll: &Poll) -> Filter {
+    let mut filter = Filter::new()
+        .kind(Kind::PollResponse)
+        .event(event.id)
+        .since(event.created_at);
+    if let Some(ends) = poll.ends_at {
+        filter = filter.until(ends);
+    }
+    filter
 }
 
 pub(crate) fn response_target(response: &Event) -> Option<EventId> {
@@ -358,6 +362,9 @@ impl SocialSession {
             unsigned.ensure_id();
             crate::protocol::validate_unsigned(&unsigned)?;
             let (urls, _) = vote_scope(&event, &poll).routes(session.options.allow_loopback_relay);
+            if urls.is_empty() {
+                return Err(SocialError::UnsafeRelay);
+            }
             session
                 .enqueue_to(&op, &token, &request, &unsigned, urls)
                 .await

@@ -1051,7 +1051,12 @@ impl SocialSession {
                     })
                     .await?;
                 session
-                    .discover(&network, &[signer.account], &operation)
+                    .discover(
+                        &network,
+                        &[signer.account],
+                        &operation,
+                        Some(|relay| relay.write),
+                    )
                     .await?;
                 session
                     .enqueue(&operation, &token, &request, &unsigned)

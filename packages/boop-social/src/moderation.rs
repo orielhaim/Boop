@@ -95,8 +95,10 @@ impl Mutes {
                         self.hashtags.insert(hashtag);
                     }
                 }
-                "word" if crate::lists::safe_text(value, 180) => {
-                    self.words.insert(crate::content::unicode_fold(value));
+                "word" => {
+                    if let Some(word) = crate::lists::normalize_mute_word(value) {
+                        self.words.insert(word);
+                    }
                 }
                 _ => {}
             }
@@ -214,10 +216,8 @@ impl Moderation {
             .map(|id| EventId::from_hex(id).map_err(|_| SocialError::InvalidEvent))
             .collect::<Result<_, _>>()?;
         for value in &mut settings.muted_words {
-            *value = crate::content::unicode_fold(value.trim());
-            if !crate::lists::safe_text(value, 180) {
-                return Err(SocialError::InvalidConfiguration);
-            }
+            *value = crate::lists::normalize_mute_word(value)
+                .ok_or(SocialError::InvalidConfiguration)?;
         }
         for value in &mut settings.muted_hashtags {
             *value = crate::content::normalize_hashtag(value.trim())
@@ -892,6 +892,17 @@ mod tests {
 
         assert!(moderation.local.matches(&make_event("שלום עולם!")));
         assert!(!moderation.local.matches(&make_event("השלום עולם!")));
+    }
+
+    #[test]
+    fn published_mute_words_use_settings_normalization() {
+        let mut mutes = Mutes::default();
+        mutes.add([vec![
+            "word".to_owned(),
+            "　Straße　 mute phrase　".to_owned(),
+        ]]);
+        assert!(mutes.words.contains("strasse  mute phrase"));
+        assert!(mutes.words_matcher.is_some());
     }
 }
 

@@ -874,15 +874,10 @@ impl<'a> ReadView<'a> {
             .iter()
             .filter_map(|event| crate::polls::parse(event).map(|poll| (event.id, poll)))
             .collect();
-        let vote_filters = reference_filters(
-            polls
-                .keys()
-                .copied()
-                .map(Target::Event)
-                .collect::<Vec<_>>()
-                .iter(),
-            &[('e', &[1018])],
-        );
+        let vote_filters: Vec<_> = events
+            .iter()
+            .filter_map(|event| Some(crate::polls::vote_filter(event, polls.get(&event.id)?)))
+            .collect();
         let (mut vote_events, votes_limited) = self.read_related(&vote_filters, RELATED_LIMIT)?;
         if votes_limited {
             let viewer_filters: Vec<_> = vote_filters

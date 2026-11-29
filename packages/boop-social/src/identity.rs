@@ -878,8 +878,13 @@ impl SocialSession {
         operation: &Operation,
     ) -> Result<Option<Event>, SocialError> {
         let filter = protocol::replacement_filter(coordinate);
-        self.discover(network, &[coordinate.public_key], operation)
-            .await?;
+        self.discover(
+            network,
+            &[coordinate.public_key],
+            operation,
+            Some(|relay| relay.read || relay.write),
+        )
+        .await?;
         let routes = self
             .with_store(operation, |store| {
                 routing::Routing::load(store, &[coordinate.public_key])

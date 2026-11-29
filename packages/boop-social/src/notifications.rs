@@ -228,6 +228,12 @@ fn unresolved_references(
     viewer: PublicKey,
     read: &ReadView<'_>,
 ) -> Result<Vec<Target>, SocialError> {
+    if event.is_expired()
+        || event.created_at.as_secs()
+            < crate::time::shift(crate::time::now(), -RETAIN).as_second() as u64
+    {
+        return Ok(Vec::new());
+    }
     let mut targets = std::collections::BTreeSet::new();
     if let Some(reference) = repost_reference(event) {
         targets.insert(reference.target);
@@ -666,8 +672,9 @@ fn record(
         .expect("known notification kind") as u16;
     let changed = store.private.execute(
         "INSERT INTO social_notifications(id,event_id,author,created_at,kind) VALUES(?1,?2,?3,?4,?5)
-         ON CONFLICT(id) DO UPDATE SET event_id=excluded.event_id,created_at=excluded.created_at
-             WHERE excluded.kind=5 AND excluded.event_id != social_notifications.event_id",
+         ON CONFLICT(id) DO UPDATE SET event_id=excluded.event_id,created_at=excluded.created_at,
+             kind=excluded.kind
+             WHERE excluded.event_id != social_notifications.event_id OR excluded.kind != social_notifications.kind",
         (id, event.id.to_hex(), event.pubkey.to_hex(), event.created_at.as_secs() as i64, index),
     ).map_err(|_| SocialError::PrivateStorage)?;
     Ok((changed != 0) | clear_pending(store, event.id)?)
@@ -1122,7 +1129,7 @@ pub(crate) async fn observe_inbox(
                 tokio::task::yield_now().await;
                 continue;
             }
-            Ok(false) => session
+            Ok(false) => match session
                 .with_store(&op, |store| {
                     if store.moderation.ready() {
                         delivery_retry(&store.private, crate::time::now())
@@ -1131,8 +1138,10 @@ pub(crate) async fn observe_inbox(
                     }
                 })
                 .await
-                .ok()
-                .flatten(),
+            {
+                Ok(retry) => retry,
+                Err(_) => Some(Duration::from_secs(15)),
+            },
             Err(SocialError::Retired | SocialError::Cancelled) => break,
             Err(_) => Some(Duration::from_secs(15)),
         };
@@ -1873,6 +1882,26 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let expired = EventBuilder::new(Kind::TextNote, "expired reply")
+            .tag(Tag::event(target.id))
+            .tag(Tag::public_key(viewer))
+            .tag(
+                Tag::parse(vec![
+                    "expiration".into(),
+                    crate::time::shift(crate::time::now(), -jiff::SignedDuration::from_secs(1))
+                        .as_second()
+                        .to_string(),
+                ])
+                .unwrap(),
+            )
+            .custom_created_at(crate::time::to_nostr(crate::time::now()))
+            .finalize(&activity_author)
+            .unwrap();
+        assert!(
+            unresolved_references(&expired, viewer, &read)
+                .unwrap()
+                .is_empty()
+        );
         drop(read);
 
         store(&public, &target).await;
@@ -1927,6 +1956,62 @@ mod tests {
             available(&account, &item, viewer.public_key()).unwrap(),
             Availability::Unavailable
         );
+    }
+
+    #[tokio::test]
+    async fn cached_reply_is_recorded_as_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let viewer = Keys::generate();
+        let author = Keys::generate();
+        let account = AccountStore::open(
+            directory.path(),
+            &viewer.public_key().to_hex(),
+            Zeroizing::new(vec![61; 32]),
+            16,
+        )
+        .unwrap();
+        let target = EventBuilder::new(Kind::TextNote, "parent")
+            .finalize(&viewer)
+            .unwrap();
+        let reply = TextNoteReplyBuilder::new("reply", &target)
+            .finalize(&author)
+            .unwrap();
+        store(account.public().unwrap(), &target).await;
+        store(account.public().unwrap(), &reply).await;
+        let read = ReadView::new(
+            &account.public().unwrap().db,
+            &account.private,
+            viewer.public_key(),
+            false,
+        )
+        .unwrap();
+        record(&account, viewer.public_key(), &reply, &read).unwrap();
+        let first_kind: u16 = account
+            .private
+            .query_row(
+                "SELECT kind FROM social_notifications WHERE id=?1",
+                [reply.id.to_hex()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_kind, 1);
+        account
+            .private
+            .execute(
+                "UPDATE social_notifications SET kind=0,read=1,delivered=1 WHERE id=?1",
+                [reply.id.to_hex()],
+            )
+            .unwrap();
+        record(&account, viewer.public_key(), &reply, &read).unwrap();
+        let recorded: (u16, i64, i64) = account
+            .private
+            .query_row(
+                "SELECT kind,read,delivered FROM social_notifications WHERE id=?1",
+                [reply.id.to_hex()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(recorded, (1, 1, 1));
     }
 
     #[tokio::test]

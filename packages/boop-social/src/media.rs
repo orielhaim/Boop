@@ -528,7 +528,11 @@ pub(crate) fn compose_attachments(
     let (inline, _) = inline_attachment_urls(&inline_urls(&text), &urls);
     let mut missing = Vec::new();
     for (attachment, url) in attachments.iter().zip(&urls) {
-        if !seen.insert(url) {
+        if !seen.insert(url)
+            || !inline_attachment_urls(&inline_urls(url.as_str()), std::slice::from_ref(url))
+                .0
+                .contains(url)
+        {
             return Err(SocialError::InvalidMedia);
         }
         let hash: sha256::Hash = attachment
@@ -1139,6 +1143,23 @@ mod tests {
             .finalize(&Keys::generate())
             .unwrap();
         assert_eq!(attachments(&event).len(), 2);
+    }
+
+    #[test]
+    fn composition_rejects_an_attachment_with_an_unrecoverable_url_suffix() {
+        let attachment = PostAttachment {
+            url: "https://example.com/image.png)tail".into(),
+            sha256: sha256::Hash::hash(b"image").to_string(),
+            mime_type: "image/png".into(),
+            size: 5,
+            width: None,
+            height: None,
+            alt: None,
+        };
+        assert!(matches!(
+            compose_attachments(String::new(), &[attachment], &mut Vec::new()),
+            Err(SocialError::InvalidMedia)
+        ));
     }
 
     #[test]

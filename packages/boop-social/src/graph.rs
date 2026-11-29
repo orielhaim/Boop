@@ -30,9 +30,9 @@ pub struct GraphRelationship {
     pub publicly_muted: Option<bool>,
     pub distance: Option<u8>,
     pub mutual_connections: u32,
-    /// True when local graph observation is incomplete or hit a configured cap.
+    /// True when the graph expansion budget clipped locally observed relationships.
     pub frontier_truncated: bool,
-    /// False means an absent distance may be outside the locally observed graph.
+    /// False when local contact lists are missing or expansion was clipped.
     pub distance_coverage_complete: bool,
 }
 
@@ -46,7 +46,7 @@ pub struct DiscoveryCandidate {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DiscoveryCandidates {
     pub candidates: Vec<DiscoveryCandidate>,
-    /// True when local graph observation is incomplete or hit a configured cap.
+    /// True when the graph expansion budget clipped locally observed relationships.
     pub frontier_truncated: bool,
     /// True only when each bounded direct-follow list head is locally observed in full.
     pub coverage_complete: bool,
@@ -309,20 +309,11 @@ impl GraphCache {
             return Err(SocialError::ModerationUnavailable);
         }
         let wall_clock = time::now();
-        let eligible: Vec<_> = self
-            .direct_followees()
-            .into_iter()
-            .filter(|author| moderation.discovery_allowed(*author))
-            .collect();
-        let slices = eligible.len().div_ceil(MAX_FRONTIER);
+        let following = self.direct_followees();
+        let slices = following.len().div_ceil(MAX_FRONTIER);
         let rotation = wall_clock.as_second() / FRONTIER_WINDOW_SECONDS;
         let offset = (rotation as usize % slices.max(1)) * MAX_FRONTIER;
-        let frontier: Vec<_> = eligible
-            .iter()
-            .copied()
-            .skip(offset)
-            .take(MAX_FRONTIER)
-            .collect();
+        let frontier = &following[offset..(offset + MAX_FRONTIER).min(following.len())];
         self.discover.inputs = vec![
             Filter::new().kind(Kind::ContactList).author(viewer),
             Filter::new().kind(Kind::MuteList).author(viewer),

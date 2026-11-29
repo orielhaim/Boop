@@ -34,7 +34,7 @@ The transport accepts validated public endpoints over TLS. DNS results are check
 
 Historical synchronization uses download-only NIP-77 where available and bounded REQs otherwise. Results distinguish confirmed coverage, partial ranges, relay failure, and unconfirmed local writes. EOSE describes one request on one relay. Each relay and normalized filter has an independent checkpoint. A saturated second can remain a gap while later ranges are read. Live work uses bounded leases and resumes from verified progress. Historical catch-up handles live interruptions. A missing or unattempted range is incomplete.
 
-Poll windows schedule NIP-88 vote reads on the poll's declared relays. Vote scopes use the same historical scheduler and committed coverage as the feed, with their own poll ID and time range. An unavailable declared route keeps window synchronization incomplete. Vote totals describe the latest valid locally observed response for each author.
+Poll windows schedule NIP-88 vote reads on the poll's declared relays. Vote scopes use the same historical scheduler and committed coverage as the feed, with their own poll ID and time range. Local projections apply that time range before selecting vote candidates. An unavailable declared route keeps window synchronization incomplete. New votes require at least one admitted declared relay. Vote totals describe the latest valid locally observed response for each author.
 
 ## Publication and identity
 

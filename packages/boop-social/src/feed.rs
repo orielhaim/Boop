@@ -219,7 +219,7 @@ impl Source {
         };
         let network_filters = network_filters.unwrap_or_else(|| filters.clone());
         if matches!(self, Self::Following | Self::FollowSet(_)) {
-            network = if network_filters.is_empty() {
+            network = if network_filters.is_empty() && authority.is_none() {
                 FeedNetwork::Local
             } else {
                 FeedNetwork::Configured

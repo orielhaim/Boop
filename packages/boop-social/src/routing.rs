@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::relay::{Network, RequestPriority};
 use crate::runtime::Operation;
 use crate::{SocialCancellation, SocialSession, sync};
 
-use jiff::SignedDuration;
 use nostr::prelude::{Coordinate, Event, Kind, PublicKey};
 use nostr_gossip::{BestRelaySelection, GossipAllowedRelays, NostrGossip};
 use nostr_gossip_memory::prelude::NostrGossipMemory;
@@ -16,6 +16,7 @@ use crate::SocialError;
 use crate::relay::canonical_url;
 use crate::storage::{AccountStore, private_error as private_storage_error};
 use crate::time;
+use jiff::SignedDuration;
 
 const MAX_CONFIGURED_RELAYS: usize = 64;
 const MAX_DISCOVERY_ATTEMPTS: i64 = 50_000;
@@ -338,41 +339,84 @@ impl SocialSession {
         network: &Network,
         authors: &[PublicKey],
         operation: &Operation,
+        fallback: Option<fn(&RelayConfig) -> bool>,
     ) -> Result<(), SocialError> {
-        let targets = self
+        let (targets, cache_epoch, has_fallback) = self
             .with_store(operation, |store| {
-                discovery_targets(&store.private, authors)
+                let configured = relays(&store.private)?;
+                Ok((
+                    discovery_targets(&store.private, authors, &configured)?,
+                    store.cache_epoch(),
+                    fallback.is_some_and(|matches| configured.iter().any(matches)),
+                ))
             })
             .await?;
+        if !has_fallback {
+            return self
+                .discover_batches(network, operation, targets, cache_epoch)
+                .await;
+        }
+        let child = operation
+            .reserve(Duration::from_millis(500))
+            .limited_to(Duration::from_millis(750));
+        let result = self
+            .discover_batches(network, &child, targets, cache_epoch)
+            .await;
+        operation.check()?;
+        match result {
+            Err(SocialError::Deadline) => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn discover_batches(
+        &self,
+        network: &Network,
+        operation: &Operation,
+        targets: Vec<(String, Vec<PublicKey>)>,
+        cache_epoch: u64,
+    ) -> Result<(), SocialError> {
         for (url, authors) in targets {
             let _slot = network.slot(RequestPriority::Discovery, operation).await?;
             // Reserve only the batch we are about to attempt. Marking all returned batches
             // before taking a slot could cool down work skipped by a deadline or cancellation.
-            self.with_store(operation, |store| {
-                mark_discovered(&store.private, &url, &authors, false)
-            })
-            .await?;
+            let reserved = self
+                .with_store(operation, |store| {
+                    if store.cache_epoch() != cache_epoch {
+                        return Ok(false);
+                    }
+                    mark_discovered(&store.private, &url, &authors, false)?;
+                    Ok(true)
+                })
+                .await?;
+            if !reserved {
+                break;
+            }
             let result = async {
                 let peer = network.peer(&url, operation).await?;
                 peer.connect(operation).await?;
                 sync::discover(self, &peer, authors.clone(), operation).await
             }
             .await;
+            operation.check()?;
             if matches!(result, Ok(())) {
                 self.with_store(operation, |store| {
+                    if store.cache_epoch() != cache_epoch {
+                        return Ok(());
+                    }
                     mark_discovered(&store.private, &url, &authors, true)
                 })
                 .await?;
             }
-            operation.check()?;
         }
         Ok(())
     }
 }
 
-pub(crate) fn discovery_targets(
+fn discovery_targets(
     conn: &Connection,
     authors: &[PublicKey],
+    configured: &[RelayConfig],
 ) -> Result<Vec<(String, Vec<PublicKey>)>, SocialError> {
     let now = time::now().as_second();
     let mut result = Vec::new();
@@ -381,10 +425,7 @@ pub(crate) fn discovery_targets(
             "SELECT 1 FROM discovery_attempts WHERE relay=?1 AND author=?2 AND expires>?3",
         )
         .map_err(private_storage_error)?;
-    let relays: Vec<_> = relays(conn)?
-        .into_iter()
-        .filter(|relay| relay.discovery)
-        .collect();
+    let relays: Vec<_> = configured.iter().filter(|relay| relay.discovery).collect();
     let rotation = now.max(0) as usize / 30;
     let relay_start = rotation * 3 % relays.len().max(1);
     for relay in relays
@@ -443,7 +484,8 @@ pub(crate) fn mark_discovered(
         transaction
             .execute(
                 "INSERT INTO discovery_attempts(relay,author,expires) VALUES (?1,?2,?3)
-             ON CONFLICT(relay,author) DO UPDATE SET expires=excluded.expires",
+             ON CONFLICT(relay,author) DO UPDATE
+                 SET expires=max(discovery_attempts.expires, excluded.expires)",
                 (relay, author.to_hex(), expires),
             )
             .map_err(private_storage_error)?;
@@ -467,6 +509,33 @@ mod tests {
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
 
     use super::*;
+
+    #[test]
+    fn failed_retry_does_not_shorten_a_complete_discovery_cooldown() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        let author = Keys::generate().public_key();
+        let relay = "wss://relay.example";
+
+        mark_discovered(&db, relay, &[author], true).unwrap();
+        let complete_expiry: i64 = db
+            .query_row(
+                "SELECT expires FROM discovery_attempts WHERE relay=?1 AND author=?2",
+                (relay, author.to_hex()),
+                |row| row.get(0),
+            )
+            .unwrap();
+        mark_discovered(&db, relay, &[author], false).unwrap();
+        let retry_expiry: i64 = db
+            .query_row(
+                "SELECT expires FROM discovery_attempts WHERE relay=?1 AND author=?2",
+                (relay, author.to_hex()),
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(retry_expiry, complete_expiry);
+    }
 
     #[tokio::test]
     async fn read_routes_keep_authors_across_more_than_sixty_four_relays() {
