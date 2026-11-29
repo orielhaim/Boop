@@ -155,8 +155,12 @@ pub(crate) fn project(
         .map(|event| event.id)
         .collect::<HashSet<_>>();
     let mut walk = Traversal::new(view, operation, &path.root, root);
-    let pending_ids = walk.pending_replies()?;
     let revealing = matches!(command, Some(ThreadCommand::Reveal(_)));
+    let pending_ids = if matches!(&command, Some(ThreadCommand::Reveal(Some(_)))) {
+        Vec::new()
+    } else {
+        walk.pending_replies(revealing)?
+    };
     let navigation_id = match &command {
         Some(ThreadCommand::Reveal(Some(id))) => Some(*id),
         Some(ThreadCommand::Reveal(None)) => pending_ids.first().copied(),
@@ -672,12 +676,13 @@ impl<'a, 'db> Traversal<'a, 'db> {
         dedup_filters(filters)
     }
 
-    fn pending_replies(&mut self) -> Result<Vec<EventId>, SocialError> {
+    fn pending_replies(&mut self, reveal: bool) -> Result<Vec<EventId>, SocialError> {
         let (notes, indexed) = self.read.recent_pending_posts();
         let now = crate::time::to_nostr(crate::time::now());
         let mut chunk = Vec::with_capacity(64);
         let mut pending = Vec::new();
         if indexed {
+            let mut newest = None;
             let mut traversal = Self {
                 read: self.read,
                 operation: self.operation,
@@ -696,19 +701,30 @@ impl<'a, 'db> Traversal<'a, 'db> {
                     .db
                     .get_note_by_id(&self.read.transaction, current.id.as_bytes())
                     .map_err(public_error)?;
-                if self.read.is_pending(&note) {
+                if self.read.is_pending(&note)
+                    && newest.is_none_or(|(latest, _)| {
+                        note.key().expect("transactional note").as_u64() > latest
+                    })
+                {
                     let event = event_from_note(&note)?;
                     if self.read.permits_post(&event) && !event.is_expired_at(now) {
                         chunk.push(event);
                     }
                     if chunk.len() >= 64 {
                         self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
-                        if pending.len() > crate::window::PENDING_LIMIT {
+                        if reveal {
+                            self.latest_committed(&mut pending, &mut newest)?;
+                        } else if pending.len() > crate::window::PENDING_LIMIT {
                             break;
                         }
                     }
                 }
                 position = traversal.next(current)?;
+            }
+            if reveal {
+                self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
+                self.latest_committed(&mut pending, &mut newest)?;
+                pending.extend(newest.map(|(_, id)| id));
             }
         } else {
             for (index, note) in notes.enumerate() {
@@ -742,6 +758,25 @@ impl<'a, 'db> Traversal<'a, 'db> {
         }
         self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
         Ok(pending)
+    }
+
+    fn latest_committed(
+        &self,
+        compatible: &mut Vec<EventId>,
+        newest: &mut Option<(u64, EventId)>,
+    ) -> Result<(), SocialError> {
+        for id in compatible.drain(..) {
+            let key = self
+                .read
+                .db
+                .get_notekey_by_id(&self.read.transaction, id.as_bytes())
+                .map_err(public_error)?
+                .as_u64();
+            if newest.is_none_or(|(latest, _)| key > latest) {
+                *newest = Some((key, id));
+            }
+        }
+        Ok(())
     }
 
     fn collect_unwithdrawn(

@@ -2765,6 +2765,7 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
             .open_thread(ContentTarget::Event { id }, 5, SocialCancellation::new())
     };
     let thread = open_thread(parent.id.to_hex()).await.unwrap();
+    let early = open_thread(parent.id.to_hex()).await.unwrap();
     let quiet = open_thread(quiet_parent.id.to_hex()).await.unwrap();
     let author_feed = session
         .clone()
@@ -2777,7 +2778,7 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
         )
         .await
         .unwrap();
-    for window in [&thread, &quiet, &author_feed] {
+    for window in [&thread, &early, &quiet, &author_feed] {
         window
             .set_activity(WindowActivity::Suspended, Vec::new())
             .unwrap();
@@ -2785,6 +2786,11 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
     let reply = EventBuilder::new(Kind::TextNote, "reply delivered only through engagement")
         .tag(Tag::event(parent.id))
         .custom_created_at(Timestamp::from_secs(now - 4))
+        .finalize(&replier)
+        .unwrap();
+    let newer = EventBuilder::new(Kind::TextNote, "newer sampled reply")
+        .tag(Tag::event(parent.id))
+        .custom_created_at(Timestamp::from_secs(now - 3))
         .finalize(&replier)
         .unwrap();
     let relay = TestRelay::run(History::Eose, vec![reply.clone()], false).await;
@@ -2816,6 +2822,20 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
     .await;
     sampler.close_window();
     wait_window(&thread, |snapshot| snapshot.info.pending.count == 1).await;
+    session
+        .clone()
+        .ingest_event(newer.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    wait_window(&thread, |snapshot| snapshot.info.pending.count == 2).await;
+    let initial_pending = wait_window(&early, |snapshot| snapshot.info.pending.count == 2).await;
+    let early_target = early
+        .clone()
+        .jump_to_start(initial_pending.revision)
+        .await
+        .unwrap()
+        .target;
+    assert_eq!(early_target, Some(newer.id.to_hex()));
     assert!(
         session
             .clone()
@@ -2844,7 +2864,7 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
             .unwrap();
     }
     let pending = thread.snapshot().unwrap();
-    assert_eq!(pending.info.pending.count, 1);
+    assert_eq!(pending.info.pending.count, 2);
     assert!(!pending.info.pending.more);
     assert!(pending.info.thread.as_ref().unwrap().replies.is_empty());
     assert_eq!(quiet.snapshot().unwrap().info.pending, Default::default());
@@ -2857,8 +2877,8 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
         .jump_to_start(pending.revision)
         .await
         .unwrap();
-    assert_eq!(shown.target, Some(reply.id.to_hex()));
-    assert_eq!(author_feed.snapshot().unwrap().info.pending.count, 1);
+    assert_eq!(shown.target, early_target);
+    assert_eq!(author_feed.snapshot().unwrap().info.pending.count, 2);
     engine.shutdown().await.unwrap();
     relay.shutdown().await;
 }

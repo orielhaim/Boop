@@ -968,7 +968,7 @@ impl SocialWindow {
         let reveal = matches!(command, Some(Command::Reveal(_)));
         let mut anchor = state.snapshot.info.anchor.clone();
         let pending_page = if state.accepted.is_some_and(|accepted| accepted < last_key) {
-            Some(query.pending(read, operation, PENDING_LIMIT)?)
+            Some(query.pending(read, operation, PENDING_LIMIT, reveal)?)
         } else {
             None
         };

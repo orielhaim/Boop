@@ -398,6 +398,7 @@ impl FeedQuery {
         read: &ReadView<'_>,
         operation: &Operation,
         limit: usize,
+        reveal: bool,
     ) -> Result<PendingPage, SocialError> {
         let (notes, indexed) = read.recent_pending_posts();
         let mut pending = PendingPage {
@@ -406,10 +407,28 @@ impl FeedQuery {
             more: false,
         };
         let mut seen = BTreeSet::new();
-        let mut inspect = |note: &Note<'_>| -> Result<bool, SocialError> {
+        let mut inspect = |note: &Note<'_>, time_ordered: bool| -> Result<bool, SocialError> {
+            if reveal
+                && time_ordered
+                && pending
+                    .newest
+                    .as_ref()
+                    .is_some_and(|(current, _)| note.created_at() < current.time)
+            {
+                return Ok(true);
+            }
             if seen.contains(note.id())
                 || !read.is_pending(note)
                 || matches!(&self.network, FeedNetwork::Selected(url) if !note.relays(&read.transaction).any(|relay| relay == url))
+            {
+                return Ok(false);
+            }
+            let key = Key::from_note(note);
+            if reveal
+                && pending
+                    .newest
+                    .as_ref()
+                    .is_some_and(|(current, _)| key <= *current)
             {
                 return Ok(false);
             }
@@ -433,8 +452,6 @@ impl FeedQuery {
             if read.withdrawals(&[&event])?.contains(&event.id) {
                 return Ok(false);
             }
-            seen.insert(*note.id());
-            let key = Key::from_note(note);
             if pending
                 .newest
                 .as_ref()
@@ -442,6 +459,10 @@ impl FeedQuery {
             {
                 pending.newest = Some((key, event));
             }
+            if reveal {
+                return Ok(false);
+            }
+            seen.insert(*note.id());
             if pending.matching == limit {
                 pending.more = true;
                 return Ok(true);
@@ -468,7 +489,7 @@ impl FeedQuery {
                             if scanned.is_multiple_of(64) {
                                 operation.check()?;
                             }
-                            inspect(&note)
+                            inspect(&note, filter.ids.is_none())
                         })();
                         match result {
                             Ok(false) => ControlFlow::Continue(Ok(false)),
@@ -476,7 +497,7 @@ impl FeedQuery {
                         }
                     })
                     .map_err(public_error)??;
-                if capped {
+                if capped && !reveal {
                     break;
                 }
             }
@@ -485,7 +506,7 @@ impl FeedQuery {
                 if index.is_multiple_of(64) {
                     operation.check()?;
                 }
-                if inspect(&note?)? {
+                if inspect(&note?, false)? {
                     break;
                 }
             }
