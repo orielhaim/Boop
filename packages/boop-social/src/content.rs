@@ -19,7 +19,7 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:nostr:)?(?:npub|nprofile|note|nevent|naddr)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+|[#＃﹟][\p{L}\p{M}\p{N}_]+|:[a-z0-9_-]+:",
+        r"(?i)(?:nostr:)?(?:npub|nprofile|note|nevent|naddr)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+|[#＃﹟][\p{L}\p{M}\p{N}\p{Pc}]+|:[a-z0-9_-]+:",
     )
     .expect("inline content pattern")
 });
@@ -171,7 +171,8 @@ pub(crate) fn normalize_hashtag(text: &str) -> Option<String> {
         return None;
     }
     let folded = unicode_fold(name);
-    (folded.len() <= 128 && HASHTAG.is_match(&folded)).then_some(folded)
+    (folded.len() <= 128 && HASHTAG.is_match(&folded) && !contains_secret_identifier(&folded))
+        .then_some(folded)
 }
 
 pub(crate) fn unicode_fold(text: &str) -> String {
@@ -179,12 +180,17 @@ pub(crate) fn unicode_fold(text: &str) -> String {
     text.nfkc().default_case_fold().nfc().collect()
 }
 
+fn hashtag_at(text: &str, token: regex::Match<'_>) -> Option<String> {
+    (token.as_str().starts_with(HASHTAG_MARKERS)
+        && !text[..token.start()].ends_with(char::is_alphanumeric))
+    .then(|| normalize_hashtag(token.as_str()))
+    .flatten()
+}
+
 pub(crate) fn hashtags_in_text(text: &str) -> Vec<String> {
-    let folded = unicode_fold(text);
     TOKEN
-        .find_iter(&folded)
-        .filter_map(|token| token.as_str().strip_prefix('#'))
-        .filter_map(normalize_hashtag)
+        .find_iter(text)
+        .filter_map(|token| hashtag_at(text, token))
         .collect()
 }
 
@@ -335,14 +341,7 @@ fn entities(text: &str, emoji: &HashMap<String, String>, nodes: &mut Vec<Content
     for token in TOKEN.find_iter(text) {
         let token_text = token.as_str();
         let node = if token_text.starts_with(HASHTAG_MARKERS) {
-            if text[..token.start()]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric)
-            {
-                continue;
-            }
-            normalize_hashtag(token_text).map(|name| ContentNode::Hashtag { name })
+            hashtag_at(text, token).map(|name| ContentNode::Hashtag { name })
         } else if let Some(shortcode) = token_text
             .strip_prefix(':')
             .and_then(|s| s.strip_suffix(':'))
@@ -535,7 +534,7 @@ mod tests {
 
     #[test]
     fn document_recognizes_each_hashtag_marker_at_word_boundaries() {
-        let event = EventBuilder::new(Kind::TextNote, "#One ＃Two ﹟Three x#no x＃no x﹟no")
+        let event = EventBuilder::new(Kind::TextNote, "#One ＃Two ﹟Three ＃a＿b x#no x＃no x﹟no")
             .finalize(&Keys::generate())
             .unwrap();
         let names: Vec<_> = document(&event)
@@ -546,7 +545,31 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(names, ["one", "two", "three"]);
+        assert_eq!(names, ["one", "two", "three", "a_b"]);
+        assert_eq!(hashtags_in_text(&event.content), names);
+    }
+
+    #[test]
+    fn compatibility_width_hashtags_cannot_expose_an_encoded_secret() {
+        let keys = Keys::generate();
+        let secret = keys.secret_key().to_bech32().unwrap();
+        let wide: String = secret
+            .chars()
+            .map(|ch| char::from_u32(ch as u32 + 0xfee0).unwrap())
+            .collect();
+        let text = format!("＃{wide}");
+        let event = EventBuilder::new(Kind::TextNote, &text)
+            .finalize(&keys)
+            .unwrap();
+
+        assert!(normalize_hashtag(&text).is_none());
+        assert!(hashtags_in_text(&text).is_empty());
+        assert!(
+            !document(&event)
+                .nodes
+                .iter()
+                .any(|node| matches!(node, ContentNode::Hashtag { .. }))
+        );
     }
 
     #[test]

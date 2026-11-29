@@ -2872,12 +2872,14 @@ fn query(author: &Keys, since: u64, until: u64) -> SyncQuery {
 }
 
 #[rstest]
-#[case::configured(true)]
-#[case::hint_and_cached_declaration(false)]
+#[case::configured(true, false)]
+#[case::hint_and_cached_declaration(false, false)]
+#[case::cached_outbox_and_recipient(false, true)]
 #[tokio::test]
 async fn slow_relay_discovery_leaves_time_for_sync_and_publication_fallbacks(
     #[future(awt)] account: TestAccount,
     #[case] use_configured: bool,
+    #[case] use_recipient: bool,
 ) {
     let TestAccount {
         engine,
@@ -2896,20 +2898,28 @@ async fn slow_relay_discovery_leaves_time_for_sync_and_publication_fallbacks(
         write: false,
         discovery: true,
     }];
+    let recipient = Keys::generate();
     let mut scope = query(&author, now - 2, now);
     if use_configured {
         relays.push(write_relay(&destination.url));
     } else {
-        scope.relay_hints.push(destination.url.clone());
-        let declaration = EventBuilder::new(Kind::RelayList, "")
-            .tag(Tag::parse(["r", destination.url.as_str(), "write"]).unwrap())
-            .finalize(&signer.0)
-            .unwrap();
-        session
-            .clone()
-            .ingest_event(declaration.as_json(), SocialCancellation::new())
-            .await
-            .unwrap();
+        let declarations = if use_recipient {
+            vec![(&author, "write"), (&recipient, "read")]
+        } else {
+            scope.relay_hints.push(destination.url.clone());
+            vec![(&signer.0, "write")]
+        };
+        for (keys, role) in declarations {
+            let declaration = EventBuilder::new(Kind::RelayList, "")
+                .tag(Tag::parse(["r", destination.url.as_str(), role]).unwrap())
+                .finalize(keys)
+                .unwrap();
+            session
+                .clone()
+                .ingest_event(declaration.as_json(), SocialCancellation::new())
+                .await
+                .unwrap();
+        }
     }
     session.clone().configure_relays(relays).await.unwrap();
 
@@ -2927,13 +2937,17 @@ async fn slow_relay_discovery_leaves_time_for_sync_and_publication_fallbacks(
         .unwrap();
     assert_eq!(request.authors, Some([author.public_key()].into()));
 
+    let mut tags = vec![vec!["d".into(), "article".into()]];
+    if use_recipient {
+        tags.push(vec!["p".into(), recipient.public_key().to_hex()]);
+    }
     session
         .clone()
         .publish_extended_post(
             "extended-fallback".into(),
             30023,
             "article".into(),
-            vec![vec!["d".into(), "article".into()]],
+            tags,
             SocialCancellation::new(),
         )
         .await
@@ -2942,7 +2956,11 @@ async fn slow_relay_discovery_leaves_time_for_sync_and_publication_fallbacks(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(request.authors, Some([signer.0.public_key()].into()));
+    let mut expected = vec![signer.0.public_key()];
+    if use_recipient {
+        expected.push(recipient.public_key());
+    }
+    assert_eq!(request.authors, Some(expected.into_iter().collect()));
     assert_eq!(request.kinds, Some([Kind::RelayList].into()));
     let sent = tokio::time::timeout(Duration::from_secs(5), destination.received.recv())
         .await
@@ -2952,6 +2970,58 @@ async fn slow_relay_discovery_leaves_time_for_sync_and_publication_fallbacks(
     engine.shutdown().await.unwrap();
     discovery.shutdown().await;
     destination.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn authoritative_identity_read_keeps_time_for_a_cached_outbox(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"from the outbox"}"#)
+        .finalize(&signer.0)
+        .unwrap();
+    let mut outbox = TestRelay::run(History::Eose, vec![profile.clone()], false).await;
+    let discovery = TestRelay::run(History::WithholdEose, vec![], false).await;
+    let declaration = EventBuilder::new(Kind::RelayList, "")
+        .tag(Tag::parse(["r", outbox.url.as_str(), "write"]).unwrap())
+        .finalize(&signer.0)
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(declaration.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    session
+        .clone()
+        .configure_relays(vec![RelayConfig {
+            url: discovery.url.clone(),
+            read: false,
+            write: false,
+            discovery: true,
+        }])
+        .await
+        .unwrap();
+
+    let head = session
+        .current_identity(IdentityKind::Profile, SocialCancellation::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.event_id, profile.id.to_hex());
+    let request = tokio::time::timeout(Duration::from_secs(1), outbox.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.kinds, Some([Kind::Metadata].into()));
+    engine.shutdown().await.unwrap();
+    discovery.shutdown().await;
+    outbox.shutdown().await;
 }
 
 #[rstest]
@@ -3388,6 +3458,7 @@ async fn negentropy_download_does_not_republish_cache_only_events(
 #[rstest]
 #[case::complete(History::Eose)]
 #[case::partial(History::CloseBeforeEose)]
+#[case::disconnected(History::Disconnect)]
 #[tokio::test]
 async fn nip65_discovery_routes_authors_to_their_outbox_as_one_scope(
     #[future(awt)] account: TestAccount,

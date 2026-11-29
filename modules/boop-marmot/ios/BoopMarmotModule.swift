@@ -145,9 +145,11 @@ public final class BoopMarmotModule: Module {
       await self.runtime.discardImport(token: token)
     }
     AsyncFunction("installAccount") { (token: String?, name: String?, about: String?, general: [String], inbox: [String], discovery: [String]) async throws -> String in
-      try await protocolCall {
-        guard self.attachmentLock.withLock({ self.isForeground }) else { throw problem("AccountClosed") }
-        return try await self.runtime.install(token: token, name: name, about: about, general: general, inbox: inbox, discovery: discovery)
+      try await self.socialLifecycleGate.withLock {
+        try await protocolCall {
+          guard self.attachmentLock.withLock({ self.isForeground }) else { throw problem("AccountClosed") }
+          return try await self.runtime.install(token: token, name: name, about: about, general: general, inbox: inbox, discovery: discovery)
+        }
       }
     }
     AsyncFunction("accountOnboarding") { (key: String, action: String, step: String?, revision: String?, epoch: String?) async throws -> Document? in
@@ -247,7 +249,6 @@ public final class BoopMarmotModule: Module {
     }
     AsyncFunction("retrySocialCleanup") { (key: String) async throws in
       try await self.socialLifecycleGate.withLock {
-        guard self.hasPendingSocialCleanup(key) else { throw problem("AccountClosed") }
         try await protocolCall {
           try await self.runtime.beginAccountTransition(key, operation: .cleanup)
           do {
@@ -1570,8 +1571,12 @@ public final class BoopMarmotModule: Module {
 
   private func closeAccountBody(closeRuntime: Bool, pauseMessaging: Bool) async throws {
     if closeRuntime, let owner = existingSocialHost() {
-      do { try await owner.shutdown() }
-      catch { NSLog("[BoopMarmot] Social shutdown failed: %@", String(describing: error)) }
+      do {
+        try await owner.shutdown()
+        socialOwnerLock.withLock {
+          if storedSocialOwner === owner { storedSocialOwner = nil }
+        }
+      } catch { NSLog("[BoopMarmot] Social shutdown failed: %@", String(describing: error)) }
     }
     if closeRuntime {
       let ids = securityObservationLock.withLock { Array(securityObservations.keys) }
@@ -1646,9 +1651,9 @@ public final class BoopMarmotModule: Module {
   private func socialHost() -> SocialNativeOwner {
     socialOwnerLock.withLock {
       if let current = storedSocialOwner { return current }
-      let created = SocialNativeOwner(runtime: runtime, foreground: { [weak self] in
-        guard let self else { return false }
-        return self.attachmentLock.withLock { self.isForeground }
+      let created = SocialNativeOwner(runtime: runtime, foregroundState: { [weak self] in
+        guard let self else { return (false, 0) }
+        return self.attachmentLock.withLock { (self.isForeground, self.foregroundGeneration) }
       })
       storedSocialOwner = created
       return created
@@ -1684,7 +1689,7 @@ public final class BoopMarmotModule: Module {
       if let owner = existingSocialHost() {
         try await owner.removeAccount(account, storageRoot: root.path)
       } else if FileManager.default.fileExists(atPath: accountDirectory.path) {
-        let cleanupOwner = SocialNativeOwner(runtime: runtime, foreground: { false })
+        let cleanupOwner = SocialNativeOwner(runtime: runtime, foregroundState: { (false, 0) })
         try await cleanupOwner.removeAccount(account, storageRoot: root.path)
         try await cleanupOwner.shutdown()
       }
@@ -1715,13 +1720,6 @@ public final class BoopMarmotModule: Module {
   private func clearPendingSocialCleanup(_ account: String) throws {
     let record = try pendingSocialCleanupDirectory(create: false).appendingPathComponent(account)
     if FileManager.default.fileExists(atPath: record.path) { try FileManager.default.removeItem(at: record) }
-  }
-
-  private func hasPendingSocialCleanup(_ account: String) -> Bool {
-    guard account.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
-      let directory = try? pendingSocialCleanupDirectory(create: false) else { return false }
-    let record = directory.appendingPathComponent(account)
-    return (try? Data(contentsOf: record)) == Data(account.utf8)
   }
 
   private func recoverPendingSocialCleanup(existingAccounts: Set<String>) async {
@@ -2170,8 +2168,19 @@ actor Runtime {
     )
   }
 
+  func socialAuthoritativeMutes(
+    account: String, foreground: @Sendable () -> Bool, check: SocialDispatchCheck
+  ) async throws -> HostMuteList {
+    try await withSocialMdk(account, foreground: foreground) { kit in
+      try check()
+      let snapshot = try await kit.refreshSocialMuteList(accountRef: account)
+      return HostMuteList(eventId: snapshot.muteListEventId, createdAt: snapshot.muteListCreatedAt,
+                          publicTags: snapshot.publicMutes, privateTags: snapshot.privateMutes)
+    }
+  }
+
   func socialMutateIdentity(
-    _ request: HostIdentityRequest, foreground: @Sendable () -> Bool
+    _ request: HostIdentityRequest, foreground: @Sendable () -> Bool, check: SocialDispatchCheck
   ) async throws {
     let expected: String?
     switch request.base {
@@ -2179,12 +2188,14 @@ actor Runtime {
     case .initialize: expected = nil
     }
     try await withSocialMdk(request.account, foreground: foreground, verifyAfter: false) { kit in
+      try check()
       func publish(_ kind: Int) async throws -> Bool? {
         guard let unsignedJson = request.unsignedJson, let data = unsignedJson.data(using: .utf8),
           let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           event["kind"] as? Int == kind else {
-          throw HostError.Unauthorized
+          throw HostError.IdentityUnavailable
         }
+        try check()
         return try await kit.publishSocialIdentityEvent(
           accountRef: request.account, expectedId: expected, unsignedJson: unsignedJson
         )
@@ -2227,8 +2238,15 @@ actor Runtime {
     _ account: String, foreground: @Sendable () -> Bool, verifyAfter: Bool = true,
     action: @Sendable (Marmot) async throws -> T
   ) async throws -> T {
-    guard foreground() else { throw problem("AccountClosed") }
-    let kit = try beginSignerCall(account)
+    let kit: Marmot
+    do {
+      try Task.checkCancellation()
+      guard foreground() else { throw HostError.Unauthorized }
+      kit = try beginSignerCall(account)
+    } catch {
+      if verifyAfter { throw error }
+      throw HostError.IdentityUnavailable
+    }
     defer { endCall() }
     let result = try await action(kit)
     if verifyAfter {
@@ -2338,11 +2356,13 @@ actor Runtime {
     guard !changingAccount else { throw problem("AccountBusy") }
     changingAccount = true
     defer { endTransition() }
-    let kit = try await prepare(Configuration(general: general, discovery: discovery, origin: origin), start: false)
-    return try kit.listAccounts().filter { $0.localSigning }.map {
+    let current: Marmot
+    if let kit { current = kit }
+    else { current = try await prepare(Configuration(general: general, discovery: discovery, origin: origin), start: false) }
+    return try current.listAccounts().filter { $0.localSigning }.map {
       let key = $0.accountIdHex
-      let readiness = try kit.onboardingRecoveryRequired(accountRef: key)
-        ? "recovery_required" : wireName(kit.accountSetupReadiness(accountRef: key))
+      let readiness = try current.onboardingRecoveryRequired(accountRef: key)
+        ? "recovery_required" : wireName(current.accountSetupReadiness(accountRef: key))
       return ["key": key, "signedOut": $0.signedOut, "unlinked": $0.unlinked, "readiness": readiness]
     }
   }
@@ -2439,12 +2459,15 @@ actor Runtime {
   }
 
   func beginAccountTransition(_ key: String, operation: AccountTransitionOperation) throws {
-    guard !changingAccount else { throw problem("AccountBusy") }
-    guard !transitioningAccounts.contains(key) else { throw problem("AccountBusy") }
+    guard !changingAccount, transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     switch operation {
     case .remove:
       guard active?.key != key && signerAccount != key else { throw problem("AccountBusy") }
-    case .signOut, .wipe, .release:
+      _ = try existingRuntime()
+    case .signOut, .wipe:
+      guard active?.key != key else { throw problem("AccountBusy") }
+      _ = try existingRuntime()
+    case .release:
       guard active?.key != key else { throw problem("AccountBusy") }
     case .cleanup:
       guard active?.key != key && signerAccount != key else { throw problem("AccountBusy") }

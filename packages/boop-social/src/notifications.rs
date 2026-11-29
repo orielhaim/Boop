@@ -1199,34 +1199,39 @@ pub(crate) async fn observe_inbox(
                 }
             } => {
                 let mut attempted = false;
+                let mut local_changed = false;
                 let mut next_cursor = resolution_cursor;
-                if let Some((_, urls)) = &scope {
-                    if urls.is_empty() {
-                        let pending_op =
-                            Operation::background(&stop, Some(session.options.deadline()));
-                        if let Ok((processed, next, _)) = session.with_store(&pending_op, |store| {
-                            let pruned = prune_pending(store, viewer, true)?;
-                            let (reprocessed, next, pending) = reprocess_cached_pending(store, viewer, resolution_cursor.2)?;
-                            if pruned || reprocessed {
-                                store.notify_notifications();
-                            }
-                            Ok((true, next, pending))
-                        }).await {
-                            attempted = processed;
-                            next_cursor.2 = next;
+                let routes = scope.as_ref().map_or(&[][..], |(_, urls)| urls.as_slice());
+                if routes.is_empty() {
+                    let pending_op =
+                        Operation::background(&stop, Some(session.options.deadline()));
+                    if let Ok((changed, next)) = session.with_store(&pending_op, |store| {
+                        let pruned = prune_pending(store, viewer, true)?;
+                        let (changed, next, _) = reprocess_cached_pending(store, viewer, resolution_cursor.2)?;
+                        if pruned || changed {
+                            store.notify_notifications();
                         }
+                        Ok((pruned || changed, next))
+                    }).await {
+                        attempted = true;
+                        local_changed = changed;
+                        // Removing rows changes offsets. Restart a pass before
+                        // deciding that all remaining references need a wakeup.
+                        next_cursor.2 = if changed { 0 } else { next };
                     }
-                    for url in urls {
-                        let (did_attempt, candidate_cursor) = resolve_pending_targets(
-                            session.clone(),
-                            network.clone(),
-                            stop.clone(),
-                            url.clone(),
-                            viewer,
-                            resolution_cursor,
-                        )
-                        .await;
-                        attempted |= did_attempt;
+                }
+                for url in routes {
+                    let (did_attempt, candidate_cursor) = resolve_pending_targets(
+                        session.clone(),
+                        network.clone(),
+                        stop.clone(),
+                        url.clone(),
+                        viewer,
+                        resolution_cursor,
+                    )
+                    .await;
+                    if did_attempt {
+                        attempted = true;
                         next_cursor = candidate_cursor;
                     }
                 }
@@ -1234,19 +1239,17 @@ pub(crate) async fn observe_inbox(
                     last_resolution_attempt = Some(Instant::now());
                     resolution_cursor = next_cursor;
                 }
-                let pending_op = Operation::background(&stop, None);
+                let pending_op = Operation::background(&stop, Some(session.options.deadline()));
                 let pending = session
                     .with_store(&pending_op, |store| pending_count(&store.private))
-                    .await
-                    .ok();
-                let has_routes = scope.as_ref().is_some_and(|(_, urls)| !urls.is_empty());
+                    .await;
                 resolution_due = match pending {
-                    Some(0) => None,
-                    Some(_) | None if has_routes => {
-                        Some(Instant::now() + Duration::from_secs(30))
-                    }
-                    Some(_) if attempted && next_cursor.2 != 0 => Some(Instant::now()),
-                    _ => None,
+                    Ok(0) => None,
+                    Err(_) => Some(Instant::now() + Duration::from_secs(2)),
+                    Ok(_) if !routes.is_empty() => Some(Instant::now() + Duration::from_secs(30)),
+                    Ok(_) if !attempted => Some(Instant::now() + Duration::from_secs(2)),
+                    Ok(_) if local_changed || next_cursor.2 != 0 => Some(Instant::now()),
+                    Ok(_) => None,
                 };
             }
             () = async {
@@ -1434,15 +1437,24 @@ async fn deliver_one(
     };
     session
         .with_store(op, |store| {
-            store
+            if store
                 .private
                 .execute(
-                    "UPDATE social_notifications SET delivered=?3,delivery_due=?4
-                 WHERE id=?1 AND event_id=?2 AND delivered IN (0,4)",
-                    (item.id, item.event_id, status, due),
+                    "UPDATE social_notifications SET delivered=?4,delivery_due=?5
+                 WHERE id=?1 AND event_id=?2 AND kind=?3 AND read=0 AND delivered IN (0,4)",
+                    (
+                        item.id,
+                        item.event_id,
+                        item.kind.storage_index(),
+                        status,
+                        due,
+                    ),
                 )
-                .map_err(private_error)?;
-            store.notify_notifications();
+                .map_err(private_error)?
+                != 0
+            {
+                store.notify_notifications();
+            }
             Ok(())
         })
         .await?;
@@ -1833,6 +1845,7 @@ impl SocialSession {
 
 #[cfg(test)]
 mod tests {
+    use nostr::event::IntoEventBuilder;
     use std::time::Duration;
 
     use futures::StreamExt;
@@ -1963,6 +1976,66 @@ mod tests {
             available(&account, &item, viewer.public_key()).unwrap(),
             Availability::Unavailable
         );
+    }
+
+    #[tokio::test]
+    async fn pending_local_replies_continue_after_a_batch_without_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let viewer = Keys::generate();
+        let author = Keys::generate();
+        let account = AccountStore::open(
+            directory.path(),
+            &viewer.public_key().to_hex(),
+            Zeroizing::new(vec![61; 32]),
+            16,
+        )
+        .unwrap();
+        let now = Timestamp::now().as_secs();
+        let mut last = None;
+        for index in 0..=MAX_PENDING_SOURCES_BATCH {
+            let target = EventBuilder::new(Kind::TextNote, format!("target {index}"))
+                .finalize(&viewer)
+                .unwrap();
+            let reply = TextNoteReplyBuilder::new(format!("reply {index}"), &target)
+                .into_event_builder()
+                .custom_created_at(Timestamp::from_secs(
+                    now - MAX_PENDING_SOURCES_BATCH as u64 + index as u64,
+                ))
+                .finalize(&author)
+                .unwrap();
+            let read = ReadView::new(
+                &account.public().unwrap().db,
+                &account.private,
+                viewer.public_key(),
+                false,
+            )
+            .unwrap();
+            assert!(record(&account, viewer.public_key(), &reply, &read).unwrap());
+            if index == MAX_PENDING_SOURCES_BATCH {
+                last = Some((target, reply));
+            }
+        }
+        let (target, reply) = last.unwrap();
+        store(account.public().unwrap(), &reply).await;
+        store(account.public().unwrap(), &target).await;
+        let (changed, cursor, _) =
+            reprocess_cached_pending(&account, viewer.public_key(), 0).unwrap();
+        assert!(!changed);
+        assert_eq!(cursor, 48);
+        let (changed, cursor, _) =
+            reprocess_cached_pending(&account, viewer.public_key(), cursor).unwrap();
+        assert!(changed);
+        assert_eq!(cursor, 0);
+        assert_eq!(pending_count(&account.private).unwrap(), 48);
+        let kind: u16 = account
+            .private
+            .query_row(
+                "SELECT kind FROM social_notifications WHERE id=?1",
+                [reply.id.to_hex()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, NotificationKind::Reply.storage_index());
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ private final class SocialNotificationPresenter: NSObject, UNUserNotificationCen
 }
 
 @MainActor
-func postSocialNotification(_ request: HostNotification) async throws {
+func postSocialNotification(_ request: HostNotification, check: SocialDispatchCheck) async throws {
   guard !request.id.isEmpty, request.id.utf8.count <= 128 else {
     throw HostError.NotificationDeliveryFailed
   }
@@ -35,5 +35,6 @@ func postSocialNotification(_ request: HostNotification) async throws {
   if center.delegate == nil {
     center.delegate = SocialNotificationPresenter.shared
   }
+  try check()
   try await center.add(UNNotificationRequest(identifier: request.id, content: content, trigger: nil))
 }

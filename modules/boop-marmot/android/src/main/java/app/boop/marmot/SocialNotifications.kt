@@ -14,7 +14,7 @@ private const val SOCIAL_CHANNEL_ID = "boop-social"
 private const val SOCIAL_NOTIFICATION_ID = 7314
 
 /** Posts a generic notification; event content and author identity stay private. */
-internal fun postSocialNotification(context: Context, id: String) {
+internal fun postSocialNotification(context: Context, id: String, check: () -> Unit) {
   if (id.isBlank() || id.length > 128) throw HostException.NotificationDeliveryFailed()
   if (Build.VERSION.SDK_INT >= 33 &&
     context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -46,6 +46,7 @@ internal fun postSocialNotification(context: Context, id: String) {
     .setAutoCancel(true)
     .setOnlyAlertOnce(true)
     .build()
+  check()
   try {
     manager.notify(id, SOCIAL_NOTIFICATION_ID, notification)
   } catch (_: SecurityException) {

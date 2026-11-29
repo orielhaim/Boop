@@ -10,7 +10,7 @@ use crate::relay::{Network, RelayEndpoint, RequestPriority};
 use crate::runtime::Operation;
 use crate::{
     ListAddress, ListChange, ListKind, SocialCancellation, SocialError, SocialSession, protocol,
-    publication, routing, sync,
+    publication, sync,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -709,7 +709,9 @@ impl SocialSession {
             cancellation,
             move |session, operation, network| async move {
                 let signer = session.account_signer()?;
-                let state = operation.wait(signer.identity_state(kind)).await?;
+                let state = session
+                    .read_host_identity(&signer, kind, &operation)
+                    .await?;
                 let head = if state.owned {
                     if kind == IdentityKind::Mutes {
                         mute_head(
@@ -792,7 +794,9 @@ impl SocialSession {
                 }
                 IdentityReceipt::Missing | IdentityReceipt::Pending { .. } => {}
             }
-            let host_state = operation.wait(signer.identity_state(kind)).await?;
+            let host_state = session
+                .read_host_identity(&signer, kind, &operation)
+                .await?;
             let owned = host_state.owned;
             if pending_identity && !owned {
                 return Err(SocialError::IdentityMutationUncertain);
@@ -871,6 +875,47 @@ impl SocialSession {
 }
 
 impl SocialSession {
+    pub(crate) async fn read_host_identity(
+        &self,
+        signer: &AccountSigner,
+        kind: IdentityKind,
+        operation: &Operation,
+    ) -> Result<crate::HostIdentityState, SocialError> {
+        let state = operation.wait(signer.identity_state(kind)).await?;
+        if !state.owned {
+            return Ok(state);
+        }
+        let remote = if kind == IdentityKind::Mutes {
+            mute_head(
+                state
+                    .mute_list
+                    .as_ref()
+                    .ok_or(SocialError::IdentityUnavailable)?,
+            )?
+        } else {
+            host_event(kind, signer.account, &state)?
+                .map(|event| (event.id.to_hex(), event.created_at.as_secs()))
+        };
+        self.with_store(operation, |store| {
+            let coordinate = Coordinate::new(kind.event_kind(), signer.account);
+            let mut cached = store.read_view()?.latest(&coordinate)?;
+            if kind == IdentityKind::Mutes {
+                cached = crate::lists::authoritative_head(&store.private, &coordinate, cached)?;
+            }
+            if cached.is_some_and(|known| {
+                remote.as_ref().is_none_or(|(id, timestamp)| {
+                    let known_at = known.created_at.as_secs();
+                    known_at > *timestamp || (known_at == *timestamp && known.id.to_hex() < *id)
+                })
+            }) {
+                return Err(SocialError::IdentityUnavailable);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(state)
+    }
+
     pub(crate) async fn read_relay_identity(
         &self,
         network: &Network,
@@ -878,40 +923,19 @@ impl SocialSession {
         operation: &Operation,
     ) -> Result<Option<Event>, SocialError> {
         let filter = protocol::replacement_filter(coordinate);
-        self.discover(
-            network,
-            &[coordinate.public_key],
-            operation,
-            routing::DiscoveryFallback::Identity,
-        )
-        .await?;
-        let routes = self
-            .with_store(operation, |store| {
-                routing::Routing::load(store, &[coordinate.public_key])
-            })
-            .await?;
-        let configured = self
-            .with_store(operation, |store| routing::relays(&store.private))
-            .await?;
-        let mut targets: Vec<_> = configured
-            .into_iter()
-            .filter(|relay| relay.read || relay.write)
-            .map(|relay| relay.url)
-            .collect();
-        targets.extend(
-            routes
-                .write_routes(
-                    &coordinate.public_key,
-                    &[],
-                    self.options.allow_loopback_relay,
-                )
-                .await?,
-        );
-        targets.sort_unstable();
-        targets.dedup();
-        if targets.is_empty() || targets.len() > 16 {
-            return Err(SocialError::IdentityUnavailable);
-        }
+        let targets = self
+            .discover_routes(
+                network,
+                &[coordinate.public_key],
+                operation,
+                |routing| async move {
+                    routing
+                        .identity_routes(coordinate.public_key, self.options.allow_loopback_relay)
+                        .await
+                },
+            )
+            .await?
+            .ok_or(SocialError::IdentityUnavailable)?;
         let mut latest = None;
         {
             let responses = futures::stream::iter(targets)
@@ -1067,7 +1091,13 @@ impl SocialSession {
             finish_identity_receipt(&store.private, token, &result, dispatched)
         })
         .await
-        .map_err(|_| SocialError::IdentityMutationUncertain)?;
+        .map_err(|error| {
+            if dispatched {
+                SocialError::IdentityMutationUncertain
+            } else {
+                error
+            }
+        })?;
         match result {
             Err(
                 SocialError::IdentityUnavailable

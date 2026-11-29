@@ -194,23 +194,26 @@ class BoopMarmotModule : Module() {
       lifecycle.withLock { if (identityImport?.first == token) discardImport() }
     }
     AsyncFunction("installAccount") Coroutine { token: String?, name: String?, about: String?, general: List<String>, inbox: List<String>, discovery: List<String> ->
-      withRuntime(general, discovery, null, reconfigure = false) { kit ->
-        if (!downloadsForeground) throw problem("AccountClosed")
-        if (token != null) {
-          val prepared = identityImport?.takeIf { it.first == token }?.second ?: throw problem("IdentityImportExpired")
-          identityImport = null
-          try {
-            kit.beginPreparedOnboarding(prepared, OnboardingOptionsFfi(general, discovery, inbox)).accountIdHex
-          } finally { prepared.close() }
-        } else {
-          val profile = UserProfileMetadataFfi(name, name, about, null, null, null, null)
-          kit.createIdentityWithInitialProfile(profile, general, general, inbox).account.accountIdHex
+      socialLifecycle.withLock {
+        withRuntime(general, discovery, null, reconfigure = false) { kit ->
+          if (!downloadsForeground) throw problem("AccountClosed")
+          if (token != null) {
+            val prepared = identityImport?.takeIf { it.first == token }?.second ?: throw problem("IdentityImportExpired")
+            identityImport = null
+            try {
+              kit.beginPreparedOnboarding(prepared, OnboardingOptionsFfi(general, discovery, inbox)).accountIdHex
+            } finally { prepared.close() }
+          } else {
+            val profile = UserProfileMetadataFfi(name, name, about, null, null, null, null)
+            kit.createIdentityWithInitialProfile(profile, general, general, inbox).account.accountIdHex
+          }
         }
       }
     }
     AsyncFunction("accountOnboarding") Coroutine { key: String, action: String, step: String?, revision: String?, epoch: String? ->
       lifecycle.withLock {
         protocol {
+          if (transitioningAccounts.isNotEmpty() || closingAccount) throw problem("AccountBusy")
           val kit = marmotRuntime ?: throw problem("AccountClosed")
           if (action != "read") startRuntime(kit)
           val selectedStep = { OnboardingStepFfi.valueOf(step?.uppercase() ?: throw problem("InvalidOnboardingStep")) }
@@ -262,8 +265,10 @@ class BoopMarmotModule : Module() {
             throw problem("AccountSignedOut")
           kit.localAccountKeyPackages(key)
           val profile = kit.userProfile(key)
-          signerAccount = key
-          signerGeneration++
+          if (signerAccount != key) {
+            signerAccount = key
+            signerGeneration++
+          }
           mapOf("name" to (profile?.displayName ?: profile?.name), "about" to profile?.about)
         }
       }
@@ -340,6 +345,7 @@ class BoopMarmotModule : Module() {
           if (closingAccount || signerAccount == key || session?.account == key || key in transitioningAccounts)
             throw problem("AccountBusy")
           if (marmotRuntime == null) throw problem("AccountClosed")
+          if (marmotRuntime == null) throw problem("AccountClosed")
           transitioningAccounts += key
         }
         try {
@@ -360,19 +366,17 @@ class BoopMarmotModule : Module() {
     }
     AsyncFunction("retrySocialCleanup") Coroutine { key: String ->
       socialLifecycle.withLock {
-        val context = appContext.reactContext?.applicationContext ?: throw problem("AccountClosed")
-        if (!hasPendingSocialCleanup(context, key)) throw problem("AccountClosed")
-        lifecycle.withLock {
-          if (key in transitioningAccounts || closingAccount) throw problem("AccountBusy")
-          transitioningAccounts += key
+        protocol {
+          lifecycle.withLock {
+            if (key in transitioningAccounts || closingAccount || signerAccount == key || session?.account == key)
+              throw problem("AccountBusy")
+            val kit = marmotRuntime ?: throw problem("AccountClosed")
+            if (kit.listAccounts().any { it.accountIdHex == key && it.localSigning }) throw problem("AccountBusy")
+            transitioningAccounts += key
+          }
         }
         try {
-          protocol {
-            if (lifecycle.withLock {
-                marmotRuntime?.listAccounts()?.any { it.accountIdHex == key && it.localSigning } != false
-              }) throw problem("AccountBusy")
-            cleanupSocialAccount(key)
-          }
+          protocol { cleanupSocialAccount(key) }
         } finally {
           withContext(NonCancellable) { lifecycle.withLock { transitioningAccounts -= key } }
         }
@@ -382,6 +386,7 @@ class BoopMarmotModule : Module() {
       socialLifecycle.withLock {
         lifecycle.withLock {
           if (session?.account == key || closingAccount || key in transitioningAccounts) throw problem("AccountBusy")
+          if (marmotRuntime == null) throw problem("AccountClosed")
           transitioningAccounts += key
         }
         try {
@@ -405,6 +410,7 @@ class BoopMarmotModule : Module() {
         lifecycle.withLock {
           if ((session?.account != null && session?.account != key) || closingAccount || key in transitioningAccounts)
             throw problem("AccountBusy")
+          if (marmotRuntime == null) throw problem("AccountClosed")
           transitioningAccounts += key
         }
         try {
@@ -436,7 +442,10 @@ class BoopMarmotModule : Module() {
       }
     }
     AsyncFunction("resumeAccountSetup").Coroutine<Unit> {
-      lifecycle.withLock { protocol { startRuntime(marmotRuntime ?: throw problem("AccountClosed")) } }
+      lifecycle.withLock { protocol {
+        if (transitioningAccounts.isNotEmpty() || closingAccount) throw problem("AccountBusy")
+        startRuntime(marmotRuntime ?: throw problem("AccountClosed"))
+      } }
     }
     AsyncFunction("signInAccount") Coroutine { key: String ->
       lifecycle.withLock { protocol {
@@ -1883,8 +1892,16 @@ class BoopMarmotModule : Module() {
           }
           withSocialMdk(key) { kit -> kit.socialIdentityHead(key, eventKind) }
         },
-        postNotification = { notification ->
-          postSocialNotification(context, notification.id)
+        readAuthoritativeMutes = { key, check ->
+          withSocialMdk(key) { kit ->
+            currentCoroutineContext().ensureActive()
+            check()
+            val snapshot = kit.refreshSocialMuteList(key)
+            HostMuteList(snapshot.muteListEventId, snapshot.muteListCreatedAt, snapshot.publicMutes, snapshot.privateMutes)
+          }
+        },
+        postNotification = { notification, check ->
+          postSocialNotification(context, notification.id, check)
         },
         writeIdentity = ::mutateSocialIdentityWithMdk,
       ).also { socialOwner = it }
@@ -1964,12 +1981,6 @@ class BoopMarmotModule : Module() {
     check(!record.exists() || record.delete())
   }
 
-  private fun hasPendingSocialCleanup(context: Context, account: String): Boolean {
-    if (!Regex("[0-9a-f]{64}").matches(account)) return false
-    val record = File(File(File(context.noBackupFilesDir, "boop-social"), "pending-cleanup"), account)
-    return record.isFile && runCatching { record.readText(Charsets.US_ASCII) == account }.getOrDefault(false)
-  }
-
   private data class SocialSignerLease(val kit: Marmot, val generation: Long)
 
   private suspend fun <T> withSocialMdk(
@@ -1977,12 +1988,17 @@ class BoopMarmotModule : Module() {
     verifyAfter: Boolean = true,
     action: suspend (Marmot) -> T,
   ): T = withContext(Dispatchers.IO) {
-    val lease = lifecycle.withLock {
-      if (closingAccount || account in transitioningAccounts || !downloadsForeground || signerAccount != account) throw problem("AccountClosed")
-      val kit = marmotRuntime ?: throw problem("AccountClosed")
-      requireEligibleAccount(kit, account)
-      if (socialSignerCalls++ == 0) socialSignerCallsDrained = CompletableDeferred()
-      SocialSignerLease(kit, signerGeneration)
+    val lease = try {
+      lifecycle.withLock {
+        if (closingAccount || account in transitioningAccounts || !downloadsForeground || signerAccount != account) throw problem("AccountClosed")
+        val kit = marmotRuntime ?: throw problem("AccountClosed")
+        requireEligibleAccount(kit, account)
+        if (socialSignerCalls++ == 0) socialSignerCallsDrained = CompletableDeferred()
+        SocialSignerLease(kit, signerGeneration)
+      }
+    } catch (error: Throwable) {
+      if (verifyAfter) throw error
+      throw HostException.IdentityUnavailable()
     }
     try {
       val result = action(lease.kit)
@@ -2038,15 +2054,17 @@ class BoopMarmotModule : Module() {
       }
     }
 
-  private suspend fun mutateSocialIdentityWithMdk(request: HostIdentityRequest) {
+  private suspend fun mutateSocialIdentityWithMdk(request: HostIdentityRequest, check: () -> Unit) {
     val expected = when (val base = request.base) {
       is IdentityBase.Current -> base.eventId
       IdentityBase.Initialize -> null
     }
     withSocialMdk(request.account, verifyAfter = false) { kit ->
+      check()
       suspend fun publish(kind: Int): Boolean? {
         val event = request.unsignedJson ?: throw HostException.Unauthorized()
-        if (JSONObject(event).optInt("kind", -1) != kind) throw HostException.Unauthorized()
+        if (JSONObject(event).optInt("kind", -1) != kind) throw HostException.IdentityUnavailable()
+        check()
         return kit.publishSocialIdentityEvent(request.account, expected, event)
       }
       val outcome = when (val change = request.change) {
@@ -2112,27 +2130,32 @@ class BoopMarmotModule : Module() {
   }
 
   internal suspend fun accountIsUnlinked(key: String): Boolean {
-    val unlinked = lifecycle.withLock {
+    val (kit, unlinked) = lifecycle.withLock {
       protocol {
         if (closingAccount || signerAccount != key) throw problem("AccountClosed")
         val kit = marmotRuntime ?: throw problem("AccountClosed")
-        kit.listAccounts().singleOrNull { it.accountIdHex == key && it.localSigning }?.unlinked
-          ?: throw problem("IdentityMismatch")
+        kit to (kit.listAccounts().singleOrNull { it.accountIdHex == key && it.localSigning }?.unlinked
+          ?: throw problem("IdentityMismatch"))
       }
     }
-    if (unlinked) retireAfterUnlink(key)
-    return unlinked
+    return unlinked && retireAfterUnlink(key, kit)
   }
 
-  private suspend fun retireAfterUnlink(account: String) = withContext(NonCancellable) {
-    AttachmentHandoffProvider.retire(account)
-    runCatching { socialOwner?.retire(account) }
+  private suspend fun retireAfterUnlink(account: String, observedKit: Marmot): Boolean = withContext(NonCancellable) {
+    fun unlinkedLocked() = marmotRuntime === observedKit && observedKit.listAccounts().any {
+      it.accountIdHex == account && it.localSigning && it.unlinked
+    }
+    val unlinked = lifecycle.withLock {
+      unlinkedLocked().also { if (it) AttachmentHandoffProvider.retire(account) }
+    }
+    if (!unlinked) return@withContext false
+    runCatching { socialOwner?.retireIf(account) { lifecycle.withLock { unlinkedLocked() } } }
       .onFailure { Log.w("BoopMarmot", "Could not finish Social retirement after unlink", it) }
-    Unit
+    lifecycle.withLock { unlinkedLocked() }
   }
 
   private suspend fun startAccountSecurityEvents(id: String, account: String) {
-    val unlinked = lifecycle.withLock {
+    val (kit, unlinked) = lifecycle.withLock {
       protocol {
         if (closingAccount || signerAccount != account) throw problem("AccountClosed")
         val kit = marmotRuntime ?: throw problem("AccountClosed")
@@ -2157,16 +2180,15 @@ class BoopMarmotModule : Module() {
                 is MarmotEventFfi.DeviceUnlinked -> event.accountIdHex
                 else -> continue
               }
-              if (eventAccount == account) {
-                if (event is MarmotEventFfi.DeviceUnlinked) {
-                  retireAfterUnlink(account)
-                }
+              if (eventAccount == account && securityObservations[id]?.job === ownJob) {
+                if (event is MarmotEventFfi.DeviceUnlinked && !retireAfterUnlink(account, kit)) continue
+                if (!isActive || securityObservations[id]?.job !== ownJob) continue
                 sendEvent("accountSecurityEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to kind))
               }
             }
           } finally {
-            val removed = securityObservations.remove(id)
-            if (removed?.job === ownJob) sendEvent("accountSecurityEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to "ended"))
+            val current = securityObservations[id]
+            if (current != null && current.job === ownJob && securityObservations.remove(id, current)) sendEvent("accountSecurityEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to "ended"))
             events.close()
           }
         }
@@ -2174,11 +2196,10 @@ class BoopMarmotModule : Module() {
         job.start()
         val summary = kit.listAccounts().singleOrNull { it.accountIdHex == account && it.localSigning }
           ?: run { stopAccountSecurityEventsLocked(id); throw problem("IdentityMismatch") }
-        summary.unlinked
+        kit to summary.unlinked
       }
     }
-    if (unlinked) {
-      retireAfterUnlink(account)
+    if (unlinked && retireAfterUnlink(account, kit)) {
       sendEvent("accountSecurityEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to "deviceUnlinked"))
     }
   }

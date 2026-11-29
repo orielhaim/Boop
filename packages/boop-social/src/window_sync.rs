@@ -10,7 +10,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::feed::FeedNetwork;
 use crate::relay::{Network, RequestPriority};
-use crate::routing::{self, Routing};
+use crate::routing::Routing;
 use crate::runtime::Operation;
 use crate::sync::{self, History, Scope};
 use crate::time;
@@ -325,25 +325,37 @@ async fn route(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    if !authors.is_empty() && !matches!(plan.network, FeedNetwork::Selected(_)) {
-        let discover = operation.limited_to(Duration::from_millis(750));
-        let _ = session
-            .discover(
-                network,
-                &authors,
-                &discover,
-                routing::DiscoveryFallback::None,
-            )
-            .await;
+    let allow_loopback = session.options.allow_loopback_relay;
+    if authors.is_empty() || matches!(plan.network, FeedNetwork::Selected(_)) {
+        let routing = session
+            .with_store(operation, |store| Routing::load(store, &authors))
+            .await?;
+        return window_routes(routing, plan, &authors, allow_loopback).await;
     }
-    let (routing, configured) = session
-        .with_store(operation, |store| {
-            Ok((
-                Routing::load(store, &authors)?,
-                routing::relays(&store.private)?,
-            ))
+    let routes = session
+        .discover_routes(network, &authors, operation, |routing| {
+            let authors = &authors;
+            async move {
+                let routes = window_routes(routing, plan, authors, allow_loopback).await?;
+                Ok((!routes.feed.is_empty() || !routes.related.is_empty()).then_some(routes))
+            }
         })
         .await?;
+    Ok(routes.unwrap_or_else(|| RoutesForWindow {
+        feed: Routes::new(),
+        related: Routes::new(),
+        live: Routes::new(),
+        unrouted: true,
+    }))
+}
+
+async fn window_routes(
+    routing: Routing,
+    plan: &Plan,
+    authors: &[PublicKey],
+    allow_loopback: bool,
+) -> Result<RoutesForWindow, SocialError> {
+    let configured = routing.configured();
     let mut fallback: Vec<_> = configured
         .iter()
         .filter(|relay| relay.read)
@@ -360,7 +372,7 @@ async fn route(
         );
     }
     let read = routing
-        .read_routes(&authors, &fallback, session.options.allow_loopback_relay)
+        .read_routes(authors, &fallback, allow_loopback)
         .await?;
     let routed: std::collections::HashSet<_> = read.values().flatten().copied().collect();
     let mut unrouted = !matches!(plan.network, FeedNetwork::Selected(_))
@@ -406,7 +418,7 @@ async fn route(
         }
     }
     for scope in plan.poll_votes.iter().filter(|_| plan.route_related) {
-        let (urls, complete) = scope.routes(session.options.allow_loopback_relay);
+        let (urls, complete) = scope.routes(allow_loopback);
         unrouted |= !complete;
         for url in urls {
             add(&mut related, &url, scope.filter.clone());

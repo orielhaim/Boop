@@ -140,6 +140,9 @@ impl Query {
                     return Err(invalid);
                 }
                 let folded = fold(original);
+                if content::contains_secret_identifier(&folded) {
+                    return Err(invalid);
+                }
                 let normalized: Vec<_> = WORD
                     .find_iter(&folded)
                     .map(|part| part.as_str().to_owned())

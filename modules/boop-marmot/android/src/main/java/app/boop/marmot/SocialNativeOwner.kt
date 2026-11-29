@@ -5,9 +5,12 @@ import app.boop.social.ffi.SocialOptions
 import app.boop.social.ffi.SocialSession
 import app.boop.social.ffi.HostException
 import app.boop.social.ffi.HostModerationSnapshot
+import app.boop.social.ffi.HostMuteList
 import app.boop.social.ffi.HostNotification
 import app.boop.social.ffi.HostIdentityRequest
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -19,12 +22,16 @@ internal class SocialNativeOwner(
   private val cipherWithMdk: suspend (String, String, Boolean) -> String,
   private val readBlockList: suspend (String) -> HostModerationSnapshot,
   private val waitForBlockListChange: suspend (String, ULong) -> HostModerationSnapshot,
-  private val postNotification: suspend (HostNotification) -> Unit,
+  private val postNotification: suspend (HostNotification, () -> Unit) -> Unit,
   private val readAuthoritativeIdentity: suspend (String, app.boop.social.ffi.IdentityKind) -> String? = { _, _ ->
     throw HostException.IdentityUnavailable()
   },
   allowLoopbackRelay: Boolean = false,
-  private val writeIdentity: (suspend (HostIdentityRequest) -> Unit)? = null,
+  private val writeIdentity: (suspend (HostIdentityRequest, () -> Unit) -> Unit)? = null,
+  private val readAuthoritativeMutes: suspend (String, () -> Unit) -> HostMuteList = { key, check ->
+    check()
+    readBlockList(key).muteList ?: throw HostException.IdentityUnavailable()
+  },
 ) {
   private val lifecycle = Mutex()
   private val policyMonitor = Any()
@@ -70,28 +77,31 @@ internal class SocialNativeOwner(
       waitForBlockListChange = waitForBlockListChange,
       readAuthoritativeIdentity = readAuthoritativeIdentity,
       postNotification = postNotification,
+      readAuthoritativeMutes = readAuthoritativeMutes,
     )
-    val opened = engine.activate(account, hostSigner, storageKey)
-    synchronized(policyMonitor) {
-      hostSigner.bindGeneration(opened.generation())
-      session = opened
+    withContext(NonCancellable) {
+      val opened = engine.activate(account, hostSigner, storageKey)
       try {
-        opened.setPolicy(policy.get().ffi())
+        synchronized(policyMonitor) {
+          hostSigner.bindGeneration(opened.generation())
+          policy.set(policy.get().copy(generation = opened.generation()))
+          session = opened
+          opened.setPolicy(policy.get().ffi())
+        }
       } catch (error: Throwable) {
-        session = null
-        policy.set(SocialPolicy(foreground = policy.get().foreground))
-        opened.invalidate()
+        runCatching { retireLocked() }
         throw error
       }
+      opened
     }
-    opened
   }
 
   fun setForeground(foreground: Boolean, generation: Long) {
     synchronized(policyMonitor) {
       if (generation < foregroundGeneration) return
+      val changed = generation != foregroundGeneration
       foregroundGeneration = generation
-      val next = policy.updateAndGet { it.copy(foreground = foreground) }
+      val next = policy.updateAndGet { if (!changed && it.foreground == foreground) it else it.copy(foreground = foreground) }
       runCatching { session?.setPolicy(next.ffi()) }
     }
   }
@@ -100,13 +110,17 @@ internal class SocialNativeOwner(
   fun setAuthorization(current: SocialSession, enabled: Boolean, unlocked: Boolean) {
     synchronized(policyMonitor) {
       if (session !== current || retiringGeneration == current.generation()) return
-      val next = policy.updateAndGet { it.copy(enabled = enabled, unlocked = unlocked) }
+      val next = policy.updateAndGet { if (it.enabled == enabled && it.unlocked == unlocked) it else it.copy(enabled = enabled, unlocked = unlocked) }
       runCatching { current.setPolicy(next.ffi()) }
     }
   }
 
   suspend fun retire(account: String? = null) = lifecycle.withLock {
     if (account == null || session?.account() == account) retireLocked()
+  }
+
+  suspend fun retireIf(account: String, stillRetired: suspend () -> Boolean) = lifecycle.withLock {
+    if (session?.account() == account && stillRetired()) retireLocked()
   }
 
   suspend fun removeAccount(account: String) = lifecycle.withLock {

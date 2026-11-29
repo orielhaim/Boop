@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::SocialCancellation;
 use crate::relay::Network;
-use crate::{SocialCancellation, routing};
 use futures::StreamExt;
 
 use jiff::{SignedDuration, Timestamp as UtcTimestamp};
@@ -376,23 +376,24 @@ impl SocialSession {
                     let operation = &work;
                     let session = &session;
                     async move {
-                        let mut unavailable = unavailable(url.clone(), &scope);
-                        let Ok(_slot) = network.slot(query.priority, operation).await else {
-                            unavailable.state = crate::CoverageState::Interrupted;
-                            return (None, vec![unavailable]);
-                        };
-                        let Ok(peer) = network.peer(&url, operation).await else {
-                            return (None, vec![unavailable]);
-                        };
-                        if peer.connect(operation).await.is_err() {
-                            return (None, vec![unavailable]);
+                        let setup = async {
+                            let slot = network.slot(query.priority, operation).await?;
+                            let peer = network.peer(&url, operation).await?;
+                            peer.connect(operation).await?;
+                            Ok::<_, SocialError>((slot, peer))
                         }
-                        let incomplete =
-                            |error: &SocialError| incomplete(url.clone(), &scope, error);
+                        .await;
+                        let (_slot, peer) = match setup {
+                            Ok(connected) => connected,
+                            Err(SocialError::Relay | SocialError::UnsafeRelay) => {
+                                return (None, vec![unavailable(url, &scope)]);
+                            }
+                            Err(error) => return (None, vec![incomplete(url, &scope, &error)]),
+                        };
                         history(session, &peer, &url, &scope, operation)
                             .await
                             .map(|(epoch, reports)| (Some(epoch), reports))
-                            .unwrap_or_else(|error| (None, vec![incomplete(&error)]))
+                            .unwrap_or_else(|error| (None, vec![incomplete(url, &scope, &error)]))
                     }
                 })
                 .buffered(6)
@@ -499,27 +500,26 @@ impl SocialSession {
         network: &Network,
     ) -> Result<Vec<(String, Scope)>, SocialError> {
         let (authors, kinds, range) = query.parse()?;
-        self.discover(
-            network,
-            &authors,
-            operation,
-            routing::DiscoveryFallback::Read(&query.relay_hints),
-        )
-        .await?;
-        let routing = self
-            .with_store(operation, |store| routing::Routing::load(store, &authors))
-            .await?;
-        let routes = routing
-            .read_routes(
-                &authors,
-                &query.relay_hints,
-                self.options.allow_loopback_relay,
-            )
-            .await?;
-        let routed: std::collections::HashSet<_> = routes.values().flatten().copied().collect();
-        if authors.iter().any(|author| !routed.contains(author)) {
-            return Err(SocialError::Relay);
-        }
+        let routes = self
+            .discover_routes(network, &authors, operation, |routing| {
+                let authors = &authors;
+                async move {
+                    let routes = routing
+                        .read_routes(
+                            authors,
+                            &query.relay_hints,
+                            self.options.allow_loopback_relay,
+                        )
+                        .await?;
+                    let routed: HashSet<_> = routes.values().flatten().copied().collect();
+                    Ok(authors
+                        .iter()
+                        .all(|author| routed.contains(author))
+                        .then_some(routes))
+                }
+            })
+            .await?
+            .ok_or(SocialError::Relay)?;
         Ok(routes
             .into_iter()
             .flat_map(|(url, authors)| {
@@ -1412,12 +1412,7 @@ pub(crate) async fn discover(
         .kind(Kind::RelayList)
         .limit(LIMIT);
     let response = req(peer, &filter, LIMIT, operation).await;
-    if !matches!(
-        response.state,
-        CoverageState::Complete | CoverageState::Partial
-    ) {
-        return Err(SocialError::Relay);
-    }
+    operation.check()?;
     for event in response.events {
         session.commit_event(event, operation).await?;
     }

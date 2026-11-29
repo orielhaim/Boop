@@ -376,15 +376,7 @@ impl SocialSession {
                     })
                     .await?;
                 session
-                    .discover(
-                        &network,
-                        &[account],
-                        &operation,
-                        crate::routing::DiscoveryFallback::Write(account),
-                    )
-                    .await?;
-                session
-                    .enqueue(&operation, &token, &request, &unsigned)
+                    .enqueue_with_discovery(&network, &operation, &token, &request, &unsigned)
                     .await
             },
         )

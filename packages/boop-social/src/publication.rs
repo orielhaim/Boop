@@ -14,7 +14,7 @@ use crate::{SocialCancellation, SocialSession, identity, protocol, routing};
 
 use bitcoin_hashes::sha256;
 use jiff::SignedDuration;
-use nostr::prelude::{Coordinate, Event, EventId, UnsignedEvent};
+use nostr::prelude::{Coordinate, Event, EventId, PublicKey, UnsignedEvent};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::SocialError;
@@ -993,6 +993,61 @@ fn validate_token(token: &str) -> Result<(), SocialError> {
     }
 }
 
+fn publication_authors(unsigned: &UnsignedEvent) -> (Vec<PublicKey>, Vec<PublicKey>) {
+    let recipients = if protocol::publishable_post(unsigned.kind) {
+        unsigned
+            .tags
+            .public_keys()
+            .filter(|key| *key != unsigned.pubkey)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .take(16)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut authors = vec![unsigned.pubkey];
+    authors.extend(&recipients);
+    (authors, recipients)
+}
+
+async fn publication_routes(
+    routing: routing::Routing,
+    unsigned: &UnsignedEvent,
+    recipients: &[PublicKey],
+    destinations: &std::collections::BTreeSet<String>,
+    allow_loopback: bool,
+) -> Result<Vec<String>, SocialError> {
+    let mut urls: Vec<_> = destinations.iter().cloned().collect();
+    let routed = routing
+        .write_routes(&unsigned.pubkey, recipients, allow_loopback)
+        .await?;
+    for url in routed {
+        if urls.len() >= MAX_RELAYS {
+            break;
+        }
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    if unsigned.kind == Kind::RelayList {
+        for tag in unsigned.tags.iter() {
+            let [name, url, rest @ ..] = tag.as_slice() else {
+                continue;
+            };
+            if name == "r"
+                && rest.first().is_none_or(|role| role == "write")
+                && let Ok(url) = relay::canonical_url(url, allow_loopback)
+                && !urls.contains(&url)
+                && urls.len() < MAX_RELAYS
+            {
+                urls.push(url);
+            }
+        }
+    }
+    Ok(urls)
+}
+
 #[uniffi::export]
 impl SocialSession {
     pub async fn publish_extended_post(
@@ -1051,15 +1106,7 @@ impl SocialSession {
                     })
                     .await?;
                 session
-                    .discover(
-                        &network,
-                        &[signer.account],
-                        &operation,
-                        routing::DiscoveryFallback::Write(signer.account),
-                    )
-                    .await?;
-                session
-                    .enqueue(&operation, &token, &request, &unsigned)
+                    .enqueue_with_discovery(&network, &operation, &token, &request, &unsigned)
                     .await
             },
         )
@@ -1159,60 +1206,68 @@ impl SocialSession {
         unsigned: &UnsignedEvent,
         destinations: std::collections::BTreeSet<String>,
     ) -> Result<Publication, SocialError> {
-        let recipients = if protocol::publishable_post(unsigned.kind) {
-            unsigned
-                .tags
-                .public_keys()
-                .filter(|key| *key != unsigned.pubkey)
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .take(16)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let mut authors = vec![unsigned.pubkey];
-        authors.extend(&recipients);
+        let (authors, recipients) = publication_authors(unsigned);
         let routing = self
             .with_store(operation, |store| routing::Routing::load(store, &authors))
             .await?;
-        let mut urls: Vec<_> = destinations.into_iter().collect();
-        let routed = routing
-            .write_routes(
-                &unsigned.pubkey,
-                &recipients,
-                self.options.allow_loopback_relay,
-            )
-            .await?;
-        for url in routed {
-            if urls.len() == 16 {
-                break;
-            }
-            if !urls.contains(&url) {
-                urls.push(url);
-            }
-        }
-        if unsigned.kind == Kind::RelayList {
-            for tag in unsigned.tags.iter() {
-                let [name, url, rest @ ..] = tag.as_slice() else {
-                    continue;
-                };
-                if name == "r"
-                    && rest.first().is_none_or(|role| role == "write")
-                    && let Ok(url) = relay::canonical_url(url, self.options.allow_loopback_relay)
-                    && !urls.contains(&url)
-                    && urls.len() < 16
-                {
-                    urls.push(url);
+        let urls = publication_routes(
+            routing,
+            unsigned,
+            &recipients,
+            &destinations,
+            self.options.allow_loopback_relay,
+        )
+        .await?;
+        self.persist_publication(operation, token, request, unsigned, &urls)
+            .await
+    }
+
+    pub(crate) async fn enqueue_with_discovery(
+        &self,
+        network: &Network,
+        operation: &Operation,
+        token: &str,
+        request: &str,
+        unsigned: &UnsignedEvent,
+    ) -> Result<Publication, SocialError> {
+        let (authors, recipients) = publication_authors(unsigned);
+        let destinations = std::collections::BTreeSet::new();
+        let urls = self
+            .discover_routes(network, &authors, operation, |routing| {
+                let recipients = &recipients;
+                let destinations = &destinations;
+                async move {
+                    let urls = publication_routes(
+                        routing,
+                        unsigned,
+                        recipients,
+                        destinations,
+                        self.options.allow_loopback_relay,
+                    )
+                    .await?;
+                    Ok((!urls.is_empty()).then_some(urls))
                 }
-            }
-        }
+            })
+            .await?
+            .ok_or(SocialError::InvalidConfiguration)?;
+        self.persist_publication(operation, token, request, unsigned, &urls)
+            .await
+    }
+
+    async fn persist_publication(
+        &self,
+        operation: &Operation,
+        token: &str,
+        request: &str,
+        unsigned: &UnsignedEvent,
+        urls: &[String],
+    ) -> Result<Publication, SocialError> {
         let publication = self
             .with_store(operation, |store| {
                 if identity::has_identity_receipt(&store.private, token)? {
                     return Err(SocialError::PublicationConflict);
                 }
-                enqueue(&mut store.private, token, request, unsigned, &urls)
+                enqueue(&mut store.private, token, request, unsigned, urls)
             })
             .await?;
         self.wake.notify_one();

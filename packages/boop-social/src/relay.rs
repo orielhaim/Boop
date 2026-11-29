@@ -135,51 +135,24 @@ impl WebSocketTransport for CheckedTransport {
                 .get(endpoint.0.as_str())
                 .cloned()
                 .ok_or_else(|| Error::transport(SocialError::UnsafeRelay))?;
-            let operation = Operation::background(&self.policy, Some(Duration::from_secs(5)));
+            let operation = Operation::background(&self.policy, Some(CONNECT_TIMEOUT));
             let addresses = endpoint
                 .resolve(self.dns.clone(), &operation)
                 .await
                 .map_err(Error::transport)?;
             let socket = operation
-                .wait(async {
-                    let attempt_started = tokio::time::Instant::now();
-                    let address_count = addresses.len();
-                    let attempts = futures::stream::iter(addresses.into_iter().enumerate())
-                        .map(|(index, address)| async move {
-                            tokio::time::sleep_until(
-                                attempt_started + connection_attempt_offset(index),
-                            )
-                            .await;
-                            let attempt_budget = connection_attempt_budget(address_count, index);
-                            tokio::time::timeout(attempt_budget, async {
-                                let tcp = TcpStream::connect(address).await.ok()?;
-                                let config = WebSocketConfig::default()
-                                    .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                                    .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                                    .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
-                                let (socket, _) = client_async_tls_with_config(
-                                    url.as_str(),
-                                    tcp,
-                                    Some(config),
-                                    None,
-                                )
-                                .await
-                                .ok()?;
-                                Some(socket)
-                            })
+                .wait(connect_addresses(addresses, |address| async move {
+                    let tcp = TcpStream::connect(address).await.ok()?;
+                    let config = WebSocketConfig::default()
+                        .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                        .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                        .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
+                    let (socket, _) =
+                        client_async_tls_with_config(url.as_str(), tcp, Some(config), None)
                             .await
-                            .ok()
-                            .flatten()
-                        })
-                        .buffer_unordered(4);
-                    futures::pin_mut!(attempts);
-                    while let Some(attempt) = attempts.next().await {
-                        if let Some(socket) = attempt {
-                            return Ok(socket);
-                        }
-                    }
-                    Err(SocialError::Relay)
-                })
+                            .ok()?;
+                    Some(socket)
+                }))
                 .await
                 .map_err(Error::transport)?;
             operation.check().map_err(Error::transport)?;
@@ -497,18 +470,56 @@ const MAX_CONNECTIONS: usize = 12;
 const MAX_FRAME_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DNS_ADDRESSES: usize = 16;
 
-fn connection_attempt_offset(index: usize) -> Duration {
-    Duration::from_millis(150 * index as u64)
-}
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_CONCURRENCY: usize = 4;
+const ADDRESS_STAGGER: Duration = Duration::from_millis(150);
+const ADDRESS_ROTATION: Duration = Duration::from_millis(900);
 
-fn connection_attempt_budget(address_count: usize, index: usize) -> Duration {
-    if index + 4 >= address_count {
-        Duration::from_secs(5)
-    } else if index < 4 {
-        Duration::from_secs(2)
-    } else {
-        Duration::from_millis(800)
+async fn connect_addresses<T, F: Future<Output = Option<T>>>(
+    mut addresses: Vec<SocketAddr>,
+    connect: impl Fn(SocketAddr) -> F,
+) -> Result<T, SocialError> {
+    let Some(first) = addresses.first().copied() else {
+        return Err(SocialError::Relay);
+    };
+    // Give the other IP family the first alternate slot.
+    if let Some(index) = addresses
+        .iter()
+        .position(|address| address.is_ipv4() != first.is_ipv4())
+    {
+        let alternate = addresses.remove(index);
+        addresses.insert(1, alternate);
     }
+    let mut seen = std::collections::HashSet::new();
+    addresses.retain(|address| seen.insert(*address));
+    let started = tokio::time::Instant::now();
+    let count = addresses.len();
+    let attempts = futures::stream::iter(addresses.into_iter().enumerate())
+        .map(|(index, address)| {
+            let connect = &connect;
+            async move {
+                tokio::time::sleep_until(started + ADDRESS_STAGGER * index as u32).await;
+                // The preferred address keeps its full handshake budget. Rotate
+                // the other slots while there are untried addresses.
+                let budget = if index == 0 || index + CONNECT_CONCURRENCY > count {
+                    CONNECT_TIMEOUT
+                } else {
+                    ADDRESS_ROTATION
+                };
+                tokio::time::timeout(budget, connect(address))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        })
+        .buffer_unordered(CONNECT_CONCURRENCY);
+    futures::pin_mut!(attempts);
+    while let Some(attempt) = attempts.next().await {
+        if let Some(socket) = attempt {
+            return Ok(socket);
+        }
+    }
+    Err(SocialError::Relay)
 }
 
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
@@ -693,7 +704,7 @@ impl Peer {
                 // The relay owns the connection task. Dropping a caller's wait must
                 // not leave try_connect suspended with the relay marked Connecting.
                 self.relay.connect();
-                self.relay.wait_for_connection(Duration::from_secs(5)).await;
+                self.relay.wait_for_connection(CONNECT_TIMEOUT).await;
                 if self.relay.status().is_connected() {
                     Ok(())
                 } else {
@@ -795,14 +806,34 @@ impl Drop for Sending<'_> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn relay_attempts_preserve_slow_single_address_and_reach_later_dns_results() {
-        assert_eq!(connection_attempt_budget(1, 0), Duration::from_secs(5));
-        assert_eq!(connection_attempt_budget(16, 0), Duration::from_secs(2));
-        assert_eq!(connection_attempt_budget(16, 4), Duration::from_millis(800));
-        assert_eq!(connection_attempt_budget(16, 12), Duration::from_secs(5));
-        assert_eq!(connection_attempt_budget(8, 4), Duration::from_secs(5));
-        assert_eq!(connection_attempt_offset(4), Duration::from_millis(600));
+    #[rstest::rstest]
+    #[case(1, 1, 2_200)]
+    #[case(16, 1, 2_200)]
+    #[case(16, 16, 25)]
+    #[tokio::test(start_paused = true)]
+    async fn address_race_keeps_the_preferred_handshake_and_reaches_later_addresses(
+        #[case] count: u16,
+        #[case] viable: u16,
+        #[case] handshake_ms: u64,
+    ) {
+        let addresses = (1..=count)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let connected = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_addresses(addresses, |address| async move {
+                if address.port() == viable {
+                    tokio::time::sleep(Duration::from_millis(handshake_ms)).await;
+                    Some(address.port())
+                } else {
+                    std::future::pending().await
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(connected, viable);
     }
 
     #[test]

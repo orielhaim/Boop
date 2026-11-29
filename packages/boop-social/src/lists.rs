@@ -894,8 +894,8 @@ impl SocialSession {
                 }
                 let host_state = if address.kind == ListKind::Mutes {
                     Some(
-                        operation
-                            .wait(signer.identity_state(IdentityKind::Mutes))
+                        session
+                            .read_host_identity(&signer, IdentityKind::Mutes, &operation)
                             .await?,
                     )
                 } else {

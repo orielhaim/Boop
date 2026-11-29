@@ -4,6 +4,7 @@ import app.boop.social.ffi.HostException
 import app.boop.social.ffi.HostIdentityRequest
 import app.boop.social.ffi.HostIdentityState
 import app.boop.social.ffi.HostModerationSnapshot
+import app.boop.social.ffi.HostMuteList
 import app.boop.social.ffi.HostNotification
 import app.boop.social.ffi.HostSigner
 import app.boop.social.ffi.IdentityKind
@@ -15,6 +16,7 @@ import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 
 /** Native bridge from the independent Social FFI to this account's MDK signer. */
 internal class SocialHostSigner(
@@ -22,12 +24,13 @@ internal class SocialHostSigner(
   private val currentPolicy: () -> SocialPolicy,
   private val eligible: suspend (String) -> Boolean,
   private val signWithMdk: suspend (String, String) -> String,
-  private val writeIdentity: (suspend (HostIdentityRequest) -> Unit)?,
+  private val writeIdentity: (suspend (HostIdentityRequest, () -> Unit) -> Unit)?,
   private val cipherWithMdk: suspend (String, String, Boolean) -> String,
   private val readBlockList: suspend (String) -> HostModerationSnapshot,
   private val waitForBlockListChange: suspend (String, ULong) -> HostModerationSnapshot,
   private val readAuthoritativeIdentity: suspend (String, IdentityKind) -> String?,
-  private val postNotification: suspend (HostNotification) -> Unit,
+  private val postNotification: suspend (HostNotification, () -> Unit) -> Unit,
+  private val readAuthoritativeMutes: suspend (String, () -> Unit) -> HostMuteList,
 ) : HostSigner {
   @Volatile private var sessionGeneration: ULong? = null
 
@@ -38,9 +41,18 @@ internal class SocialHostSigner(
   override suspend fun publicKey(): String = account
 
   override suspend fun authorize(account: String, generation: ULong) {
-    if (account != this.account || generation != sessionGeneration || !currentPolicy().permits()) {
-      throw HostException.Unauthorized()
+    authorization(account, generation)
+  }
+
+  private suspend fun authorization(account: String, generation: ULong): () -> Unit {
+    val policy = currentPolicy()
+    val check = {
+      if (account != this.account || generation != sessionGeneration ||
+          generation != policy.generation || !policy.permits() || currentPolicy() !== policy) {
+        throw HostException.Unauthorized()
+      }
     }
+    check()
     val isEligible = try {
       eligible(account)
     } catch (_: CancellationException) {
@@ -49,10 +61,13 @@ internal class SocialHostSigner(
       false
     }
     if (!isEligible) throw HostException.Unauthorized()
+    if (!currentCoroutineContext().isActive) throw HostException.Cancelled()
+    check()
+    return check
   }
 
   override suspend fun signEvent(request: SignEventRequest): String {
-    authorize(request.account, request.generation)
+    val check = authorization(request.account, request.generation)
     if (request.version != 1.toUShort()) {
       throw HostException.Unauthorized()
     }
@@ -88,11 +103,12 @@ internal class SocialHostSigner(
       throw HostException.SigningFailed()
     }
     authorize(request.account, request.generation)
+    check()
     return signature
   }
 
   override suspend fun transformPrivateList(request: PrivateListCipher): String {
-    authorize(request.account, request.generation)
+    val check = authorization(request.account, request.generation)
     val transformed = try {
       cipherWithMdk(account, request.payload, request.encrypt)
     } catch (_: CancellationException) {
@@ -103,6 +119,7 @@ internal class SocialHostSigner(
       throw HostException.IdentityUnavailable()
     }
     authorize(request.account, request.generation)
+    check()
     return transformed
   }
 
@@ -117,7 +134,7 @@ internal class SocialHostSigner(
     generation: ULong,
     read: suspend () -> HostModerationSnapshot,
   ): HostModerationSnapshot {
-    authorize(account, generation)
+    val check = authorization(account, generation)
     val snapshot = try {
       read()
     } catch (_: CancellationException) {
@@ -126,14 +143,15 @@ internal class SocialHostSigner(
       throw HostException.IdentityUnavailable()
     }
     authorize(account, generation)
+    check()
     return snapshot
   }
 
   override suspend fun deliverNotification(request: HostNotification) {
-    authorize(request.account, request.generation)
+    val check = authorization(request.account, request.generation)
     try {
       currentCoroutineContext().ensureActive()
-      postNotification(request)
+      postNotification(request, check)
     } catch (_: CancellationException) {
       throw HostException.Cancelled()
     } catch (error: HostException) {
@@ -142,6 +160,7 @@ internal class SocialHostSigner(
       throw HostException.NotificationDeliveryFailed()
     }
     authorize(request.account, request.generation)
+    check()
   }
 
   private fun permitsPublicMediaUpload(event: JSONObject): Boolean {
@@ -166,12 +185,12 @@ internal class SocialHostSigner(
   }
 
   override suspend fun identityState(account: String, generation: ULong, kind: IdentityKind): HostIdentityState {
-    authorize(account, generation)
+    val check = authorization(account, generation)
     val owned = writeIdentity != null
     if (!owned) return HostIdentityState(false, null, null)
     val state = try {
       if (kind == IdentityKind.MUTES) {
-        val list = readBlockList(account).muteList
+        val list = readAuthoritativeMutes(account, check)
         HostIdentityState(owned, null, list)
       } else {
         val event = readAuthoritativeIdentity(account, kind)
@@ -185,15 +204,24 @@ internal class SocialHostSigner(
       throw HostException.IdentityUnavailable()
     }
     authorize(account, generation)
+    check()
     return state
   }
 
   override suspend fun mutateIdentity(request: HostIdentityRequest) {
-    authorize(request.account, request.generation)
+    val check = try {
+      authorization(request.account, request.generation)
+    } catch (_: HostException) {
+      throw HostException.IdentityUnavailable()
+    }
     val writer = writeIdentity ?: throw HostException.Unauthorized()
     if (request.version != 1.toUShort()) throw HostException.Unauthorized()
     try {
-      writer(request)
+      val dispatchContext = currentCoroutineContext()
+      writer(request) {
+        if (!dispatchContext.isActive) throw HostException.IdentityUnavailable()
+        try { check() } catch (_: HostException) { throw HostException.IdentityUnavailable() }
+      }
     } catch (_: CancellationException) {
       throw HostException.Cancelled()
     } catch (error: HostException) {
@@ -208,6 +236,7 @@ internal data class SocialPolicy(
   val enabled: Boolean = false,
   val foreground: Boolean = false,
   val unlocked: Boolean = false,
+  val generation: ULong? = null,
 ) {
   fun permits() = enabled && foreground && unlocked
 

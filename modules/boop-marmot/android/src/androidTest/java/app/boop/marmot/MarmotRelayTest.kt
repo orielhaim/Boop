@@ -22,12 +22,15 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.HttpURLConnection
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.Assert.*
@@ -70,6 +73,7 @@ class MarmotRelayTest {
           snapshot.privateMutes,
         ),
       )
+      val mutationBarrier = java.util.concurrent.atomic.AtomicReference<Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>?>()
       val owner = SocialNativeOwner(
         storageRoot = File(root, "social").canonicalPath,
         allowLoopbackRelay = relay != null,
@@ -90,7 +94,18 @@ class MarmotRelayTest {
             moderation(snapshot)
           }
         },
-        writeIdentity = { request ->
+        readAuthoritativeMutes = { requested, check ->
+          check()
+          checkNotNull(moderation(kit.refreshSocialMuteList(requested)).muteList)
+        },
+        writeIdentity = { request, check ->
+          mutationBarrier.get()?.let { (entered, release) ->
+            withContext(NonCancellable) {
+              entered.complete(Unit)
+              release.await()
+            }
+          }
+          check()
           val change = request.change as IdentityChange.SetMuteListEntry
           val entry = change.entry as ListEntry.Word
           val expected = (request.base as? IdentityBase.Current)?.eventId
@@ -99,7 +114,7 @@ class MarmotRelayTest {
             change.present, expected,
           ))
         },
-        postNotification = {},
+        postNotification = { _, _ -> },
       )
       social = owner
       val session = owner.activate(createdAccount, key, foreground = true)
@@ -108,6 +123,10 @@ class MarmotRelayTest {
       assertTrue(runCatching { SocialCancellation().use { session.signNote("Denied while the app is locked", it) } }.isFailure)
       owner.setAuthorization(session, enabled = true, unlocked = true)
 
+      owner.setForeground(false, generation = 1)
+      owner.setForeground(true, generation = 0)
+      assertTrue(runCatching { SocialCancellation().use { session.signNote("Denied after background", it) } }.isFailure)
+      owner.setForeground(true, generation = 2)
       val signed = SocialCancellation().use { session.signNote("Signed by the active MDK identity", it) }
       val signedEvent = JSONObject(signed)
       assertEquals(createdAccount, signedEvent.getString("pubkey"))
@@ -185,6 +204,32 @@ class MarmotRelayTest {
           ))
           assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(mutation, base, add, cancellation))
         }
+
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        mutationBarrier.set(entered to release)
+        val head = SocialCancellation().use { checkNotNull(session.currentIdentity(IdentityKind.MUTES, it)) }
+        val revokedWord = ListEntry.Word("revoked mutation fixture")
+        val mutation = async {
+          runCatching {
+            SocialCancellation().use {
+              session.mutateIdentity(
+                UUID.randomUUID().toString(), IdentityBase.Current(head.eventId),
+                IdentityChange.SetMuteListEntry(revokedWord, ListPrivacy.PRIVATE, true), it,
+              )
+            }
+          }
+        }
+        try {
+          withTimeout(10_000) { entered.await() }
+          owner.setAuthorization(session, enabled = true, unlocked = false)
+          owner.setAuthorization(session, enabled = true, unlocked = true)
+        } finally {
+          release.complete(Unit)
+        }
+        assertTrue(withTimeout(10_000) { mutation.await() }.isFailure)
+        mutationBarrier.set(null)
+        assertFalse(kit.refreshSocialMuteList(createdAccount).privateMutes.contains(listOf("word", revokedWord.word)))
       }
 
       owner.retire(createdAccount)
