@@ -2974,6 +2974,79 @@ async fn slow_relay_discovery_leaves_time_for_sync_and_publication_fallbacks(
 
 #[rstest]
 #[tokio::test]
+async fn public_bookmark_references_get_a_route_after_discovery(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let post = note(
+        &Keys::generate(),
+        Timestamp::now().as_secs(),
+        "remote bookmark",
+    );
+    let bookmarks = EventBuilder::new(Kind::Bookmarks, "")
+        .tag(Tag::event(post.id))
+        .finalize(&signer.0)
+        .unwrap();
+    let outbox = TestRelay::run(History::Eose, vec![bookmarks], false).await;
+    let mut discovery = TestRelay::run(History::Eose, vec![post.clone()], false).await;
+    let declaration = EventBuilder::new(Kind::RelayList, "")
+        .tag(Tag::parse(["r", outbox.url.as_str(), "write"]).unwrap())
+        .finalize(&signer.0)
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(declaration.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    session
+        .clone()
+        .configure_relays(vec![RelayConfig {
+            url: discovery.url.clone(),
+            read: false,
+            write: false,
+            discovery: true,
+        }])
+        .await
+        .unwrap();
+
+    let window = session
+        .open_feed(
+            FeedSource::Bookmarks { identifier: None },
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let request = discovery.requests.recv().await.unwrap();
+            if request.ids.is_some_and(|ids| ids.contains(&post.id)) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .any(|view| view.id == post.id.to_hex())
+    })
+    .await;
+    window.close_window();
+    engine.shutdown().await.unwrap();
+    discovery.shutdown().await;
+    outbox.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
 async fn authoritative_identity_read_keeps_time_for_a_cached_outbox(
     #[future(awt)] account: TestAccount,
 ) {

@@ -315,8 +315,9 @@ async fn route(
                 .copied(),
         )
         .chain(
-            plan.related
+            plan.missing
                 .iter()
+                .chain(&plan.related)
                 .filter(|_| plan.route_related)
                 .filter_map(|filter| filter.authors.as_ref())
                 .flatten()
@@ -337,7 +338,7 @@ async fn route(
                 }
             })
             .await?;
-        if let Some(routes) = routes {
+        if let Some(routes) = routes.filter(|routes| !routes.unrouted) {
             return Ok(routes);
         }
     }
@@ -403,18 +404,24 @@ async fn window_routes(
         })
         .chain(&plan.related);
     for filter in derived.filter(|_| plan.route_related) {
-        if filter.authors.is_some() && !matches!(plan.network, FeedNetwork::Selected(_)) {
+        let assigned = if let Some(authors) = &filter.authors
+            && !matches!(plan.network, FeedNetwork::Selected(_))
+        {
             route_filter(&mut related, filter, &fallback, &read);
+            authors.iter().all(|author| routed.contains(author))
         } else {
             for url in fallback.iter().take(2) {
                 add(&mut related, url, filter.clone());
             }
-        }
-        if filter.ids.is_some() {
+            !fallback.is_empty()
+        };
+        let hinted = filter.ids.is_some() && !plan.hints.is_empty();
+        if hinted {
             for url in plan.hints.iter().take(2) {
                 add(&mut related, url, filter.clone());
             }
         }
+        unrouted |= !assigned && !hinted;
     }
     for scope in plan.poll_votes.iter().filter(|_| plan.route_related) {
         let (urls, complete) = scope.routes(allow_loopback);
