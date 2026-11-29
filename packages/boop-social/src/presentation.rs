@@ -12,7 +12,7 @@ use nostr::prelude::{
     Coordinate, Event, EventId, Filter, Kind, MatchEventOptions, Metadata, PublicKey, RelayUrl,
     SingleLetterTag, Tag, Timestamp,
 };
-use nostrdb::{Ndb, Transaction};
+use nostrdb::{Ndb, Note, Transaction};
 use rusqlite::Connection;
 
 use crate::content::{self, ContentDocument, ContentNode};
@@ -518,6 +518,7 @@ pub(crate) struct ReadView<'a> {
     moderation: Option<&'a crate::moderation::Moderation>,
     lists: Option<&'a crate::lists::ListCache>,
     distances: Option<&'a BTreeMap<PublicKey, u8>>,
+    arrivals: Option<(&'a crate::storage::Arrivals, u64, u64, bool)>,
 }
 
 pub(crate) struct ProjectedPosts {
@@ -545,7 +546,55 @@ impl<'a> ReadView<'a> {
             moderation: None,
             lists: None,
             distances: None,
+            arrivals: None,
         })
+    }
+
+    pub(crate) fn with_arrivals(
+        mut self,
+        arrivals: &'a crate::storage::Arrivals,
+        accepted: u64,
+        last: u64,
+        reveal: bool,
+    ) -> Self {
+        self.arrivals = Some((arrivals, accepted, last, reveal));
+        self
+    }
+
+    pub(crate) fn is_pending(&self, note: &Note<'_>) -> bool {
+        self.arrivals.is_some_and(|(arrivals, accepted, _, _)| {
+            note.key().is_some_and(|key| key.as_u64() > accepted) && !arrivals.is_history(note)
+        })
+    }
+
+    pub(crate) fn allows_history(&self, note: &Note<'_>) -> bool {
+        self.arrivals.is_some_and(|(_, _, _, reveal)| reveal) || !self.is_pending(note)
+    }
+
+    pub(crate) fn pending_posts(
+        &self,
+    ) -> (impl Iterator<Item = Result<Note<'_>, SocialError>>, bool) {
+        let (accepted, last) = self
+            .arrivals
+            .map(|(_, accepted, last, _)| (accepted, last))
+            .unwrap_or_default();
+        let first = (accepted + 1).max(last.saturating_sub(2047));
+        let notes = (first..=last).rev().filter_map(|key| {
+            match self
+                .db
+                .get_note_by_key(&self.transaction, nostrdb::NoteKey::new(key))
+            {
+                Ok(note)
+                    if u16::try_from(note.kind()).is_ok_and(|kind| POST_KINDS.contains(&kind))
+                        && self.is_pending(&note) =>
+                {
+                    Some(Ok(note))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(crate::storage::public_error(error))),
+            }
+        });
+        (notes, first > accepted + 1)
     }
 
     pub(crate) fn with_state(
@@ -845,14 +894,7 @@ impl<'a> ReadView<'a> {
             .iter()
             .flat_map(|event| Target::aliases(event))
             .collect();
-        let engagement_filters = reference_filters(
-            post_targets.iter(),
-            &[
-                ('e', &[1, 6, 7, 16, 1111]),
-                ('a', &[7, 16, 1111]),
-                ('q', POST_KINDS),
-            ],
-        );
+        let engagement_filters = engagement_filters(post_targets.iter());
         let (mut related, scan_limited) = self.read_related(&engagement_filters, RELATED_LIMIT)?;
         projected.related.extend(engagement_filters);
         if scan_limited {
@@ -1424,6 +1466,17 @@ pub(crate) fn resolution_filters<'a>(targets: impl IntoIterator<Item = &'a Targe
     id_filters
 }
 
+pub(crate) fn engagement_filters<'a>(targets: impl IntoIterator<Item = &'a Target>) -> Vec<Filter> {
+    reference_filters(
+        targets,
+        &[
+            ('e', &[1, 6, 7, 16, 1111]),
+            ('a', &[7, 16, 1111]),
+            ('q', POST_KINDS),
+        ],
+    )
+}
+
 pub(crate) fn reference_filters<'a>(
     targets: impl IntoIterator<Item = &'a Target>,
     tag_kinds: &[(char, &[u16])],
@@ -1480,7 +1533,7 @@ fn tagged_target(tag: &Tag) -> Option<Target> {
     }
 }
 
-fn reaction_label(event: &Event) -> Option<ReactionLabel> {
+pub(crate) fn reaction_label(event: &Event) -> Option<ReactionLabel> {
     let label = match event.content.as_str() {
         "" | "+" => "❤️",
         "-" => "👎",
@@ -1514,6 +1567,18 @@ fn reaction_label(event: &Event) -> Option<ReactionLabel> {
         text: label.to_owned(),
         emoji_url,
     })
+}
+
+pub(crate) fn reaction_target(event: &Event) -> Option<Target> {
+    event
+        .tags
+        .iter()
+        .rev()
+        .find_map(|tag| {
+            let target = tagged_target(tag)?;
+            matches!(target, Target::Event(_)).then_some(target)
+        })
+        .or_else(|| event.tags.iter().rev().find_map(tagged_target))
 }
 
 fn valid_reply(event: &Event, parent: &Event) -> bool {
@@ -1576,15 +1641,7 @@ fn aggregate_engagement(
             })
         });
         let target = if event.kind == Kind::Reaction {
-            event
-                .tags
-                .iter()
-                .rev()
-                .find_map(|tag| {
-                    let target = tagged_target(tag)?;
-                    matches!(target, Target::Event(_)).then_some(target)
-                })
-                .or_else(|| event.tags.iter().rev().find_map(tagged_target))
+            reaction_target(event)
         } else if matches!(event.kind, Kind::Repost | Kind::GenericRepost) {
             repost.flatten().map(|reference| reference.target)
         } else {

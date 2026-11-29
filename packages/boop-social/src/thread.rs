@@ -14,6 +14,7 @@ use crate::storage::{event_from_note, native_filter, public_error};
 
 const ANCESTOR_LIMIT: usize = 16;
 const MAX_REPLIES: usize = 120;
+const MAX_THREAD_ITEMS: usize = 120;
 const MAX_HINTS: usize = 8;
 const SIBLING_BATCH: usize = 32;
 const SIBLING_CACHE_SIZE: usize = 8;
@@ -50,7 +51,9 @@ pub struct ThreadReply {
 
 pub(crate) struct ThreadProjection {
     pub(crate) view: ThreadView,
+    pub(crate) root_author: Option<nostr::prelude::PublicKey>,
     pub(crate) related: Vec<Filter>,
+    pub(crate) dependencies: Vec<Filter>,
     pub(crate) watched: Vec<Filter>,
     pub(crate) poll_votes: Vec<crate::polls::VoteScope>,
     pub(crate) missing: Vec<Filter>,
@@ -58,13 +61,16 @@ pub(crate) struct ThreadProjection {
     pub(crate) next_expiration: Option<jiff::Timestamp>,
     pub(crate) next_cached: bool,
     pub(crate) previous_cached: bool,
+    pub(crate) pending: crate::window::PendingContent,
+    pub(crate) navigation_target: Option<String>,
+    pub(crate) live: Vec<Filter>,
 }
 
 pub(crate) enum ThreadCommand {
     Anchor(String),
     Next,
     Previous,
-    Start,
+    Reveal(Option<EventId>),
 }
 
 #[derive(Clone, Default)]
@@ -73,12 +79,34 @@ pub(crate) struct ThreadLayout {
     anchor: Option<EventId>,
     count: usize,
     pending_next: bool,
-    retained: Vec<EventId>,
+    initialized: bool,
+    accepted: bool,
+    next_cached: bool,
+    retained: Vec<Position>,
+    context: Option<ThreadContext>,
+    supplemental: Vec<EventId>,
 }
 
 impl ThreadLayout {
     pub(crate) fn anchor(&self) -> Option<String> {
         self.anchor.map(|id| id.to_hex())
+    }
+
+    pub(crate) fn waiting_for_page(&self) -> bool {
+        self.pending_next
+    }
+
+    pub(crate) fn discard_missing(&mut self, view: &ReadView<'_>) {
+        let cached = |id: EventId| {
+            view.db
+                .get_notekey_by_id(&view.transaction, id.as_bytes())
+                .is_ok()
+        };
+        self.retained.retain(|position| cached(position.id));
+        self.supplemental.retain(|id| cached(*id));
+        self.start = self.start.filter(|id| cached(*id));
+        self.anchor = self.anchor.filter(|id| cached(*id));
+        self.next_cached = false;
     }
 }
 
@@ -121,8 +149,50 @@ pub(crate) fn project(
         .map(|event| event.id)
         .collect::<HashSet<_>>();
     let mut walk = Traversal::new(view, operation, &path.root, root);
-    let page = walk.page(layout, command, page, &fixed)?;
+    let (pending_ids, range_incomplete) = walk.pending_replies()?;
+    let revealing = matches!(command, Some(ThreadCommand::Reveal(_)));
+    let navigation_id = match &command {
+        Some(ThreadCommand::Reveal(Some(id))) => Some(*id),
+        Some(ThreadCommand::Reveal(None)) => pending_ids.first().copied(),
+        _ => None,
+    };
+    let passive = command.is_none();
+    let navigation_target = navigation_id.map(|id| id.to_hex());
+    let supplemental = if let Some(id) = navigation_id {
+        let target = Target::Event(id);
+        let event = context.resolve(&target)?;
+        let branch = context.ancestry(&target, event)?;
+        branch
+            .events
+            .iter()
+            .rev()
+            .filter(|event| event.id != id)
+            .map(|event| event.id)
+            .take(ANCESTOR_LIMIT)
+            .collect()
+    } else if revealing {
+        Vec::new()
+    } else {
+        layout.supplemental.clone()
+    };
+    let mut context_ids = if passive && let Some(context) = &layout.context {
+        context
+            .ancestors
+            .iter()
+            .chain(context.focus_id.iter())
+            .filter_map(|id| EventId::from_hex(id).ok())
+            .collect::<HashSet<_>>()
+    } else {
+        fixed.clone()
+    };
+    context_ids.extend(supplemental.iter().copied());
+    let reply_limit = MAX_THREAD_ITEMS.saturating_sub(context_ids.len()).max(page);
+    let page = walk.page(layout, command, page, &fixed, navigation_id, reply_limit)?;
+    if revealing {
+        layout.supplemental = supplemental.clone();
+    }
     let mut replies = Vec::new();
+    let mut supplemental_replies = Vec::new();
     let mut posts = Vec::new();
     let mut retained = HashSet::new();
     let mut child_targets = BTreeSet::new();
@@ -147,7 +217,62 @@ pub(crate) fn project(
         retained.insert(event.id);
         posts.push(event);
     }
-    for event in path.events.iter().rev().chain(focus_event.iter()) {
+    let mut reply_ids: HashSet<_> = page.rows.iter().map(|position| position.id).collect();
+    for id in &layout.supplemental {
+        if fixed.contains(id) || !reply_ids.insert(*id) {
+            continue;
+        }
+        let Some(position) = walk.position(*id)? else {
+            continue;
+        };
+        let event = walk.event(*id)?;
+        let Some(parent) = reply_references(&event).parent else {
+            continue;
+        };
+        context.hint(&parent);
+        supplemental_replies.push(ThreadReply {
+            post_id: event.id.to_hex(),
+            parent: parent.target.view(),
+            depth: position.depth,
+            detached: position.detached,
+        });
+        child_targets.extend(Target::aliases(&event));
+        retained.insert(event.id);
+        posts.push(event);
+    }
+    supplemental_replies.append(&mut replies);
+    let mut replies = supplemental_replies;
+    let frozen_context = passive.then(|| layout.context.clone()).flatten();
+    let context_events = if let Some(context) = &frozen_context {
+        let mut ids = context.ancestors.clone();
+        ids.extend(layout.supplemental.iter().map(EventId::to_hex));
+        ids.extend(context.focus_id.clone());
+        let mut events = Vec::new();
+        for id in &ids {
+            let id = EventId::from_hex(id).map_err(|_| SocialError::PublicStorage)?;
+            if let Some(event) = view.event(id)? {
+                events.push(event);
+            }
+        }
+        events
+    } else {
+        let mut events: Vec<_> = path
+            .events
+            .iter()
+            .rev()
+            .chain(focus_event.iter())
+            .cloned()
+            .collect();
+        for id in &layout.supplemental {
+            if !events.iter().any(|event| event.id == *id)
+                && let Some(event) = view.event(*id)?
+            {
+                events.push(event);
+            }
+        }
+        events
+    };
+    for event in &context_events {
         child_targets.extend(Target::aliases(event));
         if retained.insert(event.id) {
             posts.push(event.clone());
@@ -160,16 +285,20 @@ pub(crate) fn project(
         context.resolve(missing)?;
     }
     let projected = view.posts(&posts)?;
+    let visible: HashSet<_> = projected.posts.iter().map(|post| post.id.clone()).collect();
+    replies.retain(|reply| visible.contains(&reply.post_id));
     operation.check()?;
-    let related = walk
-        .root_filters()
+    let related = reference_filters(child_targets.iter(), PARENT_TAGS);
+    let missing = resolution_filters(context.unavailable.iter());
+    let dependencies = projected
+        .related
         .into_iter()
-        .chain(reference_filters(child_targets.iter(), PARENT_TAGS))
-        .chain(projected.related)
+        .chain(projected.missing)
         .collect();
-    let mut missing = resolution_filters(context.unavailable.iter());
-    missing.extend(projected.missing);
     context.hints.extend(projected.hints);
+    for event in root.into_iter().chain(focus_event.as_ref()) {
+        context.hints.extend(observed_relay_hints(view, event.id)?);
+    }
     context.hints.sort_unstable();
     context.hints.dedup();
     context.hints.truncate(MAX_HINTS);
@@ -180,23 +309,70 @@ pub(crate) fn project(
         .filter(|event| Some(event.id) != focus_id)
         .map(|event| event.id.to_hex())
         .collect();
+    let current_context = ThreadContext {
+        focus: focus.view(),
+        focus_id: focus_id.map(|id| id.to_hex()),
+        root: path.root.view(),
+        root_id: path.root_id.map(|id| id.to_hex()),
+        ancestors,
+        replies,
+        incomplete: context.inconsistent || walk.inconsistent || !context.unavailable.is_empty(),
+        limited: context.limited || page.next_cached || page.previous_cached,
+    };
+    let (thread_context, unresolved_context) = if passive
+        && let Some(mut previous) = layout.context.clone()
+    {
+        let unresolved = current_context
+            .ancestors
+            .iter()
+            .any(|id| !previous.ancestors.contains(id))
+            || (current_context.root_id.is_some() && current_context.root_id != previous.root_id);
+        previous
+            .replies
+            .retain(|reply| visible.contains(reply.post_id.as_str()));
+        previous
+            .ancestors
+            .retain(|id| visible.contains(id.as_str()));
+        if previous
+            .focus_id
+            .as_ref()
+            .is_some_and(|id| !visible.contains(id.as_str()))
+        {
+            previous.focus_id = None;
+        }
+        if previous
+            .root_id
+            .as_ref()
+            .is_some_and(|id| !visible.contains(id.as_str()))
+        {
+            previous.root_id = None;
+        }
+        (previous, unresolved)
+    } else {
+        (current_context, false)
+    };
+    let pending = crate::window::PendingContent {
+        count: pending_ids.len().min(crate::window::PENDING_LIMIT) as u32,
+        more: range_incomplete
+            || pending_ids.len() > crate::window::PENDING_LIMIT
+            || unresolved_context,
+    };
+    if !projected.posts.is_empty() && !layout.accepted {
+        layout.accepted = true;
+    }
+    if !passive || layout.context.is_none() {
+        layout.context = layout.accepted.then(|| thread_context.clone());
+    }
     Ok(ThreadProjection {
         view: ThreadView {
             posts: projected.posts,
-            context: ThreadContext {
-                focus: focus.view(),
-                focus_id: focus_id.map(|id| id.to_hex()),
-                root: path.root.view(),
-                root_id: path.root_id.map(|id| id.to_hex()),
-                ancestors,
-                replies,
-                incomplete: context.inconsistent
-                    || walk.inconsistent
-                    || !context.unavailable.is_empty(),
-                limited: context.limited || page.next_cached || page.previous_cached,
-            },
+            context: thread_context,
         },
+        root_author: root
+            .map(|event| event.pubkey)
+            .or_else(|| focus_event.as_ref().map(|event| event.pubkey)),
         related: dedup_filters(related),
+        dependencies: dedup_filters(dependencies),
         watched: {
             let mut filters = resolution_filters(context.watched.iter());
             if !context.address_kinds.is_empty() {
@@ -210,7 +386,24 @@ pub(crate) fn project(
         next_expiration: projected.next_expiration,
         next_cached: page.next_cached,
         previous_cached: page.previous_cached,
+        pending,
+        navigation_target,
+        live: walk.root_filters(),
     })
+}
+
+fn observed_relay_hints(view: &ReadView<'_>, id: EventId) -> Result<Vec<String>, SocialError> {
+    let note = match view.db.get_note_by_id(&view.transaction, id.as_bytes()) {
+        Ok(note) => note,
+        Err(nostrdb::Error::NotFound) => return Ok(Vec::new()),
+        Err(error) => return Err(public_error(error)),
+    };
+    Ok(note
+        .relays(&view.transaction)
+        .take(MAX_HINTS * 2)
+        .filter_map(|relay| crate::relay::canonical_url(relay, view.allow_loopback).ok())
+        .take(MAX_HINTS)
+        .collect())
 }
 
 struct Path {
@@ -463,37 +656,136 @@ impl<'a, 'db> Traversal<'a, 'db> {
         dedup_filters(filters)
     }
 
+    fn pending_replies(&mut self) -> Result<(Vec<EventId>, bool), SocialError> {
+        let (notes, mut incomplete) = self.read.pending_posts();
+        let now = crate::time::to_nostr(crate::time::now());
+        let mut chunk = Vec::with_capacity(64);
+        let mut pending = Vec::new();
+        let mut scanned = 0usize;
+        for note in notes {
+            scanned += 1;
+            if scanned.is_multiple_of(64) {
+                self.operation.check()?;
+            }
+            let note = note?;
+            if !self.read.is_pending(&note)
+                || !u16::try_from(note.kind()).is_ok_and(|kind| post_kind(Kind::from(kind)))
+            {
+                continue;
+            }
+            let event = event_from_note(&note)?;
+            if !self.read.permits_post(&event) || event.is_expired_at(now) {
+                continue;
+            }
+            let links = reply_references(&event);
+            if links.explicit_root
+                && !links
+                    .root
+                    .as_ref()
+                    .is_some_and(|root| self.aliases.contains(&root.target))
+            {
+                continue;
+            }
+            if self.position(event.id)?.is_some() {
+                chunk.push(event);
+                if chunk.len() >= 64 {
+                    self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
+                    if pending.len() > crate::window::PENDING_LIMIT {
+                        incomplete = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.collect_unwithdrawn(&mut chunk, &mut pending, now)?;
+        Ok((pending, incomplete))
+    }
+
+    fn collect_unwithdrawn(
+        &self,
+        events: &mut Vec<Event>,
+        pending: &mut Vec<EventId>,
+        now: Timestamp,
+    ) -> Result<(), SocialError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let targets: Vec<_> = events.iter().collect();
+        let withdrawn = self.read.withdrawals(&targets)?;
+        pending.extend(
+            events
+                .drain(..)
+                .filter(|event| !withdrawn.contains(&event.id) && !event.is_expired_at(now))
+                .map(|event| event.id),
+        );
+        Ok(())
+    }
+
     fn page(
         &mut self,
         layout: &mut ThreadLayout,
         command: Option<ThreadCommand>,
         size: usize,
         fixed: &HashSet<EventId>,
+        reveal_target: Option<EventId>,
+        limit: usize,
     ) -> Result<ReplyPage, SocialError> {
-        if matches!(command, Some(ThreadCommand::Start)) || layout.count == 0 {
+        if matches!(command, Some(ThreadCommand::Reveal(_))) || layout.count == 0 {
             *layout = ThreadLayout {
                 count: size,
                 ..ThreadLayout::default()
             };
         }
+        if let Some(id) = reveal_target {
+            let Some(event) = self.read.event(id)? else {
+                return Err(SocialError::ContentUnavailable);
+            };
+            let withdrawn = self.read.withdrawals(&[&event])?;
+            if !self.read.permits_post(&event)
+                || event.is_expired_at(crate::time::to_nostr(crate::time::now()))
+                || withdrawn.contains(&id)
+                || self.position(id)?.is_none()
+            {
+                return Err(SocialError::ContentUnavailable);
+            }
+            layout.start = Some(id);
+            layout.anchor = Some(id);
+        }
         if let Some(ThreadCommand::Anchor(id)) = &command {
             let id = EventId::from_hex(id).map_err(|_| SocialError::InvalidConfiguration)?;
-            if !layout.retained.contains(&id) && !fixed.contains(&id) {
+            if !layout.retained.iter().any(|position| position.id == id) && !fixed.contains(&id) {
                 return Err(SocialError::InvalidConfiguration);
             }
             layout.anchor = Some(id);
-            layout.start = layout.retained.first().copied();
+            layout.start = layout.retained.first().map(|position| position.id);
         }
         if matches!(command, Some(ThreadCommand::Next)) {
-            layout.start = layout.start.or_else(|| layout.retained.first().copied());
+            layout.start = layout
+                .start
+                .or_else(|| layout.retained.first().map(|position| position.id));
             layout.pending_next = true;
+        }
+        if layout.initialized && layout.accepted && command.is_none() && !layout.pending_next {
+            return self.finish_page(layout, layout.retained.clone(), layout.next_cached);
         }
         let mut first = None;
         if let Some(start) = layout.start {
-            for id in std::iter::once(&start).chain(&layout.retained) {
-                if let Some(position) = self.position(*id)? {
-                    first = Some(position);
-                    break;
+            let frozen = layout
+                .retained
+                .iter()
+                .find(|position| position.id == start)
+                .copied();
+            if let Some(position) = frozen {
+                first = Some(position);
+            }
+            if first.is_none() {
+                for id in
+                    std::iter::once(start).chain(layout.retained.iter().map(|position| position.id))
+                {
+                    if let Some(position) = self.position(id)? {
+                        first = Some(position);
+                        break;
+                    }
                 }
             }
             layout.start = first.map(|position| position.id);
@@ -504,6 +796,11 @@ impl<'a, 'db> Traversal<'a, 'db> {
 
         if matches!(command, Some(ThreadCommand::Previous)) {
             layout.pending_next = false;
+            let current_count = if layout.initialized {
+                layout.retained.len()
+            } else {
+                layout.count
+            };
             let mut added = 0;
             while let Some(top) = first {
                 let Some(previous) = self.prior(top)? else {
@@ -517,28 +814,35 @@ impl<'a, 'db> Traversal<'a, 'db> {
                     break;
                 }
             }
-            layout.count = (layout.count + added).min(MAX_REPLIES);
+            layout.count = (current_count + added).min(limit);
         }
 
-        let shifting = layout.pending_next && layout.count == MAX_REPLIES;
-        let requested = if shifting {
-            MAX_REPLIES + size
-        } else if layout.pending_next {
-            (layout.count + size).min(MAX_REPLIES)
+        let current_count = if matches!(command, Some(ThreadCommand::Previous)) {
+            layout.count
+        } else if layout.initialized {
+            layout.retained.len()
         } else {
             layout.count
+        };
+        let shifting = layout.pending_next && current_count == limit;
+        let requested = if shifting {
+            limit + size
+        } else if layout.pending_next {
+            (current_count + size).min(limit)
+        } else {
+            current_count
         };
         let mut rows = self.collect(first, requested + 1)?;
         let next_cached = rows.len() > requested;
         rows.truncate(requested);
-        if layout.pending_next && rows.len() > layout.count {
-            if layout.count < MAX_REPLIES {
-                layout.count = requested.min(MAX_REPLIES);
+        if layout.pending_next && rows.len() > current_count {
+            if current_count < limit {
+                layout.count = requested.min(limit);
             }
             layout.pending_next = false;
         }
-        if rows.len() > layout.count {
-            rows.drain(..rows.len() - layout.count);
+        if rows.len() > limit {
+            rows.drain(..rows.len() - limit);
             layout.start = rows.first().map(|position| position.id);
         }
         if let Some(anchor) = layout.anchor
@@ -599,7 +903,9 @@ impl<'a, 'db> Traversal<'a, 'db> {
         } else {
             false
         };
-        layout.retained = rows.iter().map(|position| position.id).collect();
+        layout.initialized = true;
+        layout.next_cached = next_cached;
+        layout.retained = rows.clone();
         Ok(ReplyPage {
             rows,
             next_cached,
@@ -843,6 +1149,9 @@ impl<'a, 'db> Traversal<'a, 'db> {
                         && let Err(error) = self.operation.check()
                     {
                         return ControlFlow::Break(Err(error));
+                    }
+                    if !self.read.allows_history(&note) {
+                        return ControlFlow::Continue(Ok(()));
                     }
                     let key = Key {
                         time: note.created_at(),
@@ -1106,6 +1415,67 @@ mod tests {
             ]
         );
         assert_eq!(result.view.posts.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn late_legacy_nested_reply_stays_pending_until_explicit_reveal() {
+        let directory = tempfile::tempdir().unwrap();
+        let public = PublicStore::open(directory.path(), 16, None).unwrap();
+        let private = Connection::open_in_memory().unwrap();
+        crate::publication::migrate(&private).unwrap();
+        crate::lists::migrate(&private).unwrap();
+        let author = Keys::generate();
+        let root = EventBuilder::new(Kind::TextNote, "root")
+            .finalize(&author)
+            .unwrap();
+        let parent = TextNoteReplyBuilder::new("parent", &root)
+            .finalize(&author)
+            .unwrap();
+        store(&public, &root).await;
+        store(&public, &parent).await;
+        let target = Target::Event(root.id).view();
+        let mut layout = ThreadLayout::default();
+        let operation = Operation::background(&tokio_util::sync::CancellationToken::new(), None);
+        let initial = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
+        let before = project(&initial, &target, 20, &mut layout, None, &operation).unwrap();
+        assert_eq!(before.view.context.replies.len(), 1);
+        drop(initial);
+
+        let late = EventBuilder::new(Kind::TextNote, "legacy nested reply")
+            .tag(Tag::event(parent.id))
+            .finalize(&author)
+            .unwrap();
+        store(&public, &late).await;
+        let transaction = nostrdb::Transaction::new(&public.db).unwrap();
+        let last = crate::storage::last_note_key(&public.db, &transaction).unwrap();
+        let accepted = last - 1;
+        drop(transaction);
+        let arrivals = crate::storage::Arrivals::default();
+        let pending = ReadView::new(&public.db, &private, author.public_key(), false)
+            .unwrap()
+            .with_arrivals(&arrivals, accepted, last, false);
+        let stable = project(&pending, &target, 20, &mut layout, None, &operation).unwrap();
+        assert_eq!(stable.pending.count, 1);
+        assert!(!stable.pending.more);
+        assert_eq!(stable.view.context.replies, before.view.context.replies);
+        drop(pending);
+
+        let reveal = ReadView::new(&public.db, &private, author.public_key(), false)
+            .unwrap()
+            .with_arrivals(&arrivals, accepted, last, true);
+        let revealed = project(
+            &reveal,
+            &target,
+            20,
+            &mut layout,
+            Some(ThreadCommand::Reveal(None)),
+            &operation,
+        )
+        .unwrap();
+        assert_eq!(revealed.navigation_target, Some(late.id.to_hex()));
+        assert_eq!(revealed.view.context.replies.len(), 2);
+        assert_eq!(revealed.view.context.replies[1].post_id, late.id.to_hex());
+        assert_eq!(revealed.view.context.replies[1].depth, 2);
     }
 
     #[tokio::test]

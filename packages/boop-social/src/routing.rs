@@ -335,6 +335,7 @@ impl SocialSession {
                             session.options.allow_loopback_relay,
                         )?;
                         store.notify_views();
+                        session.notify_network_change();
                         Ok(())
                     })
                     .await

@@ -1,17 +1,18 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use nostr::prelude::{Filter, Kind, MatchEventOptions, PublicKey};
+use nostr::prelude::{Event, EventId, Filter, Kind, MatchEventOptions, PublicKey, SingleLetterTag};
 use tokio::sync::{Notify, OwnedSemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::feed::{FeedNetwork, FeedQuery, Key, Source};
+use crate::feed::{FeedNetwork, FeedQuery, Key, PageSelection, Source};
 use crate::host::parse_account;
-use crate::presentation::ReadView;
+use crate::presentation::{ReadView, Target, engagement_filters};
 use crate::runtime::Operation;
-use crate::storage::{AccountStore, ViewRevision};
+use crate::storage::{AccountStore, ViewChanges, ViewRevision};
 use crate::sync::{HISTORY_STEP, History, WindowHistoryLane};
 use crate::thread::{ThreadCommand, ThreadLayout};
 use crate::time;
@@ -23,6 +24,7 @@ use crate::{
 const MAX_WINDOW: usize = 120;
 const MAX_THREAD: usize = 80;
 const COALESCE: Duration = Duration::from_millis(40);
+pub(crate) const PENDING_LIMIT: usize = 99;
 pub(crate) const INITIAL_HISTORY: SignedDuration = SignedDuration::from_hours(24);
 static NEXT_GENERATION: Mutex<u64> = Mutex::new(1);
 
@@ -39,6 +41,28 @@ pub enum WindowSync {
     Current,
     Partial,
     Offline,
+    Suspended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum WindowActivity {
+    Suspended,
+    Visible,
+    Focused,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct PendingContent {
+    /// Eligible new rows observed, capped at 99.
+    pub count: u32,
+    /// The bounded scan could not establish an exact count.
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WindowNavigation {
+    pub revision: WindowRevision,
+    pub target: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -50,6 +74,7 @@ pub struct WindowInfo {
     pub next_cached: bool,
     pub sync: WindowSync,
     pub thread: Option<ThreadContext>,
+    pub pending: PendingContent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -89,6 +114,9 @@ pub(crate) struct Plan {
     pub(crate) route_related: bool,
     pub(crate) missing: Vec<Filter>,
     pub(crate) related: Vec<Filter>,
+    pub(crate) thread_live: Vec<Filter>,
+    pub(crate) thread_author: Option<PublicKey>,
+    pub(crate) engagement: BTreeMap<String, Vec<Filter>>,
     pub(crate) poll_votes: Vec<crate::polls::VoteScope>,
     pub(crate) hints: Vec<String>,
 }
@@ -103,6 +131,9 @@ impl Default for Plan {
             route_related: true,
             missing: Vec::new(),
             related: Vec::new(),
+            thread_live: Vec::new(),
+            thread_author: None,
+            engagement: BTreeMap::new(),
             poll_votes: Vec::new(),
             hints: Vec::new(),
         }
@@ -168,20 +199,15 @@ fn private_list_coordinate(
     }
 }
 
-#[derive(Clone, Copy)]
-struct Layout {
-    ceiling: Option<Key>,
-    anchor: Option<Key>,
-    count: usize,
-}
-
 #[derive(Clone)]
 struct State {
     snapshot: Arc<WindowSnapshot>,
     delta: Option<Arc<WindowDelta>>,
-    layout: Layout,
     thread_layout: ThreadLayout,
+    accepted: Option<u64>,
     keys: Vec<Key>,
+    navigation: Option<(u64, Option<EventId>, WindowNavigation)>,
+    navigation_target: Option<String>,
     page: usize,
     plan: Arc<Plan>,
     request: u64,
@@ -193,6 +219,14 @@ struct State {
     reset_epoch: u64,
     visibility: VisibilityRevision,
     view_revision: ViewRevision,
+}
+
+struct FeedSlice {
+    rows: Vec<(Key, Event)>,
+    previous_cached: bool,
+    next_cached: bool,
+    anchor: Option<String>,
+    pending: PendingContent,
 }
 
 #[derive(Clone, Default)]
@@ -224,6 +258,8 @@ pub struct SocialWindow {
     private_list_revision: Option<Arc<AtomicU64>>,
     changed: watch::Sender<u64>,
     pub(crate) network_wake: Arc<Notify>,
+    activity: Mutex<(WindowActivity, Vec<String>, CancellationToken)>,
+    accepted_boundary: Arc<AtomicU64>,
 }
 
 #[uniffi::export]
@@ -329,7 +365,7 @@ impl SocialWindow {
         revision: WindowRevision,
         id: String,
     ) -> Result<WindowRevision, SocialError> {
-        self.command(revision, Command::Anchor(id)).await
+        Ok(self.command(revision, Command::Anchor(id)).await?.revision)
     }
 
     /// Expand or move the window forward in display order.
@@ -337,7 +373,7 @@ impl SocialWindow {
         self: Arc<Self>,
         revision: WindowRevision,
     ) -> Result<WindowRevision, SocialError> {
-        self.command(revision, Command::Next).await
+        Ok(self.command(revision, Command::Next).await?.revision)
     }
 
     /// Expand or move the window backward in display order.
@@ -345,27 +381,75 @@ impl SocialWindow {
         self: Arc<Self>,
         revision: WindowRevision,
     ) -> Result<WindowRevision, SocialError> {
-        self.command(revision, Command::Previous).await
+        Ok(self.command(revision, Command::Previous).await?.revision)
     }
 
     pub async fn refresh(
         self: Arc<Self>,
         revision: WindowRevision,
     ) -> Result<WindowRevision, SocialError> {
-        self.command(revision, Command::Refresh).await
+        Ok(self.command(revision, Command::Refresh).await?.revision)
     }
 
-    /// Return to the live feed head or the start of a thread's reply order.
+    /// Accept the current cache batch and return its navigation target.
     pub async fn jump_to_start(
         self: Arc<Self>,
         revision: WindowRevision,
-    ) -> Result<WindowRevision, SocialError> {
-        self.command(revision, Command::Start).await
+    ) -> Result<WindowNavigation, SocialError> {
+        self.command(revision, Command::Reveal(None)).await
+    }
+
+    /// Reveal a cached reply in this conversation, including a locally published reply.
+    pub async fn reveal_reply(
+        self: Arc<Self>,
+        revision: WindowRevision,
+        event_id: String,
+    ) -> Result<WindowNavigation, SocialError> {
+        if !matches!(&self.source, WindowSource::Thread(_)) {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        let id = EventId::from_hex(&event_id).map_err(|_| SocialError::InvalidEvent)?;
+        self.command(revision, Command::Reveal(Some(id))).await
+    }
+
+    pub fn set_activity(
+        &self,
+        activity: WindowActivity,
+        mut visible_post_ids: Vec<String>,
+    ) -> Result<(), SocialError> {
+        self.check()?;
+        if visible_post_ids.len() > 40
+            || visible_post_ids
+                .iter()
+                .any(|id| EventId::from_hex(id).is_err())
+        {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        if activity == WindowActivity::Suspended {
+            visible_post_ids.clear();
+        }
+        visible_post_ids
+            .iter_mut()
+            .for_each(|id| id.make_ascii_lowercase());
+        visible_post_ids.sort_unstable();
+        visible_post_ids.dedup();
+        let mut current = self.activity.lock().unwrap();
+        if current.0 != activity || current.1 != visible_post_ids {
+            if current.0 != activity {
+                current.2.cancel();
+                current.2 = self.stop.child_token();
+            }
+            current.0 = activity;
+            current.1 = visible_post_ids;
+            self.network_wake.notify_one();
+        }
+        Ok(())
     }
 
     pub fn close_window(&self) {
         self.stop.cancel();
         self.state.lock().unwrap().take();
+        self.accepted_boundary.store(u64::MAX, Ordering::Release);
         self.permit.lock().unwrap().take();
     }
 }
@@ -381,7 +465,7 @@ enum Command {
     Next,
     Previous,
     Refresh,
-    Start,
+    Reveal(Option<EventId>),
 }
 
 impl SocialWindow {
@@ -421,7 +505,12 @@ impl SocialWindow {
                         return Err(SocialError::Cancelled);
                     }
                     let stop = policy.child_token();
+                    let activity_operation = stop.child_token();
                     let mut state = State::new(page)?;
+                    let activity = match &source {
+                        WindowSource::Feed(_) => WindowActivity::Visible,
+                        WindowSource::Thread(_) => WindowActivity::Focused,
+                    };
                     let (changes, moderation_revision, private_list_revision) = session
                         .with_store(&operation, |store| {
                             Ok((
@@ -444,10 +533,18 @@ impl SocialWindow {
                         private_list_revision,
                         changed: watch::channel(0).0,
                         network_wake: Arc::new(Notify::new()),
+                        activity: Mutex::new((activity, Vec::new(), activity_operation)),
+                        accepted_boundary: Arc::new(AtomicU64::new(0)),
                     });
                     session
                         .with_store(&operation, |store| {
-                            window.project(&mut state, store, &operation, None)
+                            window.project(&mut state, store, &operation, None)?;
+                            store.window_boundaries.retain(|boundary| {
+                                boundary.upgrade().is_some_and(|value| value.load(Ordering::Acquire) != u64::MAX)
+                            });
+                            store.window_boundaries.push(Arc::downgrade(&window.accepted_boundary));
+                            window.set_boundary(state.accepted);
+                            Ok(())
                         })
                         .await?;
                     *window.state.lock().unwrap() = Some(state);
@@ -497,7 +594,7 @@ impl SocialWindow {
         self: Arc<Self>,
         revision: WindowRevision,
         command: Command,
-    ) -> Result<WindowRevision, SocialError> {
+    ) -> Result<WindowNavigation, SocialError> {
         self.check()?;
         let session = self.session.clone();
         let stop = self.stop.clone();
@@ -521,9 +618,32 @@ impl SocialWindow {
                         {
                             return Err(SocialError::InvalidConfiguration);
                         }
+                        let reveal = match &command {
+                            Command::Reveal(target) => Some(*target),
+                            _ => None,
+                        };
+                        if let Some(target) = reveal
+                            && let Some((sequence, previous_target, result)) = &state.navigation
+                            && revision.sequence <= *sequence
+                        {
+                            return if revision.sequence == *sequence && target == *previous_target {
+                                self.check_visibility(&state.visibility)?;
+                                Ok(result.clone())
+                            } else {
+                                Err(SocialError::InvalidConfiguration)
+                            };
+                        }
                         self.project(&mut state, store, &operation, Some(command))?;
                         operation.check_cancelled()?;
-                        self.install_state(state)
+                        let result = WindowNavigation {
+                            revision: state.snapshot.revision,
+                            target: state.navigation_target.take(),
+                        };
+                        if let Some(target) = reveal {
+                            state.navigation = Some((revision.sequence, target, result.clone()));
+                        }
+                        self.install_state(state)?;
+                        Ok(result)
                     })
                     .await
             },
@@ -533,6 +653,11 @@ impl SocialWindow {
             () = stop.cancelled() => Err(SocialError::Closed),
             result = pending => result,
         }
+    }
+
+    fn set_boundary(&self, boundary: Option<u64>) {
+        self.accepted_boundary
+            .store(boundary.map_or(0, |key| key + 1), Ordering::Release);
     }
 
     fn project(
@@ -546,34 +671,34 @@ impl SocialWindow {
         if !store.moderation.ready() {
             return Err(SocialError::ModerationUnavailable);
         }
-        let (mut layout, mut seek_older, mut history, mut request) =
-            (state.layout, state.seek_older, state.history, state.request);
+        let load_next = matches!(command, Some(Command::Next));
+        let (mut history, mut request) = (state.history, state.request);
         let mut sync = state.sync;
         let mut history_lane = state.history_lane;
         let mut history_complete = state.history_complete;
-        if matches!(command, Some(Command::Refresh | Command::Start)) {
-            history = latest_history();
-            history_lane = WindowHistoryLane::Latest;
+        if matches!(command, Some(Command::Refresh)) {
             request += 1;
             history_complete = false;
             sync = WindowSync::Syncing;
         }
-        let (posts, keys, mut info, plan, expiration) = {
+        let (posts, keys, mut info, mut plan, expiration) = {
             state.view_revision = store.collect_view_commits();
+            let cache_replaced = store.cache_epoch() != state.visibility.cache;
             if store.reset_epoch != state.reset_epoch {
-                layout = Layout {
-                    ceiling: None,
-                    anchor: None,
-                    count: state.page,
-                };
                 state.thread_layout = ThreadLayout::default();
-                seek_older = false;
+                state.accepted = None;
+                state.keys.clear();
+                state.seek_older = false;
                 history = latest_history();
                 history_lane = WindowHistoryLane::Latest;
                 history_complete = false;
                 request += 1;
                 sync = WindowSync::Syncing;
-            } else if store.cache_epoch() != state.visibility.cache {
+            } else if cache_replaced {
+                state.accepted = self
+                    .accepted_boundary
+                    .load(Ordering::Acquire)
+                    .checked_sub(1);
                 request += 1;
                 history_complete = false;
                 sync = WindowSync::Syncing;
@@ -613,17 +738,24 @@ impl SocialWindow {
             } else {
                 (read.with_distances(store.graph.distances()), None)
             };
+            let reveal = matches!(command, Some(Command::Reveal(_)));
+            let last_key = crate::storage::last_note_key(read.db, &read.transaction)?;
+            let accepted = state.accepted.unwrap_or(last_key);
+            let read = read.with_arrivals(&store.arrivals, accepted, last_key, reveal);
             let graph_expiration = graph_data_expiration
                 .into_iter()
                 .chain(discovery.and_then(crate::graph::Discover::next_expiration))
                 .min();
             match &self.source {
                 WindowSource::Thread(target) => {
+                    if cache_replaced {
+                        state.thread_layout.discard_missing(&read);
+                    }
                     let command = match command {
                         Some(Command::Anchor(id)) => Some(ThreadCommand::Anchor(id)),
                         Some(Command::Next) => Some(ThreadCommand::Next),
                         Some(Command::Previous) => Some(ThreadCommand::Previous),
-                        Some(Command::Start) => Some(ThreadCommand::Start),
+                        Some(Command::Reveal(target)) => Some(ThreadCommand::Reveal(target)),
                         Some(Command::Refresh) | None => None,
                     };
                     let projection = crate::thread::project(
@@ -634,8 +766,22 @@ impl SocialWindow {
                         command,
                         operation,
                     )?;
+                    state.seek_older = state.thread_layout.waiting_for_page();
+                    if reveal || (state.accepted.is_none() && !projection.view.posts.is_empty()) {
+                        state.accepted = Some(last_key);
+                    }
+                    if projection.navigation_target.is_some() {
+                        state.navigation_target = projection.navigation_target;
+                    }
                     let plan = Plan {
-                        local_filters: projection.watched,
+                        filters: projection.live.clone(),
+                        thread_live: projection.live,
+                        thread_author: projection.root_author,
+                        local_filters: projection
+                            .watched
+                            .into_iter()
+                            .chain(projection.dependencies)
+                            .collect(),
                         related: projection.related,
                         missing: projection.missing,
                         poll_votes: projection.poll_votes,
@@ -652,6 +798,11 @@ impl SocialWindow {
                             next_cached: projection.next_cached,
                             sync,
                             thread: Some(projection.view.context),
+                            pending: if reveal {
+                                PendingContent::default()
+                            } else {
+                                projection.pending
+                            },
                         },
                         plan,
                         projection
@@ -663,109 +814,14 @@ impl SocialWindow {
                 }
                 WindowSource::Feed(source) => {
                     let query = source.query(&read, self.viewer, discovery)?;
-                    let page = |upper, lower, count, nearest_lower| {
-                        Ok::<_, SocialError>(
-                            query
-                                .page(&read, operation, upper, lower, count, nearest_lower)?
-                                .rows,
-                        )
-                    };
-                    match &command {
-                        Some(Command::Anchor(id)) => {
-                            let key = state
-                                .keys
-                                .iter()
-                                .find(|key| key.id.to_hex() == *id)
-                                .copied()
-                                .ok_or(SocialError::InvalidConfiguration)?;
-                            layout.anchor = Some(key);
-                            layout.ceiling = state.keys.first().copied();
-                        }
-                        Some(Command::Start) => {
-                            layout = Layout {
-                                ceiling: None,
-                                anchor: None,
-                                count: state.page,
-                            };
-                            seek_older = false;
-                        }
-                        Some(Command::Previous) => {
-                            seek_older = false;
-                            if let Some(top) = state.keys.first().copied() {
-                                let newer = page(None, Some(top), state.page + 1, true)?;
-                                if newer.len() > state.page {
-                                    layout.ceiling = Some(newer[1].0);
-                                } else {
-                                    layout.ceiling = None;
-                                }
-                                layout.count = (layout.count + state.page).min(MAX_WINDOW);
-                            }
-                        }
-                        Some(Command::Next) => {
-                            if layout.ceiling.is_none() {
-                                layout.ceiling = state.keys.first().copied();
-                            }
-                            seek_older = true;
-                            if query.network != FeedNetwork::Local
-                                && history.since != Timestamp::UNIX_EPOCH
-                                && (history_complete || !matches!(sync, WindowSync::Syncing))
-                            {
-                                if history_complete {
-                                    let until = history.since;
-                                    history = History {
-                                        since: time::shift(until, -HISTORY_STEP),
-                                        until,
-                                    };
-                                    history_lane = WindowHistoryLane::Older;
-                                }
-                                request += 1;
-                                history_complete = false;
-                                sync = WindowSync::Syncing;
-                            }
-                        }
-                        _ => {}
-                    }
-                    let mut rows = page(layout.ceiling, None, layout.count + 1, false)?;
-                    if seek_older && rows.len() > layout.count {
-                        if layout.count == MAX_WINDOW {
-                            let shift = page(layout.ceiling, None, MAX_WINDOW + state.page, false)?;
-                            let offset = shift.len().saturating_sub(MAX_WINDOW);
-                            layout.ceiling = shift.get(offset).map(|(key, _)| *key);
-                            rows = shift.into_iter().skip(offset).collect();
-                            if let Some(key) = rows.last().map(|(key, _)| *key) {
-                                let older = page(Some(key), None, 2, false)?;
-                                if let Some(next) =
-                                    older.into_iter().find(|(candidate, _)| *candidate < key)
-                                {
-                                    rows.push(next);
-                                }
-                            }
-                        } else {
-                            layout.count = (layout.count + state.page).min(MAX_WINDOW);
-                            rows = page(layout.ceiling, None, layout.count + 1, false)?;
-                        }
-                        seek_older = false;
-                    }
-                    if let Some(anchor) = layout.anchor
-                        && rows
-                            .get(layout.count)
-                            .is_some_and(|(key, _)| *key >= anchor)
-                        && !matches!(command, Some(Command::Next | Command::Previous))
-                    {
-                        layout.ceiling = Some(anchor);
-                        rows = page(layout.ceiling, None, layout.count + 1, false)?;
-                    }
-                    let next_cached = rows.len() > layout.count;
-                    rows.truncate(layout.count);
-                    let previous_cached = if let Some(ceiling) = layout.ceiling {
-                        !page(None, Some(ceiling), 1, false)?.is_empty()
-                    } else {
-                        false
-                    };
-                    let keys: Vec<_> = rows.iter().map(|(key, _)| *key).collect();
-                    if layout.anchor.is_some_and(|key| !keys.contains(&key)) {
-                        layout.anchor = None;
-                    }
+                    let FeedSlice {
+                        rows,
+                        previous_cached,
+                        next_cached,
+                        anchor,
+                        pending,
+                    } = self.feed_slice(state, &read, &query, operation, command, last_key)?;
+                    let keys = rows.iter().map(|(key, _)| *key).collect();
                     let events = rows.into_iter().map(|(_, event)| event).collect::<Vec<_>>();
                     let projection = read.posts(&events)?;
                     let FeedQuery {
@@ -779,14 +835,18 @@ impl SocialWindow {
                     } = query;
                     let plan = Plan {
                         filters: network_filters,
-                        local_filters: filters,
+                        local_filters: filters
+                            .into_iter()
+                            .chain(projection.related)
+                            .chain(projection.missing)
+                            .collect(),
                         authority,
                         network,
                         route_related: !has_private_members,
-                        missing: projection.missing,
-                        related: graph_inputs.into_iter().chain(projection.related).collect(),
+                        related: graph_inputs,
                         poll_votes: projection.poll_votes,
                         hints: projection.hints,
+                        ..Plan::default()
                     };
                     let sync = if plan.network == FeedNetwork::Local {
                         WindowSync::Local
@@ -797,11 +857,12 @@ impl SocialWindow {
                         projection.posts,
                         keys,
                         WindowInfo {
-                            anchor: layout.anchor.map(|key| key.id.to_hex()),
+                            anchor,
                             previous_cached,
                             next_cached,
                             sync,
                             thread: None,
+                            pending,
                         },
                         plan,
                         next_expiration
@@ -830,16 +891,25 @@ impl SocialWindow {
             if plan.network != FeedNetwork::Local {
                 info.sync = WindowSync::Syncing;
             }
-        } else if info.sync == WindowSync::Current
-            && (state.plan.missing != plan.missing
-                || state.plan.related != plan.related
-                || state.plan.poll_votes != plan.poll_votes
-                || state.plan.route_related != plan.route_related)
+        }
+        if (load_next || history_complete && matches!(history_lane, WindowHistoryLane::Latest))
+            && state.seek_older
+            && plan.network != FeedNetwork::Local
+            && history.since != Timestamp::UNIX_EPOCH
+            && (history_complete || info.sync != WindowSync::Syncing)
         {
+            if history_complete {
+                let until = history.since;
+                history = History {
+                    since: time::shift(until, -HISTORY_STEP),
+                    until,
+                };
+                history_lane = WindowHistoryLane::Older;
+            }
+            request += 1;
+            history_complete = false;
             info.sync = WindowSync::Syncing;
         }
-        state.layout = layout;
-        state.seek_older = seek_older;
         state.keys = keys;
         state.history = history;
         state.history_lane = history_lane;
@@ -851,11 +921,122 @@ impl SocialWindow {
         state.visibility.cache = store.cache_epoch();
         state.visibility.expiration = expiration;
         state.request = request;
+        plan.engagement = engagement_demands(&posts, plan.thread_live.is_empty());
         if *state.plan != plan {
             state.plan = Arc::new(plan);
         }
         self.publish(state, posts, info);
         Ok(())
+    }
+
+    fn feed_slice(
+        &self,
+        state: &mut State,
+        read: &ReadView<'_>,
+        query: &FeedQuery,
+        operation: &Operation,
+        command: Option<Command>,
+        last_key: u64,
+    ) -> Result<FeedSlice, SocialError> {
+        let page = |selection, count| query.page(read, operation, selection, count);
+        let reveal = matches!(command, Some(Command::Reveal(_)));
+        let mut anchor = state.snapshot.info.anchor.clone();
+        let pending_page = if state.accepted.is_some_and(|accepted| accepted < last_key) {
+            Some(query.pending(read, operation, PENDING_LIMIT)?)
+        } else {
+            None
+        };
+        let rows = if reveal || state.accepted.is_none() && state.keys.is_empty() {
+            let rows = page(PageSelection::Before(None), state.page)?;
+            let target = pending_page.as_ref().and_then(|page| page.newest.as_ref());
+            let mut rows = if let Some((key, event)) = target
+                && !rows.iter().any(|(candidate, _)| *candidate == *key)
+            {
+                let mut contextual = vec![(*key, event.clone())];
+                contextual.extend(page(PageSelection::Before(Some(*key)), state.page - 1)?);
+                contextual
+            } else {
+                rows
+            };
+            rows.truncate(state.page);
+            if reveal {
+                state.seek_older = false;
+                state.navigation_target = target
+                    .or_else(|| rows.first())
+                    .map(|(key, _)| key.id.to_hex());
+                anchor.clone_from(&state.navigation_target);
+            }
+            if reveal || !rows.is_empty() {
+                state.accepted = Some(last_key);
+            }
+            rows
+        } else {
+            let mut rows = Vec::with_capacity(state.keys.len());
+            for key in &state.keys {
+                if let Some(event) = read.event(key.id)?
+                    && read.permits_post(&event)
+                    && (self.private_list_revision.is_none()
+                        || query
+                            .filters
+                            .iter()
+                            .any(|filter| filter.match_event(&event, MatchEventOptions::default())))
+                {
+                    rows.push((*key, event));
+                }
+            }
+            if let Some(Command::Anchor(id)) = &command {
+                if !rows.iter().any(|(key, _)| key.id.to_hex() == *id) {
+                    return Err(SocialError::InvalidConfiguration);
+                }
+                anchor = Some(id.clone());
+            }
+            if matches!(command, Some(Command::Previous)) {
+                state.seek_older = false;
+                if let Some((first, _)) = rows.first() {
+                    let mut newer = page(PageSelection::After(*first, true), state.page)?;
+                    newer.append(&mut rows);
+                    rows = newer;
+                    rows.truncate(MAX_WINDOW);
+                }
+            } else if matches!(command, Some(Command::Next)) || state.seek_older {
+                let tail = rows.last().map(|(key, _)| *key);
+                let older = page(PageSelection::Before(tail), state.page)?;
+                state.seek_older = older.is_empty();
+                rows.extend(older);
+                rows.drain(..rows.len().saturating_sub(MAX_WINDOW));
+            }
+            rows
+        };
+        let previous_cached = if let Some((first, _)) = rows.first() {
+            !page(PageSelection::After(*first, false), 1)?.is_empty()
+        } else {
+            false
+        };
+        let next_cached = if let Some((last, _)) = rows.last() {
+            !page(PageSelection::Before(Some(*last)), 1)?.is_empty()
+        } else {
+            false
+        };
+        if anchor
+            .as_ref()
+            .is_some_and(|id| !rows.iter().any(|(key, _)| key.id.to_hex() == *id))
+        {
+            anchor = None;
+        }
+        let pending =
+            pending_page
+                .filter(|_| !reveal)
+                .map_or_else(PendingContent::default, |page| PendingContent {
+                    count: page.matching as u32,
+                    more: page.more,
+                });
+        Ok(FeedSlice {
+            rows,
+            previous_cached,
+            next_cached,
+            anchor,
+            pending,
+        })
     }
 
     // Only store-gated work may install a projection. Readers keep the previous snapshot
@@ -878,6 +1059,7 @@ impl SocialWindow {
             || previous.visibility.revisions() != state.visibility.revisions();
         let network_changed =
             previous.request != state.request || !Arc::ptr_eq(&previous.plan, &state.plan);
+        self.set_boundary(state.accepted);
         *guard = Some(state);
         drop(guard);
         if changed {
@@ -957,16 +1139,71 @@ impl SocialWindow {
         });
     }
 
-    pub(crate) fn network_plan(&self) -> Option<(u64, History, Plan, WindowHistoryLane)> {
+    fn update_reactions(
+        &self,
+        state: &mut State,
+        store: &AccountStore,
+        events: &[Event],
+    ) -> Result<(), SocialError> {
+        self.check_visibility(&state.visibility)?;
+        let read = store
+            .read_view()?
+            .with_state(&store.moderation, &store.lists)
+            .with_distances(store.graph.distances());
+        let mut targets = Vec::new();
+        for (id, filters) in &state.plan.engagement {
+            if events.iter().any(|event| {
+                filters
+                    .iter()
+                    .any(|filter| filter.match_event(event, MatchEventOptions::default()))
+            }) && let Some(event) =
+                read.event(EventId::from_hex(id).map_err(|_| SocialError::PublicStorage)?)?
+            {
+                targets.push(event);
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let updated = read.posts(&targets)?;
+        let mut posts = state.snapshot.posts.clone();
+        for post in updated.posts {
+            if let Some(presented) = posts.iter_mut().find(|presented| presented.id == post.id) {
+                presented.engagement = post.engagement;
+            }
+        }
+        state.visibility.expiration = state
+            .visibility
+            .expiration
+            .into_iter()
+            .chain(updated.next_expiration)
+            .min();
+        self.publish(state, posts, state.snapshot.info.clone());
+        Ok(())
+    }
+
+    pub(crate) fn network_plan(&self) -> Option<(u64, History, Arc<Plan>, WindowHistoryLane)> {
         let state = self.state.lock().unwrap();
         state.as_ref().map(|state| {
             (
                 state.request,
                 state.history,
-                (*state.plan).clone(),
+                state.plan.clone(),
                 state.history_lane,
             )
         })
+    }
+
+    pub(crate) fn network_demand(&self) -> (WindowActivity, Vec<String>, CancellationToken) {
+        self.activity.lock().unwrap().clone()
+    }
+
+    pub(crate) fn network_owner(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.snapshot.revision.generation)
     }
 
     pub(crate) async fn network_result(
@@ -987,12 +1224,18 @@ impl SocialWindow {
                 {
                     state.history_complete = history_complete;
                     state.sync = sync;
-                    match self.project(&mut state, store, &operation, None) {
-                        Ok(()) => {
-                            self.install_state(state)?;
+                    if state.seek_older && sync != WindowSync::Suspended {
+                        if self.project(&mut state, store, &operation, None).is_err() {
+                            store.notify_views();
+                            return Ok(());
                         }
-                        Err(_) => store.notify_views(),
+                    } else if state.snapshot.info.sync != sync {
+                        let mut info = state.snapshot.info.clone();
+                        info.sync = sync;
+                        let posts = state.snapshot.posts.clone();
+                        self.publish(&mut state, posts, info);
                     }
+                    self.install_state(state)?;
                 }
                 Ok(())
             })
@@ -1003,6 +1246,42 @@ impl SocialWindow {
         let state = self.state.lock().unwrap();
         state.as_ref()?.visibility.expiration
     }
+}
+
+fn engagement_demands(posts: &[PostView], include_replies: bool) -> BTreeMap<String, Vec<Filter>> {
+    posts
+        .iter()
+        .filter(|post| post.visibility.visible())
+        .filter_map(|post| {
+            let id = EventId::from_hex(&post.id).ok()?;
+            let mut aliases = vec![Target::Event(id)];
+            if let Some(coordinate) = &post.coordinate
+                && let Ok(target) = Target::parse(&ContentTarget::Address {
+                    coordinate: coordinate.clone(),
+                })
+            {
+                aliases.push(target);
+            }
+            let mut filters = engagement_filters(aliases.iter());
+            if !include_replies {
+                let quote = SingleLetterTag::try_from('q').expect("quote tag");
+                for filter in &mut filters {
+                    if !filter.generic_tags.contains_key(&quote)
+                        && let Some(kinds) = &mut filter.kinds
+                    {
+                        kinds.retain(|kind| !matches!(kind, Kind::TextNote | Kind::Comment));
+                    }
+                }
+            }
+            let author = post.author.public_key.parse::<PublicKey>().ok()?;
+            filters.push(
+                Filter::new()
+                    .author(author)
+                    .kinds([Kind::Metadata, Kind::ContactList]),
+            );
+            Some((post.id.clone(), filters))
+        })
+        .collect()
 }
 
 impl VisibilityRevision {
@@ -1045,17 +1324,16 @@ impl State {
                     next_cached: false,
                     sync: WindowSync::Syncing,
                     thread: None,
+                    pending: PendingContent::default(),
                 },
                 posts: Vec::new(),
             }),
             delta: None,
-            layout: Layout {
-                ceiling: None,
-                anchor: None,
-                count: page,
-            },
             thread_layout: ThreadLayout::default(),
+            accepted: None,
             keys: Vec::new(),
+            navigation: None,
+            navigation_target: None,
             plan: Arc::default(),
             page,
             request: 0,
@@ -1124,13 +1402,20 @@ async fn observe_store(
                     .session
                     .with_store(&operation, |store| {
                         let mut state = window.working_state()?;
-                        let changed = store.view_changed(&mut state.view_revision, |note| {
+                        let changes = store.view_changed(&mut state.view_revision, |note| {
                             state.plan.observes(note, window.viewer)
                         })?;
-                        if !changed {
-                            window.install_state(state)?;
+                        match changes {
+                            ViewChanges::Invalidated => return Ok(true),
+                            ViewChanges::Events(events) => {
+                                if window.update_reactions(&mut state, store, &events).is_err() {
+                                    return Ok(true);
+                                }
+                            }
+                            ViewChanges::None => {}
                         }
-                        Ok(changed)
+                        window.install_state(state)?;
+                        Ok(false)
                     })
                     .await?;
                 if !relevant {

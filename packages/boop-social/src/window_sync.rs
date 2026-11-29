@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::{StreamExt, future::BoxFuture, stream};
 use jiff::{SignedDuration, Timestamp};
 use nostr::prelude::{Filter, PublicKey};
 use tokio::time::Instant;
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::feed::FeedNetwork;
 use crate::relay::{Network, RequestPriority};
@@ -14,20 +14,32 @@ use crate::routing::Routing;
 use crate::runtime::Operation;
 use crate::sync::{self, History, Scope};
 use crate::time;
-use crate::window::Plan;
+use crate::window::{Plan, WindowActivity};
 use crate::{CoverageState, SocialError, SocialSession, SocialWindow, WindowSync};
 
 const MAX_HISTORY_ROUTES: usize = 24;
 const HISTORY_CONCURRENCY: usize = 2;
-const MAX_LIVE_ROUTES: usize = 2;
+const MAX_SESSION_LIVE_ROUTES: usize = crate::relay::WINDOW_LIVE_LIMIT;
 const MAX_LIVE_FILTERS: usize = 16;
 const MAX_RELATED_BATCHES: usize = 6;
-const EXACT_BATCH: usize = 4;
+const MAX_ENGAGEMENT_BATCHES: usize = 8;
 const CATCH_UP: Duration = Duration::from_secs(30);
 const COVER_OVERLAP: SignedDuration = SignedDuration::from_mins(3);
 
 type Routes = BTreeMap<String, Vec<Filter>>;
 type Attempts = HashMap<(String, String), (Instant, bool)>;
+
+struct NetworkDemand {
+    owner: u64,
+    activity: WindowActivity,
+    visible: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LivePurpose {
+    Window,
+    Notifications,
+}
 
 struct HistorySync<'a> {
     session: &'a SocialSession,
@@ -42,8 +54,160 @@ struct HistorySync<'a> {
 struct RoutesForWindow {
     feed: Routes,
     related: Routes,
+    engagement: Routes,
+    polls: Routes,
     live: Routes,
+    focused: Routes,
     unrouted: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct LiveSubscriptions {
+    state: Mutex<LiveSubscriptionState>,
+}
+
+#[derive(Default)]
+struct LiveSubscriptionState {
+    owners: HashMap<u64, (Routes, Routes)>,
+    workers: HashMap<String, CancellationToken>,
+    rotation: usize,
+    last_rotation: Option<Instant>,
+}
+
+impl LiveSubscriptions {
+    fn update(
+        &self,
+        owner: u64,
+        feed: Routes,
+        focused: Routes,
+        session: &Arc<SocialSession>,
+        network: &Arc<Network>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if feed.is_empty() && focused.is_empty() {
+            state.owners.remove(&owner);
+        } else {
+            state.owners.insert(owner, (feed, focused));
+        }
+        if state.owners.is_empty() {
+            state.rotation = 0;
+            state.last_rotation = Some(Instant::now());
+        }
+
+        let mut feed = BTreeMap::<String, BTreeMap<String, Filter>>::new();
+        let mut focused = BTreeMap::<String, BTreeMap<String, Filter>>::new();
+        for (feed_routes, focused_routes) in state.owners.values() {
+            collect_live_filters(&mut feed, feed_routes);
+            collect_live_filters(&mut focused, focused_routes);
+        }
+        for (url, filters) in &focused {
+            if let Some(feed_filters) = feed.get_mut(url) {
+                for key in filters.keys() {
+                    feed_filters.remove(key);
+                }
+            }
+        }
+        feed.retain(|_, filters| !filters.is_empty());
+        let mut feed = live_batches(feed);
+        let mut focused = live_batches(focused);
+        if let Some(last) = state.last_rotation {
+            if last.elapsed() >= CATCH_UP {
+                state.rotation = state.rotation.wrapping_add(1);
+                state.last_rotation = Some(Instant::now());
+            }
+        } else {
+            state.last_rotation = Some(Instant::now());
+        }
+        rotate(&mut focused, state.rotation);
+        rotate(&mut feed, state.rotation);
+        let reserve_feed = usize::from(!focused.is_empty() && !feed.is_empty());
+        let focused_slots = focused.len().min(MAX_SESSION_LIVE_ROUTES - reserve_feed);
+        let feed_slots = feed.len().min(MAX_SESSION_LIVE_ROUTES - focused_slots);
+        let desired = focused
+            .into_iter()
+            .take(focused_slots)
+            .chain(feed.into_iter().take(feed_slots))
+            .collect::<HashMap<_, _>>();
+        if desired.is_empty() {
+            state.rotation = 0;
+        }
+
+        state.workers.retain(|key, stop| {
+            if desired.contains_key(key) {
+                true
+            } else {
+                stop.cancel();
+                false
+            }
+        });
+        for (key, (url, filters)) in desired {
+            if state.workers.contains_key(&key) {
+                continue;
+            }
+            let stop = CancellationToken::new();
+            state.workers.insert(key, stop.clone());
+            session.tasks.spawn_on(
+                follow(
+                    session.clone(),
+                    network.clone(),
+                    stop,
+                    url,
+                    filters,
+                    LivePurpose::Window,
+                ),
+                &session.runtime,
+            );
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.owners.clear();
+        state.rotation = 0;
+        state.last_rotation = Some(Instant::now());
+        state.workers.drain().for_each(|(_, stop)| stop.cancel());
+    }
+}
+
+fn collect_live_filters(output: &mut BTreeMap<String, BTreeMap<String, Filter>>, routes: &Routes) {
+    for (url, filters) in routes {
+        for filter in filters {
+            output
+                .entry(url.clone())
+                .or_default()
+                .insert(filter.as_json(), filter.clone());
+        }
+    }
+}
+
+fn live_batches(
+    routes: BTreeMap<String, BTreeMap<String, Filter>>,
+) -> Vec<(String, (String, Vec<Filter>))> {
+    routes
+        .into_iter()
+        .flat_map(|(url, filters)| {
+            filters
+                .into_values()
+                .collect::<Vec<_>>()
+                .chunks(MAX_LIVE_FILTERS)
+                .map(|filters| {
+                    let filters = filters.to_vec();
+                    let key = serde_json::to_string(&(
+                        url.as_str(),
+                        filters.iter().map(Filter::as_json).collect::<Vec<_>>(),
+                    ))
+                    .expect("serializing a relay route cannot fail");
+                    (key, (url.clone(), filters))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn rotate(routes: &mut [(String, (String, Vec<Filter>))], offset: usize) {
+    if !routes.is_empty() {
+        routes.rotate_left(offset % routes.len());
+    }
 }
 
 pub(crate) async fn run(
@@ -52,34 +216,85 @@ pub(crate) async fn run(
     network: Arc<Network>,
     stop: CancellationToken,
 ) {
-    let Some(wake) = window.upgrade().map(|window| window.network_wake.clone()) else {
+    let Some(window_handle) = window.upgrade() else {
         return;
     };
+    let Some(owner) = window_handle.network_owner() else {
+        return;
+    };
+    let wake = window_handle.network_wake.clone();
+    drop(window_handle);
+    let mut network_changes = session.network_changes();
     let mut state = SyncState::default();
     loop {
         if stop.is_cancelled() {
             break;
         }
-        let Some((request, history, plan, lane)) =
-            window.upgrade().and_then(|window| window.network_plan())
-        else {
+        let Some(window_handle) = window.upgrade() else {
             break;
         };
-        let operation = Operation::background(&stop, Some(session.options.deadline()));
-        if plan.network == FeedNetwork::Local {
-            state.live = None;
+        let Some((request, history, plan, lane)) = window_handle.network_plan() else {
+            break;
+        };
+        let (activity, visible, activity_token) = window_handle.network_demand();
+        drop(window_handle);
+        if state.demand.as_ref() != Some(&(activity, visible.clone())) {
+            state.demand = Some((activity, visible));
+            state.demand_since = Some(Instant::now());
+            state.stable_demand = None;
+        }
+        let visible = state
+            .demand
+            .as_ref()
+            .map_or(&[][..], |(_, ids)| ids.as_slice());
+        let engagement_visible =
+            if activity != WindowActivity::Suspended && state.stable_demand == state.demand {
+                visible.to_vec()
+            } else {
+                Vec::new()
+            };
+        let operation = Operation::background(&activity_token, Some(session.options.deadline()));
+        let demand = NetworkDemand {
+            owner,
+            activity,
+            visible: engagement_visible,
+        };
+        if activity == WindowActivity::Suspended || plan.network == FeedNetwork::Local {
+            session.live_subscriptions.update(
+                owner,
+                Routes::new(),
+                Routes::new(),
+                &session,
+                &network,
+            );
+            if let Some(window) = window.upgrade() {
+                window
+                    .network_result(
+                        request,
+                        &plan,
+                        state.history_complete,
+                        if activity == WindowActivity::Suspended {
+                            WindowSync::Suspended
+                        } else {
+                            WindowSync::Local
+                        },
+                    )
+                    .await;
+            }
         } else {
             let result = update(
                 &session,
                 &network,
-                &stop,
                 &operation,
                 &plan,
+                &demand,
                 (request, history, lane),
                 &mut state,
             )
             .await;
-            if let Some(window) = window.upgrade() {
+            if let Some(window) = window.upgrade()
+                && !activity_token.is_cancelled()
+            {
                 match result {
                     Ok((complete, status)) => {
                         window
@@ -97,9 +312,27 @@ pub(crate) async fn run(
         tokio::select! {
             biased;
             () = stop.cancelled() => break,
+            result = network_changes.changed() => {
+                if result.is_err() { break; }
+                state.repair_live = true;
+            },
             () = wake.notified() => {},
             () = async {
-                if plan.network == FeedNetwork::Local { std::future::pending().await }
+                if activity != WindowActivity::Suspended {
+                    if let Some(since) = state.demand_since {
+                        tokio::time::sleep_until(since + Duration::from_millis(350)).await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                state.stable_demand = state.demand.clone();
+                state.demand_since = None;
+            },
+            () = async {
+                if activity == WindowActivity::Suspended || plan.network == FeedNetwork::Local { std::future::pending().await }
                 else {
                     let interval = if state.more_unattempted { Duration::from_millis(100) } else { CATCH_UP };
                     tokio::time::sleep(interval).await
@@ -107,6 +340,9 @@ pub(crate) async fn run(
             } => {}
         }
     }
+    session
+        .live_subscriptions
+        .update(owner, Routes::new(), Routes::new(), &session, &network);
 }
 
 #[derive(Default)]
@@ -116,12 +352,16 @@ struct SyncState {
     cache_epoch: Option<u64>,
     history_complete: bool,
     live_through: Option<Timestamp>,
+    repair_live: bool,
     history_attempts: Attempts,
     catch_up: Option<(History, Attempts)>,
     related_attempts: Attempts,
-    live: Option<(Routes, DropGuard, Instant)>,
-    live_offset: usize,
+    engagement_attempts: Attempts,
+    poll_attempts: Attempts,
     more_unattempted: bool,
+    demand: Option<(WindowActivity, Vec<String>)>,
+    demand_since: Option<Instant>,
+    stable_demand: Option<(WindowActivity, Vec<String>)>,
 }
 
 impl SyncState {
@@ -133,6 +373,8 @@ impl SyncState {
     ) {
         if replaced {
             self.related_attempts.clear();
+            self.engagement_attempts.clear();
+            self.poll_attempts.clear();
         }
         if replaced || self.feed != *routes {
             self.request = None;
@@ -149,9 +391,9 @@ impl SyncState {
 async fn update(
     session: &Arc<SocialSession>,
     network: &Arc<Network>,
-    stop: &CancellationToken,
     operation: &Operation,
     plan: &Plan,
+    demand: &NetworkDemand,
     requested: (u64, History, sync::WindowHistoryLane),
     state: &mut SyncState,
 ) -> Result<(bool, WindowSync), SocialError> {
@@ -159,44 +401,39 @@ async fn update(
     let cache_epoch = session
         .with_store(operation, |store| Ok(store.cache_epoch()))
         .await?;
-    let routes = route(session, network, operation, plan).await?;
+    let routes = route(
+        session,
+        network,
+        operation,
+        plan,
+        demand.activity,
+        &demand.visible,
+    )
+    .await?;
     state.more_unattempted = false;
-    if routes.feed.is_empty() && routes.related.is_empty() {
-        state.live = None;
+    if routes.feed.is_empty()
+        && routes.related.is_empty()
+        && routes.engagement.is_empty()
+        && routes.polls.is_empty()
+        && routes.focused.is_empty()
+    {
+        session.live_subscriptions.update(
+            demand.owner,
+            Routes::new(),
+            Routes::new(),
+            session,
+            network,
+        );
         return Ok((false, WindowSync::Offline));
     }
     let replaced = state.cache_epoch.replace(cache_epoch) != Some(cache_epoch);
-    let rotate_live = state
-        .live
-        .as_ref()
-        .is_some_and(|(_, _, since)| since.elapsed() >= CATCH_UP);
-    if rotate_live {
-        state.live_offset = state.live_offset.wrapping_add(1);
-    }
-    let live_routes = live_batch(&routes.live, state.live_offset);
-    if replaced
-        || state.live.as_ref().is_none_or(|(existing, _, since)| {
-            *existing != live_routes && since.elapsed() >= Duration::from_secs(2)
-        })
-    {
-        state.live = None;
-        let live_stop = stop.child_token();
-        for (url, filters) in &live_routes {
-            session.tasks.spawn_on(
-                follow(
-                    session.clone(),
-                    network.clone(),
-                    live_stop.clone(),
-                    url.clone(),
-                    filters.clone(),
-                ),
-                &session.runtime,
-            );
-        }
-        state.live = Some((live_routes, live_stop.drop_guard(), Instant::now()));
-    } else if rotate_live && let Some((_, _, since)) = &mut state.live {
-        *since = Instant::now();
-    }
+    session.live_subscriptions.update(
+        demand.owner,
+        routes.live.clone(),
+        routes.focused.clone(),
+        session,
+        network,
+    );
     state.prepare_history(requested, &routes.feed, replaced);
 
     let now = time::now();
@@ -205,22 +442,22 @@ async fn update(
     // An older page can extend the cache, but only work covering the live range
     // can initialize or advance the live frontier.
     let latest_pending = historical && lane == sync::WindowHistoryLane::Latest;
-    if (!latest_pending || state.live_through.is_some() || now - history.until >= COVER_OVERLAP)
-        && (state.catch_up.is_some()
+    if state.catch_up.is_none()
+        && (!latest_pending || state.live_through.is_some() || now - history.until >= COVER_OVERLAP)
+        && (state.repair_live
             || state
                 .live_through
                 .is_none_or(|through| now - through >= COVER_OVERLAP / 2))
     {
-        state.catch_up.get_or_insert_with(|| {
-            let since = state
-                .live_through
-                .or(latest_pending.then_some(history.until))
-                .map_or_else(
-                    || time::shift(now, -crate::window::INITIAL_HISTORY),
-                    |through| time::shift(through, -COVER_OVERLAP),
-                );
-            (History { since, until: now }, Attempts::new())
-        });
+        let since = state
+            .live_through
+            .or(latest_pending.then_some(history.until))
+            .map_or_else(
+                || time::shift(now, -crate::window::INITIAL_HISTORY),
+                |through| time::shift(through, -COVER_OVERLAP),
+            );
+        state.catch_up = Some((History { since, until: now }, Attempts::new()));
+        state.repair_live = false;
     }
 
     let history_work = operation.reserve(Duration::from_millis(300));
@@ -233,7 +470,7 @@ async fn update(
         history: range,
         lane,
     };
-    let (page, catch_up, related) = tokio::join!(
+    let (page, catch_up, related, engagement, polls) = tokio::join!(
         async {
             if historical {
                 Some(sync_history(work(history, lane), &mut state.history_attempts).await)
@@ -254,13 +491,32 @@ async fn update(
             operation,
             routes.related,
             selected,
+            false,
             &mut state.related_attempts
+        ),
+        sync_engagement(
+            session,
+            network,
+            operation,
+            routes.engagement,
+            cache_epoch,
+            &mut state.engagement_attempts
+        ),
+        sync_related(
+            session,
+            network,
+            operation,
+            routes.polls,
+            selected,
+            true,
+            &mut state.poll_attempts
         ),
     );
     state.feed = routes.feed;
     state.request = Some(requested);
-    let mut incomplete = routes.unrouted || !related.complete;
-    state.more_unattempted |= related.progressing;
+    let mut incomplete = routes.unrouted || !related.complete || !polls.complete;
+    state.more_unattempted |= related.progressing || polls.progressing;
+    let _ = engagement;
     if let Some(page) = page {
         state.history_complete = page.complete;
         state.more_unattempted |= page.progressing;
@@ -277,6 +533,7 @@ async fn update(
         incomplete |= !catch_up.complete;
         if catch_up.complete {
             let (range, _) = state.catch_up.take().unwrap();
+            state.more_unattempted |= state.repair_live;
             state.live_through = Some(
                 state
                     .live_through
@@ -311,40 +568,13 @@ async fn update(
     ))
 }
 
-fn live_batch(routes: &Routes, offset: usize) -> Routes {
-    let batches = routes
-        .iter()
-        .flat_map(|(url, filters)| {
-            filters
-                .chunks(MAX_LIVE_FILTERS)
-                .map(move |filters| (url, filters))
-        })
-        .collect::<Vec<_>>();
-    let mut selected = BTreeMap::new();
-    if batches.is_empty() {
-        return selected;
-    }
-    for &(url, filters) in batches
-        .iter()
-        .cycle()
-        .skip(offset % batches.len())
-        .take(batches.len())
-    {
-        selected
-            .entry(url.clone())
-            .or_insert_with(|| filters.to_vec());
-        if selected.len() >= MAX_LIVE_ROUTES {
-            break;
-        }
-    }
-    selected
-}
-
 async fn route(
     session: &SocialSession,
     network: &Network,
     operation: &Operation,
     plan: &Plan,
+    activity: WindowActivity,
+    visible: &[String],
 ) -> Result<RoutesForWindow, SocialError> {
     let authors = plan
         .filters
@@ -367,6 +597,29 @@ async fn route(
                 .flatten()
                 .copied(),
         )
+        .chain(
+            plan.thread_live
+                .iter()
+                .filter_map(|filter| filter.authors.as_ref())
+                .flatten()
+                .copied(),
+        )
+        .chain(plan.thread_author)
+        .chain(
+            visible
+                .iter()
+                .filter_map(|id| plan.engagement.get(id))
+                .flatten()
+                .filter_map(|filter| {
+                    if plan.route_related {
+                        filter.authors.as_ref()
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+                .copied(),
+        )
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
@@ -376,9 +629,22 @@ async fn route(
             .discover_routes(network, &authors, operation, |routing| {
                 let authors = &authors;
                 async move {
-                    let routes =
-                        window_routes(routing, plan, authors, allow_loopback, false).await?;
-                    Ok((!routes.feed.is_empty() || !routes.related.is_empty()).then_some(routes))
+                    let routes = window_routes(
+                        routing,
+                        plan,
+                        authors,
+                        allow_loopback,
+                        false,
+                        activity,
+                        visible,
+                    )
+                    .await?;
+                    Ok((!routes.feed.is_empty()
+                        || !routes.related.is_empty()
+                        || !routes.engagement.is_empty()
+                        || !routes.polls.is_empty()
+                        || !routes.focused.is_empty())
+                    .then_some(routes))
                 }
             })
             .await?;
@@ -389,7 +655,16 @@ async fn route(
     let routing = session
         .with_store(operation, |store| Routing::load(store, &authors))
         .await?;
-    window_routes(routing, plan, &authors, allow_loopback, true).await
+    window_routes(
+        routing,
+        plan,
+        &authors,
+        allow_loopback,
+        true,
+        activity,
+        visible,
+    )
+    .await
 }
 
 async fn window_routes(
@@ -398,6 +673,8 @@ async fn window_routes(
     authors: &[PublicKey],
     allow_loopback: bool,
     allow_discovery_fallback: bool,
+    activity: WindowActivity,
+    visible: &[String],
 ) -> Result<RoutesForWindow, SocialError> {
     let configured = routing.configured();
     let mut fallback: Vec<_> = configured
@@ -431,6 +708,8 @@ async fn window_routes(
         }
     }
     let mut related = Routes::new();
+    let mut engagement = Routes::new();
+    let mut polls = Routes::new();
     if let Some(authority) = &plan.authority {
         route_filter(&mut related, authority, &fallback, &read);
     }
@@ -453,6 +732,16 @@ async fn window_routes(
         {
             route_filter(&mut related, filter, &fallback, &read);
             authors.iter().all(|author| routed.contains(author))
+        } else if plan.thread_author.is_some() {
+            route_unscoped(
+                &mut related,
+                filter,
+                plan.thread_author,
+                &plan.hints,
+                &fallback,
+                &read,
+                allow_loopback,
+            )
         } else {
             for url in fallback.iter().take(2) {
                 add(&mut related, url, filter.clone());
@@ -467,40 +756,127 @@ async fn window_routes(
         }
         unrouted |= !assigned && !hinted;
     }
-    for scope in plan.poll_votes.iter().filter(|_| plan.route_related) {
+    if activity != WindowActivity::Suspended && plan.route_related {
+        for id in visible {
+            if let Some(filters) = plan.engagement.get(id) {
+                let author = filters
+                    .iter()
+                    .find_map(|filter| filter.authors.as_ref()?.first().copied());
+                for filter in filters {
+                    if filter.authors.is_some() {
+                        route_filter(&mut engagement, filter, &fallback, &read);
+                    } else {
+                        route_unscoped(
+                            &mut engagement,
+                            filter,
+                            author.or(plan.thread_author),
+                            &plan.hints,
+                            &fallback,
+                            &read,
+                            allow_loopback,
+                        );
+                    }
+                }
+            }
+        }
+        for filters in engagement.values_mut() {
+            *filters = crate::engagement::batch(std::mem::take(filters));
+        }
+    }
+    for scope in plan.poll_votes.iter().filter(|scope| {
+        plan.route_related && visible.iter().any(|id| id == &scope.poll_id.to_hex())
+    }) {
         let (urls, complete) = scope.routes(allow_loopback);
         unrouted |= !complete;
         for url in urls {
-            add(&mut related, &url, scope.filter.clone());
+            add(&mut polls, &url, scope.filter.clone());
         }
     }
     let mut live = Routes::new();
+    let mut focused = Routes::new();
     let now = time::to_nostr(time::now());
-    for (url, filters) in feed.iter().chain(&related) {
-        for filter in filters
-            .iter()
-            .filter(|filter| filter.ids.is_none() && filter.until.is_none_or(|until| until >= now))
-        {
-            let is_feed = feed
-                .get(url)
-                .is_some_and(|filters| filters.contains(filter));
-            let filter = if is_feed {
-                filter.clone().limit(0)
-            } else {
-                filter.clone().limit(16)
-            };
-            let items = live.entry(url.clone()).or_default();
-            if !items.contains(&filter) {
-                items.push(filter);
+    // Related-event filters are one-shot historical work. Keeping them live
+    // multiplies subscriptions as a window discovers replies, reactions, and
+    // references. Focused thread and visible-engagement demand is coordinated
+    // separately from this feed route set.
+    if plan.thread_live.is_empty() {
+        for (url, filters) in &feed {
+            for filter in filters.iter().filter(|filter| {
+                filter.ids.is_none() && filter.until.is_none_or(|until| until >= now)
+            }) {
+                let filter = filter.clone().limit(0);
+                let items = live.entry(url.clone()).or_default();
+                if !items.contains(&filter) {
+                    items.push(filter);
+                }
             }
+        }
+    }
+    if activity != WindowActivity::Suspended {
+        for filter in &plan.thread_live {
+            let mut filter = filter.clone();
+            filter.limit = Some(0);
+            let routes = if activity == WindowActivity::Focused {
+                &mut focused
+            } else {
+                &mut live
+            };
+            route_unscoped(
+                routes,
+                &filter,
+                plan.thread_author,
+                &plan.hints,
+                &fallback,
+                &read,
+                allow_loopback,
+            );
         }
     }
     Ok(RoutesForWindow {
         feed,
         related,
+        engagement,
+        polls,
         live,
+        focused,
         unrouted,
     })
+}
+
+fn route_unscoped(
+    out: &mut Routes,
+    filter: &Filter,
+    preferred_author: Option<PublicKey>,
+    hints: &[String],
+    fallback: &[String],
+    authors_by_relay: &BTreeMap<String, Vec<PublicKey>>,
+    allow_loopback: bool,
+) -> bool {
+    let mut routes = BTreeMap::<String, ()>::new();
+    if let Some(author) = preferred_author {
+        for (url, authors) in authors_by_relay {
+            if authors.contains(&author) {
+                routes.insert(url.clone(), ());
+            }
+        }
+    }
+    if routes.is_empty() {
+        for hint in hints {
+            if let Ok(url) = crate::relay::canonical_url(hint, allow_loopback) {
+                routes.insert(url, ());
+                if routes.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    if routes.is_empty() {
+        routes.extend(fallback.iter().take(2).cloned().map(|url| (url, ())));
+    }
+    for url in routes.keys() {
+        add(out, url, filter.clone());
+    }
+    !routes.is_empty()
 }
 
 fn route_filter(
@@ -573,7 +949,12 @@ async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> ReadPro
             let started = Instant::now();
             let mut scope = Scope::new(filter, history).stable_window(lane);
             scope.relay_specific = selected;
-            let result = read_history(session, network, &key.0, &scope, operation)
+            let page_operation = if lane == sync::WindowHistoryLane::Older {
+                operation.history_page()
+            } else {
+                operation.clone()
+            };
+            let result = read_history(session, network, &key.0, &scope, &page_operation)
                 .await
                 .unwrap_or_default();
             Some((key, started, result))
@@ -598,6 +979,7 @@ async fn sync_related(
     operation: &Operation,
     routes: Routes,
     selected: bool,
+    historical: bool,
     attempted: &mut Attempts,
 ) -> ReadProgress {
     let now = Instant::now();
@@ -613,7 +995,80 @@ async fn sync_related(
     attempted.retain(|key, _| keys.contains(key));
     let mut batches = Vec::new();
     for (url, filters) in routes {
-        let (mut exact, broad): (Vec<_>, Vec<_>) = filters
+        batches.extend(filters.into_iter().filter_map(|filter| {
+            let key = (url.clone(), filter.as_json());
+            attempted
+                .get(&key)
+                .is_none_or(|(at, _)| *at <= now)
+                .then_some((key, filter))
+        }));
+    }
+    batches.sort_by_key(|(key, _)| attempted.get(key).map(|(at, _)| *at));
+    let reports = stream::iter(batches.into_iter().take(MAX_RELATED_BATCHES))
+        .map(|(key, filter)| async move {
+            operation.check().ok()?;
+            let url = key.0.as_str();
+            let result = if let Some(mut scope) = Scope::related(filter, until) {
+                scope.relay_specific = selected;
+                let scope_operation = if historical {
+                    operation.history_page()
+                } else {
+                    operation.clone()
+                };
+                read_history(session, network, url, &scope, &scope_operation)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                ReadProgress::default()
+            };
+            Some((key, result))
+        })
+        .buffer_unordered(HISTORY_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let mut progressing = false;
+    let now = Instant::now();
+    for (key, result) in reports.into_iter().flatten() {
+        progressing |= result.progressing;
+        let retry = if result.progressing {
+            now
+        } else {
+            now + CATCH_UP
+        };
+        attempted.insert(key, (retry, result.complete));
+    }
+    ReadProgress {
+        complete: attempted.len() == keys.len()
+            && attempted.values().all(|(_, complete)| *complete),
+        progressing: progressing || attempted.len() < keys.len(),
+    }
+}
+
+async fn sync_engagement(
+    session: &SocialSession,
+    network: &Network,
+    operation: &Operation,
+    routes: Routes,
+    cache_epoch: u64,
+    attempted: &mut Attempts,
+) -> ReadProgress {
+    const FILTER_LIMIT: usize = 32;
+    const FILTERS_PER_REQUEST: usize = 4;
+    const SAMPLE_TTL: Duration = Duration::from_secs(60);
+
+    let now = Instant::now();
+    let keys: std::collections::HashSet<_> = routes
+        .iter()
+        .flat_map(|(url, filters)| {
+            filters
+                .iter()
+                .map(move |filter| (url.clone(), filter.as_json()))
+        })
+        .collect();
+    attempted.retain(|key, _| keys.contains(key));
+    let mut batches = Vec::new();
+    for (url, filters) in routes {
+        let mut filters = filters
             .into_iter()
             .filter_map(|filter| {
                 let key = (url.clone(), filter.as_json());
@@ -622,59 +1077,65 @@ async fn sync_related(
                     .is_none_or(|(at, _)| *at <= now)
                     .then_some((key, filter))
             })
-            .partition(|(_, filter)| filter.ids.is_some());
-        exact.sort_by_key(|(key, _)| attempted.get(key).map(|(at, _)| *at));
-        batches.extend(exact.chunks(EXACT_BATCH).map(<[_]>::to_vec));
-        batches.extend(broad.into_iter().map(|work| vec![work]));
+            .collect::<Vec<_>>();
+        filters.sort_by_key(|(_, filter)| filter.as_json());
+        for batch in filters.chunks(FILTERS_PER_REQUEST) {
+            let (keys, mut filters): (Vec<_>, Vec<_>) = batch.iter().cloned().unzip();
+            for filter in &mut filters {
+                filter.limit = Some(filter.limit.unwrap_or(FILTER_LIMIT).min(FILTER_LIMIT));
+            }
+            let cache_key = serde_json::to_string(&(
+                &keys[0].0,
+                filters.iter().map(Filter::as_json).collect::<Vec<_>>(),
+                session.generation,
+                cache_epoch,
+            ))
+            .expect("serializing an engagement sample cannot fail");
+            let url = keys[0].0.clone();
+            batches.push((keys, url, filters, cache_key));
+        }
     }
-    batches.sort_by_key(|batch| attempted.get(&batch[0].0).map(|(at, _)| *at));
-    let reports = stream::iter(batches.into_iter().take(MAX_RELATED_BATCHES))
-        .map(|batch| async move {
+    batches.sort_by_key(|(keys, _, _, _)| attempted.get(&keys[0]).map(|(at, _)| *at));
+    let reports = stream::iter(batches.into_iter().take(MAX_ENGAGEMENT_BATCHES))
+        .map(|(keys, url, filters, cache_key)| async move {
             operation.check().ok()?;
-            let (keys, filters): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-            let url = keys[0].0.as_str();
-            let result = if filters[0].ids.is_some() {
-                let state = with_peer(network, url, operation, |peer| {
-                    let filters = &filters;
-                    Box::pin(async move {
-                        sync::exact_references(session, &peer, url, filters, operation).await
-                    })
+            let gate = session.history_gate(format!("engagement:{cache_key}"));
+            let _gate = operation
+                .wait(async { Ok(gate.lock_owned().await) })
+                .await
+                .ok()?;
+            if session.engagement_sample_cached(&cache_key, Instant::now()) {
+                return Some((keys, true));
+            }
+            let query_url = url.clone();
+            let result = with_peer(network, &url, operation, move |peer| {
+                Box::pin(async move {
+                    let sample_operation = operation.history_page();
+                    sync::read_matching(session, &peer, &query_url, &filters, &sample_operation)
+                        .await
                 })
-                .await;
-                ReadProgress {
-                    complete: matches!(state, Ok(CoverageState::Complete)),
-                    progressing: false,
-                }
-            } else if let Some(mut scope) =
-                Scope::related(filters.into_iter().next().unwrap(), until)
-            {
-                scope.relay_specific = selected;
-                read_history(session, network, url, &scope, operation)
-                    .await
-                    .unwrap_or_default()
-            } else {
-                ReadProgress::default()
-            };
-            Some((keys, result))
+            })
+            .await;
+            let fulfilled = matches!(
+                result,
+                Ok(CoverageState::Complete | CoverageState::LimitTruncated)
+            );
+            if fulfilled {
+                session.remember_engagement_sample(cache_key, Instant::now() + SAMPLE_TTL);
+            }
+            Some((keys, fulfilled))
         })
         .buffer_unordered(HISTORY_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
-    let mut progressing = false;
     let now = Instant::now();
-    for (keys, result) in reports.into_iter().flatten() {
-        progressing |= result.progressing;
-        let retry = if result.progressing {
-            now
-        } else {
-            now + CATCH_UP
-        };
-        attempted.extend(keys.into_iter().map(|key| (key, (retry, result.complete))));
+    for (keys, complete) in reports.into_iter().flatten() {
+        let retry = now + if complete { SAMPLE_TTL } else { CATCH_UP };
+        attempted.extend(keys.into_iter().map(|key| (key, (retry, complete))));
     }
     ReadProgress {
-        complete: attempted.len() == keys.len()
-            && attempted.values().all(|(_, complete)| *complete),
-        progressing: progressing || attempted.len() < keys.len(),
+        complete: attempted.values().all(|(_, complete)| *complete),
+        progressing: false,
     }
 }
 
@@ -685,6 +1146,10 @@ async fn read_history(
     scope: &Scope,
     operation: &Operation,
 ) -> Result<ReadProgress, SocialError> {
+    let gate = session.history_gate(scope.dedup_key(url));
+    let _gate = operation
+        .wait(async { Ok(gate.lock_owned().await) })
+        .await?;
     with_peer(network, url, operation, |peer| {
         Box::pin(async move {
             let (_, reports) = sync::history(session, &peer, url, scope, operation).await?;
@@ -727,18 +1192,24 @@ pub(crate) async fn follow(
     stop: CancellationToken,
     url: String,
     filters: Vec<Filter>,
+    purpose: LivePurpose,
 ) {
     let operation = Operation::background(&stop, None);
     let mut since = time::now();
     let mut delay = Duration::from_secs(1);
+    let mut last_gap: Option<Instant> = None;
     while !stop.is_cancelled() {
+        let mut connected = false;
         let result = async {
-            let _permit = network.live_slot(&operation).await?;
+            let _permit = match purpose {
+                LivePurpose::Window => network.window_live_slot(&operation).await?,
+                LivePurpose::Notifications => network.notification_live_slot(&operation).await?,
+            };
             let setup = operation.limited_to(Duration::from_secs(4));
             let peer = network.peer(&url, &setup).await?;
             peer.connect(&setup).await?;
-            let lease = operation.limited_to(Duration::from_secs(10));
-            sync::live_filters(&session, &peer, &url, &filters, &mut since, &lease).await
+            connected = true;
+            sync::live_filters(&session, &peer, &url, &filters, &mut since, &operation).await
         }
         .await;
         if matches!(result, Err(SocialError::Cancelled | SocialError::Retired)) {
@@ -747,6 +1218,14 @@ pub(crate) async fn follow(
         if result.is_ok() {
             delay = Duration::from_secs(1);
             continue;
+        }
+        if connected
+            && matches!(purpose, LivePurpose::Window)
+            && last_gap.is_none_or(|at| at.elapsed() >= CATCH_UP)
+            && !stop.is_cancelled()
+        {
+            last_gap = Some(Instant::now());
+            session.notify_network_change();
         }
         tokio::select! {
             () = stop.cancelled() => break,

@@ -120,6 +120,12 @@ pub struct Coverage {
     pub used_negentropy: bool,
 }
 
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RelayReadCoverage {
+    pub relay_url: String,
+    pub state: CoverageState,
+}
+
 pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
     db.execute_batch(
         "CREATE TABLE relay_coverage (
@@ -1282,6 +1288,10 @@ impl Scope {
         self
     }
 
+    pub(crate) fn dedup_key(&self, relay_url: &str) -> String {
+        format!("{relay_url}\n{}", self.key())
+    }
+
     pub(crate) fn related(mut filter: Filter, now: UtcTimestamp) -> Option<Self> {
         let since = filter
             .since
@@ -1728,47 +1738,6 @@ pub(crate) async fn live_filters(
     }
 }
 
-pub(crate) async fn exact_references(
-    session: &SocialSession,
-    peer: &Peer,
-    relay_url: &str,
-    filters: &[Filter],
-    operation: &Operation,
-) -> Result<CoverageState, SocialError> {
-    let mut batches = Vec::new();
-    let mut exact = Vec::new();
-    let mut slots = 0;
-    for filter in filters {
-        let ids = filter
-            .ids
-            .as_ref()
-            .ok_or(SocialError::InvalidConfiguration)?;
-        let ids: Vec<_> = ids.iter().copied().collect();
-        for ids in ids.chunks(LIMIT - 1) {
-            // Leave room for EOSE before the relay response limit.
-            if slots + ids.len() >= LIMIT {
-                batches.push(std::mem::take(&mut exact));
-                slots = 0;
-            }
-            let mut part = filter.clone();
-            part.ids = Some(ids.iter().copied().collect());
-            slots += ids.len();
-            exact.push(part.limit(ids.len()));
-        }
-    }
-    if !exact.is_empty() {
-        batches.push(exact);
-    }
-    let mut state = CoverageState::Complete;
-    for filters in batches {
-        let response = read_matching(session, peer, relay_url, &filters, operation).await?;
-        if state == CoverageState::Complete {
-            state = response;
-        }
-    }
-    Ok(state)
-}
-
 pub(crate) async fn read_matching(
     session: &SocialSession,
     peer: &Peer,
@@ -1784,6 +1753,38 @@ pub(crate) async fn read_matching(
             .await?;
     }
     Ok(response.state)
+}
+
+pub(crate) async fn read_interactive(
+    session: &SocialSession,
+    network: &Network,
+    urls: impl Iterator<Item = String>,
+    filters: &[Filter],
+    operation: &Operation,
+) -> Vec<RelayReadCoverage> {
+    let operation = &operation.reserve(Duration::from_millis(300));
+    let mut coverage = futures::stream::iter(urls.take(4))
+        .map(|relay_url| async move {
+            let result = async {
+                let _permit = network
+                    .slot(RequestPriority::Interactive, operation)
+                    .await?;
+                let peer = network.peer(&relay_url, operation).await?;
+                peer.connect(operation).await?;
+                read_matching(session, &peer, &relay_url, filters, operation).await
+            }
+            .await;
+            let state = result.unwrap_or_else(|error| match error {
+                SocialError::Relay | SocialError::UnsafeRelay => CoverageState::Unavailable,
+                error => CoverageState::from_error(&error),
+            });
+            RelayReadCoverage { relay_url, state }
+        })
+        .buffer_unordered(2)
+        .collect::<Vec<_>>()
+        .await;
+    coverage.sort_unstable_by(|a, b| a.relay_url.cmp(&b.relay_url));
+    coverage
 }
 
 pub(crate) fn unavailable(relay_url: String, scope: &Scope) -> Coverage {

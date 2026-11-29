@@ -46,7 +46,7 @@ From the `android` directory, build the development APK and native test APK for 
 ./gradlew :app:assembleDebug :boop-marmot:assembleDebugAndroidTest -PreactNativeArchitectures=x86_64
 ```
 
-The `MarmotRelayTest#socialBindingsSignAndVerifyThroughTheMdkHostWithoutSharingRuntime` fixture uses a generated MDK account. It exercises Social policy transitions and MDK signing after Social retirement. Set the `relay` runner argument to a literal loopback WebSocket URL to exercise the generated Kotlin signing callback, Rust verification, publication receipts and a committed cache read.
+The `MarmotRelayTest#socialBindingsSignAndVerifyThroughTheMdkHostWithoutSharingRuntime` fixture uses a generated MDK account. It exercises Social policy transitions and MDK signing after Social retirement. Set the `relay` runner argument to a literal loopback WebSocket URL to exercise the generated Kotlin signing callback, publication receipts, verified cache reads and explicit acceptance of pending feed content.
 
 ### Account devices
 

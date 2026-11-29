@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.ipf.marmotkit.*
 import app.boop.social.ffi.DraftContent
+import app.boop.social.ffi.FeedSource
 import app.boop.social.ffi.IdentityBase
 import app.boop.social.ffi.IdentityChange
 import app.boop.social.ffi.IdentityKind
@@ -15,6 +16,7 @@ import app.boop.social.ffi.PostComposition
 import app.boop.social.ffi.SocialCancellation
 import app.boop.social.ffi.PublicationState
 import app.boop.social.ffi.RelayConfig
+import app.boop.social.ffi.WindowActivity
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URI
@@ -191,6 +193,26 @@ class MarmotRelayTest {
         assertTrue(session.recentCachedNotesJson(10u).any { JSONObject(it).getString("id") == publishedId })
         session.discardDraft(draft.id, draft.revision)
         assertNull(session.readDraft(draft.id))
+
+        SocialCancellation().use { cancellation ->
+          session.openFeed(FeedSource.Profile(createdAccount), 10u, cancellation).use { window ->
+            window.setActivity(WindowActivity.FOCUSED, listOf(checkNotNull(publishedId)))
+            session.publishPost(UUID.randomUUID().toString(), authorizationProbe, cancellation)
+            val pending = withTimeout(10_000) {
+              var snapshot = window.snapshot()
+              while (snapshot.info.pending.count == 0u) {
+                window.observe(snapshot.revision, cancellation)
+                snapshot = window.snapshot()
+              }
+              snapshot
+            }
+            assertEquals(listOf(publishedId), pending.posts.map { it.id })
+            val revealed = window.jumpToStart(pending.revision)
+            assertNotEquals(publishedId, checkNotNull(revealed.target))
+            assertEquals(0u, window.snapshot().info.pending.count)
+            window.closeWindow()
+          }
+        }
 
         SocialCancellation().use { cancellation ->
           val initial = session.currentIdentity(IdentityKind.MUTES, cancellation)

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
-use nostr::prelude::{Coordinate, Event, EventId, Filter, Kind, PublicKey, Tag, Timestamp};
+use nostr::prelude::{
+    Coordinate, Event, EventId, Filter, Kind, MatchEventOptions, PublicKey, Tag, Timestamp,
+};
 use nostrdb::Note;
 
 use crate::host::parse_account;
@@ -369,8 +371,16 @@ pub(crate) struct Key {
     pub(crate) id: EventId,
 }
 
-pub(crate) struct Page {
-    pub(crate) rows: Vec<(Key, Event)>,
+pub(crate) struct PendingPage {
+    pub(crate) newest: Option<(Key, Event)>,
+    pub(crate) matching: usize,
+    pub(crate) more: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PageSelection {
+    Before(Option<Key>),
+    After(Key, bool),
 }
 
 impl Key {
@@ -383,15 +393,82 @@ impl Key {
 }
 
 impl FeedQuery {
+    pub(crate) fn pending(
+        &self,
+        read: &ReadView<'_>,
+        operation: &Operation,
+        limit: usize,
+    ) -> Result<PendingPage, SocialError> {
+        let (notes, incomplete) = read.pending_posts();
+        let mut pending = PendingPage {
+            newest: None,
+            matching: 0,
+            more: incomplete,
+        };
+        if self.filters.is_empty() {
+            pending.more = false;
+            return Ok(pending);
+        }
+        for (index, note) in notes.enumerate() {
+            if index.is_multiple_of(64) {
+                operation.check()?;
+            }
+            let note = note?;
+            if matches!(&self.network, FeedNetwork::Selected(url) if !note.relays(&read.transaction).any(|relay| relay == url))
+            {
+                continue;
+            }
+            let event = event_from_note(&note)?;
+            if !self
+                .filters
+                .iter()
+                .any(|filter| filter.match_event(&event, MatchEventOptions::default()))
+                || event.is_expired()
+                || !read.permits_post(&event)
+            {
+                continue;
+            }
+            if let Some(address) = event.coordinate()
+                && read
+                    .latest(&address)?
+                    .is_none_or(|head| head.id != event.id)
+            {
+                continue;
+            }
+            if read.withdrawals(&[&event])?.contains(&event.id) {
+                continue;
+            }
+            let key = Key::from_note(&note);
+            if pending
+                .newest
+                .as_ref()
+                .is_none_or(|(current, _)| key > *current)
+            {
+                pending.newest = Some((key, event));
+            }
+            if pending.matching == limit {
+                pending.more = true;
+                break;
+            }
+            pending.matching += 1;
+        }
+        Ok(pending)
+    }
+
     pub(crate) fn page(
         &self,
         read: &ReadView<'_>,
         operation: &Operation,
-        upper: Option<Key>,
-        lower: Option<Key>,
+        selection: PageSelection,
         count: usize,
-        nearest_lower: bool,
-    ) -> Result<Page, SocialError> {
+    ) -> Result<Vec<(Key, Event)>, SocialError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let (upper, lower, nearest_lower) = match selection {
+            PageSelection::Before(upper) => (upper, None, false),
+            PageSelection::After(lower, nearest) => (None, Some(lower), nearest),
+        };
         let mut chosen: BTreeMap<Key, Event> = BTreeMap::new();
         let mut heads = BTreeMap::new();
         let mut scanned = 0usize;
@@ -421,7 +498,8 @@ impl FeedQuery {
                         return ControlFlow::Break(Err(error));
                     }
                     let key = Key::from_note(&note);
-                    if upper.is_some_and(|upper| key > upper)
+                    if !read.allows_history(&note)
+                        || upper.is_some_and(|upper| key >= upper)
                         || lower.is_some_and(|lower| key <= lower)
                         || chosen.contains_key(&key)
                     {
@@ -479,7 +557,6 @@ impl FeedQuery {
                 })
                 .map_err(public_error)??;
         }
-        let rows = chosen.into_iter().rev().collect();
-        Ok(Page { rows })
+        Ok(chosen.into_iter().rev().collect())
     }
 }

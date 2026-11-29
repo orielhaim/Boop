@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use nostr::prelude::{Coordinate, EventId, Kind};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -35,8 +36,12 @@ pub struct SocialSession {
     pub(crate) signing: AsyncMutex<()>,
     pub(crate) worker: AsyncMutex<()>,
     pub(crate) wake: Notify,
+    pub(crate) network_changes: watch::Sender<u64>,
     pub(crate) active_search: Mutex<Option<Arc<SocialCancellation>>>,
     pub(crate) windows: Arc<Semaphore>,
+    pub(crate) live_subscriptions: crate::window_sync::LiveSubscriptions,
+    pub(crate) history_gates: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    pub(crate) engagement_samples: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 #[derive(Default)]
@@ -48,6 +53,48 @@ pub(crate) struct Authorization {
 struct Active {
     token: CancellationToken,
     network: Arc<Network>,
+}
+
+impl SocialSession {
+    pub(crate) fn history_gate(&self, key: String) -> Arc<AsyncMutex<()>> {
+        let mut gates = self.history_gates.lock().unwrap();
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(AsyncMutex::new(()));
+        gates.insert(key, Arc::downgrade(&gate));
+        gate
+    }
+
+    pub(crate) fn engagement_sample_cached(&self, key: &str, now: tokio::time::Instant) -> bool {
+        let mut samples = self.engagement_samples.lock().unwrap();
+        samples.retain(|_, expires| *expires > now);
+        samples.contains_key(key)
+    }
+
+    pub(crate) fn remember_engagement_sample(&self, key: String, expires: tokio::time::Instant) {
+        let mut samples = self.engagement_samples.lock().unwrap();
+        samples.retain(|_, expiration| *expiration > tokio::time::Instant::now());
+        if samples.len() >= 512
+            && let Some(oldest) = samples
+                .iter()
+                .min_by_key(|(_, expiration)| **expiration)
+                .map(|(key, _)| key.clone())
+        {
+            samples.remove(&oldest);
+        }
+        samples.insert(key, expires);
+    }
+
+    pub(crate) fn network_changes(&self) -> watch::Receiver<u64> {
+        self.network_changes.subscribe()
+    }
+
+    pub(crate) fn notify_network_change(&self) {
+        self.network_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
 }
 
 #[uniffi::export]
@@ -101,6 +148,7 @@ impl SocialSession {
             }
         } else if let Some(active) = authorization.active.take() {
             active.token.cancel();
+            self.live_subscriptions.clear();
             self.purge_policy_state.store(true, Ordering::Release);
             let session = self.clone();
             self.tasks.spawn_on(
@@ -125,6 +173,7 @@ impl SocialSession {
         if let Some(active) = authorization.active.take() {
             active.token.cancel();
         }
+        self.live_subscriptions.clear();
     }
 
     pub async fn ingest_event(
@@ -410,8 +459,12 @@ mod tests {
             signing: Default::default(),
             worker: Default::default(),
             wake: Default::default(),
+            network_changes: watch::channel(0).0,
             active_search: Default::default(),
             windows: Arc::new(Semaphore::new(1)),
+            live_subscriptions: Default::default(),
+            history_gates: Default::default(),
+            engagement_samples: Default::default(),
         });
         let operation = |cancel| {
             Operation::new(

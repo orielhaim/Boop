@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use futures::StreamExt;
 use nostr::nips::nip10::TextNoteReplyBuilder;
 use nostr::nips::nip18::{Nip18Tag, RepostBuilder};
 use nostr::nips::nip22::{self, CommentBuilder, CommentTarget};
@@ -17,7 +16,7 @@ use crate::presentation::{ReadView, Target, post_kind, reply_references};
 use crate::runtime::Operation;
 use crate::storage::{AccountStore, private_error};
 use crate::{
-    ContentTarget, CoverageState, GraphRelationship, ProfileSummary, Publication, RequestPriority,
+    ContentTarget, GraphRelationship, ProfileSummary, Publication, RelayReadCoverage,
     SocialCancellation, SocialError, SocialSession, content, graph, publication,
 };
 
@@ -80,19 +79,13 @@ pub enum SocialReaction {
 pub struct ProfileView {
     pub profile: ProfileSummary,
     pub relationship: GraphRelationship,
-    pub relay_coverage: Vec<ProfileRelayCoverage>,
+    pub relay_coverage: Vec<RelayReadCoverage>,
 }
 
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum ProfileLookup {
     CacheOnly,
     Refresh,
-}
-
-#[derive(Clone, Debug, uniffi::Record)]
-pub struct ProfileRelayCoverage {
-    pub relay_url: String,
-    pub state: CoverageState,
 }
 
 enum Action {
@@ -433,45 +426,14 @@ impl SocialSession {
                     let filter = Filter::new()
                         .author(author)
                         .kinds([Kind::Metadata, Kind::ContactList]);
-                    relay_coverage = futures::stream::iter(targets.into_keys().take(4))
-                        .map(|url| {
-                            let (session, network, operation, filter) =
-                                (&session, &network, &operation, &filter);
-                            async move {
-                                let state =
-                                    async {
-                                        let _slot = network
-                                            .slot(RequestPriority::Interactive, operation)
-                                            .await?;
-                                        let peer = network.peer(&url, operation).await?;
-                                        peer.connect(operation).await?;
-                                        crate::sync::read_matching(
-                                            session,
-                                            &peer,
-                                            &url,
-                                            std::slice::from_ref(filter),
-                                            operation,
-                                        )
-                                        .await
-                                    }
-                                    .await
-                                    .unwrap_or_else(|error| match error {
-                                        SocialError::Relay | SocialError::UnsafeRelay => {
-                                            CoverageState::Unavailable
-                                        }
-                                        error => CoverageState::from_error(&error),
-                                    });
-                                ProfileRelayCoverage {
-                                    relay_url: url,
-                                    state,
-                                }
-                            }
-                        })
-                        .buffer_unordered(3)
-                        .collect()
-                        .await;
-                    relay_coverage
-                        .sort_unstable_by(|left, right| left.relay_url.cmp(&right.relay_url));
+                    relay_coverage = crate::sync::read_interactive(
+                        &session,
+                        &network,
+                        targets.into_keys(),
+                        &[filter],
+                        &operation,
+                    )
+                    .await;
                 }
                 session
                     .with_store(&operation, |store| {

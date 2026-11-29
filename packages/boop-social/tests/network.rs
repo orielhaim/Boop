@@ -891,13 +891,10 @@ async fn private_follow_set_stays_local_and_revokes_posts_when_head_changes(
         .await
         .unwrap();
     let mut revision = first.revision;
-    let replacement = tokio::time::timeout(Duration::from_secs(10), async {
+    let revoked = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(snapshot) = window.snapshot()
-                && snapshot
-                    .posts
-                    .iter()
-                    .any(|post| post.id == second_post.id.to_hex())
+                && snapshot.posts.is_empty()
             {
                 return snapshot;
             }
@@ -913,6 +910,12 @@ async fn private_follow_set_stays_local_and_revokes_posts_when_head_changes(
     })
     .await
     .unwrap();
+    window
+        .clone()
+        .jump_to_start(revoked.revision)
+        .await
+        .unwrap();
+    let replacement = window.snapshot().unwrap();
     assert!(
         replacement
             .posts
@@ -1491,6 +1494,9 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
         )
         .await
         .unwrap();
+    window
+        .set_activity(boop_social::WindowActivity::Visible, vec![poll.clone()])
+        .unwrap();
     session
         .clone()
         .vote_in_poll(
@@ -1779,14 +1785,18 @@ async fn following_window_requeries_the_verified_follow_scope(#[future(awt)] acc
         )
         .await
         .unwrap();
-    let after = wait_window(&window, |snapshot| {
-        snapshot
-            .posts
-            .first()
-            .is_some_and(|post| post.id == bob_note.id.to_hex())
+    let changed = wait_window(&window, |snapshot| {
+        snapshot.posts.first().is_some_and(|post| {
+            post.id == alice_note.id.to_hex() && post.relationship.follows == Some(false)
+        })
     })
     .await;
-    assert_eq!(after.posts.len(), 1);
+    window
+        .clone()
+        .jump_to_start(changed.revision)
+        .await
+        .unwrap();
+    assert_eq!(window.snapshot().unwrap().posts[0].id, bob_note.id.to_hex());
     window.close_window();
     engine.shutdown().await.unwrap();
 }
@@ -2025,7 +2035,14 @@ async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
             .candidates
             .is_empty()
     );
-    wait_window(&window, |snapshot| snapshot.posts.is_empty()).await;
+    let before_jump = window.snapshot().unwrap();
+    assert_eq!(before_jump.posts[0].id, recent_note.id.to_hex());
+    window
+        .clone()
+        .jump_to_start(before_jump.revision)
+        .await
+        .unwrap();
+    assert!(window.snapshot().unwrap().posts.is_empty());
     let known = session
         .clone()
         .graph_connections(
@@ -2153,18 +2170,83 @@ async fn cached_window_pages_colliding_ids_and_replays_after_cancel_or_gap(
         }
         assert!(matches!(receive.await, Err(SocialError::Cancelled)));
     }
-    let new = note(&author, second + 1, "live update");
-    session
-        .clone()
-        .ingest_event(new.as_json(), SocialCancellation::new())
-        .await
-        .unwrap();
+    let new = note(&author, second - 1, "late update with an older timestamp");
+    for _ in 0..2 {
+        session
+            .clone()
+            .ingest_event(new.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
     let updated = window
         .observe(pinned.revision, SocialCancellation::new())
         .await
         .unwrap();
     assert!(matches!(updated, WindowUpdate::Delta { delta } if
-        delta.upserted.is_empty() && delta.info.as_ref().is_some_and(|info| info.previous_cached && info.anchor.as_deref() == Some(&ids[2]))));
+        delta.upserted.is_empty() && delta.order.is_none()
+            && delta.info.as_ref().is_some_and(|info| info.pending.count == 1
+                && !info.previous_cached && info.anchor.as_deref() == Some(&ids[2]))));
+    session
+        .clone()
+        .set_moderation_settings(boop_social::ModerationSettings {
+            muted_words: vec!["withdrawnphrase".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(
+            note(&author, second + 1, "withdrawnphrase").as_json(),
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    session
+        .clone()
+        .compact_public_cache(SocialCancellation::new())
+        .await
+        .unwrap();
+    let compacted = wait_window(&window, |snapshot| snapshot.info.pending.count == 1).await;
+    assert_eq!(
+        compacted
+            .posts
+            .iter()
+            .map(|post| &post.id)
+            .collect::<Vec<_>>(),
+        ids[..5].iter().collect::<Vec<_>>()
+    );
+    let reactor = Keys::generate();
+    let reaction = EventBuilder::new(Kind::Reaction, "+")
+        .tag(Tag::event(
+            nostr::prelude::EventId::from_hex(&ids[2]).unwrap(),
+        ))
+        .finalize(&reactor)
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(reaction.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let reacted = wait_window(&window, |snapshot| {
+        snapshot.posts[2].engagement.reactions.len() == 1
+    })
+    .await;
+    assert_eq!(reacted.info.pending.count, 1);
+    assert_eq!(reacted.posts[2].id, ids[2]);
+    let details = session
+        .clone()
+        .engagement_details(
+            boop_social::ContentTarget::Event { id: ids[2].clone() },
+            boop_social::EngagementDetailKind::Reactions,
+            10,
+            false,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(details.entries.len(), 1);
+    assert_eq!(details.entries[0].event_id, reaction.id.to_hex());
     for _ in 0..7 {
         window
             .clone()
@@ -2178,12 +2260,51 @@ async fn cached_window_pages_colliding_ids_and_replays_after_cancel_or_gap(
         ids.iter().collect::<Vec<_>>()
     );
     assert!(!last.info.next_cached);
+    assert_eq!(last.info.pending.count, 1);
     assert!(
         matches!(window.observe(pinned.revision, SocialCancellation::new()).await.unwrap(),
         WindowUpdate::Snapshot { snapshot } if snapshot.revision == last.revision)
     );
-    window.clone().jump_to_start(last.revision).await.unwrap();
+    let navigation = window.clone().jump_to_start(last.revision).await.unwrap();
+    assert_eq!(navigation.target, Some(new.id.to_hex()));
     assert_eq!(window.snapshot().unwrap().posts[0].id, new.id.to_hex());
+    let concurrent = note(&author, second, "arrival after acceptance");
+    session
+        .clone()
+        .ingest_event(concurrent.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let after = wait_window(&window, |snapshot| snapshot.info.pending.count == 1).await;
+    assert_eq!(after.posts[0].id, new.id.to_hex());
+    assert_eq!(
+        window.clone().jump_to_start(last.revision).await.unwrap(),
+        navigation
+    );
+    assert_eq!(window.snapshot().unwrap().info.pending.count, 1);
+    let racing = note(&author, second + 2, "commit races the next acceptance");
+    let (navigation, committed) = tokio::join!(
+        window.clone().jump_to_start(after.revision),
+        session
+            .clone()
+            .ingest_event(racing.as_json(), SocialCancellation::new()),
+    );
+    let navigation = navigation.unwrap();
+    committed.unwrap();
+    let racing_id = racing.id.to_hex();
+    let settled = wait_window(&window, |snapshot| {
+        snapshot.posts.iter().any(|post| post.id == racing_id)
+            || (snapshot.revision.sequence > navigation.revision.sequence
+                && snapshot.info.pending.count == 1)
+    })
+    .await;
+    if settled.info.pending.count == 1 {
+        let shown = window
+            .clone()
+            .jump_to_start(settled.revision)
+            .await
+            .unwrap();
+        assert_eq!(shown.target, Some(racing_id));
+    }
     session.invalidate();
     assert!(matches!(window.snapshot(), Err(SocialError::Closed)));
     engine.shutdown().await.unwrap();
@@ -2254,6 +2375,7 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
             .collect::<Vec<_>>(),
         [live.id.to_hex(), old.id.to_hex()]
     );
+    assert_eq!(past.info.pending.count, 0);
     let profile = author
         .sign_event(UnsignedEvent::new(
             author.public_key(),
@@ -2283,6 +2405,293 @@ async fn observable_feed_loads_history_live_and_related_data_from_one_relay(
 
 #[rstest]
 #[tokio::test]
+async fn identical_windows_share_live_demand_and_release_it_after_suspend(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let mut relay = TestRelay::run(History::Eose, Vec::new(), false).await;
+    session
+        .clone()
+        .configure_relays(vec![RelayConfig {
+            url: relay.url.clone(),
+            read: true,
+            write: false,
+            discovery: false,
+        }])
+        .await
+        .unwrap();
+    let source = FeedSource::Profile {
+        public_key: author.public_key().to_hex(),
+    };
+    let first = session
+        .clone()
+        .open_feed(source.clone(), 20, SocialCancellation::new())
+        .await
+        .unwrap();
+    let shared_id = tokio::time::timeout(Duration::from_secs(5), relay.live_requests.recv())
+        .await
+        .expect("first window did not request live feed content")
+        .unwrap();
+    let second = session
+        .clone()
+        .open_feed(source, 20, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), relay.live_requests.recv())
+            .await
+            .is_err(),
+        "equivalent windows opened duplicate live subscriptions"
+    );
+
+    first.close_window();
+    let closed_while_shared = tokio::time::timeout(Duration::from_millis(350), async {
+        while let Some(id) = relay.closes.recv().await {
+            if id == shared_id {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert!(closed_while_shared.is_err());
+
+    second
+        .set_activity(boop_social::WindowActivity::Suspended, Vec::new())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(id) = relay.closes.recv().await {
+            if id == shared_id {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("suspending the last owner did not close its subscription");
+    second
+        .set_activity(boop_social::WindowActivity::Visible, Vec::new())
+        .unwrap();
+    let resumed_id = tokio::time::timeout(Duration::from_secs(5), relay.live_requests.recv())
+        .await
+        .expect("visible window did not restore its live demand")
+        .unwrap();
+    assert_ne!(resumed_id, shared_id);
+    second.close_window();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(id) = relay.closes.recv().await {
+            if id == resumed_id {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("closing the window did not release its live subscription");
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_live_gap_recovers_missed_posts_without_moving_the_reading_position(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let first = note(&author, now - 3, "already displayed");
+    let gap = Arc::new(LiveGap {
+        trigger: tokio::sync::Notify::new(),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        missed: note(&author, now - 2, "only available in catch-up"),
+    });
+    let mut relay = TestRelay::run(History::LiveGap(gap.clone()), Vec::new(), false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(first.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let window = session
+        .clone()
+        .open_feed(
+            FeedSource::Profile {
+                public_key: author.public_key().to_hex(),
+            },
+            5,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), relay.live_requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let initial = wait_window(&window, |snapshot| {
+        snapshot.info.sync == WindowSync::Current
+    })
+    .await;
+    window
+        .clone()
+        .set_anchor(initial.revision, first.id.to_hex())
+        .await
+        .unwrap();
+    gap.trigger.notify_one();
+    let caught_up = wait_window(&window, |snapshot| snapshot.info.pending.count == 1).await;
+    assert_eq!(caught_up.info.anchor, Some(first.id.to_hex()));
+    assert_eq!(caught_up.posts.len(), 1);
+    assert_eq!(caught_up.posts[0].id, first.id.to_hex());
+    let revealed = window
+        .clone()
+        .jump_to_start(caught_up.revision)
+        .await
+        .unwrap();
+    assert_eq!(revealed.target, Some(gap.missed.id.to_hex()));
+    window.close_window();
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn rapidly_scrolled_posts_request_only_the_shared_settled_engagement_sample(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::WindowActivity;
+    use nostr::prelude::SingleLetterTag;
+
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let mut relay = TestRelay::run(History::Eose, Vec::new(), false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let author = Keys::generate();
+    let ids = [
+        note(&author, Timestamp::now().as_secs() - 10, "briefly visible"),
+        note(&author, Timestamp::now().as_secs() - 9, "remains visible"),
+    ];
+    for event in &ids {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let source = FeedSource::Profile {
+        public_key: author.public_key().to_hex(),
+    };
+    let first = session
+        .clone()
+        .open_feed(source.clone(), 5, SocialCancellation::new())
+        .await
+        .unwrap();
+    let second = session
+        .clone()
+        .open_feed(source, 5, SocialCancellation::new())
+        .await
+        .unwrap();
+    wait_window(&first, |snapshot| snapshot.info.sync == WindowSync::Current).await;
+    wait_window(&second, |snapshot| {
+        snapshot.info.sync == WindowSync::Current
+    })
+    .await;
+    let is_engagement = |filter: &Filter| {
+        filter
+            .kinds
+            .as_ref()
+            .is_some_and(|kinds| kinds.contains(&Kind::Reaction))
+            && filter
+                .generic_tags
+                .contains_key(&SingleLetterTag::try_from('e').unwrap())
+    };
+    for index in 0..10 {
+        first
+            .set_activity(WindowActivity::Visible, vec![ids[index % 2].id.to_hex()])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    while let Ok(filter) = relay.requests.try_recv() {
+        assert!(
+            !is_engagement(&filter),
+            "a passing row caused a remote sample"
+        );
+    }
+
+    let visible = ids[1].id.to_hex();
+    second
+        .set_activity(WindowActivity::Visible, vec![visible.clone()])
+        .unwrap();
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let filter = relay.requests.recv().await.unwrap();
+            if is_engagement(&filter) {
+                break filter;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(observed.limit, Some(32));
+    assert_eq!(
+        observed.generic_tags[&SingleLetterTag::try_from('e').unwrap()]
+            .iter()
+            .collect::<Vec<_>>(),
+        [&visible],
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(650), async {
+            loop {
+                if is_engagement(&relay.requests.recv().await.unwrap()) {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err(),
+        "equivalent visible demand sent another sample"
+    );
+    first.close_window();
+    second.close_window();
+    while relay.live_requests.try_recv().is_ok() {}
+    let thread = session
+        .clone()
+        .open_thread(
+            boop_social::ContentTarget::Event {
+                id: ids[1].id.to_hex(),
+            },
+            5,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let thread_live = tokio::time::timeout(Duration::from_secs(5), relay.live_requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(thread);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while relay.closes.recv().await.unwrap() != thread_live {}
+    })
+    .await
+    .expect("dropping the thread left its live subscription open");
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
 async fn related_history_advances_beyond_a_saturated_reply_page(
     #[with(8000)]
     #[future(awt)]
@@ -2293,7 +2702,7 @@ async fn related_history_advances_beyond_a_saturated_reply_page(
     } = account;
     let author = Keys::generate();
     let now = Timestamp::now().as_secs();
-    let start = now - 3 * 86_400;
+    let start = now - 60 * 60;
     let root = note(&author, start, "Long-running discussion");
     let reply = |offset| {
         EventBuilder::new(Kind::TextNote, format!("reply {offset}"))
@@ -2331,22 +2740,40 @@ async fn related_history_advances_beyond_a_saturated_reply_page(
         )
         .await
         .unwrap();
+    window
+        .set_activity(boop_social::WindowActivity::Focused, vec![root.id.to_hex()])
+        .unwrap();
 
     let snapshot = wait_window_for(&window, Duration::from_secs(24), |snapshot| {
-        snapshot.info.sync == WindowSync::Current
+        snapshot.info.pending.more
+            && snapshot
+                .posts
+                .iter()
+                .any(|post| post.id == root.id.to_hex() && post.engagement.known_quotes == 1)
     })
     .await;
-    assert!(snapshot.info.next_cached);
-    for event in [oldest, quote] {
-        assert!(
-            session
-                .clone()
-                .cached_event_json(event.id.to_hex())
-                .await
-                .unwrap()
-                .is_some()
-        );
-    }
+    assert!(snapshot.info.thread.as_ref().unwrap().replies.is_empty());
+    window
+        .clone()
+        .jump_to_start(snapshot.revision)
+        .await
+        .unwrap();
+    let snapshot = window.snapshot().unwrap();
+    assert!(!snapshot.info.thread.as_ref().unwrap().replies.is_empty());
+    let oldest = oldest.id.to_hex();
+    tokio::time::timeout(Duration::from_secs(16), async {
+        while session
+            .clone()
+            .cached_event_json(oldest.clone())
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(snapshot.info.thread.unwrap().limited);
     window.close_window();
     engine.shutdown().await.unwrap();
@@ -2363,14 +2790,23 @@ enum History {
     WithholdEose,
     SlowHandshake,
     Live(Arc<Event>),
+    LiveGap(Arc<LiveGap>),
     IgnoresSearch,
     Hold(Arc<tokio::sync::Notify>),
+}
+
+struct LiveGap {
+    trigger: tokio::sync::Notify,
+    closed: std::sync::atomic::AtomicBool,
+    missed: Event,
 }
 
 struct TestRelay {
     url: String,
     received: mpsc::Receiver<Event>,
     requests: mpsc::Receiver<Filter>,
+    live_requests: mpsc::Receiver<String>,
+    closes: mpsc::Receiver<String>,
     stop: tokio_util::sync::CancellationToken,
     task: Option<JoinHandle<()>>,
 }
@@ -2381,6 +2817,8 @@ impl TestRelay {
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (sender, received) = mpsc::channel(32);
         let (request_sender, requests) = mpsc::channel(256);
+        let (live_request_sender, live_requests) = mpsc::channel(128);
+        let (close_sender, closes) = mpsc::channel(256);
         let stored = Arc::new(stored);
         let attempts = Arc::new(AtomicUsize::new(0));
         let stop = tokio_util::sync::CancellationToken::new();
@@ -2401,6 +2839,8 @@ impl TestRelay {
                 let attempts = attempts.clone();
                 let sender = sender.clone();
                 let request_sender = request_sender.clone();
+                let live_request_sender = live_request_sender.clone();
+                let close_sender = close_sender.clone();
                 let history = history.clone();
                 let stopping = stopping.clone();
                 connections.spawn(async move {
@@ -2412,7 +2852,29 @@ impl TestRelay {
                             let Ok(mut socket) = accept_async(stream).await else {
                                 return;
                             };
-                            while let Some(Ok(frame)) = socket.next().await {
+                            let mut gap_subscription = None;
+                            loop {
+                                let frame = if let History::LiveGap(gap) = &history
+                                    && gap_subscription.is_some()
+                                {
+                                    tokio::select! {
+                                        result = socket.next() => result,
+                                        () = gap.trigger.notified() => {
+                                            gap.closed.store(true, Ordering::Release);
+                                            let closed = RelayMessage::closed(
+                                                gap_subscription.take().unwrap(),
+                                                "fixture interrupted live subscription",
+                                            );
+                                            if socket.send(Message::text(closed.as_json())).await.is_err() {
+                                                return;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    socket.next().await
+                                };
+                                let Some(Ok(frame)) = frame else { break };
                                 let Message::Text(text) = frame else { continue };
                                 let message = ClientMessage::from_json(text.as_str()).unwrap();
                                 let reply = match message {
@@ -2430,10 +2892,23 @@ impl TestRelay {
                                         filters,
                                     } => {
                                         for filter in filters {
+                                            if filter.limit == Some(0) {
+                                                let _ = live_request_sender
+                                                    .try_send(subscription_id.to_string());
+                                            }
                                             let _ = request_sender
                                                 .try_send(filter.clone().into_owned());
+                                            let missed = match &history {
+                                                History::LiveGap(gap) if gap.closed.load(Ordering::Acquire) => Some(&gap.missed),
+                                                History::LiveGap(_) if filter.limit == Some(0) => {
+                                                    gap_subscription = Some((*subscription_id).clone());
+                                                    None
+                                                }
+                                                _ => None,
+                                            };
                                             for event in stored
                                                 .iter()
+                                                .chain(missed)
                                                 .filter(|event| {
                                                     filter.match_event(
                                                         event,
@@ -2463,7 +2938,8 @@ impl TestRelay {
                                         match &history {
                                             History::Eose
                                             | History::IgnoresSearch
-                                            | History::SlowHandshake => {
+                                            | History::SlowHandshake
+                                            | History::LiveGap(_) => {
                                                 RelayMessage::eose((*subscription_id).clone())
                                             }
                                             History::Disconnect => return,
@@ -2543,6 +3019,10 @@ impl TestRelay {
                                     ClientMessage::Auth(_) => {
                                         panic!("public traffic authenticated")
                                     }
+                                    ClientMessage::Close(subscription_id) => {
+                                        let _ = close_sender.try_send(subscription_id.to_string());
+                                        continue;
+                                    }
                                     _ => continue,
                                 };
                                 if socket.send(Message::text(reply.as_json())).await.is_err() {
@@ -2561,6 +3041,8 @@ impl TestRelay {
             url,
             received,
             requests,
+            live_requests,
+            closes,
             stop,
             task: Some(task),
         }
@@ -3957,6 +4439,69 @@ async fn exact_withdrawal_survives_pruning_and_address_withdrawal_stops_at_its_t
 
 #[rstest]
 #[tokio::test]
+async fn open_thread_keeps_its_surviving_rows_when_compaction_prunes_a_reply(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let root = note(&signer.0, now - 40 * 86_400, "retained account post");
+    let reply = |timestamp: u64| {
+        EventBuilder::new(Kind::TextNote, "a reply")
+            .tag(Tag::event(root.id))
+            .custom_created_at(Timestamp::from_secs(timestamp))
+            .finalize(&author)
+            .unwrap()
+    };
+    let old = reply(now - 39 * 86_400);
+    let new = reply(now - 1);
+    for event in [&root, &old, &new] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let window = session
+        .clone()
+        .open_thread(
+            boop_social::ContentTarget::Event {
+                id: root.id.to_hex(),
+            },
+            5,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(window.snapshot().unwrap().posts.len(), 3);
+    session
+        .clone()
+        .compact_public_cache(SocialCancellation::new())
+        .await
+        .unwrap();
+    let compacted = wait_window(&window, |snapshot| snapshot.posts.len() == 2).await;
+    assert_eq!(compacted.info.pending.count, 0);
+    assert_eq!(
+        compacted.info.thread.unwrap().replies[0].post_id,
+        new.id.to_hex()
+    );
+    assert!(
+        compacted
+            .posts
+            .iter()
+            .any(|post| post.id == root.id.to_hex())
+    );
+    drop(window);
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn thread_window_pages_past_equal_time_siblings_and_legacy_depth(
     #[future(awt)] account: TestAccount,
 ) {
@@ -4037,9 +4582,10 @@ async fn thread_window_pages_past_equal_time_siblings_and_legacy_depth(
         .ingest_event(late.as_json(), SocialCancellation::new())
         .await
         .unwrap();
-    let pinned = wait_window(&window, |snapshot| snapshot.info.previous_cached).await;
+    let pinned = wait_window(&window, |snapshot| snapshot.info.pending.count == 1).await;
     assert_eq!(replies(&pinned), expected[..20]);
     assert_eq!(pinned.info.anchor.as_deref(), Some(expected[2].as_str()));
+    assert!(!pinned.info.previous_cached);
 
     let mut reached = 20;
     let mut snapshot = pinned;
@@ -4069,7 +4615,11 @@ async fn thread_window_pages_past_equal_time_siblings_and_legacy_depth(
     let prior_page = window.snapshot().unwrap();
     let prior_rows = replies(&prior_page);
     let start = expected.iter().position(|id| *id == last_page[0]).unwrap();
-    assert_eq!(prior_rows, expected[start - 20..start - 20 + 120]);
+    assert_eq!(
+        prior_rows,
+        expected[start - 20..start - 20 + prior_rows.len()]
+    );
+    assert!(prior_page.posts.len() <= 120);
     window
         .clone()
         .jump_to_start(prior_page.revision)

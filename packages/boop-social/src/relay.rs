@@ -459,6 +459,7 @@ pub(crate) fn canonical_url(input: &str, allow_loopback: bool) -> Result<String,
 }
 
 const MAX_CONNECTIONS: usize = 12;
+pub(crate) const WINDOW_LIVE_LIMIT: usize = 3;
 const MAX_FRAME_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DNS_ADDRESSES: usize = 16;
 
@@ -528,7 +529,9 @@ pub(crate) struct Network {
     slots: Semaphore,
     background: Semaphore,
     discovery: Semaphore,
-    live: Semaphore,
+    interactive_live: Semaphore,
+    window_live: Semaphore,
+    notification_live: Semaphore,
 }
 
 impl Network {
@@ -558,7 +561,9 @@ impl Network {
             slots: Semaphore::new(6),
             background: Semaphore::new(4),
             discovery: Semaphore::new(2),
-            live: Semaphore::new(4),
+            interactive_live: Semaphore::new(1),
+            window_live: Semaphore::new(WINDOW_LIVE_LIMIT),
+            notification_live: Semaphore::new(2),
         }
     }
 
@@ -664,7 +669,40 @@ impl Network {
         operation: &Operation,
     ) -> Result<tokio::sync::SemaphorePermit<'_>, SocialError> {
         operation
-            .wait(async { self.live.acquire().await.map_err(|_| SocialError::Closed) })
+            .wait(async {
+                self.interactive_live
+                    .acquire()
+                    .await
+                    .map_err(|_| SocialError::Closed)
+            })
+            .await
+    }
+
+    pub(crate) async fn window_live_slot(
+        &self,
+        operation: &Operation,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, SocialError> {
+        operation
+            .wait(async {
+                self.window_live
+                    .acquire()
+                    .await
+                    .map_err(|_| SocialError::Closed)
+            })
+            .await
+    }
+
+    pub(crate) async fn notification_live_slot(
+        &self,
+        operation: &Operation,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, SocialError> {
+        operation
+            .wait(async {
+                self.notification_live
+                    .acquire()
+                    .await
+                    .map_err(|_| SocialError::Closed)
+            })
             .await
     }
 

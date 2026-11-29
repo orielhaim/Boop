@@ -13,6 +13,7 @@ const MAX_RELAYS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VoteScope {
+    pub(crate) poll_id: EventId,
     pub(crate) filter: Filter,
     pub(crate) relays: Vec<RelayUrl>,
     all_relays_parsed: bool,
@@ -106,6 +107,7 @@ pub(crate) fn parse(event: &Event) -> Option<Poll> {
 
 pub(crate) fn vote_scope(event: &Event, poll: &Poll) -> VoteScope {
     VoteScope {
+        poll_id: event.id,
         filter: vote_filter(event, poll),
         relays: poll.relays.clone(),
         all_relays_parsed: event

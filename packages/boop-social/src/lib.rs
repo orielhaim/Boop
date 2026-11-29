@@ -1,6 +1,7 @@
 mod compose;
 mod config;
 mod content;
+mod engagement;
 mod engine;
 mod error;
 mod feed;
@@ -29,11 +30,12 @@ mod window;
 mod window_sync;
 
 pub use compose::{
-    DraftContent, DraftSummary, LocalDraft, PostComposition, ProfileLookup, ProfileRelayCoverage,
-    ProfileView, SocialReaction,
+    DraftContent, DraftSummary, LocalDraft, PostComposition, ProfileLookup, ProfileView,
+    SocialReaction,
 };
 pub use config::{SessionPolicy, SocialOptions};
 pub use content::{ContentDocument, ContentFormat, ContentMark, ContentNode};
+pub use engagement::{EngagementDetail, EngagementDetailKind, EngagementDetails};
 pub use engine::SocialEngine;
 pub use error::{HostError, SocialError};
 pub use feed::FeedSource;
@@ -75,10 +77,11 @@ pub use search::{
     SearchRequest, SearchResult, SearchScope,
 };
 pub use session::SocialSession;
-pub use sync::{Coverage, CoverageState, SyncQuery};
+pub use sync::{Coverage, CoverageState, RelayReadCoverage, SyncQuery};
 pub use thread::{ThreadContext, ThreadReply, ThreadView};
 pub use window::{
-    SocialWindow, WindowDelta, WindowInfo, WindowRevision, WindowSnapshot, WindowSync, WindowUpdate,
+    PendingContent, SocialWindow, WindowActivity, WindowDelta, WindowInfo, WindowNavigation,
+    WindowRevision, WindowSnapshot, WindowSync, WindowUpdate,
 };
 
 uniffi::setup_scaffolding!();

@@ -1106,6 +1106,7 @@ pub(crate) async fn observe_inbox(
                         token.clone(),
                         url.clone(),
                         filters.clone(),
+                        crate::window_sync::LivePurpose::Notifications,
                     ),
                     &session.runtime,
                 );

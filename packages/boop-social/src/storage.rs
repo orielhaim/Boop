@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -357,6 +357,8 @@ pub(crate) struct AccountStore {
     view_revision: AtomicU64,
     commit_sequence: u64,
     view_commits: VecDeque<NoteKey>,
+    pub(crate) arrivals: Arrivals,
+    pub(crate) window_boundaries: Vec<std::sync::Weak<AtomicU64>>,
     pub(crate) cache_generation: Arc<AtomicU64>,
     pub(crate) active_publication: Option<(String, Arc<crate::SocialCancellation>)>,
     pub(crate) checkpoints: crate::sync::Checkpoints,
@@ -368,10 +370,105 @@ pub(crate) struct AccountStore {
     pub(crate) notification_revision: watch::Sender<u64>,
 }
 
+#[derive(Default)]
+pub(crate) struct Arrivals {
+    history: Vec<u64>,
+    queued: BTreeMap<EventId, bool>,
+}
+
+impl Arrivals {
+    pub(crate) fn is_history(&self, note: &Note<'_>) -> bool {
+        let Some(key) = note.key().map(|key| key.as_u64() as usize) else {
+            return false;
+        };
+        self.history
+            .get(key / 64)
+            .is_some_and(|word| word & (1 << (key % 64)) != 0)
+            || self.queued.get(&EventId::from_byte_array(*note.id())) == Some(&true)
+    }
+
+    fn mark(&mut self, key: NoteKey) {
+        let key = key.as_u64() as usize;
+        if self.history.len() <= key / 64 {
+            self.history.resize(key / 64 + 1, 0);
+        }
+        self.history[key / 64] |= 1 << (key % 64);
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        db: &Ndb,
+        id: EventId,
+        historical: bool,
+    ) -> Result<bool, SocialError> {
+        if self.queued.contains_key(&id) {
+            return Ok(false);
+        }
+        let txn = Transaction::new(db).map_err(public_error)?;
+        let mut committed = Vec::new();
+        self.queued.retain(|id, history| {
+            if let Ok(key) = db.get_notekey_by_id(&txn, id.as_bytes()) {
+                if *history {
+                    committed.push(key);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for key in committed {
+            self.mark(key);
+        }
+        if self.queued.len() >= VIEW_COMMIT_LIMIT {
+            return if historical {
+                Err(SocialError::CommitUnconfirmed)
+            } else {
+                Ok(false)
+            };
+        }
+        self.queued.insert(id, historical);
+        Ok(true)
+    }
+
+    pub(crate) fn unstage(&mut self, id: EventId) {
+        self.queued.remove(&id);
+    }
+}
+
+pub(crate) fn last_note_key(db: &Ndb, transaction: &Transaction) -> Result<u64, SocialError> {
+    // In this cache NostrDB appends dense note keys from one. Pruning rebuilds
+    // the sequence, so these positions have meaning only in their cache epoch.
+    let exists = |key| match db.get_note_by_key(transaction, NoteKey::new(key)) {
+        Ok(_) => Ok(true),
+        Err(nostrdb::Error::NotFound) => Ok(false),
+        Err(error) => Err(public_error(error)),
+    };
+    let (mut low, mut high) = (0, 1u64);
+    while exists(high)? {
+        low = high;
+        high = high.checked_mul(2).ok_or(SocialError::PublicStorage)?;
+    }
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if exists(mid)? {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ViewRevision {
     local: u64,
     commits: u64,
+}
+
+pub(crate) enum ViewChanges {
+    None,
+    Events(Vec<Event>),
+    Invalidated,
 }
 
 impl AccountStore {
@@ -486,6 +583,8 @@ impl AccountStore {
             view_revision: AtomicU64::new(0),
             commit_sequence: 0,
             view_commits: VecDeque::new(),
+            arrivals: Arrivals::default(),
+            window_boundaries: Vec::new(),
             cache_generation: Default::default(),
             reset_epoch: 0,
             active_publication: None,
@@ -605,25 +704,55 @@ impl AccountStore {
             let target = PublicStore::open(&pruned, cache_mib, None)?;
             let before = Transaction::new(source).map_err(public_error)?;
             let after = Transaction::new(&target.db).map_err(public_error)?;
+            let mut arrivals = Arrivals::default();
+            let mut boundaries = self
+                .window_boundaries
+                .iter()
+                .filter_map(|weak| weak.upgrade())
+                .map(|boundary| (boundary.load(Ordering::Acquire), boundary, 0u64))
+                .collect::<Vec<_>>();
+            boundaries.sort_unstable_by_key(|(previous, _, _)| *previous);
             // Prune can skip a note when a native index write fails. Check the replacement
             // before preserving any coverage that depends on those notes.
             let complete = source
                 .all(&before, &keep, |note| {
-                    operation.check().is_ok() && target.db.get_note_by_id(&after, note.id()).is_ok()
+                    if operation.check().is_err() {
+                        return false;
+                    }
+                    let Ok(new_key) = target.db.get_notekey_by_id(&after, note.id()) else {
+                        return false;
+                    };
+                    if u16::try_from(note.kind())
+                        .is_ok_and(|kind| crate::presentation::POST_KINDS.contains(&kind))
+                    {
+                        let key = note.key().expect("transactional note").as_u64();
+                        let start = boundaries.partition_point(|(previous, _, _)| *previous <= key);
+                        for (_, _, accepted) in &mut boundaries[start..] {
+                            *accepted = (*accepted).max(new_key.as_u64());
+                        }
+                    }
+                    if self.arrivals.is_history(&note) {
+                        arrivals.mark(new_key);
+                    }
+                    true
                 })
                 .map_err(public_error)?;
             operation.check()?;
             if !complete {
                 return Err(SocialError::PublicStorage);
             }
-            Ok(())
+            Ok((arrivals, boundaries))
         })();
-        if let Err(error) = copy {
-            remove_directory(&pruned)?;
-            return Err(error);
-        }
+        let (arrivals, boundaries) = match copy {
+            Ok(copy) => copy,
+            Err(error) => {
+                remove_directory(&pruned)?;
+                return Err(error);
+            }
+        };
         crate::sync::clear_pruned_coverage(&self.private, retain_since)?;
         crate::routing::clear_discovery(&self.private)?;
+        let previous_arrivals = std::mem::take(&mut self.arrivals);
         self.invalidate_cache()?;
         drop(self.public.take());
         let replace = (|| -> Result<PublicStore, SocialError> {
@@ -633,11 +762,23 @@ impl AccountStore {
         })();
         match replace {
             Ok(public) => {
+                self.arrivals = arrivals;
+                for (previous, boundary, key) in boundaries {
+                    if previous != 0 && previous != u64::MAX {
+                        let _ = boundary.compare_exchange(
+                            previous,
+                            key + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
                 self.public = Some(public);
                 self.notify_views();
                 remove_directory(&backup)
             }
             Err(error) => {
+                self.arrivals = previous_arrivals;
                 if backup.is_dir() {
                     remove_directory(&active)?;
                     std::fs::rename(&backup, &active).map_err(|_| SocialError::Filesystem)?;
@@ -667,6 +808,7 @@ impl AccountStore {
             .ok_or(SocialError::Runtime)?;
         self.cache_generation.store(epoch, Ordering::Release);
         self.view_commits.clear();
+        self.arrivals = Arrivals::default();
         self.commit_sequence += 1;
         self.lists.0.clear();
         self.private_list_revision.fetch_add(1, Ordering::Release);
@@ -709,23 +851,34 @@ impl AccountStore {
         &mut self,
         before: &mut ViewRevision,
         interested: impl Fn(&Note<'_>) -> bool,
-    ) -> Result<bool, SocialError> {
+    ) -> Result<ViewChanges, SocialError> {
         let current = self.collect_view_commits();
         let new_commits = (current.commits - before.commits) as usize;
         let check_all = current.local != before.local || new_commits > self.view_commits.len();
         *before = current;
-        if check_all || new_commits == 0 {
-            return Ok(check_all);
+        if check_all {
+            return Ok(ViewChanges::Invalidated);
+        }
+        if new_commits == 0 {
+            return Ok(ViewChanges::None);
         }
         let public = self.public()?;
         let transaction = Transaction::new(&public.db).map_err(public_error)?;
+        let mut events = Vec::new();
         for key in self.view_commits.iter().rev().take(new_commits) {
             match public.db.get_note_by_key(&transaction, *key) {
                 Ok(note) if !interested(&note) => continue,
-                _ => return Ok(true),
+                Ok(note) if note.kind() == Kind::Reaction.as_u16() as u32 && events.len() < 32 => {
+                    events.push(event_from_note(&note)?);
+                }
+                _ => return Ok(ViewChanges::Invalidated),
             }
         }
-        Ok(false)
+        if events.is_empty() {
+            Ok(ViewChanges::None)
+        } else {
+            Ok(ViewChanges::Events(events))
+        }
     }
 
     pub(crate) fn committed_since(
