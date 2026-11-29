@@ -2525,7 +2525,8 @@ actor Runtime {
 
   func releaseSigner(_ key: String) async throws {
     guard active?.key != key else { throw problem("AccountBusy") }
-    if signerAccount == key { signerAccount = nil }
+    guard signerAccount == key else { return }
+    signerAccount = nil
     if activeCalls > 0 { await withCheckedContinuation { drained.append($0) } }
   }
 

@@ -234,7 +234,7 @@ impl Routing {
                 .filter(|relay| relay.read || relay.write)
                 .map(|relay| relay.url.clone()),
         );
-        Ok((!routes.is_empty() && routes.len() <= 16).then_some(routes))
+        Ok((!routes.is_empty()).then_some(routes))
     }
 
     pub(crate) async fn write_routes(
@@ -570,6 +570,35 @@ mod tests {
             .unwrap();
 
         assert_eq!(retry_expiry, complete_expiry);
+    }
+
+    #[tokio::test]
+    async fn discovery_cannot_make_a_wide_identity_authority_set_unusable() {
+        let keys = Keys::generate();
+        let outbox = "wss://outbox.example";
+        let routing = Routing {
+            configured: (0..16)
+                .map(|index| RelayConfig {
+                    url: format!("wss://relay-{index}.example"),
+                    read: true,
+                    write: false,
+                    discovery: false,
+                })
+                .collect(),
+            declarations: vec![
+                EventBuilder::new(Kind::RelayList, "")
+                    .tag(Tag::parse(["r", outbox, "write"]).unwrap())
+                    .finalize(&keys)
+                    .unwrap(),
+            ],
+        };
+        let routes = routing
+            .identity_routes(keys.public_key(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(routes.len(), 17);
+        assert!(routes.contains("wss://outbox.example/"));
     }
 
     #[tokio::test]

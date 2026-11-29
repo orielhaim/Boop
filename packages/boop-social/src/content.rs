@@ -19,7 +19,7 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:nostr:)?(?:npub|nprofile|note|nevent|naddr)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+|[#＃﹟][\p{L}\p{M}\p{N}\p{Pc}]+|:[a-z0-9_-]+:",
+        r"(?i)(?:nostr:)?(?:npub|nprofile|note|nevent|naddr)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+|[#＃﹟]|:[a-z0-9_-]+:",
     )
     .expect("inline content pattern")
 });
@@ -180,17 +180,41 @@ pub(crate) fn unicode_fold(text: &str) -> String {
     text.nfkc().default_case_fold().nfc().collect()
 }
 
-fn hashtag_at(text: &str, token: regex::Match<'_>) -> Option<String> {
-    (token.as_str().starts_with(HASHTAG_MARKERS)
-        && !text[..token.start()].ends_with(char::is_alphanumeric))
-    .then(|| normalize_hashtag(token.as_str()))
+fn tokens(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        let token = TOKEN.find_at(text, cursor)?;
+        cursor = token.end();
+        if token.as_str().starts_with(HASHTAG_MARKERS) {
+            let tail = &text[cursor..];
+            for (offset, ch) in tail.char_indices() {
+                let end = offset + ch.len_utf8();
+                let raw = &tail[offset..end];
+                let admitted = if ch.is_ascii() {
+                    ch.is_ascii_alphanumeric() || ch == '_'
+                } else {
+                    HASHTAG.is_match(raw) || HASHTAG.is_match(&unicode_fold(raw))
+                };
+                if !admitted {
+                    break;
+                }
+                cursor += ch.len_utf8();
+            }
+        }
+        Some(token.start()..cursor)
+    })
+}
+
+fn hashtag_at(text: &str, token: &std::ops::Range<usize>) -> Option<String> {
+    (text[token.clone()].starts_with(HASHTAG_MARKERS)
+        && !text[..token.start].ends_with(char::is_alphanumeric))
+    .then(|| normalize_hashtag(&text[token.clone()]))
     .flatten()
 }
 
 pub(crate) fn hashtags_in_text(text: &str) -> Vec<String> {
-    TOKEN
-        .find_iter(text)
-        .filter_map(|token| hashtag_at(text, token))
+    tokens(text)
+        .filter_map(|token| hashtag_at(text, &token))
         .collect()
 }
 
@@ -234,12 +258,12 @@ pub(crate) fn content_link_ranges(text: &str) -> impl Iterator<Item = (&str, usi
     LINKS.links(text).map(|link| (link.as_str(), link.end()))
 }
 
-fn reference_boundary(text: &str, token: regex::Match<'_>) -> bool {
-    !text[..token.start()]
+fn reference_boundary(text: &str, token: &std::ops::Range<usize>) -> bool {
+    !text[..token.start]
         .chars()
         .next_back()
         .is_some_and(char::is_alphanumeric)
-        && !text[token.end()..]
+        && !text[token.end..]
             .chars()
             .next()
             .is_some_and(char::is_alphanumeric)
@@ -251,10 +275,9 @@ pub(crate) fn inline_references(text: &str) -> impl Iterator<Item = Nip19> {
         .filter(|span| span.kind().is_none())
         .flat_map(|span| {
             let text = span.as_str();
-            TOKEN
-                .find_iter(text)
-                .filter(move |token| reference_boundary(text, *token))
-                .filter_map(|token| reference(token.as_str()))
+            tokens(text)
+                .filter(move |token| reference_boundary(text, token))
+                .filter_map(|token| reference(&text[token]))
         })
 }
 
@@ -338,10 +361,10 @@ fn push_text(nodes: &mut Vec<ContentNode>, text: &str) {
 
 fn entities(text: &str, emoji: &HashMap<String, String>, nodes: &mut Vec<ContentNode>) {
     let mut end = 0;
-    for token in TOKEN.find_iter(text) {
-        let token_text = token.as_str();
+    for token in tokens(text) {
+        let token_text = &text[token.clone()];
         let node = if token_text.starts_with(HASHTAG_MARKERS) {
-            hashtag_at(text, token).map(|name| ContentNode::Hashtag { name })
+            hashtag_at(text, &token).map(|name| ContentNode::Hashtag { name })
         } else if let Some(shortcode) = token_text
             .strip_prefix(':')
             .and_then(|s| s.strip_suffix(':'))
@@ -351,15 +374,15 @@ fn entities(text: &str, emoji: &HashMap<String, String>, nodes: &mut Vec<Content
                 image_url: url.clone(),
             })
         } else {
-            if !reference_boundary(text, token) {
+            if !reference_boundary(text, &token) {
                 continue;
             }
             entity(token_text)
         };
         if let Some(node) = node {
-            push_text(nodes, &text[end..token.start()]);
+            push_text(nodes, &text[end..token.start]);
             nodes.push(node);
-            end = token.end();
+            end = token.end;
         }
         if nodes.len() > MAX_CONTENT_NODES {
             return;
@@ -534,9 +557,12 @@ mod tests {
 
     #[test]
     fn document_recognizes_each_hashtag_marker_at_word_boundaries() {
-        let event = EventBuilder::new(Kind::TextNote, "#One ＃Two ﹟Three ＃a＿b x#no x＃no x﹟no")
-            .finalize(&Keys::generate())
-            .unwrap();
+        let event = EventBuilder::new(
+            Kind::TextNote,
+            "#One ＃Two ﹟Three ＃a＿b #caⓣs #tag🙂 x#no x＃no x﹟no",
+        )
+        .finalize(&Keys::generate())
+        .unwrap();
         let names: Vec<_> = document(&event)
             .nodes
             .into_iter()
@@ -545,7 +571,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(names, ["one", "two", "three", "a_b"]);
+        assert_eq!(names, ["one", "two", "three", "a_b", "cats", "tag"]);
         assert_eq!(hashtags_in_text(&event.content), names);
     }
 

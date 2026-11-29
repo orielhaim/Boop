@@ -366,14 +366,14 @@ class BoopMarmotModule : Module() {
     }
     AsyncFunction("retrySocialCleanup") Coroutine { key: String ->
       socialLifecycle.withLock {
-        protocol {
-          lifecycle.withLock {
+        lifecycle.withLock {
+          protocol {
             if (key in transitioningAccounts || closingAccount || signerAccount == key || session?.account == key)
               throw problem("AccountBusy")
             val kit = marmotRuntime ?: throw problem("AccountClosed")
             if (kit.listAccounts().any { it.accountIdHex == key && it.localSigning }) throw problem("AccountBusy")
-            transitioningAccounts += key
           }
+          transitioningAccounts += key
         }
         try {
           protocol { cleanupSocialAccount(key) }

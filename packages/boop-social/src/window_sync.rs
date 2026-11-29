@@ -326,27 +326,25 @@ async fn route(
         .into_iter()
         .collect::<Vec<_>>();
     let allow_loopback = session.options.allow_loopback_relay;
-    if authors.is_empty() || matches!(plan.network, FeedNetwork::Selected(_)) {
-        let routing = session
-            .with_store(operation, |store| Routing::load(store, &authors))
+    if !authors.is_empty() && !matches!(plan.network, FeedNetwork::Selected(_)) {
+        let routes = session
+            .discover_routes(network, &authors, operation, |routing| {
+                let authors = &authors;
+                async move {
+                    let routes =
+                        window_routes(routing, plan, authors, allow_loopback, false).await?;
+                    Ok((!routes.feed.is_empty() || !routes.related.is_empty()).then_some(routes))
+                }
+            })
             .await?;
-        return window_routes(routing, plan, &authors, allow_loopback).await;
+        if let Some(routes) = routes {
+            return Ok(routes);
+        }
     }
-    let routes = session
-        .discover_routes(network, &authors, operation, |routing| {
-            let authors = &authors;
-            async move {
-                let routes = window_routes(routing, plan, authors, allow_loopback).await?;
-                Ok((!routes.feed.is_empty() || !routes.related.is_empty()).then_some(routes))
-            }
-        })
+    let routing = session
+        .with_store(operation, |store| Routing::load(store, &authors))
         .await?;
-    Ok(routes.unwrap_or_else(|| RoutesForWindow {
-        feed: Routes::new(),
-        related: Routes::new(),
-        live: Routes::new(),
-        unrouted: true,
-    }))
+    window_routes(routing, plan, &authors, allow_loopback, true).await
 }
 
 async fn window_routes(
@@ -354,6 +352,7 @@ async fn window_routes(
     plan: &Plan,
     authors: &[PublicKey],
     allow_loopback: bool,
+    allow_discovery_fallback: bool,
 ) -> Result<RoutesForWindow, SocialError> {
     let configured = routing.configured();
     let mut fallback: Vec<_> = configured
@@ -362,7 +361,7 @@ async fn window_routes(
         .take(4)
         .map(|relay| relay.url.clone())
         .collect();
-    if fallback.is_empty() {
+    if allow_discovery_fallback && fallback.is_empty() {
         fallback.extend(
             configured
                 .iter()

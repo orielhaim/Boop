@@ -1829,10 +1829,10 @@ index bf7cf53..85b210b 100644
   "zeroize",
 diff --git a/crates/marmot-app/src/runtime/social_identity.rs b/crates/marmot-app/src/runtime/social_identity.rs
 new file mode 100644
-index 0000000..e66d228
+index 0000000..aece97a
 --- /dev/null
 +++ b/crates/marmot-app/src/runtime/social_identity.rs
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,311 @@
 +use cgka_traits::TransportEndpoint;
 +use transport_nostr::DirectoryEventQuery;
 +use transport_nostr_peeler::NostrTransportEvent;
@@ -2046,17 +2046,7 @@ index 0000000..e66d228
 +                .and_then(|entry| entry.profile)
 +                .map_or(0, |profile| profile.created_at),
 +            KIND_NIP65_RELAY_LIST => relay_list_timestamp,
-+            KIND_NOSTR_CONTACT_LIST => {
-+                let home = self.accounts.app.account_home();
-+                if home.verified_replaceable_head(account, kind)?.is_some() {
-+                    0
-+                } else {
-+                    home.replaceable_record_floors(account)?
-+                        .get(&kind)
-+                        .copied()
-+                        .unwrap_or(0)
-+                }
-+            }
++            KIND_NOSTR_CONTACT_LIST => 0,
 +            _ => unreachable!(),
 +        })
 +    }
@@ -2241,7 +2231,7 @@ index 4faa90c..5567ad0 100644
              .await
              .expect("seed follow list");
 diff --git a/crates/marmot-app/src/user_blocks.rs b/crates/marmot-app/src/user_blocks.rs
-index f3d3dab..799b61a 100644
+index f3d3dab..3c735a2 100644
 --- a/crates/marmot-app/src/user_blocks.rs
 +++ b/crates/marmot-app/src/user_blocks.rs
 @@ -1,5 +1,6 @@
@@ -2285,7 +2275,7 @@ index f3d3dab..799b61a 100644
          let private_tags = match private_tags {
              Ok(tags) => tags,
              Err(error) => {
-@@ -179,6 +164,65 @@ impl MarmotApp {
+@@ -179,6 +164,70 @@ impl MarmotApp {
          Ok(())
      }
 
@@ -2316,7 +2306,7 @@ index f3d3dab..799b61a 100644
 +    ) -> Result<crate::BlockListSnapshot, AppError> {
 +        let lock = self.block_update_lock(label).await;
 +        let _guard = lock.lock().await;
-+        self.read_block_list(label, true).await?;
++        let observed = self.read_block_list(label).await?;
 +        let storage = self.account_storage(label)?.app_storage();
 +        if let Some(pending) = storage.pending_block_publication()?
 +            && pending.target.starts_with("social:")
@@ -2326,11 +2316,16 @@ index f3d3dab..799b61a 100644
 +            // An incomplete retry leaves the signed event recoverable. Observe
 +            // the last authoritative state so Social can reconcile its receipt.
 +            match self.publish_block_event(&account, &event, true).await {
-+                Ok(()) | Err(AppError::BlockPublicationUncertain) => {}
++                Ok(()) => return Ok(storage.block_list_snapshot()?),
++                Err(AppError::BlockPublicationUncertain) => {}
 +                Err(error) => return Err(error),
 +            }
 +        }
-+        Ok(storage.block_list_snapshot()?)
++        let snapshot = storage.block_list_snapshot()?;
++        if snapshot.mute_list_event_id != observed {
++            return Err(AppError::BlockListUnavailable);
++        }
++        Ok(snapshot)
 +    }
 +
 +    fn pending_block_event(
@@ -2351,36 +2346,28 @@ index f3d3dab..799b61a 100644
      fn reconcile_block_pending(&self, label: &str) -> Result<(), AppError> {
          let storage = self.account_storage(label)?.app_storage();
          if let Some(pending) = storage.pending_block_publication()? {
-@@ -192,6 +236,10 @@ impl MarmotApp {
+@@ -192,6 +241,10 @@ impl MarmotApp {
      }
 
      pub(crate) async fn fetch_block_list(&self, label: &str) -> Result<(), AppError> {
-+        self.read_block_list(label, false).await
++        self.read_block_list(label).await.map(drop)
 +    }
 +
-+    async fn read_block_list(&self, label: &str, require_current: bool) -> Result<(), AppError> {
++    async fn read_block_list(&self, label: &str) -> Result<Option<String>, AppError> {
          let account = self.account_home.account(label)?;
          let outcome = self
              .relay_plane
-@@ -219,6 +267,17 @@ impl MarmotApp {
-         if let Some(event) = events.first() {
-             self.adopt_block_event(label, event).await?;
+@@ -226,7 +279,8 @@ impl MarmotApp {
+         {
+             return Err(AppError::BlockListUnavailable);
          }
-+        if require_current {
-+            let local = self
-+                .account_storage(label)?
-+                .app_storage()
-+                .stored_block_list()?;
-+            if (!local.event_id.is_empty()).then_some(local.event_id.as_str())
-+                != events.first().map(|event| event.id.as_str())
-+            {
-+                return Err(AppError::BlockListUnavailable);
-+            }
-+        }
-         if self
-             .account_storage(label)?
-             .app_storage()
-@@ -235,32 +294,63 @@ impl MarmotApp {
+-        self.reconcile_block_pending(label)
++        self.reconcile_block_pending(label)?;
++        Ok(events.first().map(|event| event.id.clone()))
+     }
+
+     pub(crate) async fn set_user_blocked(
+@@ -235,32 +289,63 @@ impl MarmotApp {
          target: &str,
          blocked: bool,
      ) -> Result<(), AppError> {
@@ -2453,7 +2440,7 @@ index f3d3dab..799b61a 100644
              }
              let mut public = list.public_tags;
              let mut private = list.private_tags;
-@@ -312,18 +402,37 @@ impl MarmotApp {
+@@ -312,18 +397,37 @@ impl MarmotApp {
              })?;
              event
          };
@@ -2494,7 +2481,7 @@ index f3d3dab..799b61a 100644
                      .await
                      .map_err(|_| AppError::BlockPublicationUncertain)?;
                  storage
-@@ -357,6 +466,149 @@ impl MarmotApp {
+@@ -357,6 +461,148 @@ impl MarmotApp {
              }
          }
      }
@@ -2513,13 +2500,12 @@ index f3d3dab..799b61a 100644
 +        let lock = self.block_update_lock(label).await;
 +        let _guard = lock.lock().await;
 +        let storage = self.account_storage(label)?.app_storage();
-+        match self.read_block_list(label, true).await {
-+            Ok(()) => {}
-+            Err(AppError::BlockListUnavailable) => return Ok(None),
-+            Err(error) => return Err(error),
-+        }
++        let observed = self.read_block_list(label).await?;
 +        let list = storage.stored_block_list()?;
 +        let actual = (!list.event_id.is_empty()).then_some(list.event_id.as_str());
++        if observed.as_deref() != actual {
++            return Ok(None);
++        }
 +        if expected_id != actual {
 +            return Ok(Some(false));
 +        }
@@ -2644,7 +2630,7 @@ index f3d3dab..799b61a 100644
  }
 
  fn event_is_newer(event: &NostrTransportEvent, current: &StoredBlockList) -> bool {
-@@ -401,6 +653,148 @@ mod tests {
+@@ -401,6 +647,157 @@ mod tests {
      use super::*;
      use nostr::prelude::FinalizeEvent;
      use transport_nostr_peeler::MarmotNostrSigner;
@@ -2772,6 +2758,15 @@ index f3d3dab..799b61a 100644
 +                        .unwrap(),
 +                    None
 +                );
++                let previous = EventBuilder::new(Kind::MuteList, "")
++                    .custom_created_at(Timestamp::from_secs(now - 1))
++                    .finalize(&keys)
++                    .unwrap();
++                app.ingest_block_list_event(
++                    NostrTransportEvent::from_nostr_event(&previous).unwrap(),
++                )
++                .await
++                .unwrap();
 +                let recovered = runtime.refresh_social_mute_list("alice").await.unwrap();
 +                assert_eq!(recovered.mute_list_event_id, Some(event.id.to_hex()));
 +            } else {

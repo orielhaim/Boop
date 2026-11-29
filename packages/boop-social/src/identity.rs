@@ -532,12 +532,12 @@ pub(crate) fn check_base(base: &IdentityBase, current: Option<&Event>) -> Result
     }
 }
 
-fn mute_head(list: &crate::HostMuteList) -> Result<Option<(String, u64)>, SocialError> {
+fn mute_head(list: &crate::HostMuteList) -> Result<Option<(EventId, u64)>, SocialError> {
     match (list.event_id.as_deref(), list.created_at) {
         (None, None) => Ok(None),
-        (Some(id), Some(created_at)) if EventId::from_hex(id).is_ok() => {
-            Ok(Some((id.to_owned(), created_at)))
-        }
+        (Some(id), Some(created_at)) => EventId::from_hex(id)
+            .map(|id| Some((id, created_at)))
+            .map_err(|_| SocialError::IdentityUnavailable),
         _ => Err(SocialError::IdentityUnavailable),
     }
 }
@@ -548,8 +548,12 @@ pub(crate) fn check_mute_base(
 ) -> Result<Option<(String, u64)>, SocialError> {
     let head = mute_head(list)?;
     match (base, head.as_ref()) {
-        (IdentityBase::Initialize, None) => Ok(head),
-        (IdentityBase::Current { event_id }, Some((id, _))) if event_id == id => Ok(head),
+        (IdentityBase::Initialize, None) => Ok(None),
+        (IdentityBase::Current { event_id }, Some((id, time)))
+            if EventId::from_hex(event_id).ok() == Some(*id) =>
+        {
+            Ok(Some((id.to_hex(), *time)))
+        }
         (IdentityBase::Current { .. }, None) => Err(SocialError::IdentityUnavailable),
         _ => Err(SocialError::IdentityConflict),
     }
@@ -722,17 +726,17 @@ impl SocialSession {
                         )?
                     } else {
                         host_event(kind, signer.account, &state)?
-                            .map(|event| (event.id.to_hex(), event.created_at.as_secs()))
+                            .map(|event| (event.id, event.created_at.as_secs()))
                     }
                 } else {
                     let coordinate = Coordinate::new(kind.event_kind(), signer.account);
                     session
                         .read_relay_identity(&network, &coordinate, &operation)
                         .await?
-                        .map(|event| (event.id.to_hex(), event.created_at.as_secs()))
+                        .map(|event| (event.id, event.created_at.as_secs()))
                 };
                 Ok(head.map(|(event_id, created_at)| IdentityHead {
-                    event_id,
+                    event_id: event_id.to_hex(),
                     created_at,
                 }))
             },
@@ -894,7 +898,7 @@ impl SocialSession {
             )?
         } else {
             host_event(kind, signer.account, &state)?
-                .map(|event| (event.id.to_hex(), event.created_at.as_secs()))
+                .map(|event| (event.id, event.created_at.as_secs()))
         };
         self.with_store(operation, |store| {
             let coordinate = Coordinate::new(kind.event_kind(), signer.account);
@@ -905,7 +909,7 @@ impl SocialSession {
             if cached.is_some_and(|known| {
                 remote.as_ref().is_none_or(|(id, timestamp)| {
                     let known_at = known.created_at.as_secs();
-                    known_at > *timestamp || (known_at == *timestamp && known.id.to_hex() < *id)
+                    known_at > *timestamp || (known_at == *timestamp && known.id < *id)
                 })
             }) {
                 return Err(SocialError::IdentityUnavailable);
@@ -1118,6 +1122,29 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn mute_list_head_ids_are_case_insensitive_and_return_canonical_hex() {
+        let id = EventId::from_hex(&"af".repeat(32)).unwrap();
+        let list = crate::HostMuteList {
+            event_id: Some(id.to_hex().to_ascii_uppercase()),
+            created_at: Some(42),
+            public_tags: Vec::new(),
+            private_tags: Vec::new(),
+        };
+
+        assert_eq!(mute_head(&list).unwrap(), Some((id, 42)));
+        assert_eq!(
+            check_mute_base(
+                &IdentityBase::Current {
+                    event_id: id.to_hex()
+                },
+                &list
+            )
+            .unwrap(),
+            Some((id.to_hex(), 42))
+        );
+    }
 
     fn state(
         keys: &Keys,

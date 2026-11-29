@@ -73,7 +73,12 @@ class MarmotRelayTest {
           snapshot.privateMutes,
         ),
       )
-      val mutationBarrier = java.util.concurrent.atomic.AtomicReference<Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>?>()
+      class MutationBarrier {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Boolean>()
+      }
+      val mutationBarrier = java.util.concurrent.atomic.AtomicReference<MutationBarrier?>()
       val owner = SocialNativeOwner(
         storageRoot = File(root, "social").canonicalPath,
         allowLoopbackRelay = relay != null,
@@ -99,20 +104,27 @@ class MarmotRelayTest {
           checkNotNull(moderation(kit.refreshSocialMuteList(requested)).muteList)
         },
         writeIdentity = { request, check ->
-          mutationBarrier.get()?.let { (entered, release) ->
-            withContext(NonCancellable) {
-              entered.complete(Unit)
-              release.await()
+          val barrier = mutationBarrier.get()
+          var reachedMdk = false
+          try {
+            barrier?.let {
+              withContext(NonCancellable) {
+                it.entered.complete(Unit)
+                it.release.await()
+              }
             }
+            check()
+            val change = request.change as IdentityChange.SetMuteListEntry
+            val entry = change.entry as ListEntry.Word
+            val expected = (request.base as? IdentityBase.Current)?.eventId
+            reachedMdk = true
+            assertEquals(true, kit.setSocialMuteEntry(
+              request.account, "word", entry.word, change.privacy == ListPrivacy.PRIVATE,
+              change.present, expected,
+            ))
+          } finally {
+            barrier?.finished?.complete(reachedMdk)
           }
-          check()
-          val change = request.change as IdentityChange.SetMuteListEntry
-          val entry = change.entry as ListEntry.Word
-          val expected = (request.base as? IdentityBase.Current)?.eventId
-          assertEquals(true, kit.setSocialMuteEntry(
-            request.account, "word", entry.word, change.privacy == ListPrivacy.PRIVATE,
-            change.present, expected,
-          ))
         },
         postNotification = { _, _ -> },
       )
@@ -205,9 +217,8 @@ class MarmotRelayTest {
           assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(mutation, base, add, cancellation))
         }
 
-        val entered = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
-        mutationBarrier.set(entered to release)
+        val barrier = MutationBarrier()
+        mutationBarrier.set(barrier)
         val head = SocialCancellation().use { checkNotNull(session.currentIdentity(IdentityKind.MUTES, it)) }
         val revokedWord = ListEntry.Word("revoked mutation fixture")
         val mutation = async {
@@ -221,13 +232,14 @@ class MarmotRelayTest {
           }
         }
         try {
-          withTimeout(10_000) { entered.await() }
+          withTimeout(10_000) { barrier.entered.await() }
           owner.setAuthorization(session, enabled = true, unlocked = false)
           owner.setAuthorization(session, enabled = true, unlocked = true)
         } finally {
-          release.complete(Unit)
+          barrier.release.complete(Unit)
         }
         assertTrue(withTimeout(10_000) { mutation.await() }.isFailure)
+        assertFalse(withTimeout(10_000) { barrier.finished.await() })
         mutationBarrier.set(null)
         assertFalse(kit.refreshSocialMuteList(createdAccount).privateMutes.contains(listOf("word", revokedWord.word)))
       }
