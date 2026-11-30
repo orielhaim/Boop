@@ -43,7 +43,7 @@ export const socialBrowseHe: typeof import("./social-browse-en").socialBrowseEn 
     privateBookmarks: "סימניות פרטיות",
     privateListEntries: "פתיחת סימניות פרטיות ברשימה הזו",
     privateListTitle: "סימניות פרטיות ברשימה {{name}}",
-    privateBookmarksDescription: "פוסטים שנשמרו רק במכשיר הזה",
+    privateBookmarksDescription: "סימניות המוצפנות לחשבון שלך",
     limitedLists: "רשימת הרשימות אינה מלאה.",
     noLists: "רשימות ציבוריות יופיעו כאן כשיהיו זמינות.",
     configuredSources: "ממסרים שהוגדרו כמקורות",

@@ -1,6 +1,7 @@
 import AVFoundation
 import BoopSocial
 import ExpoModulesCore
+import Darwin
 import Foundation
 import ImageIO
 import UIKit
@@ -224,6 +225,67 @@ public final class BoopMarmotModule: Module {
         let token = try await self.socialBridge.begin(cancellationId)
         defer { Task { await self.socialBridge.end(cancellationId) } }
         let result = try await session.browseJson(requestJson: requestJson, cancellation: token)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        return result
+      }
+    }
+    AsyncFunction("socialAction") { (generation: String, requestJson: String, cancellationId: String) async throws -> String in
+      return try await socialProtocolCall {
+        guard requestJson.utf8.count <= 65_536, requestJson.first == "{" else { throw problem("SocialInvalidArgument") }
+        let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let result = try await session.actionJson(requestJson: requestJson, cancellation: token)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        return result
+      }
+    }
+    AsyncFunction("socialUploadAttachment") { (generation: String, uri: String, mime: String, server: String, cancellationId: String) async throws -> String in
+      return try await socialProtocolCall {
+        guard uri.utf8.count <= 4_096, (1...256).contains(mime.utf8.count),
+          (1...2_048).contains(server.utf8.count) else { throw problem("SocialInvalidArgument") }
+        let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+
+        let file = try socialPickerFile(uri)
+        let descriptor = file.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW) }
+        guard descriptor >= 0 else { throw problem("SocialUnsafeMedia") }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0,
+          (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+          metadata.st_size > 0 else {
+          close(descriptor)
+          throw problem("SocialInvalidMedia")
+        }
+        let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? input.close() }
+        guard metadata.st_size <= 32 * 1024 * 1024 else { throw problem("SocialMediaTooLarge") }
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        let source = try await session.beginPublicMediaUpload(cancellation: token)
+        defer { source.release() }
+
+        var uploaded = 0
+        var offset: UInt64 = 0
+        while true {
+          let chunk = try input.read(upToCount: 1024 * 1024) ?? Data()
+          if chunk.isEmpty { break }
+          uploaded += chunk.count
+          guard uploaded <= 32 * 1024 * 1024 else { throw problem("SocialMediaTooLarge") }
+          try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+          let nextOffset = try await session.appendPublicMedia(
+            source: source, offset: offset, bytes: Array(chunk), cancellation: token
+          )
+          guard nextOffset == UInt64(uploaded) else { throw problem("SocialNativeFailure") }
+          offset = nextOffset
+        }
+        guard uploaded > 0 else { throw problem("SocialInvalidMedia") }
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        let result = try await session.uploadAttachmentJson(
+          source: source, server: server, mime: mime, cancellation: token
+        )
         try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
         return result
       }
@@ -2164,6 +2226,28 @@ private actor AttachmentCancellation {
 }
 
 private let maxGroupImage = 4 * 1024 * 1024
+
+private func socialPickerFile(_ value: String) throws -> URL {
+  guard value.utf8.count <= 4_096, let input = URL(string: value), input.isFileURL,
+    input.host == nil || input.host?.isEmpty == true,
+    input.query == nil, input.fragment == nil else { throw problem("SocialUnsafeMedia") }
+  let file = input.resolvingSymlinksInPath().standardizedFileURL
+  guard file.isFileURL else { throw problem("SocialUnsafeMedia") }
+  let manager = FileManager.default
+  guard let caches = manager.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+    throw problem("SocialUnsafeMedia")
+  }
+  let cacheRoot = caches.resolvingSymlinksInPath().standardizedFileURL
+  let roots = ["ImagePicker", "DocumentPicker"].compactMap { name -> URL? in
+    let expected = cacheRoot.appendingPathComponent(name, isDirectory: true)
+    guard let values = try? expected.resourceValues(forKeys: [.isDirectoryKey]), values.isDirectory == true else { return nil }
+    let resolved = expected.resolvingSymlinksInPath().standardizedFileURL
+    guard resolved.path == expected.path else { return nil }
+    return resolved
+  }
+  guard roots.contains(where: { file.deletingLastPathComponent().path == $0.path }) else { throw problem("SocialUnsafeMedia") }
+  return file
+}
 
 private func searchResultDocument(_ row: UserDirectorySearchResultFfi) -> Document {
   ["key": row.accountIdHex, "profile": bridgeValue(row.profile.map { profileDocument(row.accountIdHex, $0, nil, false) })]

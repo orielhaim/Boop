@@ -7,7 +7,7 @@ use nostr::nips::nip25::ReactionBuilder;
 use nostr::nips::nip30::Nip30Tag;
 use nostr::prelude::{
     Coordinate, Event, EventBuilder, Filter, FinalizeUnsignedEvent, IntoEventBuilder, Kind,
-    PublicKey, Tag,
+    PublicKey, Tag, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -45,11 +45,26 @@ pub enum DraftContent {
         post: PostComposition,
         target: ContentTarget,
     },
+    Poll {
+        poll: crate::polls::PollComposition,
+    },
+    Article {
+        article: ArticleComposition,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct ArticleComposition {
+    pub identifier: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, uniffi::Record)]
 pub struct LocalDraft {
     pub id: String,
+    #[serde(serialize_with = "crate::browsing::decimal")]
     pub revision: u64,
     pub updated_at: i64,
     pub content: DraftContent,
@@ -62,7 +77,7 @@ pub struct DraftSummary {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum SocialReaction {
     Like,
     Dislike,
@@ -171,14 +186,29 @@ fn text_and_tags(post: &PostComposition) -> Result<(String, Vec<Tag>), SocialErr
 impl DraftContent {
     fn encode(&self) -> Result<String, SocialError> {
         match self {
-            Self::Post { post } => text_and_tags(post)?,
+            Self::Post { post } => {
+                text_and_tags(post)?;
+            }
             Self::Reply { post, parent }
             | Self::Quote {
                 post,
                 target: parent,
             } => {
                 Target::parse(parent)?;
-                text_and_tags(post)?
+                text_and_tags(post)?;
+            }
+            Self::Poll { poll } => poll.check_draft()?,
+            Self::Article { article } => {
+                if article.identifier.len() > 180
+                    || article.title.len() > 512
+                    || article
+                        .summary
+                        .as_ref()
+                        .is_some_and(|summary| summary.len() > 1024)
+                    || article.text.len() > crate::config::MAX_NOTE_BYTES
+                {
+                    return Err(SocialError::InvalidEvent);
+                }
             }
         };
         serde_json::to_string(self).map_err(|_| SocialError::InvalidEvent)
@@ -233,10 +263,34 @@ fn reply_builder(
 }
 
 fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, SocialError> {
+    if let DraftContent::Article { article } = content {
+        if !crate::lists::safe_text(&article.identifier, 180)
+            || !crate::lists::safe_text(&article.title, 512)
+            || article.text.trim().is_empty()
+        {
+            return Err(SocialError::InvalidEvent);
+        }
+        let mut article_builder = EventBuilder::new(Kind::from(30023u16), article.text)
+            .tag(Tag::identifier(article.identifier))
+            .tag(
+                Tag::parse(["title".to_owned(), article.title])
+                    .map_err(|_| SocialError::InvalidEvent)?,
+            );
+        if let Some(summary) = article.summary.filter(|value| !value.trim().is_empty()) {
+            article_builder = article_builder.tag(
+                Tag::parse(["summary".to_owned(), summary])
+                    .map_err(|_| SocialError::InvalidEvent)?,
+            );
+        }
+        return Ok(article_builder);
+    }
     let post = match &content {
         DraftContent::Post { post }
         | DraftContent::Reply { post, .. }
         | DraftContent::Quote { post, .. } => post,
+        DraftContent::Poll { .. } | DraftContent::Article { .. } => {
+            return Err(SocialError::InvalidEvent);
+        }
     };
     let (text, tags) = text_and_tags(post)?;
     let builder = match content {
@@ -268,6 +322,9 @@ fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, S
             EventBuilder::new(Kind::TextNote, text)
                 .tag(quote)
                 .tag(Tag::public_key(event.pubkey))
+        }
+        DraftContent::Poll { .. } | DraftContent::Article { .. } => {
+            return Err(SocialError::InvalidEvent);
         }
     };
     Ok(builder.tags(tags))
@@ -358,19 +415,47 @@ impl SocialSession {
                 }
                 session.ensure_blocks(&operation).await?;
                 let account = session.account_signer()?.account;
-                let unsigned = session
+                let (unsigned, destinations) = session
                     .with_store(&operation, |store| {
                         let action = action(&store.private)?;
-                        let unsigned =
-                            build(&interaction_view(store, account, &operation)?, action)?
-                                .finalize_unsigned(account);
+                        let (unsigned, destinations) =
+                            if let Action::Compose(DraftContent::Poll { poll }) = action {
+                                interaction_view(store, account, &operation)?;
+                                let relays = crate::routing::relays(&store.private)?
+                                    .into_iter()
+                                    .filter(|relay| relay.write)
+                                    .map(|relay| relay.url)
+                                    .take(crate::polls::MAX_RELAYS)
+                                    .collect::<Vec<_>>();
+                                if relays.is_empty() {
+                                    return Err(SocialError::InvalidConfiguration);
+                                }
+                                let (poll, destinations) =
+                                    poll.build(relays, session.options.allow_loopback_relay)?;
+                                if poll.ends_at.is_some_and(|ends| ends <= Timestamp::now()) {
+                                    return Err(SocialError::InvalidEvent);
+                                }
+                                (poll.finalize_unsigned(account), Some(destinations))
+                            } else {
+                                (
+                                    build(&interaction_view(store, account, &operation)?, action)?
+                                        .finalize_unsigned(account),
+                                    None,
+                                )
+                            };
                         crate::protocol::validate_unsigned(&unsigned)?;
-                        Ok(unsigned)
+                        Ok((unsigned, destinations))
                     })
                     .await?;
-                session
-                    .enqueue_with_discovery(&network, &operation, &token, &request, &unsigned)
-                    .await
+                if let Some(destinations) = destinations {
+                    session
+                        .enqueue_to(&operation, &token, &request, &unsigned, destinations)
+                        .await
+                } else {
+                    session
+                        .enqueue_with_discovery(&network, &operation, &token, &request, &unsigned)
+                        .await
+                }
             },
         )
         .await
@@ -582,6 +667,33 @@ impl SocialSession {
         }).await
     }
 
+    pub(crate) async fn editor_drafts(self: Arc<Self>) -> Result<Vec<LocalDraft>, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session
+                    .with_store(&operation, |store| {
+                        let mut query = store
+                            .private
+                            .prepare_cached(
+                                "SELECT id FROM social_drafts ORDER BY updated_at DESC, id",
+                            )
+                            .map_err(private_error)?;
+                        let ids = query
+                            .query_map([], |row| row.get::<_, String>(0))
+                            .map_err(private_error)?;
+                        ids.map(|id| {
+                            read_draft(&store.private, &id.map_err(private_error)?)?
+                                .ok_or(SocialError::PrivateStorage)
+                        })
+                        .collect()
+                    })
+                    .await
+            },
+        )
+        .await
+    }
+
     pub async fn update_draft(
         self: Arc<Self>,
         id: String,
@@ -598,6 +710,9 @@ impl SocialSession {
                             read_draft(&store.private, &id)?.ok_or(SocialError::DraftNotFound)?;
                         if previous.revision != expected_revision {
                             return Err(SocialError::DraftConflict);
+                        }
+                        if previous.content == content {
+                            return Ok(previous);
                         }
                         let revision = previous
                             .revision

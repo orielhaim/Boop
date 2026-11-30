@@ -426,6 +426,49 @@ async fn upload_staging_is_bounded_and_retired_with_the_account(
 }
 
 #[rstest]
+#[case::follow(true)]
+#[case::bookmark_list(false)]
+#[tokio::test]
+async fn an_opposing_replaceable_edit_cannot_succeed_against_an_unpublished_head(
+    #[future(awt)] account: TestAccount,
+    #[case] follow: bool,
+) {
+    use serde_json::json;
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let mut relay = TestRelay::run(History::Eose, vec![], true).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let author = Keys::generate().public_key().to_hex();
+    let action = |present: bool, token: &str| {
+        let request = if follow {
+            json!({"kind": "follow", "token": token, "pubkey": author, "following": present})
+        } else {
+            json!({
+                "kind": "edit_list", "token": token, "base": null,
+                "address": {"kind": "follow_set", "identifier": "test-list"},
+                "change": {"kind": "entry", "entry": {"kind": "public_key", "value": author}, "present": present, "privacy": "public"}
+            })
+        };
+        session
+            .clone()
+            .action_json(request.to_string(), SocialCancellation::new())
+    };
+    action(true, "pending-add").await.unwrap();
+    relay.next_published().await;
+    assert!(matches!(
+        action(false, "opposing-remove").await,
+        Err(SocialError::IdentityConflict)
+    ));
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
 #[tokio::test]
 async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
     #[future(awt)] account: TestAccount,
@@ -1574,6 +1617,84 @@ async fn poll_creation_and_vote_use_the_declared_relay_and_update_presentation(
         .await
         .unwrap();
     engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn editor_publishes_a_restored_poll_and_article_using_draft_revisions(
+    #[future(awt)] account: TestAccount,
+) {
+    use serde_json::{Value, json};
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let mut relay = TestRelay::run(History::Eose, vec![], false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let action = |request: Value| {
+        session
+            .clone()
+            .action_json(request.to_string(), SocialCancellation::new())
+    };
+    let poll = json!({ "Poll": { "poll": {
+        "question": "Which route?",
+        "choices": [{"id":"one","label":"First"},{"id":"two","label":"Second"}],
+        "multiple": false,
+        "ends_at": Timestamp::now().as_secs() + 120,
+    }}});
+    let article = json!({ "Article": { "article": {
+        "identifier":"public-article",
+        "title":"A day outside",
+        "summary":"The first walk",
+        "text":"# The trail",
+    }}});
+    let mut ids = Vec::new();
+    for (content, kind) in [(poll, 1068), (article, 30023)] {
+        let draft: Value = serde_json::from_str(
+            &action(json!({"kind":"create_draft","content":content}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(draft["revision"], "1");
+        assert_eq!(draft["content"], content);
+        let id = draft["id"].as_str().unwrap();
+        ids.push(id.to_owned());
+        assert!(matches!(
+            action(json!({"kind":"update_draft","id":id,"revision":"2","content":content})).await,
+            Err(SocialError::DraftConflict)
+        ));
+        let queued: Value = serde_json::from_str(
+            &action(json!({"kind":"publish_draft","id":id,"revision":"1"}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let published = relay.next_published().await;
+        assert_eq!(published.kind.as_u16(), kind);
+        let token = queued["token"].as_str().unwrap();
+        let receipt = await_publication(&session, token, Duration::from_secs(10), |status| {
+            status.state == PublicationState::Acknowledged && !status.local_cache_pending
+        })
+        .await;
+        assert_eq!(receipt.event_id.unwrap(), published.id.to_hex());
+    }
+    let drafts: Vec<Value> =
+        serde_json::from_str(&action(json!({"kind":"drafts"})).await.unwrap()).unwrap();
+    assert_eq!(drafts.len(), 2);
+    assert!(
+        drafts
+            .iter()
+            .all(|draft| ids.contains(&draft["id"].as_str().unwrap().to_owned()))
+    );
+    let outbox: Vec<Value> =
+        serde_json::from_str(&action(json!({"kind":"publications"})).await.unwrap()).unwrap();
+    assert_eq!(outbox.len(), 2);
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
 }
 
 #[rstest]
@@ -5144,7 +5265,7 @@ async fn lost_ack_retries_the_original_signed_event_after_account_reopen(
         engine,
         session,
         signer,
-        ..
+        _root,
     } = account;
     let mut stable = TestRelay::run(History::Eose, vec![], false).await;
     let mut unreliable = TestRelay::run(History::Eose, vec![], true).await;
@@ -5153,17 +5274,22 @@ async fn lost_ack_retries_the_original_signed_event_after_account_reopen(
         .configure_relays(vec![write_relay(&stable.url), write_relay(&unreliable.url)])
         .await
         .unwrap();
-    let enqueue = |active: Arc<SocialSession>| {
-        active.publish_post(
-            "note-1".into(),
-            common::text_post("durable note"),
-            SocialCancellation::new(),
-        )
-    };
-    enqueue(session.clone()).await.unwrap();
+    let draft = session
+        .clone()
+        .create_draft(common::text_post("durable note"))
+        .await
+        .unwrap();
+    let request =
+        serde_json::json!({ "kind": "publish_draft", "id": draft.id, "revision": "1" }).to_string();
+    let token = format!("draft:{}:1", draft.id);
+    let enqueue =
+        |active: Arc<SocialSession>| active.action_json(request.clone(), SocialCancellation::new());
+    let queued: serde_json::Value =
+        serde_json::from_str(&enqueue(session.clone()).await.unwrap()).unwrap();
+    assert_eq!(queued["token"], token);
     let first = unreliable.next_published().await;
     assert_eq!(stable.next_published().await.as_json(), first.as_json());
-    let uncertain = await_publication(&session, "note-1", Duration::from_secs(15), |status| {
+    let uncertain = await_publication(&session, &token, Duration::from_secs(15), |status| {
         status
             .relays
             .iter()
@@ -5183,14 +5309,36 @@ async fn lost_ack_retries_the_original_signed_event_after_account_reopen(
     engine.clone().retire(session.generation()).await.unwrap();
     assert!(matches!(enqueue(session).await, Err(SocialError::Retired)));
 
+    engine.shutdown().await.unwrap();
+    let engine = SocialEngine::new(options(&_root, 2500, true)).unwrap();
     let reopened = enable(&engine, &signer).await;
-    assert_eq!(
-        enqueue(reopened.clone()).await.unwrap().event_id,
-        uncertain.event_id
-    );
+    let drafts: serde_json::Value = serde_json::from_str(
+        &reopened
+            .clone()
+            .action_json(r#"{"kind":"drafts"}"#.into(), SocialCancellation::new())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(drafts[0]["content"]["Post"]["post"]["text"], "durable note");
+    let saved = reopened
+        .clone()
+        .update_draft(draft.id, draft.revision, common::text_post("durable note"))
+        .await
+        .unwrap();
+    assert_eq!(saved.revision, draft.revision);
+    let repeated_receipt: serde_json::Value =
+        serde_json::from_str(&enqueue(reopened.clone()).await.unwrap()).unwrap();
+    assert_eq!(repeated_receipt["event_id"], first.id.to_hex());
+    let retry = reopened
+        .clone()
+        .retry_publication(token.clone())
+        .await
+        .unwrap();
+    assert_eq!(retry.event_id, uncertain.event_id);
     let repeated = unreliable.next_published().await;
     assert_eq!(repeated.as_json(), first.as_json());
-    let done = await_publication(&reopened, "note-1", Duration::from_secs(15), |status| {
+    let done = await_publication(&reopened, &token, Duration::from_secs(15), |status| {
         status.state == PublicationState::Replicated
     })
     .await;

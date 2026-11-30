@@ -17,6 +17,7 @@ import type {
 } from "@/core/social/native";
 import { useTheme } from "@/theme";
 import { SocialMedia, SocialMediaGallery } from "./media";
+import { SocialPostInteractions } from "./interactions";
 
 type CustomEmoji = { label: string; url: string };
 
@@ -181,12 +182,12 @@ export const SocialPostRow = memo(function SocialPostRow({
               onProfile={onProfile}
             />
           ) : null}
-          {post.poll ? <PollCard poll={post.poll} /> : null}
           <Engagement
             post={post}
             onTarget={focused ? undefined : onTarget}
             onEmoji={setEmoji}
           />
+          <SocialPostInteractions post={post} visible={visible} />
           {emoji && visible ? (
             <GlassSheet
               open
@@ -486,30 +487,6 @@ function TargetCard({
         {targetLabel(target)}
       </Ink>
     </Pressable>
-  );
-}
-
-function PollCard({ poll }: { poll: SocialPost["poll"] }) {
-  const { t } = useTranslation("social");
-  if (!poll) return null;
-  return (
-    <View style={styles.poll}>
-      {poll.choices.map(({ choice, known_votes, selected }) => (
-        <View key={choice.id} style={styles.pollChoice}>
-          <Ink style={styles.pollLabel}>
-            {selected
-              ? `${choice.label} · ${t("post.yourVote")}`
-              : choice.label}
-          </Ink>
-          <Ink kind="caption" muted>
-            {t("post.knownVotes", { count: known_votes })}
-          </Ink>
-        </View>
-      ))}
-      <Ink kind="caption" muted>
-        {poll.scan_limited ? t("post.pollPartial") : t("post.pollObserved")}
-      </Ink>
-    </View>
   );
 }
 

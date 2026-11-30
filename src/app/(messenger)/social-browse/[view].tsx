@@ -1,4 +1,4 @@
-import { useIsFocused, useLocalSearchParams } from "expo-router";
+import { router, useIsFocused, useLocalSearchParams } from "expo-router";
 import { useMemo } from "react";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -12,6 +12,7 @@ import {
   SocialSearchScreen,
 } from "@/components/social/browse-screens";
 import { SocialFeed } from "@/components/social/following";
+import { SocialListEditor } from "@/components/social/list-editor";
 import { SocialEmptyState } from "@/components/social/empty-state";
 import { useSocialNavigation } from "@/components/social/navigation";
 import { Screen } from "@/components/ui/kit";
@@ -60,11 +61,40 @@ function SocialBrowse() {
   const feed = useMemo(() => routeValue(source, feedSourceSchema), [source]);
   const thread = useMemo(() => routeValue(target, targetSchema), [target]);
   const replyId = hexId.safeParse(reply);
+  if (view === "manage-lists") {
+    return (
+      <Screen
+        scroll={false}
+        navigationHeader={<ScreenHeader title={t("listEditor.title")} />}
+      >
+        <SocialListEditor />
+      </Screen>
+    );
+  }
   if (view === "search" || view === "notifications" || view === "library") {
     return (
       <Screen
         scroll={false}
-        navigationHeader={<ScreenHeader title={t(view)} />}
+        navigationHeader={
+          <ScreenHeader
+            title={t(view)}
+            action={
+              view === "library" ? (
+                <CompactAction
+                  icon="edit"
+                  iconOnly
+                  label={t("listEditor.title")}
+                  onPress={() =>
+                    router.push({
+                      pathname: "/social-browse/[view]",
+                      params: { view: "manage-lists" },
+                    })
+                  }
+                />
+              ) : undefined
+            }
+          />
+        }
       >
         {view === "search" ? (
           <SocialSearchScreen />

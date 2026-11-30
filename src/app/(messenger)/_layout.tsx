@@ -107,6 +107,12 @@ export default function MessengerLayout() {
                 name="social-browse/[view]"
                 options={{ ...push, inactiveBehavior: "keep" }}
               />
+              <BlankStack.Screen
+                name="social-compose"
+                options={{ ...modal, gestureEnabled: false }}
+              />
+              <BlankStack.Screen name="social-compose/drafts" />
+              <BlankStack.Screen name="social-compose/publications" />
             </BlankStack.Protected>
             <BlankStack.Protected guard={chats}>
               <BlankStack.Screen name="connect" options={modal} />

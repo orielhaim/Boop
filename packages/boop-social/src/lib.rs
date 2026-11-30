@@ -1,3 +1,4 @@
+mod actions;
 mod browsing;
 mod compose;
 mod config;
@@ -31,8 +32,8 @@ mod window;
 mod window_sync;
 
 pub use compose::{
-    DraftContent, DraftSummary, LocalDraft, PostComposition, ProfileLookup, ProfileView,
-    SocialReaction,
+    ArticleComposition, DraftContent, DraftSummary, LocalDraft, PostComposition, ProfileLookup,
+    ProfileView, SocialReaction,
 };
 pub use config::{SessionPolicy, SocialOptions};
 pub use content::{ContentDocument, ContentFormat, ContentMark, ContentNode};
@@ -63,7 +64,7 @@ pub use notifications::{
     HostNotification, NotificationCoverage, NotificationDelivery, NotificationKind,
     NotificationPage, SocialNotification,
 };
-pub use polls::{PollChoice, PollDraft, PollResult, PollView};
+pub use polls::{PollChoice, PollComposition, PollDraft, PollResult, PollView};
 pub use presentation::{
     AuthorRelationship, ContentReference, ContentTarget, EngagementSummary, PostKind, PostPreview,
     PostView, PostVisibility, ProfileSummary, ReactionLabel, ReactionSummary,

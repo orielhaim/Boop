@@ -12,7 +12,11 @@ import { router, useIsFocused } from "expo-router";
 import { TabTrigger, useTabsWithTriggers } from "expo-router/ui";
 import { DirectionalTabs } from "@/components/navigation/directional-tabs";
 import { dockPhysicalOrder } from "@/components/navigation/dock-geometry";
-import { resolveTabPressTarget } from "@/components/navigation/tab-travel";
+import {
+  resolveTabPressTarget,
+  tabActionMotion,
+  type TabFrame,
+} from "@/components/navigation/tab-travel";
 import { TabFabVisibility } from "@/components/navigation/tab-fab-visibility";
 import {
   useCallback,
@@ -24,6 +28,11 @@ import {
 import { useTranslation } from "react-i18next";
 import { StyleSheet, View } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+} from "react-native-reanimated";
+import { useScreenAnimation } from "react-native-screen-transitions";
 import { scheduleOnUI } from "react-native-worklets";
 import { Icon, tapFeedback } from "@/components/ui/kit";
 import { CountBadge } from "@/components/kinetik/count-badge";
@@ -37,6 +46,7 @@ import {
   useTabBarBottomOffset,
 } from "@/components/ui/tab-bar-insets";
 import { useAccountMarmotWindow } from "@/components/messages/marmot-window";
+import { useMarmotChatLists } from "@/components/messages/marmot-chat-lists";
 import { marmot } from "@/core/marmot/native";
 import { directionFor, namespaces, resolveLanguage } from "@/i18n";
 import { useFeatureNavigation, useLocal } from "@/services/local-context";
@@ -80,6 +90,9 @@ function DockNavigator() {
   const chatsEnabled = layout.primary.includes("chats");
   const showIdentitySheet = useIdentitySheet();
   const [chatsVisible, setChatsVisible] = useState(true);
+  const { inbox, inboxEmpty } = useMarmotChatLists();
+  const chatsCanShowFab =
+    chatsVisible && Boolean(inbox.snapshot) && !inboxEmpty;
   const { snapshot } = useAccountMarmotWindow(
     marmot.openAttention,
     chatsEnabled,
@@ -184,6 +197,9 @@ function DockNavigator() {
   });
   const activeRoute = state.routes[state.index];
   const active = activeRoute?.name;
+  const tabFrame = useSharedValue<TabFrame>({ to: active, sign: 1 });
+  const tabProgress = useSharedValue(1);
+  const stackAnimation = useScreenAnimation();
 
   useLayoutEffect(() => {
     if (!focused || active !== "index") return;
@@ -329,11 +345,28 @@ function DockNavigator() {
       params &&
       "section" in params &&
       params.section === "calls");
-  const showFab =
-    !keyboardVisible &&
-    ((active === "chats" && chatsEnabled && chatsVisible) ||
-      active === "people" ||
-      callsActive);
+  const socialActive = active === "social" && layout.social === "social";
+  const fabTabs = useMemo(
+    () => [
+      ...layout.primary.filter((name) => name !== "chats" || chatsCanShowFab),
+      ...(layout.social ? [layout.social] : []),
+    ],
+    [chatsCanShowFab, layout.primary, layout.social],
+  );
+  const hideFabForKeyboard = focused && keyboardVisible;
+  const fabInteractive =
+    focused && !hideFabForKeyboard && fabTabs.some((name) => name === active);
+  const fabMotion = useAnimatedStyle(() => {
+    const tab = tabActionMotion(tabFrame.get(), tabProgress.get(), fabTabs);
+    const cover = Math.max(
+      0,
+      Math.min(1, stackAnimation.get()?.next?.progress ?? 0),
+    );
+    return {
+      opacity: hideFabForKeyboard ? 0 : tab.opacity * (1 - cover),
+      transform: [{ translateX: `${tab.x}%` }],
+    };
+  });
   const actionColor = colors.outgoingInk;
   const scanAction = {
     label: t("contacts:scanQr"),
@@ -370,11 +403,17 @@ function DockNavigator() {
                 scanAction,
               ],
         }
-      : {
-          mode: "action" as const,
-          label: t("chatKit:labels.chatListNewChat"),
-          onPress: () => showIdentitySheet("newConversation"),
-        };
+      : socialActive
+        ? {
+            mode: "action" as const,
+            label: t("social:compose"),
+            onPress: () => router.push("/social-compose"),
+          }
+        : {
+            mode: "action" as const,
+            label: t("chatKit:labels.chatListNewChat"),
+            onPress: () => showIdentitySheet("newConversation"),
+          };
 
   return (
     <GlassBackdropProvider>
@@ -385,6 +424,8 @@ function DockNavigator() {
               <GlassBackdropTarget>
                 <DirectionalTabs
                   active={active}
+                  frame={tabFrame}
+                  progress={tabProgress}
                   order={order}
                   warmRoutes={order}
                   style={{ direction }}
@@ -392,24 +433,30 @@ function DockNavigator() {
                 />
               </GlassBackdropTarget>
             </TabFabVisibility.Provider>
-            {showFab && (
-              <ScreenInsets
-                edges={["left", "right"]}
-                pointerEvents="box-none"
-                style={StyleSheet.absoluteFill}
+            <ScreenInsets
+              edges={["left", "right"]}
+              pointerEvents="box-none"
+              style={StyleSheet.absoluteFill}
+            >
+              <Animated.View
+                pointerEvents={fabInteractive ? "box-none" : "none"}
+                accessibilityElementsHidden={!fabInteractive}
+                importantForAccessibility={
+                  fabInteractive ? "auto" : "no-hide-descendants"
+                }
+                style={[styles.fabContent, fabMotion]}
               >
-                <View pointerEvents="box-none" style={styles.fabContent}>
-                  <MorphFab
-                    {...fabProps}
-                    closeLabel={t("common:close")}
-                    rtl={direction === "rtl"}
-                    trigger={
-                      <Icon name="add" size={29} color={colors.outgoingInk} />
-                    }
-                  />
-                </View>
-              </ScreenInsets>
-            )}
+                <MorphFab
+                  {...fabProps}
+                  interactive={fabInteractive}
+                  closeLabel={t("common:close")}
+                  rtl={direction === "rtl"}
+                  trigger={
+                    <Icon name="add" size={29} color={colors.outgoingInk} />
+                  }
+                />
+              </Animated.View>
+            </ScreenInsets>
             {dock}
           </NavigationContent>
         </View>

@@ -29,6 +29,7 @@ import {
   useSocialRelays,
   useSocialSession,
 } from "@/components/social/use-window";
+import { SocialFollowButton } from "@/components/social/interactions";
 
 type ProfileSummary = SocialProfileView["profile"];
 type NotificationRecord = SocialNotificationPage["notifications"][number];
@@ -504,6 +505,14 @@ export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
         >
           <Ink>{currentProfile.website}</Ink>
         </Pressable>
+      ) : null}
+      {currentRelationship &&
+      currentRelationship.public_key !== session?.account ? (
+        <SocialFollowButton
+          publicKey={publicKey}
+          following={currentRelationship.follows}
+          active={focused}
+        />
       ) : null}
       {currentState?.failed ? (
         <Ink muted>

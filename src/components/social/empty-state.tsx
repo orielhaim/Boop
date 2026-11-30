@@ -17,8 +17,11 @@ type Scene =
   | "profile"
   | "thread"
   | "replies"
+  | "drafts"
+  | "publications"
   | "library"
   | "list"
+  | "manageLists"
   | "hashtag"
   | "relay"
   | "unavailable";
@@ -256,6 +259,7 @@ function SocialArtwork({ scene }: { scene: Scene }) {
       break;
     case "list":
     case "library":
+    case "manageLists":
       composition = (
         <>
           <Tile x={57} y={20} w={93} h={104} tilt="14deg">
@@ -267,7 +271,50 @@ function SocialArtwork({ scene }: { scene: Scene }) {
             <Lines wide={53} />
           </Tile>
           <Tile x={124} y={69} w={47} h={47} round raised>
-            <Mark name={scene === "library" ? "archive" : "people"} size={26} />
+            <Mark
+              name={
+                scene === "library"
+                  ? "archive"
+                  : scene === "manageLists"
+                    ? "add"
+                    : "people"
+              }
+              size={26}
+            />
+          </Tile>
+        </>
+      );
+      break;
+    case "drafts":
+      composition = (
+        <>
+          <Tile x={35} y={27} w={99} h={92} tilt="-13deg">
+            <Lines wide={51} />
+          </Tile>
+          <Tile x={68} y={18} w={91} h={109} tilt="7deg" raised>
+            <Lines wide={49} />
+            <Lines wide={47} />
+            <Lines wide={39} />
+          </Tile>
+          <Tile x={126} y={78} w={47} h={47} round raised>
+            <Mark name="edit" size={26} />
+          </Tile>
+          <Dot x={33} y={102} />
+        </>
+      );
+      break;
+    case "publications":
+      composition = (
+        <>
+          <Track x={28} y={42} w={150} h={66} angle="-27deg" />
+          <Track x={40} y={54} w={131} h={45} angle="-27deg" />
+          <Dot x={31} y={88} size={13} />
+          <Dot x={164} y={42} />
+          <Tile x={63} y={34} w={82} h={78} tilt="-11deg" raised>
+            <Mark name="send" size={42} />
+          </Tile>
+          <Tile x={131} y={83} w={35} h={35} round raised>
+            <Mark name="history" size={19} />
           </Tile>
         </>
       );

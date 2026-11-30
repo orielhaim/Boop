@@ -156,7 +156,6 @@ class MarmotRelayTest {
 
       if (relay != null) {
         session.configureRelays(listOf(RelayConfig(url = relay, read = true, write = true, discovery = false)))
-        val token = UUID.randomUUID().toString()
         val draft = session.createDraft(DraftContent.Post(PostComposition(
           text = "Published through the controlled local relay",
           hashtags = emptyList(),
@@ -172,7 +171,13 @@ class MarmotRelayTest {
             alt = null,
           )),
         )))
-        SocialCancellation().use { session.publishDraft(token, draft.id, draft.revision, it) }
+        val request = JSONObject().put("kind", "publish_draft")
+          .put("id", draft.id).put("revision", draft.revision.toString())
+        val token = "draft:${draft.id}:${draft.revision}"
+        SocialCancellation().use {
+          val receipt = JSONObject(session.actionJson(request.toString(), it))
+          assertEquals(token, receipt.getString("token"))
+        }
         var publishedId: String? = null
         withTimeout(10_000) {
           while (publishedId == null) {
@@ -191,6 +196,10 @@ class MarmotRelayTest {
         assertEquals(128, cached.getString("sig").length)
         assertTrue(cached.getString("content").endsWith("https://cdn.example.org/fixture.png"))
         assertTrue(session.recentCachedNotesJson(10u).any { JSONObject(it).getString("id") == publishedId })
+        SocialCancellation().use {
+          val receipt = JSONObject(session.actionJson(request.toString(), it))
+          assertEquals(publishedId, receipt.getString("event_id"))
+        }
         session.discardDraft(draft.id, draft.revision)
         assertNull(session.readDraft(draft.id))
 

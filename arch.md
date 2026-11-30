@@ -716,6 +716,12 @@ Implement a shared composer for:
 
 Use existing Boop input components, media pickers, keyboard integration, and visual conventions.
 
+Open the composer from the shared floating plus button above the dock on Following
+and Discover. The tab navigator keeps the button stationary and updates its action
+between tabs that share it. When only one page has the button, it fades with that
+page's transition. Keep Drafts and Publish in the header. Keep the
+public audience indicator and composition tools above the system keyboard.
+
 The composer must clearly distinguish a public post from a private message.
 
 Never reuse a private chat draft as a public post implicitly.
@@ -758,6 +764,11 @@ The user-facing presentation may simplify these states, but it must not misrepre
 
 Retry an existing operation using its original token.
 
+Use the encrypted draft ID and revision to identify a composer submission. An unchanged
+save preserves the revision, so a repeated submit after an interrupted response opens
+the same receipt. The publication outbox reads its status and per-relay evidence from
+the SDK.
+
 Never create a duplicate signed event merely because the first publication acknowledgment was lost.
 
 Do not claim global delivery or replication across the entire Nostr network.
@@ -799,6 +810,10 @@ Require deliberate user action before publishing private local media publicly.
 Respect profile-image privacy, sensitive-media policies, bandwidth constraints, and foreground authorization.
 
 Do not bypass the SDK's destination validation or checked media transport.
+
+Public upload accepts explicit selections from the system picker's cache. The native
+bridge streams the selected bytes through account-scoped SDK staging. Successful
+public descriptors can be saved with an encrypted draft.
 
 ## Phase 3 completion criteria
 

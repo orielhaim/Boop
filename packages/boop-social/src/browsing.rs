@@ -14,14 +14,21 @@ pub(crate) fn decimal<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok
     serializer.serialize_str(&value.to_string())
 }
 
-fn read<T: for<'de> Deserialize<'de>>(value: &str) -> Result<T, SocialError> {
-    if value.len() > 24 * 1024 {
+pub(crate) fn read_limited<T: for<'de> Deserialize<'de>>(
+    value: &str,
+    bytes: usize,
+) -> Result<T, SocialError> {
+    if value.len() > bytes {
         return Err(SocialError::InvalidConfiguration);
     }
     serde_json::from_str(value).map_err(|_| SocialError::InvalidConfiguration)
 }
 
-fn write(value: impl Serialize) -> Result<String, SocialError> {
+fn read<T: for<'de> Deserialize<'de>>(value: &str) -> Result<T, SocialError> {
+    read_limited(value, 24 * 1024)
+}
+
+pub(crate) fn write(value: impl Serialize) -> Result<String, SocialError> {
     serde_json::to_string(&value).map_err(|_| SocialError::Runtime)
 }
 

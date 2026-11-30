@@ -154,7 +154,12 @@ export function MarmotInbox({
   const [archived, setArchived] = useState(false);
   const [search, setSearch] = useState<string | null>(null);
   const term = useDeferredValue(search)?.trim();
-  const { inbox, archive, invitations: pending } = useMarmotChatLists();
+  const {
+    inbox,
+    inboxEmpty,
+    archive,
+    invitations: pending,
+  } = useMarmotChatLists();
   const openSearch = useCallback(
     () =>
       marmot.openChatList(archived ? "archived" : "chats", { search: term }),
@@ -272,20 +277,13 @@ export function MarmotInbox({
         emptyPreview,
       );
     });
-  const showEmptyInbox = Boolean(
-    snapshot &&
-    !snapshot.hasMoreAfter &&
-    !search &&
-    !term &&
-    !archived &&
-    !invitations &&
-    chats.every((chat) => chat.isArchived),
-  );
+  const showEmptyInbox =
+    inboxEmpty && !search && !term && !archived && !invitations;
   const updateFab = useCallback(
     (visible: boolean) => {
-      setChatsFabVisible?.(visible && !showEmptyInbox);
+      setChatsFabVisible?.(visible);
     },
-    [setChatsFabVisible, showEmptyInbox],
+    [setChatsFabVisible],
   );
   const emptyInbox = showEmptyInbox ? (
     <EmptyInbox

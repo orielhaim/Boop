@@ -49,6 +49,7 @@ import { PuzzlePieceIcon } from "phosphor-react-native/src/icons/PuzzlePiece";
 import { GlobeIcon } from "phosphor-react-native/src/icons/Globe";
 import { GlobeHemisphereWestIcon } from "phosphor-react-native/src/icons/GlobeHemisphereWest";
 import { HardDriveIcon } from "phosphor-react-native/src/icons/HardDrive";
+import { HeartIcon } from "phosphor-react-native/src/icons/Heart";
 import { HeadphonesIcon } from "phosphor-react-native/src/icons/Headphones";
 import { InfoIcon } from "phosphor-react-native/src/icons/Info";
 import { KeyIcon } from "phosphor-react-native/src/icons/Key";
@@ -73,6 +74,7 @@ import { PlusIcon } from "phosphor-react-native/src/icons/Plus";
 import { PlusCircleIcon } from "phosphor-react-native/src/icons/PlusCircle";
 import { PushPinIcon } from "phosphor-react-native/src/icons/PushPin";
 import { QrCodeIcon } from "phosphor-react-native/src/icons/QrCode";
+import { QuotesIcon } from "phosphor-react-native/src/icons/Quotes";
 import { RepeatIcon } from "phosphor-react-native/src/icons/Repeat";
 import { RepeatOnceIcon } from "phosphor-react-native/src/icons/RepeatOnce";
 import { ShareFatIcon } from "phosphor-react-native/src/icons/ShareFat";
@@ -138,6 +140,8 @@ const icons = {
   bell: BellIcon,
   bellOff: BellSlashIcon,
   bookmark: BookmarkSimpleIcon,
+  heart: HeartIcon,
+  quote: QuotesIcon,
   compass: CompassIcon,
   hashtag: HashIcon,
   more: DotsThreeIcon,

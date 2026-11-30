@@ -44,6 +44,7 @@ const post = (id: string, text: string): SocialPost => ({
     known_quotes: 0,
     reactions: [],
     your_reactions: [],
+    your_repost: false,
     scan_limited: false,
   },
   poll: null,

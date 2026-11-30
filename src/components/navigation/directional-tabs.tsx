@@ -28,15 +28,17 @@ export function DirectionalTabs({
   warmRoutes,
   style,
   reduceMotion,
+  frame,
+  progress,
 }: {
   active: string | undefined;
   order: string[];
   warmRoutes: readonly string[];
   style: ViewStyle;
   reduceMotion: boolean;
+  frame: SharedValue<TabFrame>;
+  progress: SharedValue<number>;
 }) {
-  const frame = useSharedValue<TabFrame>({ to: active, sign: 1 });
-  const progress = useSharedValue(1);
   const orderKey = useMemo(() => order.join("\u0000"), [order]);
   const previousOrderKey = useRef(orderKey);
   const { pageIntent, committedRoute } = useDockMotion();

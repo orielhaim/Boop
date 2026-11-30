@@ -117,6 +117,18 @@ type Bridge = {
     cancellationId: string,
   ): Promise<unknown>;
   socialCloseMedia(generation: string, id: string): Promise<void>;
+  socialAction(
+    generation: string,
+    request: string,
+    cancellationId: string,
+  ): Promise<string>;
+  socialUploadAttachment(
+    generation: string,
+    uri: string,
+    mime: string,
+    server: string,
+    cancellationId: string,
+  ): Promise<string>;
   socialCancel(cancellationId: string): Promise<void>;
 };
 
@@ -152,6 +164,40 @@ async function cancellable<T>(
 
 function checkCancellation(signal?: AbortSignal) {
   if (signal?.aborted) throw new SocialBridgeError("SocialCancelled");
+}
+
+export function socialActionJson(
+  handle: SocialSessionHandle,
+  request: unknown,
+  signal?: AbortSignal,
+) {
+  return cancellable(signal, async (id) => {
+    const result = await native().socialAction(
+      handle.generation,
+      JSON.stringify(request),
+      id,
+    );
+    checkCancellation(signal);
+    return result;
+  });
+}
+
+export function socialUploadAttachmentJson(
+  handle: SocialSessionHandle,
+  { uri, mime, server }: { uri: string; mime: string; server: string },
+  signal?: AbortSignal,
+) {
+  return cancellable(signal, async (id) => {
+    const result = await native().socialUploadAttachment(
+      handle.generation,
+      uri,
+      mime,
+      server,
+      id,
+    );
+    checkCancellation(signal);
+    return result;
+  });
 }
 
 export async function activateSocial(

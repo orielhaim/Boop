@@ -101,6 +101,7 @@ pub struct EngagementSummary {
     pub known_quotes: u32,
     pub reactions: Vec<ReactionSummary>,
     pub your_reactions: Vec<ReactionLabel>,
+    pub your_repost: bool,
     pub scan_limited: bool,
 }
 
@@ -1736,7 +1737,10 @@ fn aggregate_engagement(
                         }
                     }
                 }
-                Kind::Repost | Kind::GenericRepost => summary.known_reposts += 1,
+                Kind::Repost | Kind::GenericRepost => {
+                    summary.known_reposts += 1;
+                    summary.your_repost |= event.pubkey == viewer;
+                }
                 Kind::TextNote | Kind::Comment if valid_reply(event, target) => {
                     summary.known_replies += 1;
                 }

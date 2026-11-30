@@ -45,7 +45,7 @@ export const socialBrowseEn = {
   privateBookmarks: "Private bookmarks",
   privateListEntries: "Open private bookmarks in this list",
   privateListTitle: "Private bookmarks in {{name}}",
-  privateBookmarksDescription: "Posts saved only on this device",
+  privateBookmarksDescription: "Bookmarks encrypted to your account",
   limitedLists: "The list inventory is incomplete.",
   noLists: "Your public lists will appear here when available.",
   configuredSources: "Configured relay sources",

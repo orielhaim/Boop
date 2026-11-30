@@ -18,7 +18,8 @@ use crate::{
 
 const MAX_WITHDRAWAL_BYTES: i64 = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ListKind {
     Mutes,
     Pins,
@@ -273,7 +274,7 @@ pub(crate) fn retain_identity_event(
     Ok(false)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct ListAddress {
     pub kind: ListKind,
     pub identifier: Option<String>,
@@ -297,13 +298,30 @@ impl ListAddress {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ListEntry {
-    Author { public_key: String },
-    Event { event_id: String },
-    Address { coordinate: String },
-    Hashtag { hashtag: String },
-    Word { word: String },
+    #[serde(rename = "public_key")]
+    Author {
+        #[serde(rename = "value")]
+        public_key: String,
+    },
+    Event {
+        #[serde(rename = "value")]
+        event_id: String,
+    },
+    Address {
+        #[serde(rename = "value")]
+        coordinate: String,
+    },
+    Hashtag {
+        #[serde(rename = "value")]
+        hashtag: String,
+    },
+    Word {
+        #[serde(rename = "value")]
+        word: String,
+    },
 }
 
 impl ListEntry {
@@ -386,25 +404,27 @@ impl ListEntry {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ListPrivacy {
     Public,
     Private,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ListChange {
+    #[serde(rename = "entry")]
     SetEntry {
         privacy: ListPrivacy,
         entry: ListEntry,
         present: bool,
     },
-    SetTitle {
-        title: Option<String>,
-    },
+    #[serde(rename = "metadata")]
+    SetTitle { title: Option<String> },
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct SocialList {
     pub event_id: String,
     pub owner: String,
@@ -1123,6 +1143,15 @@ impl SocialSession {
                 {
                     return Ok(IdentityMutationOutcome::Queued(existing));
                 }
+                session
+                    .with_store(&operation, |store| {
+                        crate::publication::check_identity_publication(
+                            &store.private,
+                            &coordinate.to_string(),
+                            None,
+                        )
+                    })
+                    .await?;
                 let latest = session
                     .read_relay_identity(&network, &coordinate, &operation)
                     .await?;

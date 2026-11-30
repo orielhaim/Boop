@@ -774,7 +774,57 @@ impl SocialSession {
                 )
                 .await;
         }
-        let base = base.canonical()?;
+        self.mutate_identity_at(token, Some(base.canonical()?), change, cancellation)
+            .await
+    }
+}
+
+impl SocialSession {
+    pub(crate) async fn set_follow(
+        self: Arc<Self>,
+        token: String,
+        pubkey: String,
+        following: bool,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<IdentityMutationOutcome, SocialError> {
+        let result = self
+            .clone()
+            .mutate_identity_at(
+                token,
+                None,
+                IdentityChange::SetFollow { pubkey, following },
+                cancellation.clone(),
+            )
+            .await?;
+        if !matches!(result, IdentityMutationOutcome::Queued(_)) {
+            // A confirmed MDK write remains authoritative even if the public cache
+            // cannot be updated at this moment.
+            let _ = self
+                .run(cancellation, |session, operation, _| async move {
+                    let signer = session.account_signer()?;
+                    let kind = IdentityKind::Follows;
+                    let state = session
+                        .read_host_identity(&signer, kind, &operation)
+                        .await?;
+                    if state.owned
+                        && let Some(head) = host_event(kind, signer.account, &state)?
+                    {
+                        session.commit_event(head, &operation).await?;
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        Ok(result)
+    }
+
+    async fn mutate_identity_at(
+        self: Arc<Self>,
+        token: String,
+        expected: Option<IdentityBase>,
+        change: IdentityChange,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<IdentityMutationOutcome, SocialError> {
         self.run(cancellation, |session, operation, network| async move {
             let _mutation = operation
                 .wait(async { Ok(session.identity_changes.lock().await) })
@@ -782,7 +832,10 @@ impl SocialSession {
             change.validate(session.options.allow_loopback_relay)?;
             let signer = session.account_signer()?;
             let kind = change.kind();
-            let request = format!("identity:{base:?}:{change:?}");
+            let request = match &expected {
+                Some(base) => format!("identity:{base:?}:{change:?}"),
+                None => format!("identity:latest:{change:?}"),
+            };
             let saved = session
                 .with_store(&operation, |store| {
                     identity_receipt(&store.private, &token, &request)
@@ -805,8 +858,16 @@ impl SocialSession {
             if pending_identity && !owned {
                 return Err(SocialError::IdentityMutationUncertain);
             }
-            if owned
-                && let Some(outcome) = session
+            if owned {
+                let latest = host_event(kind, signer.account, &host_state)?;
+                let base = expected.unwrap_or_else(|| match saved {
+                    IdentityReceipt::Pending { base_event_id, .. } => base_event_id
+                        .map_or(IdentityBase::Initialize, |event_id| IdentityBase::Current {
+                            event_id,
+                        }),
+                    _ => identity_base(latest.as_ref()),
+                });
+                if let Some(outcome) = session
                     .resolve_host_receipt(
                         &operation,
                         &token,
@@ -816,11 +877,9 @@ impl SocialSession {
                         (&base, &change),
                     )
                     .await?
-            {
-                return Ok(outcome);
-            }
-            if owned {
-                let latest = host_event(kind, signer.account, &host_state)?;
+                {
+                    return Ok(outcome);
+                }
                 let base_head = latest
                     .as_ref()
                     .map(|event| (event.id.to_hex(), event.created_at.as_secs()));
@@ -854,9 +913,19 @@ impl SocialSession {
                 return Ok(crate::IdentityMutationOutcome::Queued(existing));
             }
             let coordinate = Coordinate::new(kind.event_kind(), signer.account);
+            session
+                .with_store(&operation, |store| {
+                    publication::check_identity_publication(
+                        &store.private,
+                        &coordinate.to_string(),
+                        None,
+                    )
+                })
+                .await?;
             let latest = session
                 .read_relay_identity(&network, &coordinate, &operation)
                 .await?;
+            let base = expected.unwrap_or_else(|| identity_base(latest.as_ref()));
             let unsigned = prepare(signer.account, &base, latest.as_ref(), &change)?;
             match unsigned {
                 Some(unsigned) => Ok(crate::IdentityMutationOutcome::Queued(
@@ -876,6 +945,12 @@ impl SocialSession {
         })
         .await
     }
+}
+
+fn identity_base(event: Option<&Event>) -> IdentityBase {
+    event.map_or(IdentityBase::Initialize, |event| IdentityBase::Current {
+        event_id: event.id.to_hex(),
+    })
 }
 
 impl SocialSession {

@@ -43,6 +43,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
+import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -280,6 +285,74 @@ class BoopMarmotModule : Module() {
             throw problem("SocialCancelled")
           result
         } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialAction") Coroutine { generation: String, requestJson: String, cancellationId: String ->
+      socialProtocol {
+        requireSocialJson(requestJson, 65_536)
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val token = socialCancellation(cancellationId)
+        try {
+          val result = active.actionJson(requestJson, token)
+          socialSession(generation)
+          if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+            throw problem("SocialCancelled")
+          result
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialUploadAttachment") Coroutine { generation: String, uri: String, mime: String, server: String, cancellationId: String ->
+      socialProtocol {
+        if (uri.toByteArray(Charsets.UTF_8).size > 4_096 || mime.length !in 1..256 || server.length !in 1..2_048)
+          throw problem("SocialInvalidArgument")
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val token = socialCancellation(cancellationId)
+        var source: app.boop.social.ffi.PublicMediaSource? = null
+        try {
+          val file = socialPickerFile(uri)
+          val channel = Files.newByteChannel(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+          channel.use { input ->
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || input.size() == 0L)
+              throw problem("SocialInvalidMedia")
+            if (input.size() > 32L * 1024 * 1024) throw problem("SocialMediaTooLarge")
+            socialSession(generation)
+            if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+              throw problem("SocialCancelled")
+            source = active.beginPublicMediaUpload(token)
+            val stage = source ?: throw problem("SocialNativeFailure")
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            var uploaded = 0L
+            var offset = 0uL
+            while (true) {
+              buffer.clear()
+              val count = input.read(buffer)
+              if (count < 0) break
+              if (count == 0) continue
+              uploaded += count
+              if (uploaded > 32L * 1024 * 1024) throw problem("SocialMediaTooLarge")
+              socialSession(generation)
+              if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+                throw problem("SocialCancelled")
+              val nextOffset = active.appendPublicMedia(stage, offset, buffer.array().copyOf(count), token)
+              if (nextOffset != uploaded.toULong()) throw problem("SocialNativeFailure")
+              offset = nextOffset
+            }
+            if (uploaded == 0L) throw problem("SocialInvalidMedia")
+            socialSession(generation)
+            if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+              throw problem("SocialCancelled")
+            val result = active.uploadAttachmentJson(stage, server, mime, token)
+            socialSession(generation)
+            if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+              throw problem("SocialCancelled")
+            result
+          }
+        } finally {
+          source?.release()
+          socialCancellations.remove(cancellationId, token)
+        }
       }
     }
     AsyncFunction("socialOpenMedia") Coroutine { generation: String, attachmentJson: String, cancellationId: String ->
@@ -2373,6 +2446,25 @@ class BoopMarmotModule : Module() {
     val active = socialBridgeSession ?: throw problem("SocialSessionClosed")
     if (active.generation().toString() != generation) throw problem("SocialSessionClosed")
     return active
+  }
+
+  private fun socialPickerFile(uri: String): java.nio.file.Path {
+    val parsed = try { URI(uri) } catch (_: Exception) { throw problem("SocialUnsafeMedia") }
+    if (parsed.scheme?.equals("file", ignoreCase = true) != true || parsed.rawAuthority != null ||
+      parsed.rawQuery != null || parsed.rawFragment != null || parsed.path.isNullOrEmpty())
+      throw problem("SocialUnsafeMedia")
+    val context = appContext.reactContext?.applicationContext ?: throw problem("ContextUnavailable")
+    val cache = try { context.cacheDir.toPath().toRealPath() } catch (_: Exception) { throw problem("SocialUnsafeMedia") }
+    val roots = listOf("ImagePicker", "DocumentPicker").mapNotNull { name ->
+      val expected = cache.resolve(name)
+      if (!Files.exists(expected, LinkOption.NOFOLLOW_LINKS)) return@mapNotNull null
+      val root = try { expected.toRealPath() } catch (_: Exception) { throw problem("SocialUnsafeMedia") }
+      if (root != expected || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw problem("SocialUnsafeMedia")
+      root
+    }
+    val requested = try { java.nio.file.Paths.get(parsed).toRealPath() } catch (_: Exception) { throw problem("SocialUnsafeMedia") }
+    if (roots.none { requested.parent == it }) throw problem("SocialUnsafeMedia")
+    return requested
   }
 
   private fun socialWindow(generation: String, id: String): SocialWindow {

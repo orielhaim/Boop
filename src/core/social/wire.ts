@@ -12,7 +12,7 @@ export type SocialTarget =
   | { kind: "address"; coordinate: string }
   | { kind: "external"; identifier: string };
 
-const target = z
+export const targetSchema = z
   .union([
     z.object({ Event: z.object({ id: hexId }) }),
     z.object({ Address: z.object({ coordinate: text }) }),
@@ -35,6 +35,7 @@ export function encodeTarget(value: SocialTarget) {
   }
 }
 
+const target = targetSchema;
 const node = <Kind extends string>(kind: Kind) =>
   z.object({ kind: z.literal(kind) });
 const mark = z.discriminatedUnion("kind", [
@@ -139,13 +140,15 @@ const preview = z.object({
   visibility,
 });
 const reference = z.object({ target, preview: preview.nullable() });
-const reaction = z.object({ text, emoji_url: optionalText });
+export const reactionLabelSchema = z.object({ text, emoji_url: optionalText });
+const reaction = reactionLabelSchema;
 const engagement = z.object({
   known_replies: count,
   known_reposts: count,
   known_quotes: count,
   reactions: z.array(z.object({ reaction, known_count: count })),
   your_reactions: z.array(reaction),
+  your_repost: z.boolean(),
   scan_limited: z.boolean(),
 });
 const poll = z.object({

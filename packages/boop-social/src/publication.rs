@@ -45,7 +45,8 @@ pub enum PublicationState {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RelayPublicationState {
     Pending,
     Publishing,
@@ -57,7 +58,7 @@ pub enum RelayPublicationState {
     Skipped,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct RelayPublication {
     pub url: String,
     pub state: RelayPublicationState,
@@ -66,7 +67,7 @@ pub struct RelayPublication {
     pub uncertain: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct Publication {
     pub token: String,
     pub event_id: Option<String>,
@@ -395,6 +396,28 @@ pub(crate) fn status_for_request(
     }
 }
 
+pub(crate) fn check_identity_publication(
+    db: &Connection,
+    coordinate: &str,
+    created_at: Option<i64>,
+) -> Result<(), SocialError> {
+    let conflict = db
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM publications p WHERE coordinate=?1 AND
+        (created_at>=?2 OR (cancelled=0 AND signing_rejected=0 AND (p.event_id IS NULL OR EXISTS (
+            SELECT 1 FROM publication_relays r WHERE r.token=p.token AND
+            (r.due_at IS NOT NULL OR r.state='publishing'))))))",
+            (coordinate, created_at),
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(private_error)?;
+    if conflict {
+        Err(SocialError::IdentityConflict)
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn enqueue(
     db: &mut Connection,
     token: &str,
@@ -441,19 +464,7 @@ pub(crate) fn enqueue(
         i64::try_from(unsigned.created_at.as_secs()).map_err(|_| SocialError::InvalidEvent)?;
     let coordinate = coordinate(unsigned);
     if let Some(coordinate) = &coordinate {
-        let conflict: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM publications p WHERE coordinate=?1 AND
-                (created_at>=?2 OR (cancelled=0 AND signing_rejected=0 AND (p.event_id IS NULL OR EXISTS (
-                    SELECT 1 FROM publication_relays r WHERE r.token=p.token AND
-                    (r.due_at IS NOT NULL OR r.state='publishing'))))))",
-                (coordinate, created_at),
-                |row| row.get(0),
-            )
-            .map_err(private_error)?;
-        if conflict {
-            return Err(SocialError::IdentityConflict);
-        }
+        check_identity_publication(&tx, coordinate, Some(created_at))?;
     }
     tx.execute(
         "INSERT INTO publications(token,request,unsigned_event,coordinate,created_at)
@@ -1127,6 +1138,65 @@ impl SocialSession {
             },
         )
         .await
+    }
+
+    /// Schedule another attempt for an existing operation while retaining its signed
+    /// bytes, uncertainty and applicable per-relay backoff.
+    pub async fn retry_publication(
+        self: Arc<Self>,
+        token: String,
+    ) -> Result<Publication, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                let receipt = session
+                    .with_store(&operation, |store| {
+                        let current = required_status(&store.private, &token)?;
+                        if current.cancelled {
+                            return Ok(current);
+                        }
+                        let now = time::now().as_second();
+                        let tx = store.private.transaction().map_err(private_error)?;
+                        tx.execute(
+                            "UPDATE publications SET signing_due_at=min(signing_due_at,?2)
+                     WHERE token=?1 AND signing=0 AND signing_rejected=0 AND event_id IS NULL",
+                            (&token, now),
+                        )
+                        .map_err(private_error)?;
+                        tx.execute(
+                            "UPDATE publication_relays SET due_at=min(due_at,?2)
+                     WHERE token=?1 AND state IN ('retry','unknown') AND due_at IS NOT NULL",
+                            (&token, now),
+                        )
+                        .map_err(private_error)?;
+                        let receipt = required_status(&tx, &token)?;
+                        tx.commit().map_err(private_error)?;
+                        Ok(receipt)
+                    })
+                    .await?;
+                session.wake.notify_one();
+                Ok(receipt)
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn outbox(self: Arc<Self>) -> Result<Vec<Publication>, SocialError> {
+        self.run(SocialCancellation::new(), move |session, operation, _| async move {
+            session.with_store(&operation, |store| {
+                let db = &store.private;
+                let mut query = db.prepare_cached(
+                    "SELECT token FROM publications p ORDER BY
+                       CASE WHEN EXISTS (SELECT 1 FROM publication_relays r WHERE r.token=p.token AND
+                              (r.due_at IS NOT NULL OR r.local_pending=1 OR r.uncertain=1 OR r.state='publishing'))
+                         OR (p.event_id IS NULL AND p.cancelled=0 AND p.signing_rejected=0)
+                       THEN 0 ELSE 1 END, created_at DESC, token LIMIT 320",
+                ).map_err(private_error)?;
+                let tokens = query.query_map([], |row| row.get::<_, String>(0))
+                    .map_err(private_error)?;
+                tokens.map(|token| required_status(db, &token.map_err(private_error)?)).collect()
+            }).await
+        }).await
     }
 
     /// Release receipts the caller has permanently retired. Pending and uncertain work is protected.

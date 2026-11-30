@@ -11,13 +11,14 @@ use crate::{
     ContentTarget, ReactionLabel, RelayReadCoverage, SocialCancellation, SocialError, SocialSession,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EngagementDetailKind {
     Reactions,
     Reposts,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct EngagementDetail {
     pub event_id: String,
     pub author: String,
@@ -25,7 +26,7 @@ pub struct EngagementDetail {
     pub reaction: Option<ReactionLabel>,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug, uniffi::Record, serde::Serialize)]
 pub struct EngagementDetails {
     pub entries: Vec<EngagementDetail>,
     pub scan_limited: bool,

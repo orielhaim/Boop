@@ -9,6 +9,23 @@ export type TabTravel =
   | { kind: "settle"; frame: TabFrame }
   | { kind: "slide"; frame: TabFrame; start: number };
 
+export function tabActionMotion(
+  { from, to, sign }: TabFrame,
+  progress: number,
+  routes: readonly string[],
+) {
+  "worklet";
+  const incoming = to !== undefined && routes.includes(to);
+  if (from === undefined) return { opacity: incoming ? 1 : 0, x: 0 };
+  const outgoing = routes.includes(from);
+  if (incoming === outgoing) return { opacity: incoming ? 1 : 0, x: 0 };
+  const value = Math.max(0, Math.min(1, progress));
+  return {
+    opacity: incoming ? value : 1 - value,
+    x: sign * (incoming ? 1 - value : -value) * 100,
+  };
+}
+
 export function resolveTabPressTarget(
   state: {
     index: number;

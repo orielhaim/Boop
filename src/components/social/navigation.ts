@@ -24,9 +24,17 @@ export function useSocialNavigation() {
         params: { view: "thread", target: JSON.stringify(target), reply },
       });
     }
+    function compose(mode?: "reply" | "quote", target?: SocialTarget) {
+      router.push({
+        pathname: "/social-compose",
+        params: mode && target ? { mode, target: JSON.stringify(target) } : {},
+      });
+    }
     return {
       openFeed,
       onTarget,
+      compose,
+      publications: () => router.push("/social-compose/publications"),
       onProfile: (key: string) =>
         router.push({
           pathname: "/person/[key]",
