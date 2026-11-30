@@ -24,6 +24,7 @@ pub enum FeedSource {
     Discover,
     FollowSet { coordinate: String },
     Hashtag { hashtag: String },
+    Community { coordinate: String },
     Bookmarks { identifier: Option<String> },
     PrivateBookmarks { identifier: Option<String> },
     Relay { url: String },
@@ -35,6 +36,7 @@ pub(crate) enum Source {
     Discover,
     FollowSet(Coordinate),
     Hashtag(String),
+    Community(Coordinate),
     Bookmarks(Coordinate),
     PrivateBookmarks(Coordinate),
     Relay(String),
@@ -56,6 +58,7 @@ pub(crate) enum FeedNetwork {
     Selected(String),
     Local,
     PublicReferences,
+    Discovery,
 }
 
 impl Source {
@@ -96,6 +99,10 @@ impl Source {
             }
             FeedSource::Hashtag { hashtag } => Self::Hashtag(
                 crate::content::normalize_hashtag(&hashtag)
+                    .ok_or(SocialError::InvalidConfiguration)?,
+            ),
+            FeedSource::Community { coordinate } => Self::Community(
+                crate::recommend::community_coordinate(&coordinate)
                     .ok_or(SocialError::InvalidConfiguration)?,
             ),
             FeedSource::Bookmarks { identifier } => {
@@ -191,13 +198,21 @@ impl Source {
                 let discover = discover.ok_or(SocialError::Runtime)?;
                 graph_inputs.clone_from(&discover.inputs);
                 next_expiration = discover.next_expiration;
-                discover
-                    .authors
-                    .chunks(LOCAL_AUTHORS)
-                    .map(|keys| base().authors(keys.iter().copied()))
-                    .collect()
+                network = FeedNetwork::Discovery;
+                network_filters = Some(
+                    discover
+                        .authors
+                        .chunks(LOCAL_AUTHORS)
+                        .map(|keys| crate::recommend::post_filter().authors(keys.iter().copied()))
+                        .collect(),
+                );
+                vec![crate::recommend::post_filter()]
             }
             Self::Hashtag(hashtag) => vec![base().hashtag(hashtag.clone())],
+            Self::Community(address) => vec![base().custom_tag(
+                nostr::prelude::SingleLetterTag::try_from('a').expect("letter a"),
+                address.to_string(),
+            )],
             Self::Bookmarks(address) => {
                 let list = list(address, false)?;
                 authority = Some(protocol::replacement_filter(address));
@@ -382,6 +397,7 @@ pub(crate) struct PendingPage {
 pub(crate) enum PageSelection {
     Before(Option<Key>),
     After(Key, bool),
+    DiscoverSample,
 }
 
 impl Key {
@@ -401,6 +417,17 @@ impl FeedQuery {
         limit: usize,
         reveal: bool,
     ) -> Result<PendingPage, SocialError> {
+        self.pending_excluding(read, operation, limit, reveal, &BTreeSet::new())
+    }
+
+    pub(crate) fn pending_excluding(
+        &self,
+        read: &ReadView<'_>,
+        operation: &Operation,
+        limit: usize,
+        reveal: bool,
+        excluded: &BTreeSet<EventId>,
+    ) -> Result<PendingPage, SocialError> {
         let (notes, indexed) = read.recent_pending_posts();
         let mut pending = PendingPage {
             newest: None,
@@ -419,6 +446,7 @@ impl FeedQuery {
                 return Ok(true);
             }
             if seen.contains(note.id())
+                || excluded.contains(&EventId::from_byte_array(*note.id()))
                 || !read.is_pending(note)
                 || matches!(&self.network, FeedNetwork::Selected(url) if !note.relays(&read.transaction).any(|relay| relay == url))
             {
@@ -436,6 +464,7 @@ impl FeedQuery {
             let event = event_from_note(note)?;
             if event.is_expired()
                 || !read.permits_post(&event)
+                || (self.network == FeedNetwork::Discovery && !crate::recommend::candidate(&event))
                 || !self
                     .filters
                     .iter()
@@ -487,6 +516,11 @@ impl FeedQuery {
                     .try_fold(&read.transaction, &[native], Ok(false), |_, note| {
                         scanned += 1;
                         let result = (|| {
+                            if self.network == FeedNetwork::Discovery
+                                && scanned > crate::recommend::SCAN_LIMIT
+                            {
+                                return Ok(true);
+                            }
                             if scanned.is_multiple_of(64) {
                                 operation.check()?;
                             }
@@ -501,6 +535,9 @@ impl FeedQuery {
                 if capped && !reveal {
                     break;
                 }
+            }
+            if self.network == FeedNetwork::Discovery && scanned > crate::recommend::SCAN_LIMIT {
+                pending.more = true;
             }
         } else if !self.filters.is_empty() {
             for (index, note) in notes.chain(read.relay_arrival_notes()).enumerate() {
@@ -522,13 +559,27 @@ impl FeedQuery {
         selection: PageSelection,
         count: usize,
     ) -> Result<Vec<(Key, Event)>, SocialError> {
+        self.page_excluding(read, operation, selection, count, &BTreeSet::new())
+    }
+
+    pub(crate) fn page_excluding(
+        &self,
+        read: &ReadView<'_>,
+        operation: &Operation,
+        selection: PageSelection,
+        count: usize,
+        excluded: &BTreeSet<EventId>,
+    ) -> Result<Vec<(Key, Event)>, SocialError> {
         if count == 0 {
             return Ok(Vec::new());
         }
         let (upper, lower, nearest_lower) = match selection {
             PageSelection::Before(upper) => (upper, None, false),
             PageSelection::After(lower, nearest) => (None, Some(lower), nearest),
+            PageSelection::DiscoverSample => (None, None, false),
         };
+        let sample = matches!(selection, PageSelection::DiscoverSample);
+        let mut sampled_authors = BTreeMap::new();
         let mut chosen: BTreeMap<Key, Event> = BTreeMap::new();
         let mut heads = BTreeMap::new();
         let mut scanned = 0usize;
@@ -552,6 +603,11 @@ impl FeedQuery {
             read.db
                 .try_fold(&read.transaction, &[native], Ok(()), |_, note| {
                     scanned += 1;
+                    if self.network == FeedNetwork::Discovery
+                        && scanned > crate::recommend::SCAN_LIMIT
+                    {
+                        return ControlFlow::Break(Ok(()));
+                    }
                     if scanned.is_multiple_of(64)
                         && let Err(error) = operation.check()
                     {
@@ -561,6 +617,7 @@ impl FeedQuery {
                     if !read.allows_history(&note)
                         || upper.is_some_and(|upper| key >= upper)
                         || lower.is_some_and(|lower| key <= lower)
+                        || excluded.contains(&key.id)
                         || chosen.contains_key(&key)
                     {
                         return ControlFlow::Continue(Ok(()));
@@ -584,7 +641,10 @@ impl FeedQuery {
                         Ok(event) => event,
                         Err(error) => return ControlFlow::Break(Err(error)),
                     };
-                    if !read.permits_post(&event) {
+                    if !read.permits_post(&event)
+                        || (self.network == FeedNetwork::Discovery
+                            && (event.is_expired() || !crate::recommend::candidate(&event)))
+                    {
                         return ControlFlow::Continue(Ok(()));
                     }
                     if event.kind.is_addressable() {
@@ -605,6 +665,13 @@ impl FeedQuery {
                             Err(error) => return ControlFlow::Break(Err(error)),
                         }
                     }
+                    if sample {
+                        let observed = sampled_authors.entry(event.pubkey).or_insert(0);
+                        if *observed == 6 {
+                            return ControlFlow::Continue(Ok(()));
+                        }
+                        *observed += 1;
+                    }
                     chosen.insert(key, event);
                     if chosen.len() > count {
                         if nearest_lower {
@@ -617,6 +684,12 @@ impl FeedQuery {
                 })
                 .map_err(public_error)??;
         }
-        Ok(chosen.into_iter().rev().collect())
+        let mut chosen: Vec<_> = chosen.into_iter().rev().collect();
+        if self.network == FeedNetwork::Discovery {
+            let withdrawn =
+                read.withdrawals(&chosen.iter().map(|(_, event)| event).collect::<Vec<_>>())?;
+            chosen.retain(|(_, event)| !withdrawn.contains(&event.id) && !event.is_expired());
+        }
+        Ok(chosen)
     }
 }

@@ -16,10 +16,29 @@ export const socialBrowseEn = {
   nip05Unverified: "NIP-05 claim (unverified): {{claim}}",
   partialProfile: "Connection details are based on an incomplete local graph.",
   connectionSummary: "{{mutuals}} mutual connections",
-  discoverPeople: "People to discover",
-  partialDiscovery:
-    "Suggestions use the connections currently available on this device.",
-  discoveryConnections: "{{count}} mutual connections · distance {{distance}}",
+  discoverSuggestions: "Discover",
+  suggestionKind: {
+    profile: "Person",
+    topic: "Topic",
+    community: "Community",
+  },
+  offlineDiscovery:
+    "You're offline. Showing saved suggestions where available.",
+  discoveryRelaysDisabled: "No social relays are connected for Discover.",
+  noDiscoveries: "New suggestions appear as Discover finds posts.",
+  personalizationSettings: "Discover preferences",
+  enablePersonalization: "Turn on personalization",
+  disablePersonalization: "Turn off personalization",
+  personalizationDetail:
+    "Use profiles, topics, and posts you deliberately read to shape suggestions. This stays on this device.",
+  personalizationUnavailable:
+    "Discover preferences could not be loaded or saved.",
+  resetPersonalization: "Reset Discover history",
+  resetPersonalizationTitle: "Reset Discover personalization?",
+  resetPersonalizationDetail:
+    "This clears learned suggestions and posts you hid while keeping your on/off choice.",
+  cancel: "Cancel",
+  retry: "Try again",
   notificationsTitle: "Notifications",
   notificationResolutionIncomplete:
     "Some notification details are still being resolved.",

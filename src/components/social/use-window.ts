@@ -39,6 +39,11 @@ export function useSocialRelays(): SocialRelayConfig[] {
   );
 }
 
+export function useSocialConnectivity() {
+  const { relays } = useLocal();
+  return useSyncExternalStore(relays.subscribe, relays.getStatus);
+}
+
 type Source = { feed: SocialFeedSource } | { thread: SocialTarget };
 type Lease = {
   session: SocialSessionHandle;

@@ -106,6 +106,7 @@ impl SocialEngine {
                 windows: Arc::new(Semaphore::new(8)),
                 history_gates: Default::default(),
                 read_samples: Default::default(),
+                personalization_dwells: Default::default(),
             });
             state.active = Some(session.clone());
             Ok(session)

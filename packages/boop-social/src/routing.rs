@@ -150,6 +150,21 @@ impl Routing {
         &self.configured
     }
 
+    /// Read-enabled public relays for bounded discovery samples, preferring relays
+    /// also enabled for NIP-65 relay discovery.
+    pub(crate) fn public_sample_relays(&self) -> impl Iterator<Item = &str> {
+        self.configured
+            .iter()
+            .filter(|relay| relay.read && relay.discovery)
+            .chain(
+                self.configured
+                    .iter()
+                    .filter(|relay| relay.read && !relay.discovery),
+            )
+            .take(2)
+            .map(|relay| relay.url.as_str())
+    }
+
     async fn gossip(&self) -> Result<NostrGossipMemory, SocialError> {
         let gossip =
             NostrGossipMemory::bounded(NonZeroUsize::new(self.declarations.len().max(1)).unwrap());

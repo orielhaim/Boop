@@ -1,11 +1,11 @@
 use crate::storage::PageAdmission;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::{StreamExt, future::BoxFuture, stream};
 use jiff::{SignedDuration, Timestamp};
-use nostr::prelude::{Filter, PublicKey};
+use nostr::prelude::{Filter, Kind, PublicKey};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +26,7 @@ const MAX_LIVE_FILTERS: usize = 16;
 const MAX_RELATED_BATCHES: usize = 6;
 const MAX_ENGAGEMENT_BATCHES: usize = 8;
 const CATCH_UP: Duration = Duration::from_secs(30);
+const DISCOVERY_REFRESH: Duration = Duration::from_secs(15 * 60);
 const COVER_OVERLAP: SignedDuration = SignedDuration::from_mins(3);
 
 type Routes = BTreeMap<String, Vec<Filter>>;
@@ -57,6 +58,9 @@ struct HistorySync<'a> {
 
 struct RoutesForWindow {
     feed: Routes,
+    discovery_posts: Routes,
+    discovery: Routes,
+    discovery_supplemental: Routes,
     related: Routes,
     engagement: Routes,
     references: BTreeMap<Target, Vec<String>>,
@@ -352,6 +356,8 @@ struct SyncState {
     engagement_attempts: Attempts,
     reference_attempts: BTreeMap<(Target, String), Instant>,
     poll_attempts: Attempts,
+    discovery_attempts: Attempts,
+    discovery_supplemental_attempts: Attempts,
     more_unattempted: bool,
     demand: Option<(WindowActivity, Vec<String>)>,
     demand_since: Option<Instant>,
@@ -370,6 +376,8 @@ impl SyncState {
             self.engagement_attempts.clear();
             self.reference_attempts.clear();
             self.poll_attempts.clear();
+            self.discovery_attempts.clear();
+            self.discovery_supplemental_attempts.clear();
         }
         if replaced || self.feed != *routes {
             self.request = None;
@@ -408,6 +416,9 @@ async fn update(
     operation.check()?;
     state.more_unattempted = false;
     if routes.feed.is_empty()
+        && routes.discovery_posts.is_empty()
+        && routes.discovery.is_empty()
+        && routes.discovery_supplemental.is_empty()
         && routes.related.is_empty()
         && routes.engagement.is_empty()
         && routes.references.is_empty()
@@ -424,7 +435,21 @@ async fn update(
         routes.focused.clone(),
         session,
     );
-    state.prepare_history(requested, &routes.feed, replaced);
+    let mut history_routes = routes.feed.clone();
+    if lane == sync::WindowHistoryLane::Older && plan.network == FeedNetwork::Discovery {
+        for (url, filters) in &routes.discovery_posts {
+            for filter in filters {
+                add(&mut history_routes, url, filter.clone());
+            }
+        }
+    }
+    let mut history_identity = routes.feed.clone();
+    for (url, filters) in &routes.discovery_posts {
+        for filter in filters {
+            add(&mut history_identity, url, filter.clone());
+        }
+    }
+    state.prepare_history(requested, &history_identity, replaced);
 
     let now = time::now();
     let selected = matches!(plan.network, FeedNetwork::Selected(_));
@@ -455,13 +480,19 @@ async fn update(
         session,
         network,
         operation: &history_work,
-        routes: &routes.feed,
+        routes: if lane == sync::WindowHistoryLane::Older && plan.network == FeedNetwork::Discovery
+        {
+            &history_routes
+        } else {
+            &routes.feed
+        },
         selected,
         history: range,
         lane,
         page: (lane == sync::WindowHistoryLane::Older).then(|| demand.page.clone()),
     };
-    let (page, catch_up, related, _, references_pending, polls) = tokio::join!(
+    let discovery_routes_present = !routes.discovery.is_empty();
+    let (page, catch_up, related, _, references_pending, polls, discovery, _) = tokio::join!(
         async {
             if historical {
                 Some(sync_history(work(history, lane), &mut state.history_attempts).await)
@@ -508,10 +539,31 @@ async fn update(
             selected,
             &mut state.poll_attempts
         ),
+        sync_discovery(
+            session,
+            network,
+            operation,
+            routes.discovery,
+            &mut state.discovery_attempts,
+            true,
+        ),
+        sync_discovery(
+            session,
+            network,
+            operation,
+            routes.discovery_supplemental,
+            &mut state.discovery_supplemental_attempts,
+            false,
+        ),
     );
-    state.feed = routes.feed;
+    state.feed = history_identity;
     state.request = Some(requested);
-    let mut incomplete = routes.unrouted || !related.complete || !polls.complete;
+    let discover = plan.network == FeedNetwork::Discovery;
+    let mut incomplete = if discover {
+        !discovery_routes_present || !discovery.complete || routes.unrouted
+    } else {
+        routes.unrouted || !related.complete || !polls.complete
+    };
     state.more_unattempted |= related.progressing || polls.progressing || references_pending;
     if let Some(page) = page {
         state.history_complete = page.complete;
@@ -588,7 +640,7 @@ async fn route(
             plan.missing
                 .iter()
                 .chain(&plan.related)
-                .filter(|_| plan.route_related)
+                .filter(|_| plan.route_related || plan.network == FeedNetwork::Discovery)
                 .filter_map(|filter| filter.authors.as_ref())
                 .flatten()
                 .copied(),
@@ -704,13 +756,19 @@ async fn window_routes(
         .await?;
     let interaction = routing.interaction_routes(authors, allow_loopback).await?;
     let routed: std::collections::HashSet<_> = read.values().flatten().copied().collect();
-    let required_authors = plan
-        .filters
-        .iter()
-        .chain(&plan.missing)
-        .chain(&plan.related)
-        .chain(plan.authority.iter())
-        .filter(|_| plan.route_related || plan.authority.is_some())
+    let required_filters = if plan.network == FeedNetwork::Discovery {
+        plan.filters.iter().collect::<Vec<_>>()
+    } else {
+        plan.filters
+            .iter()
+            .chain(&plan.missing)
+            .chain(&plan.related)
+            .chain(plan.authority.iter())
+            .filter(|_| plan.route_related || plan.authority.is_some())
+            .collect()
+    };
+    let required_authors = required_filters
+        .into_iter()
         .filter_map(|filter| filter.authors.as_ref())
         .flatten()
         .copied()
@@ -720,6 +778,38 @@ async fn window_routes(
             .iter()
             .any(|author| !routed.contains(author));
     let mut feed = Routes::new();
+    let mut discovery_posts = Routes::new();
+    let mut discovery = Routes::new();
+    let mut discovery_supplemental = Routes::new();
+    if plan.network == FeedNetwork::Discovery {
+        // This fixed sample is deliberately independent of ranked recommendations,
+        // visible rows, and engagement/reference hints. It gives a new account a
+        // bounded public sample from configured read relays.
+        let now = time::now();
+        let since = time::shift(now, -SignedDuration::from_hours(168));
+        let since = time::shift(
+            since,
+            -SignedDuration::from_secs(since.as_second().rem_euclid(30)),
+        );
+        let post_filter = crate::recommend::post_filter();
+        for url in routing.public_sample_relays() {
+            add(&mut discovery_posts, url, post_filter.clone());
+        }
+        let post_sample = post_filter.since(time::to_nostr(since)).limit(128);
+        let community_sample = Filter::new()
+            .kind(Kind::from(34550))
+            .since(time::to_nostr(since))
+            .limit(128);
+        let engagement_sample = Filter::new()
+            .kinds([Kind::from(6), Kind::from(7), Kind::from(16)])
+            .since(time::to_nostr(since))
+            .limit(128);
+        for url in routing.public_sample_relays() {
+            add(&mut discovery, url, post_sample.clone());
+            add(&mut discovery_supplemental, url, community_sample.clone());
+            add(&mut discovery_supplemental, url, engagement_sample.clone());
+        }
+    }
     if plan.network != FeedNetwork::PublicReferences {
         for filter in &plan.filters {
             match &plan.network {
@@ -760,7 +850,7 @@ async fn window_routes(
             &[]
         })
         .chain(&plan.related);
-    for filter in derived.filter(|_| plan.route_related) {
+    for filter in derived.filter(|_| plan.route_related || plan.network == FeedNetwork::Discovery) {
         let assigned = if let Some(authors) = &filter.authors
             && !matches!(plan.network, FeedNetwork::Selected(_))
         {
@@ -864,6 +954,12 @@ async fn window_routes(
     let mut live = Routes::new();
     let mut focused = Routes::new();
     let now = time::to_nostr(time::now());
+    if activity != WindowActivity::Suspended && plan.network == FeedNetwork::Discovery {
+        let filter = crate::recommend::post_filter().limit(0);
+        for url in discovery_posts.keys() {
+            add(&mut live, url, filter.clone());
+        }
+    }
     // Related-event filters are one-shot historical work. Keeping them live
     // multiplies subscriptions as a window discovers replies, reactions, and
     // references. Focused thread and visible-engagement demand is coordinated
@@ -905,6 +1001,9 @@ async fn window_routes(
     references.retain(|_, urls| !urls.is_empty());
     Ok(RoutesForWindow {
         feed,
+        discovery_posts,
+        discovery,
+        discovery_supplemental,
         related,
         engagement,
         references,
@@ -1097,6 +1196,131 @@ async fn sync_related(
         complete: attempted.len() == keys.len()
             && attempted.values().all(|(_, complete)| *complete),
         progressing: progressing || attempted.len() < keys.len(),
+    }
+}
+
+async fn sync_discovery(
+    session: &SocialSession,
+    network: &Network,
+    operation: &Operation,
+    routes: Routes,
+    attempted: &mut Attempts,
+    hydrate_profiles: bool,
+) -> ReadProgress {
+    let now = Instant::now();
+    let profile_relays: Vec<_> = routes.keys().cloned().collect();
+    let keys: std::collections::HashSet<_> = routes
+        .iter()
+        .flat_map(|(url, filters)| {
+            filters
+                .iter()
+                .map(move |filter| (url.clone(), filter.as_json()))
+        })
+        .collect();
+    attempted.retain(|key, _| keys.contains(key));
+    let mut due = Vec::new();
+    for (url, filters) in routes {
+        due.extend(filters.into_iter().filter_map(|filter| {
+            let key = (url.clone(), filter.as_json());
+            attempted
+                .get(&key)
+                .is_none_or(|(retry, _)| *retry <= now)
+                .then_some((key, filter))
+        }));
+    }
+    due.sort_by_key(|(key, _)| attempted.get(key).map(|(retry, _)| *retry));
+    let reports = stream::iter(due.into_iter().take(MAX_RELATED_BATCHES))
+        .map(|(key, filter)| async move {
+            operation.check().ok()?;
+            let relay_url = key.0.clone();
+            let read_url = relay_url.clone();
+            let result = with_peer(network, &relay_url, operation, |peer| {
+                Box::pin(async move {
+                    let mut authors = BTreeSet::new();
+                    let coverage = sync::read_matching_observed(
+                        session,
+                        &peer,
+                        &read_url,
+                        &[filter],
+                        operation,
+                        |event| {
+                            // Only observe the fixed public sample. Ranked rows and
+                            // private feedback never enter profile requests.
+                            if hydrate_profiles
+                                && authors.len() < sync::AUTHORS_PER_FILTER
+                                && crate::recommend::candidate(event)
+                            {
+                                authors.insert(event.pubkey);
+                            }
+                        },
+                    )
+                    .await;
+                    Ok((coverage, authors))
+                })
+            })
+            .await;
+            Some((key, result))
+        })
+        .buffer_unordered(HISTORY_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let now = Instant::now();
+    let mut profile_authors = BTreeSet::new();
+    for (key, result) in reports.into_iter().flatten() {
+        let complete = if let Ok((coverage, authors)) = result {
+            profile_authors.extend(authors);
+            matches!(coverage, Ok(CoverageState::Complete))
+        } else {
+            false
+        };
+        attempted.insert(
+            key,
+            (
+                now + if complete {
+                    DISCOVERY_REFRESH
+                } else {
+                    CATCH_UP
+                },
+                complete,
+            ),
+        );
+    }
+    if !profile_authors.is_empty() {
+        // A relay can spend the whole sample deadline streaming posts. Give its
+        // authors a separate short lookup under the same window cancellation.
+        let profile_operation =
+            Operation::background(operation.policy_token(), Some(Duration::from_secs(3)));
+        let operation = &profile_operation;
+        let profiles = Filter::new()
+            .kind(Kind::Metadata)
+            .limit(profile_authors.len() * 2)
+            .authors(profile_authors);
+        stream::iter(profile_relays)
+            .for_each_concurrent(HISTORY_CONCURRENCY, |url| {
+                let profiles = &profiles;
+                async move {
+                    let read_url = url.clone();
+                    let _ = with_peer(network, &url, operation, |peer| {
+                        Box::pin(async move {
+                            sync::read_matching(
+                                session,
+                                &peer,
+                                &read_url,
+                                std::slice::from_ref(profiles),
+                                operation,
+                            )
+                            .await
+                        })
+                    })
+                    .await;
+                }
+            })
+            .await;
+    }
+    ReadProgress {
+        complete: attempted.len() == keys.len()
+            && attempted.values().all(|(_, complete)| *complete),
+        progressing: false,
     }
 }
 

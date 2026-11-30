@@ -1229,6 +1229,83 @@ impl<'a> ReadView<'a> {
         Ok((events, limited))
     }
 
+    pub(crate) fn recommendation_engagement<'e>(
+        &self,
+        events: impl Iterator<Item = &'e Event>,
+        personalize: bool,
+    ) -> Result<HashMap<EventId, f64>, SocialError> {
+        let targets: BTreeMap<_, _> = events
+            .flat_map(|event| Target::aliases(event).map(move |target| (target, event)))
+            .collect();
+        let (observed, _) = self.read_related(&engagement_filters(targets.keys()), 240)?;
+        let removed = self.withdrawals(&observed.iter().collect::<Vec<_>>())?;
+        let mut engaged = BTreeMap::<(EventId, PublicKey), f64>::new();
+        for event in &observed {
+            if event.is_expired() || removed.contains(&event.id) || !self.permits_post(event) {
+                continue;
+            }
+            let mut credit = |target: &Event, weight: f64| {
+                if target.pubkey == event.pubkey
+                    || event.pubkey == self.viewer
+                    || event.created_at < target.created_at
+                {
+                    return;
+                }
+                let distance = personalize
+                    .then(|| self.social_distance(event.pubkey))
+                    .flatten();
+                let trust = match distance {
+                    Some(1) => 1.0,
+                    Some(2) => 0.65,
+                    _ => 0.25,
+                };
+                let score = engaged.entry((target.id, event.pubkey)).or_default();
+                *score = score.max(weight * trust);
+            };
+            match event.kind {
+                Kind::Reaction => {
+                    if event.content != "-"
+                        && reaction_label(event).is_some()
+                        && let Some(target) =
+                            reaction_target(event).and_then(|target| targets.get(&target))
+                    {
+                        credit(target, 0.6);
+                    }
+                }
+                Kind::Repost | Kind::GenericRepost => {
+                    if let Some(reference) = repost_reference(event)
+                        && let Some(target) = targets.get(&reference.target)
+                        && reference.matches(target)
+                    {
+                        credit(target, 0.9);
+                    }
+                }
+                Kind::TextNote | Kind::Comment => {
+                    if let Some(parent) = reply_references(event).parent
+                        && let Some(target) = targets.get(&parent.target)
+                        && valid_reply(event, target)
+                    {
+                        credit(target, 1.0);
+                    }
+                }
+                _ => {}
+            }
+            for reference in event.tags.iter().take(24).filter_map(quote_reference) {
+                if let Some(target) = targets.get(&reference.target)
+                    && reference.matches(target)
+                {
+                    credit(target, 0.9);
+                }
+            }
+        }
+        let mut scores = HashMap::<EventId, f64>::new();
+        for ((id, _), weight) in engaged {
+            let score = scores.entry(id).or_default();
+            *score = (*score + weight).min(4.0);
+        }
+        Ok(scores)
+    }
+
     pub(crate) fn withdrawals(&self, targets: &[&Event]) -> Result<HashSet<EventId>, SocialError> {
         let mut withdrawn = crate::lists::own_withdrawals(self.private, self.viewer, targets)?;
         if withdrawn.is_empty() {

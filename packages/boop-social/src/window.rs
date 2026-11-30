@@ -227,6 +227,8 @@ struct State {
     accepted_batch: u64,
     accepted_filters: Arc<Vec<Filter>>,
     accepted_moderation: u64,
+    discover_head: Arc<Vec<Key>>,
+    accepted_interests: u64,
     keys: Vec<Key>,
     navigation: Option<(u64, Option<EventId>, WindowNavigation)>,
     navigation_target: Option<String>,
@@ -485,7 +487,9 @@ impl SocialWindow {
         {
             return Err(SocialError::InvalidConfiguration);
         }
-        if activity == WindowActivity::Suspended {
+        if activity == WindowActivity::Suspended
+            || matches!(self.source, WindowSource::Feed(Source::Discover))
+        {
             visible_post_ids.clear();
         }
         visible_post_ids
@@ -567,13 +571,15 @@ impl SocialWindow {
                     let stop = policy.child_token();
                     let activity_operation = stop.child_token();
                     let mut state = State::new(page)?;
-                    let (changes, moderation_revision, private_list_revision) = session
+                    let (changes, moderation_revision, private_list_revision, personalization_changes) = session
                         .with_store(&operation, |store| {
                             Ok((
                                 store.changes.subscribe(),
                                 store.moderation_revision.clone(),
                                 matches!(&source, WindowSource::Feed(feed) if private_list_coordinate(feed, viewer).is_some())
                                     .then(|| store.private_list_revision.clone()),
+                                matches!(&source, WindowSource::Feed(Source::Discover))
+                                    .then(|| store.personalization_changes.subscribe()),
                             ))
                         })
                         .await?;
@@ -615,7 +621,7 @@ impl SocialWindow {
                     session.tasks.spawn_on(
                         async move {
                             tokio::join!(
-                                observe_store(weak.clone(), changes, stop),
+                                observe_store(weak.clone(), changes, personalization_changes, stop),
                                 network_future
                             );
                             if let Some(window) = weak.upgrade() {
@@ -781,6 +787,7 @@ impl SocialWindow {
                 state.accepted = None;
                 state.accepted_batch += 1;
                 state.keys.clear();
+                state.discover_head = Arc::default();
                 state.seek_older = false;
                 history = latest_history();
                 history_lane = WindowHistoryLane::Latest;
@@ -821,6 +828,7 @@ impl SocialWindow {
                     &read,
                     graph_revision,
                     self.viewer,
+                    store.moderation_revision.load(Ordering::Acquire),
                     &store.moderation,
                     operation,
                 )?;
@@ -916,15 +924,30 @@ impl SocialWindow {
                         next_cached,
                         anchor,
                         pending,
-                    } = self.feed_slice(state, &read, &query, operation, command, last_key)?;
+                    } = if discover_source {
+                        let interests = crate::personalization::Personalization::load(
+                            &store.private,
+                            store.personalization_revision.load(Ordering::Acquire),
+                        )?;
+                        Self::discover_slice(
+                            state, &read, &query, &interests, operation, command, last_key,
+                        )?
+                    } else {
+                        self.feed_slice(state, &read, &query, operation, command, last_key)?
+                    };
                     let keys = rows.iter().map(|(key, _)| *key).collect();
                     let events = rows.into_iter().map(|(_, event)| event).collect::<Vec<_>>();
                     let projection = read.posts(&events)?;
-                    let engagement_hints = read
-                        .observed_relays(&events.iter().map(|event| event.id).collect::<Vec<_>>())?
+                    let engagement_hints = if discover_source {
+                        BTreeMap::new()
+                    } else {
+                        read.observed_relays(
+                            &events.iter().map(|event| event.id).collect::<Vec<_>>(),
+                        )?
                         .into_iter()
                         .map(|(id, hints)| (id.to_hex(), hints))
-                        .collect();
+                        .collect()
+                    };
                     let FeedQuery {
                         filters,
                         network_filters,
@@ -943,16 +966,24 @@ impl SocialWindow {
                             .collect(),
                         authority,
                         network,
-                        route_related: !has_private_members,
+                        route_related: !discover_source && !has_private_members,
                         related: graph_inputs,
-                        poll_votes: projection.poll_votes,
+                        poll_votes: if discover_source {
+                            Vec::new()
+                        } else {
+                            projection.poll_votes
+                        },
                         engagement_hints,
-                        reference_demands: if has_private_members {
+                        reference_demands: if discover_source || has_private_members {
                             BTreeMap::new()
                         } else {
                             projection.missing_by_post
                         },
-                        hints: projection.hints,
+                        hints: if discover_source {
+                            Vec::new()
+                        } else {
+                            projection.hints
+                        },
                         ..Plan::default()
                     };
                     let sync = if plan.network == FeedNetwork::Local {
@@ -1034,7 +1065,9 @@ impl SocialWindow {
         state.visibility.cache = store.cache_epoch();
         state.visibility.expiration = expiration;
         state.request = request;
-        plan.engagement = engagement_demands(&posts, plan.thread_live.is_empty());
+        if plan.network != FeedNetwork::Discovery {
+            plan.engagement = engagement_demands(&posts, plan.thread_live.is_empty());
+        }
         if *state.plan != plan {
             state.plan = Arc::new(plan);
         }
@@ -1141,6 +1174,154 @@ impl SocialWindow {
                 });
         pending.eligibility_changed =
             state.accepted.is_some() && *state.accepted_filters != query.filters;
+        Ok(FeedSlice {
+            rows,
+            previous_cached,
+            next_cached,
+            anchor,
+            pending,
+        })
+    }
+
+    fn discover_slice(
+        state: &mut State,
+        read: &ReadView<'_>,
+        query: &FeedQuery,
+        interests: &crate::personalization::Personalization,
+        operation: &Operation,
+        command: Option<Command>,
+        last_key: u64,
+    ) -> Result<FeedSlice, SocialError> {
+        let hidden = interests.hidden_ids();
+        let reveal = matches!(command, Some(Command::Reveal(_)));
+        let mut pending = PendingContent::default();
+        let mut anchor = state.snapshot.info.anchor.clone();
+        let load = |key: Key| {
+            read.event(key.id).map(|event| {
+                event
+                    .filter(|event| {
+                        !hidden.contains(&key.id) && read.permits_post(event) && !event.is_expired()
+                    })
+                    .map(|event| (key, event))
+            })
+        };
+        let mut rows = Vec::new();
+        if reveal || state.accepted.is_none() {
+            let candidates = query.page_excluding(
+                read,
+                operation,
+                PageSelection::DiscoverSample,
+                crate::recommend::SAMPLE_LIMIT,
+                hidden,
+            )?;
+            rows = crate::recommend::rank(read, candidates, interests, state.page)?;
+            if !rows.is_empty() || reveal {
+                state.accepted = Some(last_key);
+                state.accepted_interests = interests.revision;
+                state.accepted_filters = Arc::new(query.network_filters.clone());
+                state.discover_head = Arc::new(rows.iter().map(|(key, _)| *key).collect());
+            }
+            if reveal {
+                state.seek_older = false;
+                state.navigation_target = rows.first().map(|(key, _)| key.id.to_hex());
+                anchor.clone_from(&state.navigation_target);
+            }
+        } else {
+            for key in &state.keys {
+                if let Some(row) = load(*key)? {
+                    rows.push(row);
+                }
+            }
+            let unaccepted =
+                query.pending_excluding(read, operation, PENDING_LIMIT, false, hidden)?;
+            pending = PendingContent {
+                count: unaccepted.matching as u32,
+                more: unaccepted.more,
+                eligibility_changed: state.accepted_interests != interests.revision
+                    || *state.accepted_filters != query.network_filters,
+            };
+        }
+        let excluded = hidden
+            .iter()
+            .copied()
+            .chain(state.discover_head.iter().map(|key| key.id))
+            .collect();
+        let historical =
+            |selection, count| query.page_excluding(read, operation, selection, count, &excluded);
+        let mut at_head = rows.first().and_then(|(key, _)| {
+            state
+                .discover_head
+                .iter()
+                .position(|candidate| key == candidate)
+        });
+        if matches!(command, Some(Command::Previous)) {
+            state.seek_older = false;
+            let mut newer = if let Some((first, _)) = rows.first()
+                && at_head.is_none()
+            {
+                historical(PageSelection::After(*first, true), state.page)?
+            } else {
+                Vec::new()
+            };
+            let first = at_head.unwrap_or(state.discover_head.len());
+            let slots = state.page.saturating_sub(newer.len());
+            let mut ranked = Vec::new();
+            for key in &state.discover_head[first.saturating_sub(slots)..first] {
+                if let Some(row) = load(*key)? {
+                    ranked.push(row);
+                }
+            }
+            if let Some((key, _)) = ranked.first() {
+                at_head = state
+                    .discover_head
+                    .iter()
+                    .position(|candidate| candidate == key);
+            }
+            ranked.append(&mut newer);
+            ranked.append(&mut rows);
+            rows = ranked;
+            rows.truncate(MAX_WINDOW);
+        } else if matches!(command, Some(Command::Next)) || state.seek_older {
+            let tail = rows
+                .iter()
+                .rev()
+                .find(|(key, _)| !state.discover_head.contains(key))
+                .map(|(key, _)| *key);
+            let older = historical(PageSelection::Before(tail), state.page)?;
+            state.seek_older = older.is_empty();
+            rows.extend(older);
+            rows.drain(..rows.len().saturating_sub(MAX_WINDOW));
+            at_head = rows.first().and_then(|(key, _)| {
+                state
+                    .discover_head
+                    .iter()
+                    .position(|candidate| key == candidate)
+            });
+        }
+        let previous_cached = match (rows.first(), at_head) {
+            (Some(_), Some(index)) => index > 0,
+            (Some(_), None) if !state.discover_head.is_empty() => true,
+            (Some((first, _)), None) => {
+                !historical(PageSelection::After(*first, true), 1)?.is_empty()
+            }
+            (None, _) => false,
+        };
+        let next_cached = if rows.is_empty() {
+            false
+        } else {
+            let tail = rows
+                .iter()
+                .rev()
+                .find(|(key, _)| !state.discover_head.contains(key))
+                .map(|(key, _)| *key);
+            !historical(PageSelection::Before(tail), 1)?.is_empty()
+        };
+        if anchor
+            .as_ref()
+            .is_some_and(|id| !rows.iter().any(|(key, _)| key.id.to_hex() == *id))
+        {
+            anchor = None;
+        }
         Ok(FeedSlice {
             rows,
             previous_cached,
@@ -1470,6 +1651,8 @@ impl State {
             accepted_batch: 0,
             accepted_filters: Arc::default(),
             accepted_moderation: 0,
+            discover_head: Arc::default(),
+            accepted_interests: 0,
             keys: Vec::new(),
             navigation: None,
             navigation_target: None,
@@ -1491,6 +1674,7 @@ impl State {
 async fn observe_store(
     window: Weak<SocialWindow>,
     mut changes: watch::Receiver<u64>,
+    mut personalization: Option<watch::Receiver<u64>>,
     stop: CancellationToken,
 ) {
     let Some(mut revision) = window.upgrade().map(|window| window.changed.subscribe()) else {
@@ -1520,6 +1704,16 @@ async fn observe_store(
                     }
                     changes.borrow_and_update();
                     false
+                }
+                result = async {
+                    if let Some(changes) = personalization.as_mut() {
+                        changes.changed().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    if result.is_err() { break; }
+                    true
                 }
                 () = async {
                     if let Some(at) = expires_at {

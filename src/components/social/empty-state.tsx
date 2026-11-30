@@ -23,6 +23,7 @@ type Scene =
   | "list"
   | "manageLists"
   | "hashtag"
+  | "community"
   | "relay"
   | "unavailable";
 
@@ -330,6 +331,21 @@ function SocialArtwork({ scene }: { scene: Scene }) {
           </Tile>
           <Dot x={31} y={83} />
           <Dot x={170} y={45} size={13} />
+        </>
+      );
+      break;
+    case "community":
+      composition = (
+        <>
+          <Track x={31} y={21} w={146} h={104} angle="-20deg" />
+          <Tile x={48} y={33} w={119} h={76} tilt="8deg">
+            <Lines wide={58} />
+          </Tile>
+          <Tile x={66} y={25} w={77} h={77} round raised>
+            <Mark name="people" size={40} />
+          </Tile>
+          <Dot x={27} y={95} />
+          <Dot x={172} y={40} size={12} />
         </>
       );
       break;

@@ -1783,12 +1783,24 @@ pub(crate) async fn read_matching(
     filters: &[Filter],
     operation: &Operation,
 ) -> Result<CoverageState, SocialError> {
+    read_matching_observed(session, peer, relay_url, filters, operation, |_| {}).await
+}
+
+pub(crate) async fn read_matching_observed(
+    session: &SocialSession,
+    peer: &Peer,
+    relay_url: &str,
+    filters: &[Filter],
+    operation: &Operation,
+    mut observe: impl FnMut(&Event) + Send,
+) -> Result<CoverageState, SocialError> {
     operation.check()?;
     let response = req_many(peer, filters, LIMIT, operation).await;
     for event in response.events {
-        session
+        let (committed, _) = session
             .commit_from(event, Some(relay_url), operation)
             .await?;
+        observe(&committed);
     }
     Ok(response.state)
 }

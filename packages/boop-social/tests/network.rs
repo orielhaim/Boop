@@ -1030,6 +1030,463 @@ async fn wait_window_for(
 
 #[rstest]
 #[tokio::test]
+async fn discover_cold_start_reads_signed_posts_and_distinguishes_empty_from_offline(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let now = Timestamp::now().as_secs();
+    let writer = Keys::generate();
+    let spammer = Keys::generate();
+    let useful = note(
+        &writer,
+        now - 15,
+        "Field notes on rebuilding a shortwave antenna",
+    );
+    let spam = note(
+        &spammer,
+        now - 5,
+        "https://one.example https://two.example https://three.example https://four.example https://five.example",
+    );
+    let blocked_source = note(
+        &Keys::generate(),
+        now - 10,
+        "Unconfigured relay source for general discovery",
+    );
+    let opaque = note(
+        &spammer,
+        now - 6,
+        "MkF2Y0U5b1BIQTVtcWVoWUhWdElmS0VYdkxudHVpRWhlNkR6MFFUSWFybDVpRDRZV0JHZ2JVUVFYWkdObA==",
+    );
+    let profile = EventBuilder::new(
+        Kind::Metadata,
+        r#"{"name":"radio","display_name":"Radio Builder"}"#,
+    )
+    .custom_created_at(Timestamp::from(now - 30 * 86_400))
+    .finalize(&writer)
+    .unwrap();
+    let mut eligible = TestRelay::run(
+        History::Eose,
+        vec![spam.clone(), opaque, useful.clone(), profile],
+        false,
+    )
+    .await;
+    let excluded = TestRelay::run(History::Eose, vec![blocked_source.clone()], false).await;
+    let settings = |url: &str| RelayConfig {
+        url: url.to_owned(),
+        read: true,
+        write: false,
+        discovery: true,
+    };
+    session
+        .clone()
+        .configure_relays(vec![
+            settings(&eligible.url),
+            RelayConfig {
+                read: false,
+                ..settings(&excluded.url)
+            },
+        ])
+        .await
+        .unwrap();
+    let window = session
+        .clone()
+        .open_feed(FeedSource::Discover, 8, SocialCancellation::new())
+        .await
+        .unwrap();
+    let loaded = wait_window(&window, |snapshot| !snapshot.posts.is_empty()).await;
+    assert_eq!(
+        loaded
+            .posts
+            .iter()
+            .map(|post| post.id.as_str())
+            .collect::<Vec<_>>(),
+        [useful.id.to_hex()]
+    );
+    assert!(
+        !loaded
+            .posts
+            .iter()
+            .any(|post| post.id == spam.id.to_hex() || post.id == blocked_source.id.to_hex())
+    );
+    let request = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let request = eligible.requests.recv().await.unwrap();
+            if request.authors.is_none()
+                && request.limit.is_some_and(|limit| limit > 0)
+                && request
+                    .kinds
+                    .as_ref()
+                    .is_some_and(|kinds| kinds.contains(&Kind::TextNote))
+            {
+                return request;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(request.since.is_some());
+    assert!(request.limit.unwrap() <= 256);
+    let named = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .any(|post| post.author.display_name.as_deref() == Some("Radio Builder"))
+    })
+    .await;
+    assert_eq!(named.posts[0].id, loaded.posts[0].id);
+    let profile_request = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let request = eligible.requests.recv().await.unwrap();
+            if request
+                .kinds
+                .as_ref()
+                .is_some_and(|kinds| kinds.contains(&Kind::Metadata))
+            {
+                return request;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(profile_request.since.is_none());
+    let authors = profile_request.authors.unwrap();
+    assert_eq!(authors.len(), 1);
+    assert!(authors.contains(&writer.public_key()));
+    window.close_window();
+    let cached = session
+        .clone()
+        .open_feed(FeedSource::Discover, 8, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(cached.snapshot().unwrap().posts[0].id, useful.id.to_hex());
+    cached.close_window();
+
+    let empty = TestRelay::run(History::Eose, vec![], false).await;
+    let unreachable = TestRelay::run(History::CloseBeforeEose, vec![], false).await;
+    let blank_signer = Arc::new(TestSigner(Keys::generate()));
+    let blank = enable(&engine, &blank_signer).await;
+    blank
+        .clone()
+        .configure_relays(vec![settings(&empty.url)])
+        .await
+        .unwrap();
+    let complete = blank
+        .clone()
+        .open_feed(FeedSource::Discover, 8, SocialCancellation::new())
+        .await
+        .unwrap();
+    let snapshot = wait_window(&complete, |snapshot| {
+        snapshot.info.sync == WindowSync::Current
+    })
+    .await;
+    assert!(snapshot.posts.is_empty());
+    complete.close_window();
+    blank
+        .clone()
+        .configure_relays(vec![settings(&unreachable.url)])
+        .await
+        .unwrap();
+    let incomplete = blank
+        .clone()
+        .open_feed(FeedSource::Discover, 8, SocialCancellation::new())
+        .await
+        .unwrap();
+    let snapshot = wait_window(&incomplete, |snapshot| {
+        matches!(
+            snapshot.info.sync,
+            WindowSync::Partial | WindowSync::Offline
+        )
+    })
+    .await;
+    assert!(snapshot.posts.is_empty());
+    incomplete.close_window();
+    engine.shutdown().await.unwrap();
+    eligible.shutdown().await;
+    excluded.shutdown().await;
+    empty.shutdown().await;
+    unreachable.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn discover_learning_is_account_local_and_only_reorders_on_acceptance(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let now = Timestamp::now().as_secs();
+    let writer = Keys::generate();
+    let topic_writer = Keys::generate();
+    let outside = Keys::generate();
+    let tagged = |key: &Keys, time, hashtag, content| {
+        EventBuilder::new(Kind::TextNote, content)
+            .custom_created_at(Timestamp::from(time))
+            .tag(Tag::parse(["t", hashtag]).unwrap())
+            .finalize(key)
+            .unwrap()
+    };
+    let example = tagged(&writer, now - 1200, "ceramics", "Clay");
+    let related = tagged(
+        &topic_writer,
+        now - 1200,
+        "ceramics",
+        "A stoneware kiln diary",
+    );
+    let neutral = tagged(
+        &outside,
+        now - 2,
+        "weather",
+        "Morning clouds across the valley",
+    );
+    for event in [&example, &related, &neutral] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let window = session
+        .clone()
+        .open_feed(FeedSource::Discover, 3, SocialCancellation::new())
+        .await
+        .unwrap();
+    let before = window.snapshot().unwrap();
+    assert_eq!(before.posts[0].id, neutral.id.to_hex());
+    let action = |session: Arc<SocialSession>, request: serde_json::Value| async move {
+        session
+            .action_json(request.to_string(), SocialCancellation::new())
+            .await
+            .unwrap()
+    };
+    action(
+        session.clone(),
+        serde_json::json!({
+            "kind":"personalization_dwell", "event_id":example.id.to_hex(), "foreground_seconds":45
+        }),
+    )
+    .await;
+    let retained = wait_window(&window, |snapshot| {
+        snapshot.info.pending.eligibility_changed
+    })
+    .await;
+    assert_eq!(before.posts, retained.posts);
+    window
+        .clone()
+        .jump_to_start(retained.revision)
+        .await
+        .unwrap();
+    let learned = window.snapshot().unwrap();
+    assert_eq!(learned.posts.last().unwrap().id, neutral.id.to_hex());
+    action(
+        session.clone(),
+        serde_json::json!({
+            "kind":"personalization_hide", "event_id":neutral.id.to_hex()
+        }),
+    )
+    .await;
+    let hidden = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .all(|post| post.id != neutral.id.to_hex())
+    })
+    .await;
+    window.clone().jump_to_start(hidden.revision).await.unwrap();
+    assert!(
+        window
+            .snapshot()
+            .unwrap()
+            .posts
+            .iter()
+            .any(|post| post.id == related.id.to_hex())
+    );
+    window.close_window();
+    let other = enable(&engine, &Arc::new(TestSigner(Keys::generate()))).await;
+    other
+        .clone()
+        .ingest_event(neutral.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let fresh = other
+        .open_feed(FeedSource::Discover, 2, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(fresh.snapshot().unwrap().posts[0].id, neutral.id.to_hex());
+    fresh.close_window();
+    let restored = enable(&engine, &signer).await;
+    let hidden = restored
+        .clone()
+        .open_feed(FeedSource::Discover, 2, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert!(
+        hidden
+            .snapshot()
+            .unwrap()
+            .posts
+            .iter()
+            .all(|post| post.id != neutral.id.to_hex())
+    );
+    hidden.close_window();
+    action(
+        restored.clone(),
+        serde_json::json!({"kind":"personalization_reset"}),
+    )
+    .await;
+    action(
+        restored.clone(),
+        serde_json::json!({"kind":"personalization_enable","enabled":false}),
+    )
+    .await;
+    let reset = restored
+        .open_feed(FeedSource::Discover, 2, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(reset.snapshot().unwrap().posts[0].id, neutral.id.to_hex());
+    reset.close_window();
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn discover_limits_author_dominance_and_pages_without_reordering_the_ranked_head(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let now = Timestamp::now().as_secs();
+    let prolific = Keys::generate();
+    let outsider = Keys::generate();
+    let community_owner = Keys::generate();
+    let community = EventBuilder::new(Kind::from(34550), "")
+        .tags([
+            Tag::parse(["d", "woodworking"]).unwrap(),
+            Tag::parse(["name", "Woodworking Studio"]).unwrap(),
+        ])
+        .finalize(&community_owner)
+        .unwrap();
+    let coordinate = community.coordinate().unwrap().to_string();
+    let community_post = EventBuilder::new(
+        Kind::Comment,
+        "I built a workbench with traditional joinery.",
+    )
+    .custom_created_at(Timestamp::from(now - 50))
+    .tags([
+        Tag::parse(["A", &coordinate]).unwrap(),
+        Tag::parse(["a", &coordinate]).unwrap(),
+        Tag::parse(["K", "34550"]).unwrap(),
+        Tag::parse(["k", "34550"]).unwrap(),
+        Tag::parse(["t", "woodcraft"]).unwrap(),
+    ])
+    .finalize(&outsider)
+    .unwrap();
+    let mut candidates = vec![community, community_post.clone()];
+    candidates.extend((0..20).map(|index| {
+        note(
+            &prolific,
+            now - index - 1,
+            &format!("Special offer promotional advertising message number {index}"),
+        )
+    }));
+    for index in 0..10 {
+        candidates.push(note(
+            &Keys::generate(),
+            now - 100 - index,
+            &format!("A field discovery from expedition number {index}"),
+        ));
+    }
+    for event in &candidates {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let discover = session
+        .clone()
+        .open_feed(FeedSource::Discover, 8, SocialCancellation::new())
+        .await
+        .unwrap();
+    let head = discover.snapshot().unwrap();
+    assert_eq!(head.posts.len(), 8);
+    assert!(
+        head.posts
+            .iter()
+            .filter(|post| post.author.public_key == prolific.public_key().to_hex())
+            .count()
+            <= 2
+    );
+    assert!(head.info.next_cached);
+    discover.clone().load_next(head.revision).await.unwrap();
+    let paged = discover.snapshot().unwrap();
+    assert_eq!(&paged.posts[..8], head.posts.as_slice());
+    let ids: std::collections::BTreeSet<_> = paged.posts.iter().map(|post| &post.id).collect();
+    assert_eq!(ids.len(), paged.posts.len());
+    assert!(
+        paged.posts[8..]
+            .windows(2)
+            .all(|pair| pair[0].created_at >= pair[1].created_at)
+    );
+
+    let live = note(
+        &Keys::generate(),
+        now,
+        "Building a telescope with salvaged optics",
+    );
+    session
+        .clone()
+        .ingest_event(live.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let pending = wait_window(&discover, |snapshot| snapshot.info.pending.count == 1).await;
+    assert_eq!(pending.posts, paged.posts);
+    discover.close_window();
+
+    let browsed = session
+        .clone()
+        .browse_json(r#"{"kind":"discover"}"#.into(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let suggestions: serde_json::Value = serde_json::from_str(&browsed).unwrap();
+    assert!(
+        suggestions["topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|topic| topic["hashtag"] == "woodcraft")
+    );
+    assert!(
+        suggestions["communities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "Woodworking Studio")
+    );
+    let community_feed = session
+        .open_feed(
+            FeedSource::Community { coordinate },
+            8,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        community_feed.snapshot().unwrap().posts[0].id,
+        community_post.id.to_hex()
+    );
+    community_feed.close_window();
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn notification_relay_is_explicit_and_receives_addressed_activity(
     #[future(awt)] account: TestAccount,
 ) {
@@ -2056,7 +2513,7 @@ async fn follow_list_edges_beyond_128_are_used_and_budget_is_reported(
 
 #[rstest]
 #[tokio::test]
-async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
+async fn discover_uses_graph_as_a_signal_without_requiring_second_degree_edges(
     #[future(awt)] account: TestAccount,
 ) {
     let TestAccount {
@@ -2084,13 +2541,14 @@ async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
     };
     let popular_note = note(&popular, time, "popular");
     let recent_note = note(&recent, time + 1, "recent");
+    let outsider_note = note(&outsider, time + 2, "out of scope");
     for event in [
         list(&signer.0, Kind::ContactList, &[&alice, &bob], 0),
         list(&alice, Kind::ContactList, &[&popular, &recent], 0),
         list(&bob, Kind::ContactList, &[&popular], 0),
         popular_note.clone(),
         recent_note.clone(),
-        note(&outsider, time + 2, "out of scope"),
+        outsider_note.clone(),
     ] {
         session
             .clone()
@@ -2123,24 +2581,35 @@ async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
         .open_feed(FeedSource::Discover, 8, SocialCancellation::new())
         .await
         .unwrap();
-    assert_eq!(
-        window
-            .snapshot()
-            .unwrap()
-            .posts
-            .into_iter()
-            .map(|post| post.id)
-            .collect::<Vec<_>>(),
-        [recent_note.id.to_hex(), popular_note.id.to_hex()]
-    );
+    let before = window.snapshot().unwrap();
+    assert_eq!(before.posts.len(), 3);
+    assert_ne!(before.posts[0].id, outsider_note.id.to_hex());
     let mute = list(&signer.0, Kind::MuteList, &[&popular], 2);
     session
         .clone()
         .ingest_event(mute.as_json(), SocialCancellation::new())
         .await
         .unwrap();
-    let muted = wait_window(&window, |snapshot| snapshot.posts.len() == 1).await;
-    assert_eq!(muted.posts[0].id, recent_note.id.to_hex());
+    let muted = wait_window(&window, |snapshot| snapshot.posts.len() == 2).await;
+    let relationship = session
+        .clone()
+        .graph_relationship(popular.public_key().to_hex(), SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(relationship.publicly_muted, Some(true));
+    assert_eq!(relationship.distance, Some(2));
+    assert!(
+        muted
+            .posts
+            .iter()
+            .any(|post| post.id == recent_note.id.to_hex())
+    );
+    assert!(
+        muted
+            .posts
+            .iter()
+            .any(|post| post.id == outsider_note.id.to_hex())
+    );
     let replacement = list(&alice, Kind::ContactList, &[&popular], 3);
     session
         .clone()
@@ -2157,13 +2626,13 @@ async fn discover_uses_committed_second_degree_lists_and_rebuilds_after_reopen(
             .is_empty()
     );
     let before_jump = window.snapshot().unwrap();
-    assert_eq!(before_jump.posts[0].id, recent_note.id.to_hex());
+    assert_eq!(before_jump.posts, muted.posts);
     window
         .clone()
         .jump_to_start(before_jump.revision)
         .await
         .unwrap();
-    assert!(window.snapshot().unwrap().posts.is_empty());
+    assert_eq!(window.snapshot().unwrap().posts.len(), 2);
     let known = session
         .clone()
         .graph_connections(

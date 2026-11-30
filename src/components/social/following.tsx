@@ -32,7 +32,11 @@ import {
   type SocialTarget,
 } from "@/core/social/native";
 import { useTheme } from "@/theme";
-import { SocialDiscoveryHeader } from "./browse-screens";
+import {
+  SocialDiscoveryHeader,
+  SocialDiscoveryPreferences,
+} from "./browse-screens";
+import { useSocialPersonalizationDwell } from "./use-personalization-dwell";
 import { SocialEmptyState } from "./empty-state";
 import { useSocialNavigation } from "./navigation";
 import { SocialPostRow } from "./post";
@@ -46,6 +50,7 @@ const feeds = [
 const feedArtwork = {
   following: "following",
   discover: "discover",
+  community: "community",
   bookmarks: "bookmarks",
   private_bookmarks: "privateBookmarks",
   profile: "profile",
@@ -58,6 +63,7 @@ export default function SocialHome() {
   const [selected, select] =
     useState<(typeof feeds)[number]["kind"]>("discover");
   const [warm, setWarm] = useState(false);
+  const [discoveryRefreshKey, setDiscoveryRefreshKey] = useState(0);
   const pathname = usePathname();
   const routeFocused = useIsFocused();
   const focused = routeFocused && pathname === "/social";
@@ -83,6 +89,10 @@ export default function SocialHome() {
     [selected],
   );
   const discover = useCallback(() => change("discover"), [change]);
+  const refreshDiscoverSuggestions = useCallback(
+    () => setDiscoveryRefreshKey((value) => value + 1),
+    [],
+  );
 
   return (
     <Screen tab scroll={false}>
@@ -130,13 +140,23 @@ export default function SocialHome() {
               onPress={() => nav.onProfile(identity.publicKey)}
             />
           </CompactHeader>
-          <GlassSegmentedControl value={selected} onValueChange={change}>
-            {feeds.map(({ kind }) => (
-              <GlassSegmentedControlItem key={kind} value={kind}>
-                {t(kind)}
-              </GlassSegmentedControlItem>
-            ))}
-          </GlassSegmentedControl>
+          <View style={styles.feedTabs}>
+            <GlassSegmentedControl
+              style={styles.feedSegments}
+              value={selected}
+              onValueChange={change}
+            >
+              {feeds.map(({ kind }) => (
+                <GlassSegmentedControlItem key={kind} value={kind}>
+                  {t(kind)}
+                </GlassSegmentedControlItem>
+              ))}
+            </GlassSegmentedControl>
+            <SocialDiscoveryPreferences
+              focused={focused}
+              onChange={refreshDiscoverSuggestions}
+            />
+          </View>
         </View>
         <View style={styles.body}>
           {feeds.map((feed) => {
@@ -157,10 +177,18 @@ export default function SocialHome() {
                   active={active}
                   keepWarm={feed.kind === "discover" || warm || visible}
                   tab
+                  onDiscoverRefresh={
+                    feed.kind === "discover"
+                      ? refreshDiscoverSuggestions
+                      : undefined
+                  }
                   onDiscover={feed.kind === "following" ? discover : undefined}
                   header={
                     feed.kind === "discover" && (warm || visible) ? (
-                      <SocialDiscoveryHeader active={active} />
+                      <SocialDiscoveryHeader
+                        active={active}
+                        refreshKey={discoveryRefreshKey}
+                      />
                     ) : undefined
                   }
                 />
@@ -179,6 +207,7 @@ type FeedProps = {
   tab?: boolean;
   header?: ReactNode;
   onDiscover?: () => void;
+  onDiscoverRefresh?: () => void;
 } & (
   | { feed: SocialFeedSource; thread?: never; reply?: never }
   | { thread: SocialTarget; reply?: string; feed?: never }
@@ -202,10 +231,12 @@ export function SocialFeed({
   tab,
   header,
   onDiscover,
+  onDiscoverRefresh,
 }: FeedProps) {
   const source = useMemo(() => (feed ? { feed } : { thread }), [feed, thread]);
   const { snapshot, command, reportVisible, failed, retry, status } =
     useSocialWindow(source, { active, keepWarm });
+  const { session } = useSocialSession();
   const { t } = useTranslation("social");
   const { reduceMotion } = useTheme();
   const nav = useSocialNavigation();
@@ -228,6 +259,38 @@ export function SocialFeed({
   const focusId = context?.focus_id;
   const ancestorCount = context?.ancestors.length ?? 0;
   const posts = snapshot?.posts ?? noPosts;
+  const reportedDiscovery = useRef<
+    { generation: string; names: boolean } | undefined
+  >(undefined);
+  const hasNames =
+    feed?.kind === "discover" &&
+    posts.some(
+      ({ author }) => author.display_name?.trim() || author.name?.trim(),
+    );
+
+  useEffect(() => {
+    if (feed?.kind !== "discover" || !session || !posts.length) return;
+    const reported = reportedDiscovery.current;
+    if (
+      reported?.generation === session.generation &&
+      (reported.names || !hasNames)
+    )
+      return;
+    reportedDiscovery.current = {
+      generation: session.generation,
+      names: hasNames,
+    };
+    onDiscoverRefresh?.();
+  }, [feed?.kind, hasNames, onDiscoverRefresh, posts.length, session]);
+
+  useSocialPersonalizationDwell(
+    thread && focusId ? { kind: "post", eventId: focusId } : null,
+    active && Boolean(focusId && visible.has(focusId)),
+  );
+  useSocialPersonalizationDwell(
+    feed?.kind === "hashtag" ? { kind: "topic", topic: feed.hashtag } : null,
+    active,
+  );
   const replies = useMemo(
     () => new Map(context?.replies.map((item) => [item.post_id, item])),
     [context?.replies],
@@ -357,13 +420,18 @@ export function SocialFeed({
           info.pending.more ||
           info.pending.eligibility_changed)
       ) {
-        await execute({ kind: "jump" });
+        const applied = await execute({ kind: "jump" });
+        if (applied && feed?.kind === "discover") onDiscoverRefresh?.();
       }
       await execute({ kind: "refresh" });
     } finally {
       setRefreshing(false);
     }
-  }, [execute, info, refreshing]);
+  }, [execute, feed?.kind, info, onDiscoverRefresh, refreshing]);
+  const applyPending = useCallback(async () => {
+    const applied = await execute({ kind: "jump" });
+    if (applied && feed?.kind === "discover") onDiscoverRefresh?.();
+  }, [execute, feed?.kind, onDiscoverRefresh]);
   const next = useCallback(() => {
     if (!active || !info?.next_cached || !posts.length) return;
     const tail = posts[posts.length - 1]?.id;
@@ -400,11 +468,12 @@ export function SocialFeed({
             onProfile={nav.onProfile}
             onHashtag={nav.onHashtag}
             openLink={nav.openLink}
+            allowHideRecommendation={feed?.kind === "discover"}
           />
         </View>
       );
     },
-    [active, focusId, nav, postTarget, replies, visible],
+    [active, feed?.kind, focusId, nav, postTarget, replies, visible],
   );
 
   const sync = info?.sync;
@@ -431,12 +500,7 @@ export function SocialFeed({
     sync !== "syncing" &&
     posts.some((post) => post.id === focusId && post.visibility === "visible"),
   );
-  const statusText =
-    sync === "offline"
-      ? t("offline")
-      : sync === "partial"
-        ? t("partial")
-        : undefined;
+  const statusText = sync === "offline" ? t("offline") : undefined;
   const canLookOlder =
     posts.length > 0 &&
     (info?.next_cached ||
@@ -552,7 +616,7 @@ export function SocialFeed({
             prominent
             label={pendingText}
             onPress={() => {
-              void execute({ kind: "jump" });
+              void applyPending();
             }}
           />
         </View>
@@ -567,6 +631,8 @@ const styles = StyleSheet.create(({ space }) => ({
     paddingBottom: space.sm,
     gap: space.sm,
   },
+  feedTabs: { flexDirection: "row", alignItems: "center", gap: space.sm },
+  feedSegments: { flex: 1 },
   body: { flex: 1 },
   hidden: { opacity: 0 },
   list: { paddingBottom: space.xl, flexGrow: 1 },

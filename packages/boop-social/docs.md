@@ -17,6 +17,18 @@ The host authorizes each callback against the active account and generation. Kee
 - Interpret coverage per relay, filter, and time range. A successful historical read confirms committed local results for that scope. An interrupted, truncated, or uncommitted response leaves a gap.
 - Reuse the original operation token for a publication retry. A missing acknowledgment after dispatch leaves the outcome uncertain. Cancellation cannot retract an event already sent to a relay.
 
+### Discover
+
+Open `FeedSource::Discover` through the usual feed window API. The SDK samples public candidates from configured read relays and ranks eligible cached posts on device. The network sample is independent of the local interest model. `Following` still reads the signed follow graph in chronological order.
+
+Use `browse_json` with `{"kind":"discover"}` for suggested authors, hashtags and public communities observed in the local cache. The graph APIs continue to describe verified edges. Community feeds show posts tagged with a public NIP-72 community coordinate. [NIP-72](https://github.com/nostr-protocol/nips/blob/master/72.md)
+
+Use the account's `action_json` bridge to read, disable or reset personalization and to hide a recommendation. Only report deliberate foreground reading and exploration. Keep the window's existing pending-content UI so readers can choose when to accept a new ordering.
+
+Damus documents separate personal and configured-relay feeds. Primal offers server-side discovery and caching. Boop draws its candidates directly from configured read relays and ranks them locally. [Damus](https://github.com/damus-io/damus#-global-feed-magnifying-glass-icon-in-bottom-navigation) · [Primal Server](https://github.com/PrimalHQ/primal-server)
+
+The ranker uses bounded retrieval, time-decayed local features, capped engagement per post and greedy diversity reranking based on maximal marginal relevance. The SDK reuses NostrDB, the installed Nostr graph library, Unicode segmentation and encrypted account storage. [Candidate retrieval and ranking](https://research.google/pubs/deep-neural-networks-for-youtube-recommendations/) · [Maximal marginal relevance](https://aclanthology.org/X98-1025/)
+
 ## Protect account state
 
 The SDK keeps the public event cache separate from encrypted drafts, receipts, list state, notification state, and checkpoints. Use cache maintenance APIs for the public cache. Preserve the encrypted store across routine cache resets. If private storage fills up, discard unused drafts or release completed receipts to reclaim space without dropping pending work.

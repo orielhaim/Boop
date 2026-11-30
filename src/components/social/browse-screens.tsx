@@ -7,12 +7,19 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { FlatList, Pressable, View, type FlatListProps } from "react-native";
+import {
+  FlatList,
+  Pressable,
+  ScrollView,
+  View,
+  type FlatListProps,
+} from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Avatar, Icon, Ink, Search } from "@/components/ui/kit";
 import { CompactAction, QuietState } from "@/components/ui/messenger-ui";
 import { PreferenceToggle } from "@/components/ui/list-group";
+import { useDialog } from "@/components/ui/dialog";
 import { SocialPostRow } from "@/components/social/post";
 import { SocialEmptyState } from "@/components/social/empty-state";
 import { useSocialNavigation } from "@/components/social/navigation";
@@ -26,10 +33,16 @@ import {
   type SocialSessionHandle,
 } from "@/core/social/native";
 import {
+  useSocialConnectivity,
   useSocialRelays,
   useSocialSession,
 } from "@/components/social/use-window";
 import { SocialFollowButton } from "@/components/social/interactions";
+import { useSocialPersonalizationDwell } from "./use-personalization-dwell";
+import {
+  socialAction,
+  type SocialPersonalizationStatus,
+} from "@/core/social/mutations";
 
 type ProfileSummary = SocialProfileView["profile"];
 type NotificationRecord = SocialNotificationPage["notifications"][number];
@@ -392,6 +405,10 @@ export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
   const { t } = useTranslation("socialBrowse");
   const navigation = useSocialNavigation();
   const focused = useIsFocused();
+  useSocialPersonalizationDwell(
+    { kind: "profile", publicKey },
+    focused && session?.account !== publicKey,
+  );
   const [state, setState] = useState<{
     generation: string;
     publicKey: string;
@@ -539,12 +556,145 @@ export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
   );
 }
 
-export function SocialDiscoveryHeader({
-  active = false,
+export function SocialDiscoveryPreferences({
+  focused,
+  onChange,
 }: {
-  active?: boolean;
+  focused: boolean;
+  onChange: () => void;
 }) {
   const { session, status } = useSocialSession();
+  const { t } = useTranslation("socialBrowse");
+  const dialog = useDialog();
+  const [personalization, setPersonalization] =
+    useState<SocialPersonalizationStatus>();
+  const [personalizationGeneration, setPersonalizationGeneration] =
+    useState<string>();
+  const [personalizationFailed, setPersonalizationFailed] = useState(false);
+  const [personalizationBusy, setPersonalizationBusy] = useState(false);
+  const [preferenceAttempt, setPreferenceAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!session || status !== "active") return;
+    const controller = new AbortController();
+    void socialAction(
+      session,
+      { kind: "personalization_status" },
+      controller.signal,
+    )
+      .then((value) => {
+        if (controller.signal.aborted) return;
+        setPersonalization(value);
+        setPersonalizationGeneration(session.generation);
+        setPersonalizationFailed(false);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setPersonalizationFailed(true);
+      });
+    return () => controller.abort();
+  }, [preferenceAttempt, session, status]);
+
+  const changePersonalization = async (enabled: boolean) => {
+    if (!session || !personalization || personalizationBusy) return;
+    setPersonalizationBusy(true);
+    setPersonalizationFailed(false);
+    try {
+      await socialAction(session, { kind: "personalization_enable", enabled });
+      setPersonalization({ ...personalization, enabled });
+      onChange();
+    } catch {
+      setPersonalizationFailed(true);
+    } finally {
+      setPersonalizationBusy(false);
+    }
+  };
+
+  const resetPersonalization = async () => {
+    if (!session || personalizationBusy) return;
+    const selected = await dialog.show({
+      title: t("resetPersonalizationTitle"),
+      message: t("resetPersonalizationDetail"),
+      actions: [
+        { label: t("cancel"), tone: "cancel" },
+        { label: t("resetPersonalization"), tone: "danger" },
+      ],
+    });
+    if (selected !== 1) return;
+    setPersonalizationBusy(true);
+    setPersonalizationFailed(false);
+    try {
+      await socialAction(session, { kind: "personalization_reset" });
+      const next = await socialAction(session, {
+        kind: "personalization_status",
+      });
+      setPersonalization(next);
+      setPersonalizationGeneration(session.generation);
+      onChange();
+    } catch {
+      setPersonalizationFailed(true);
+    } finally {
+      setPersonalizationBusy(false);
+    }
+  };
+
+  const currentPersonalization =
+    session && personalizationGeneration === session.generation
+      ? personalization
+      : undefined;
+  const openPersonalization = async () => {
+    if (!currentPersonalization || personalizationFailed) {
+      const selected = await dialog.show({
+        title: t("personalizationSettings"),
+        message: t("personalizationUnavailable"),
+        actions: [
+          { label: t("cancel"), tone: "cancel" },
+          { label: t("retry") },
+        ],
+      });
+      if (selected === 1) setPreferenceAttempt((value) => value + 1);
+      return;
+    }
+    const nextEnabled = !currentPersonalization.enabled;
+    const selected = await dialog.show({
+      title: t("personalizationSettings"),
+      message: t("personalizationDetail"),
+      actions: [
+        { label: t("cancel"), tone: "cancel" },
+        {
+          label: t(
+            nextEnabled ? "enablePersonalization" : "disablePersonalization",
+          ),
+        },
+        { label: t("resetPersonalization") },
+      ],
+    });
+    if (selected === 1) await changePersonalization(nextEnabled);
+    if (selected === 2) await resetPersonalization();
+  };
+  return (
+    <CompactAction
+      icon="filters"
+      iconOnly
+      label={t("personalizationSettings")}
+      disabled={
+        !focused ||
+        personalizationBusy ||
+        (!currentPersonalization && !personalizationFailed)
+      }
+      onPress={() => void openPersonalization()}
+    />
+  );
+}
+
+export function SocialDiscoveryHeader({
+  active = false,
+  refreshKey = 0,
+}: {
+  active?: boolean;
+  refreshKey?: number;
+}) {
+  const { session, status } = useSocialSession();
+  const connectivity = useSocialConnectivity();
   const { t } = useTranslation("socialBrowse");
   const navigation = useSocialNavigation();
   const [discovery, setDiscovery] = useState<SocialDiscoveryResult | null>(
@@ -552,20 +702,10 @@ export function SocialDiscoveryHeader({
   );
   const [discoveryGeneration, setDiscoveryGeneration] = useState<string>();
   const [failedGeneration, setFailedGeneration] = useState<string>();
-  const loadedGeneration = useRef<string | undefined>(undefined);
-  const wasActive = useRef(active);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
-    const becameActive = active && !wasActive.current;
-    wasActive.current = active;
-    if (!session || status !== "active") {
-      loadedGeneration.current = undefined;
-      return;
-    }
-    const authorizationChanged =
-      loadedGeneration.current !== session.generation;
-    loadedGeneration.current = session.generation;
-    if (!authorizationChanged && discovery && !becameActive) return;
+    if (!session || status !== "active") return;
     const controller = new AbortController();
     void browseSocial(session, { kind: "discover" }, controller.signal)
       .then((value) => {
@@ -578,7 +718,7 @@ export function SocialDiscoveryHeader({
         if (!controller.signal.aborted) setFailedGeneration(session.generation);
       });
     return () => controller.abort();
-  }, [active, discovery, session, status]);
+  }, [active, refreshKey, retry, session, status]);
 
   const currentDiscovery =
     session && status === "active" && discoveryGeneration === session.generation
@@ -587,43 +727,138 @@ export function SocialDiscoveryHeader({
   const failed =
     status === "failed" ||
     (session !== null && failedGeneration === session.generation);
-  const candidates = currentDiscovery?.candidates.slice(0, 5) ?? [];
-  if (!candidates.length && !failed) return null;
+  const people = (currentDiscovery?.candidates ?? [])
+    .flatMap(({ profile }) => {
+      const label = profile.display_name?.trim() || profile.name?.trim();
+      return label
+        ? [
+            {
+              kind: "profile" as const,
+              key: profile.public_key,
+              label,
+              publicKey: profile.public_key,
+            },
+          ]
+        : [];
+    })
+    .slice(0, 5);
+  const topics = currentDiscovery?.topics ?? [];
+  const communities = currentDiscovery?.communities ?? [];
+  const suggestions = [
+    ...people,
+    ...topics.map(({ hashtag }) => ({
+      kind: "topic" as const,
+      key: hashtag,
+      label: `#${hashtag}`,
+      hashtag,
+    })),
+    ...communities.map(({ coordinate, name }) => ({
+      kind: "community" as const,
+      key: coordinate,
+      label: name,
+      coordinate,
+    })),
+  ];
+  if (
+    !suggestions.length &&
+    !failed &&
+    !currentDiscovery &&
+    connectivity !== "offline" &&
+    connectivity !== "disabled"
+  )
+    return null;
   return (
     <View style={styles.discovery}>
-      {candidates.length > 0 ? (
-        <Ink kind="section">{t("discoverPeople")}</Ink>
+      {failed ? (
+        <View style={styles.discoveryFailure}>
+          <Ink muted>{t("unavailable")}</Ink>
+          {session && status === "active" ? (
+            <CompactAction
+              icon="refresh"
+              label={t("retry")}
+              onPress={() => setRetry((value) => value + 1)}
+            />
+          ) : null}
+        </View>
       ) : null}
-      {failed ? <Ink muted>{t("unavailable")}</Ink> : null}
-      {currentDiscovery &&
-      (!currentDiscovery.coverage_complete ||
-        currentDiscovery.frontier_truncated) ? (
-        <Ink muted>{t("partialDiscovery")}</Ink>
+      {connectivity === "offline" ? (
+        <Ink kind="caption" muted>
+          {t("offlineDiscovery")}
+        </Ink>
       ) : null}
-      {candidates.map(({ profile, distance, followed_by_connections }) => (
-        <Pressable
-          key={profile.public_key}
-          accessibilityRole="button"
-          onPress={() => navigation.onProfile(profile.public_key)}
-          style={styles.profileResult}
-        >
-          <Avatar
-            name={displayName(profile)}
-            publicKey={profile.public_key}
-            autoLoad={false}
-          />
-          <View style={styles.profileCopy}>
-            <Ink kind="label">{displayName(profile)}</Ink>
-            <Ink muted>
-              {t("discoveryConnections", {
-                count: followed_by_connections,
-                distance,
-              })}
-            </Ink>
-          </View>
-          <Icon name="next" />
-        </Pressable>
-      ))}
+      {connectivity === "disabled" ? (
+        <Ink kind="caption" muted>
+          {t("discoveryRelaysDisabled")}
+        </Ink>
+      ) : null}
+      {suggestions.length ? (
+        <View style={styles.suggestions}>
+          <Ink kind="caption" muted>
+            {t("discoverSuggestions")}
+          </Ink>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.discoveryShelf}
+          >
+            {suggestions.map((suggestion) => {
+              const icon =
+                suggestion.kind === "profile"
+                  ? "person"
+                  : suggestion.kind === "topic"
+                    ? "hashtag"
+                    : "people";
+              const onPress = () => {
+                switch (suggestion.kind) {
+                  case "profile":
+                    navigation.onProfile(suggestion.publicKey);
+                    break;
+                  case "topic":
+                    navigation.onHashtag(suggestion.hashtag);
+                    break;
+                  case "community":
+                    navigation.openFeed(
+                      { kind: "community", coordinate: suggestion.coordinate },
+                      suggestion.label,
+                    );
+                    break;
+                }
+              };
+              return (
+                <Pressable
+                  key={`${suggestion.kind}:${suggestion.key}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={suggestion.label}
+                  onPress={onPress}
+                  style={styles.discoveryCard}
+                >
+                  {suggestion.kind === "profile" ? (
+                    <Avatar
+                      name={suggestion.label}
+                      publicKey={suggestion.publicKey}
+                      size="sm"
+                      autoLoad={false}
+                    />
+                  ) : (
+                    <Icon name={icon} />
+                  )}
+                  <View style={styles.discoveryCardCopy}>
+                    <Ink kind="label" numberOfLines={1}>
+                      {suggestion.label}
+                    </Ink>
+                    <Ink kind="caption" muted>
+                      {t(`suggestionKind.${suggestion.kind}`)}
+                    </Ink>
+                  </View>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
+      {currentDiscovery && connectivity === "online" && !suggestions.length ? (
+        <Ink muted>{t("noDiscoveries")}</Ink>
+      ) : null}
     </View>
   );
 }
@@ -1148,9 +1383,27 @@ const styles = StyleSheet.create(({ colors, space }) => ({
   profileTop: { flexDirection: "row", alignItems: "center", gap: space.md },
   discovery: {
     paddingHorizontal: space.lg,
-    paddingVertical: space.md,
-    gap: space.sm,
+    paddingTop: space.xs,
+    paddingBottom: space.sm,
+    gap: space.xs,
   },
+  suggestions: { gap: space.xs },
+  discoveryShelf: { gap: space.sm, paddingEnd: space.lg },
+  discoveryCard: {
+    width: 166,
+    minHeight: 62,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    paddingHorizontal: space.sm,
+    paddingVertical: space.xs,
+    borderRadius: space.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    backgroundColor: colors.raised,
+  },
+  discoveryCardCopy: { flex: 1, gap: 2 },
+  discoveryFailure: { alignItems: "flex-start", gap: space.xs },
   notification: {
     flexDirection: "row",
     alignItems: "center",

@@ -660,7 +660,7 @@ Hidden windows must suspend network demand. Closed windows must release it.
 
 Following is the predictable chronological experience based on the user's chosen follows.
 
-Discover uses the existing SDK social graph and discovery capabilities.
+Discover uses the Rust SDK's account-local ranking and public candidate sampling.
 
 Do not create an opaque engagement-maximizing recommendation system.
 
@@ -823,6 +823,20 @@ public descriptors can be saved with an encrypted draft.
 - Follow and other identity mutations remain consistent.
 - Media uploads and downloads respect authorization.
 - All supported interactions reconcile with SDK state.
+
+---
+
+# Before Phase 4: Social graph and Discover
+
+Discover opens from the verified public cache. When the cache is empty or stale, the SDK samples a bounded number of configured read relays using ordinary Nostr filters. NIP-65 declaration relays keep their separate routing role. The public sample works with zero follows. Signing, event validation, withdrawals, moderation and relay authorization stay in the existing SDK.
+
+The public graph stores edges from verified contact lists. Mutes apply through moderation. The separate personalization model stores bounded, decaying interest weights in the account's encrypted database. It learns from Social interactions and deliberate foreground reading and exploration. Explicit hide decisions apply to Discover. Turning personalization off suspends learning and removes graph and interest boosts. Reset clears the learned weights and Discover hide decisions. Neither control changes follows, published events or the public cache.
+
+On device, Discover ranks eligible root posts by freshness, content quality, bounded unique-author engagement, graph distance and interest confidence. Diversity reranking limits repeated authors and near-identical recommendations and reserves opportunities for unfamiliar authors. Suggestions come from ranked public posts and known public community definitions. Following remains chronological.
+
+Discover loads cached posts immediately and distinguishes a completed empty sample from partial or failed reads. Personalized candidates, visible post identifiers and private signals do not shape automatic Discover relay requests. Explicit navigation can use the destination's normal public lookup. Feed windows keep accepted ordering stable and use pending content to offer reranking. Older pages remain chronological and keep their independent acceptance boundary.
+
+See the SDK guide for the host contract. [Social SDK developer guide](packages/boop-social/docs.md)
 
 ---
 

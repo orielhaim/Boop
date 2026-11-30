@@ -5,6 +5,7 @@ import {
   type SocialUpdate,
 } from "@/core/social/native";
 import { applySocialUpdate } from "@/core/social/projection";
+import { browseResults } from "@/core/social/wire";
 
 const post = (id: string, text: string): SocialPost => ({
   id: id.repeat(64),
@@ -73,6 +74,21 @@ const initial: SocialSnapshot = {
 };
 
 describe("Social window updates", () => {
+  test("decodes a Discover suggestion with no known social connection", () => {
+    const author = post("1", "Public post").author;
+    const discovery = browseResults.discover.parse({
+      candidates: [
+        { profile: author, distance: null, followed_by_connections: 0 },
+      ],
+      topics: [{ hashtag: "woodcraft" }],
+      communities: [],
+      frontier_truncated: false,
+      coverage_complete: false,
+    });
+    expect(discovery.candidates[0]?.profile).toEqual(author);
+    expect(discovery.topics[0]?.hashtag).toBe("woodcraft");
+  });
+
   test("keeps the rendered rows when a live arrival only changes the pending count", () => {
     const applied = applySocialUpdate(initial, {
       kind: "delta",

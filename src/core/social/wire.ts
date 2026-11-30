@@ -276,6 +276,7 @@ export const feedSourceSchema = z.discriminatedUnion("kind", [
   node("profile").extend({ public_key: hexId }),
   node("follow_set").extend({ coordinate: text }),
   node("hashtag").extend({ hashtag: text }),
+  node("community").extend({ coordinate: text }),
   node("bookmarks").extend({ identifier: optionalText }),
   node("private_bookmarks").extend({ identifier: optionalText }),
   node("relay").extend({ url: text }),
@@ -339,8 +340,14 @@ export const browseResults = {
   }),
   discover: z.object({
     candidates: z.array(
-      z.object({ profile, distance: count, followed_by_connections: count }),
+      z.object({
+        profile,
+        distance: count.nullable(),
+        followed_by_connections: count,
+      }),
     ),
+    topics: z.array(z.object({ hashtag: text })),
+    communities: z.array(z.object({ coordinate: text, name: text })),
     frontier_truncated: z.boolean(),
     coverage_complete: z.boolean(),
   }),

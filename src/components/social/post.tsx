@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, Text, View, type TextStyle } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
@@ -29,6 +29,7 @@ export type SocialPostRowProps = {
   onProfile(key: string): void;
   onHashtag(hashtag: string): void;
   openLink(value: string): void;
+  allowHideRecommendation?: boolean;
 };
 
 export const SocialPostRow = memo(function SocialPostRow({
@@ -39,8 +40,9 @@ export const SocialPostRow = memo(function SocialPostRow({
   onProfile,
   onHashtag,
   openLink,
+  allowHideRecommendation,
 }: SocialPostRowProps) {
-  const { t, i18n } = useTranslation("social");
+  const { t } = useTranslation("social");
   const { colors } = useTheme();
   const [revealed, setRevealed] = useState<string>();
   const [emoji, setEmoji] = useState<CustomEmoji>();
@@ -48,16 +50,7 @@ export const SocialPostRow = memo(function SocialPostRow({
   const supported =
     post.visibility === "visible" || post.visibility === "sensitive";
   const hiddenText = visibilityText(post.visibility, t);
-  const authorLabel = profileLabel(post.author, post.author.public_key);
-  const dateLabel = useMemo(() => {
-    const createdAt = new Date(post.created_at * 1000);
-    return Number.isFinite(createdAt.getTime())
-      ? new Intl.DateTimeFormat(i18n.resolvedLanguage, {
-          dateStyle: "medium",
-          timeStyle: "short",
-        }).format(createdAt)
-      : "";
-  }, [i18n.resolvedLanguage, post.created_at]);
+  const authorLabel = profileLabel(post.author, t("post.unknownAuthor"));
   const quote =
     post.quote?.preview?.visibility === "visible"
       ? post.quote.preview
@@ -102,9 +95,7 @@ export const SocialPostRow = memo(function SocialPostRow({
             <Ink kind="label" numberOfLines={1}>
               {authorLabel}
             </Ink>
-            <Ink kind="caption" muted numberOfLines={1}>
-              {dateLabel}
-            </Ink>
+            <PostTime seconds={post.created_at} visible={visible} />
           </View>
         </Pressable>
         {post.kind !== "note" && (
@@ -149,6 +140,7 @@ export const SocialPostRow = memo(function SocialPostRow({
               openLink={openLink}
               onEmoji={setEmoji}
               visible={visible}
+              focused={focused}
             />
           ) : null}
           {post.reply_to ? (
@@ -182,12 +174,17 @@ export const SocialPostRow = memo(function SocialPostRow({
               onProfile={onProfile}
             />
           ) : null}
-          <Engagement
+          <SocialPostInteractions
             post={post}
-            onTarget={focused ? undefined : onTarget}
-            onEmoji={setEmoji}
+            visible={visible}
+            allowHideRecommendation={allowHideRecommendation}
+            openThread={
+              focused
+                ? undefined
+                : () => onTarget({ kind: "event", id: post.id })
+            }
+            previewReaction={setEmoji}
           />
-          <SocialPostInteractions post={post} visible={visible} />
           {emoji && visible ? (
             <GlassSheet
               open
@@ -222,6 +219,8 @@ const blockMarks: ReadonlySet<ContentMark["kind"]> = new Set([
   "list",
   "list_item",
 ]);
+const POST_PREVIEW_LENGTH = 320;
+const PREVIEW_LINE_BREAK_COST = 32;
 
 function PostContent({
   post,
@@ -231,14 +230,21 @@ function PostContent({
   openLink,
   onEmoji,
   visible,
+  focused,
 }: Pick<
   SocialPostRowProps,
   "post" | "onTarget" | "onProfile" | "onHashtag" | "openLink"
 > & {
   visible: boolean;
+  focused: boolean;
   onEmoji: (emoji: CustomEmoji) => void;
 }) {
   const { t } = useTranslation("social");
+  const [expandedPost, setExpandedPost] = useState<string>();
+  const expandPreview = () => setExpandedPost(post.id);
+  let remaining =
+    focused || expandedPost === post.id ? Infinity : POST_PREVIEW_LENGTH;
+  let truncated = false;
   const blocks: ReactNode[] = [];
   let spans: ReactNode[] = [];
   const marks: { mark: ContentMark; next?: number }[] = [];
@@ -253,6 +259,12 @@ function PostContent({
     blocks.push(
       <Ink
         key={blocks.length}
+        accessibilityActions={
+          truncated
+            ? [{ name: "expand", label: t("post.readMore") }]
+            : undefined
+        }
+        onAccessibilityAction={truncated ? expandPreview : undefined}
         kind={
           marks.some(({ mark }) => mark.kind === "heading") ? "heading" : "body"
         }
@@ -277,8 +289,37 @@ function PostContent({
       {label}
     </Text>
   );
+  const append = (
+    text: string,
+    render: (part: string) => ReactNode = (part) => part,
+  ) => {
+    if (!text) return;
+    if (remaining === Infinity) {
+      spans.push(render(text));
+      return;
+    }
+    if (!spans.length && blocks.length) remaining -= PREVIEW_LINE_BREAK_COST;
+    let end = 0;
+    for (const character of text) {
+      remaining -= character === "\n" ? PREVIEW_LINE_BREAK_COST : 1;
+      if (remaining < 0) {
+        truncated = true;
+        break;
+      }
+      end += character.length;
+    }
+    let part = truncated ? text.slice(0, end).trimEnd() : text;
+    if (truncated && end > 0 && !/\s/.test(text.charAt(end))) {
+      const lastSpace = part.search(/\s+\S*$/u);
+      if (lastSpace > 0 && part.length - lastSpace <= 24) {
+        part = part.slice(0, lastSpace);
+      }
+    }
+    if (part) spans.push(render(part));
+  };
 
   for (const [index, node] of post.content?.nodes.entries() ?? []) {
+    if (truncated) break;
     switch (node.kind) {
       case "start": {
         const mark = node.mark;
@@ -289,7 +330,7 @@ function PostContent({
         };
         if (mark.kind === "list_item") {
           const list = marks.findLast(({ mark }) => mark.kind === "list");
-          spans.push(
+          append(
             list?.next === undefined ? "\u2022 " : String(list.next++) + ". ",
           );
         }
@@ -318,9 +359,9 @@ function PostContent({
         const enclosing = marks.findLast(
           ({ mark }) => mark.kind === "link",
         )?.mark;
-        spans.push(
+        append(node.text, (part) =>
           enclosing?.kind === "link" ? (
-            link(index, node.text, () => openLink(enclosing.url))
+            link(index, part, () => openLink(enclosing.url))
           ) : (
             <Text
               key={index}
@@ -329,45 +370,42 @@ function PostContent({
                 node.kind === "code",
               )}
             >
-              {node.text}
+              {part}
             </Text>
           ),
         );
         break;
       }
       case "soft_break":
-        spans.push(" ");
+        append(" ");
         break;
       case "hard_break":
-        spans.push("\n");
+        append("\n");
         break;
       case "rule":
         flush();
         blocks.push(<View key={blocks.length} style={styles.rule} />);
         break;
       case "hashtag":
-        spans.push(link(index, "#" + node.name, () => onHashtag(node.name)));
+        append("#" + node.name, (part) =>
+          link(index, part, () => onHashtag(node.name)),
+        );
         break;
       case "mention":
-        spans.push(
-          link(
-            index,
-            "@" +
-              (authorNames.get(node.public_key) ?? node.public_key.slice(0, 8)),
-            () => onProfile(node.public_key),
-          ),
+        append(
+          "@" +
+            (authorNames.get(node.public_key) ?? node.public_key.slice(0, 8)),
+          (part) => link(index, part, () => onProfile(node.public_key)),
         );
         break;
       case "event":
-        spans.push(
-          link(index, t("post.referencedPost"), () =>
-            onTarget({ kind: "event", id: node.id }),
-          ),
+        append(t("post.referencedPost"), (part) =>
+          link(index, part, () => onTarget({ kind: "event", id: node.id })),
         );
         break;
       case "address":
-        spans.push(
-          link(index, t("post.referencedPost"), () =>
+        append(t("post.referencedPost"), (part) =>
+          link(index, part, () =>
             onTarget({
               kind: "address",
               coordinate: [
@@ -380,12 +418,14 @@ function PostContent({
         );
         break;
       case "link":
-        spans.push(link(index, node.label, () => openLink(node.url)));
+        append(node.label, (part) =>
+          link(index, part, () => openLink(node.url)),
+        );
         break;
       case "emoji": {
         const label = ":" + node.shortcode + ":";
-        spans.push(
-          link(index, label, () => onEmoji({ label, url: node.image_url })),
+        append(label, (part) =>
+          link(index, part, () => onEmoji({ label, url: node.image_url })),
         );
         break;
       }
@@ -394,6 +434,19 @@ function PostContent({
         void exhaustive;
       }
     }
+  }
+  if (truncated) {
+    if (spans.length) spans.push("… ");
+    spans.push(
+      <Text
+        key="read-more"
+        accessibilityRole="button"
+        onPress={expandPreview}
+        style={styles.readMore}
+      >
+        {t("post.readMore")}
+      </Text>,
+    );
   }
   flush();
   return blocks.length > 0 ? (
@@ -490,85 +543,6 @@ function TargetCard({
   );
 }
 
-function Engagement({
-  post,
-  onTarget,
-  onEmoji,
-}: {
-  post: SocialPost;
-  onTarget?: SocialPostRowProps["onTarget"];
-  onEmoji: (emoji: CustomEmoji) => void;
-}) {
-  const { t, i18n } = useTranslation("social");
-  const counts = [
-    ["post.reposts", post.engagement.known_reposts],
-    ["post.quotes", post.engagement.known_quotes],
-  ] as const;
-  const hasReactions = post.engagement.reactions.length > 0;
-  const replies = post.engagement.known_replies;
-  const hasCounts = replies > 0 || counts.some(([, count]) => count > 0);
-  const format = useMemo(
-    () => new Intl.NumberFormat(i18n.resolvedLanguage),
-    [i18n.resolvedLanguage],
-  );
-  if (!onTarget && !hasCounts && !hasReactions && !post.engagement.scan_limited)
-    return null;
-  return (
-    <View style={styles.engagement}>
-      {onTarget ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("post.openThread")}
-          onPress={() => onTarget({ kind: "event", id: post.id })}
-          style={styles.reply}
-        >
-          <Icon name="chat" size={17} />
-          <Ink kind="caption" muted>
-            {format.format(replies)}
-          </Ink>
-        </Pressable>
-      ) : replies > 0 ? (
-        <Ink kind="caption" muted>
-          {t("post.replies", { count: replies })}
-        </Ink>
-      ) : null}
-      {counts
-        .filter(([, count]) => count > 0)
-        .map(([label, count]) => (
-          <Ink key={label} kind="caption" muted>
-            {t(label, { count })}
-          </Ink>
-        ))}
-      {post.engagement.reactions.map(({ reaction, known_count }) => {
-        const label = reaction.text + " " + format.format(known_count);
-        const url = reaction.emoji_url;
-        return url ? (
-          <Pressable
-            key={reaction.text + url}
-            accessibilityRole="button"
-            accessibilityLabel={t("post.customReaction", { label })}
-            onPress={() => onEmoji({ label: reaction.text, url })}
-            hitSlop={8}
-          >
-            <Ink kind="caption" style={styles.link}>
-              {label}
-            </Ink>
-          </Pressable>
-        ) : (
-          <Ink key={reaction.text} kind="caption" muted>
-            {label}
-          </Ink>
-        );
-      })}
-      {post.engagement.scan_limited ? (
-        <Ink kind="caption" muted>
-          {t("post.engagementPartial")}
-        </Ink>
-      ) : null}
-    </View>
-  );
-}
-
 function targetLabel(target: SocialTarget) {
   switch (target.kind) {
     case "event":
@@ -581,7 +555,49 @@ function targetLabel(target: SocialTarget) {
 }
 
 function profileLabel(profile: SocialProfile, fallback: string) {
-  return profile.display_name || profile.name || fallback;
+  return profile.display_name?.trim() || profile.name?.trim() || fallback;
+}
+
+const MINUTE = 60;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const WEEK = 7 * DAY;
+
+function PostTime({ seconds, visible }: { seconds: number; visible: boolean }) {
+  const { t, i18n } = useTranslation("social");
+  const locale = i18n.resolvedLanguage;
+  const [now, setNow] = useState(Date.now);
+  const age = Math.max(0, now / 1000 - seconds);
+  const recent = age < WEEK;
+  useEffect(() => {
+    if (!visible || !recent) return;
+    const refresh = () => setNow(Date.now());
+    const initial = setTimeout(refresh, 0);
+    const interval = setInterval(refresh, MINUTE * 1000);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(interval);
+    };
+  }, [visible, recent]);
+  const label = useMemo(() => {
+    const date = new Date(seconds * 1000);
+    if (!Number.isFinite(date.getTime())) return "";
+    if (age >= WEEK)
+      return new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(
+        date,
+      );
+    if (age >= DAY) return t("post.daysAgo", { count: Math.floor(age / DAY) });
+    if (age >= HOUR)
+      return t("post.hoursAgo", { count: Math.floor(age / HOUR) });
+    if (age >= MINUTE)
+      return t("post.minutesAgo", { count: Math.floor(age / MINUTE) });
+    return t("post.justNow");
+  }, [age, locale, seconds, t]);
+  return (
+    <Ink kind="caption" muted numberOfLines={1}>
+      {label}
+    </Ink>
+  );
 }
 
 function inlineImage(url: string, alt: string): SocialAttachment {
@@ -678,7 +694,7 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     alignItems: "center",
     gap: space.sm,
   },
-  authorText: { minWidth: 0, gap: 2 },
+  authorText: { flex: 1, minWidth: 0, gap: 2 },
   warning: {
     flexDirection: "row",
     alignItems: "center",
@@ -697,6 +713,7 @@ const styles = StyleSheet.create(({ colors, space }) => ({
   },
   content: { gap: space.sm },
   link: { color: colors.accent, textDecorationLine: "underline" },
+  readMore: { color: colors.accent, fontWeight: "600" },
   quoteBody: {
     borderStartWidth: 2,
     borderStartColor: colors.line,
@@ -736,18 +753,4 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     gap: space.sm,
   },
   pollLabel: { flex: 1 },
-  engagement: {
-    width: "100%",
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: space.md,
-  },
-  reply: {
-    flexDirection: "row",
-    alignItems: "center",
-    minWidth: 44,
-    minHeight: 44,
-    gap: space.xs,
-  },
 }));

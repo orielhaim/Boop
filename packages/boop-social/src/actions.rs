@@ -55,6 +55,26 @@ enum Request {
         target: ContentTarget,
         token: String,
     },
+    PersonalizationStatus,
+    PersonalizationEnable {
+        enabled: bool,
+    },
+    PersonalizationReset,
+    PersonalizationHide {
+        event_id: String,
+    },
+    PersonalizationDwell {
+        event_id: String,
+        foreground_seconds: u32,
+    },
+    PersonalizationProfileDwell {
+        public_key: String,
+        foreground_seconds: u32,
+    },
+    PersonalizationTopicDwell {
+        topic: String,
+        foreground_seconds: u32,
+    },
     Vote {
         target: ContentTarget,
         choices: Vec<String>,
@@ -122,7 +142,30 @@ impl SocialSession {
             } => {
                 let version = revision(&version)?;
                 let token = format!("draft:{id}:{version}");
-                write(self.publish_draft(token, id, version, cancellation).await?)
+                let interest = self
+                    .clone()
+                    .read_draft(id.clone())
+                    .await?
+                    .and_then(|draft| match draft.content {
+                        DraftContent::Reply { parent, .. } => Some((parent, 1.0)),
+                        DraftContent::Quote { target, .. } => Some((target, 1.5)),
+                        _ => None,
+                    });
+                let publication = self
+                    .clone()
+                    .publish_draft(token.clone(), id, version, cancellation.clone())
+                    .await?;
+                if let Some((target, delta)) = interest {
+                    self.clone()
+                        .record_personalization_target_for_mutation(
+                            token,
+                            target,
+                            delta,
+                            cancellation,
+                        )
+                        .await;
+                }
+                write(publication)
             }
             Request::Publications => write(self.outbox().await?),
             Request::Publication { token } => write(self.publication_status(token).await?),
@@ -132,26 +175,131 @@ impl SocialSession {
                 pubkey,
                 following,
                 token,
-            } => write(receipt(
-                self.set_follow(token, pubkey, following, cancellation)
-                    .await?,
-            )),
+            } => {
+                let outcome = self
+                    .clone()
+                    .set_follow(
+                        token.clone(),
+                        pubkey.clone(),
+                        following,
+                        cancellation.clone(),
+                    )
+                    .await?;
+                if matches!(
+                    &outcome,
+                    IdentityMutationOutcome::Applied | IdentityMutationOutcome::Queued(_)
+                ) {
+                    let _ = self
+                        .clone()
+                        .record_personalization_author_action(
+                            token,
+                            pubkey,
+                            if following { 2.0 } else { -1.0 },
+                            cancellation,
+                        )
+                        .await;
+                }
+                write(receipt(outcome))
+            }
             Request::React {
                 target,
                 reaction,
                 token,
-            } => write(
-                self.publish_reaction(token, target, reaction, cancellation)
-                    .await?,
-            ),
+            } => {
+                let delta = match &reaction {
+                    SocialReaction::Like => 2.0,
+                    SocialReaction::Dislike => -3.0,
+                    SocialReaction::Emoji { .. } | SocialReaction::CustomEmoji { .. } => 1.0,
+                };
+                let publication = self
+                    .clone()
+                    .publish_reaction(
+                        token.clone(),
+                        target.clone(),
+                        reaction,
+                        cancellation.clone(),
+                    )
+                    .await?;
+                self.clone()
+                    .record_personalization_target_for_mutation(token, target, delta, cancellation)
+                    .await;
+                write(publication)
+            }
             Request::Repost { target, token } => {
-                write(self.publish_repost(token, target, cancellation).await?)
+                let publication = self
+                    .clone()
+                    .publish_repost(token.clone(), target.clone(), cancellation.clone())
+                    .await?;
+                self.clone()
+                    .record_personalization_target_for_mutation(token, target, 2.0, cancellation)
+                    .await;
+                write(publication)
+            }
+            Request::PersonalizationStatus => {
+                write(self.clone().personalization_status(cancellation).await?)
+            }
+            Request::PersonalizationEnable { enabled } => {
+                self.clone()
+                    .set_personalization_enabled(enabled, cancellation)
+                    .await?;
+                write(serde_json::json!({}))
+            }
+            Request::PersonalizationReset => {
+                self.clone().reset_personalization(cancellation).await?;
+                write(serde_json::json!({}))
+            }
+            Request::PersonalizationHide { event_id } => {
+                self.clone()
+                    .hide_personalization_event(event_id, cancellation)
+                    .await?;
+                write(serde_json::json!({}))
+            }
+            Request::PersonalizationDwell {
+                event_id,
+                foreground_seconds,
+            } => {
+                self.clone()
+                    .record_personalization_dwell(event_id, foreground_seconds, cancellation)
+                    .await?;
+                write(serde_json::json!({}))
+            }
+            Request::PersonalizationProfileDwell {
+                public_key,
+                foreground_seconds,
+            } => {
+                self.clone()
+                    .record_personalization_profile_dwell(
+                        public_key,
+                        foreground_seconds,
+                        cancellation,
+                    )
+                    .await?;
+                write(serde_json::json!({}))
+            }
+            Request::PersonalizationTopicDwell {
+                topic,
+                foreground_seconds,
+            } => {
+                self.clone()
+                    .record_personalization_topic_dwell(topic, foreground_seconds, cancellation)
+                    .await?;
+                write(serde_json::json!({}))
             }
             Request::Vote {
                 target: ContentTarget::Event { id },
                 choices,
                 token,
-            } => write(self.vote_in_poll(token, id, choices, cancellation).await?),
+            } => {
+                let publication = self
+                    .clone()
+                    .vote_in_poll(token.clone(), id.clone(), choices, cancellation.clone())
+                    .await?;
+                let _ = self
+                    .clone()
+                    .record_personalization_target_action(token, id, 1.5, cancellation)
+                    .await;
+                write(publication)
+            }
             Request::Vote { .. } => Err(SocialError::InvalidEvent),
             Request::Engagement { target, detail } => write(
                 self.engagement_details(target, detail, 64, true, cancellation)
@@ -166,10 +314,42 @@ impl SocialSession {
                 base: event_id,
                 change,
                 token,
-            } => write(receipt(
-                self.edit_list(token, address, base(event_id), change, cancellation)
-                    .await?,
-            )),
+            } => {
+                let bookmark = matches!(
+                    address.kind,
+                    crate::ListKind::Bookmarks | crate::ListKind::BookmarkSet
+                )
+                .then(|| match &change {
+                    ListChange::SetEntry {
+                        entry: crate::ListEntry::Event { event_id },
+                        present,
+                        ..
+                    } => Some((event_id.clone(), if *present { 2.0 } else { -1.0 })),
+                    _ => None,
+                })
+                .flatten();
+                let outcome = self
+                    .clone()
+                    .edit_list(
+                        token.clone(),
+                        address,
+                        base(event_id),
+                        change,
+                        cancellation.clone(),
+                    )
+                    .await?;
+                if matches!(
+                    &outcome,
+                    IdentityMutationOutcome::Applied | IdentityMutationOutcome::Queued(_)
+                ) && let Some((event_id, delta)) = bookmark
+                {
+                    let _ = self
+                        .clone()
+                        .record_personalization_target_action(token, event_id, delta, cancellation)
+                        .await;
+                }
+                write(receipt(outcome))
+            }
         }
     }
 

@@ -147,6 +147,9 @@ export type SocialDraft = z.infer<typeof draft>;
 export type SocialDraftContent = SocialDraft["content"];
 export type SocialPostAttachment = z.infer<typeof attachment>;
 export type SocialPublication = z.infer<typeof publication>;
+export type SocialPersonalizationStatus = z.infer<
+  (typeof results)["personalization_status"]
+>;
 export type SocialListAddress = z.infer<typeof listAddress>;
 export type SocialListEntry = z.infer<typeof listEntry>;
 export type SocialList = z.infer<typeof list>;
@@ -176,6 +179,13 @@ const results = {
   retry_publication: publication,
   cancel_publication: publication,
   follow: publication.nullable(),
+  personalization_status: z.object({ enabled: z.boolean(), revision: decimal }),
+  personalization_enable: z.object({}),
+  personalization_reset: z.object({}),
+  personalization_hide: z.object({}),
+  personalization_dwell: z.object({}),
+  personalization_profile_dwell: z.object({}),
+  personalization_topic_dwell: z.object({}),
   react: publication,
   repost: publication,
   vote: publication,
@@ -197,6 +207,25 @@ type Request =
       kind: "publication" | "retry_publication" | "cancel_publication";
     } & Token)
   | ({ kind: "follow"; pubkey: string; following: boolean } & Token)
+  | { kind: "personalization_status" }
+  | { kind: "personalization_enable"; enabled: boolean }
+  | { kind: "personalization_reset" }
+  | { kind: "personalization_hide"; event_id: string }
+  | {
+      kind: "personalization_dwell";
+      event_id: string;
+      foreground_seconds: number;
+    }
+  | {
+      kind: "personalization_profile_dwell";
+      public_key: string;
+      foreground_seconds: number;
+    }
+  | {
+      kind: "personalization_topic_dwell";
+      topic: string;
+      foreground_seconds: number;
+    }
   | ({ kind: "react"; reaction: SocialReaction } & Target & Token)
   | ({ kind: "repost" } & Target & Token)
   | ({ kind: "vote"; choices: string[] } & Target & Token)

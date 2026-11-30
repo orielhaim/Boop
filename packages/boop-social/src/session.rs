@@ -41,6 +41,7 @@ pub struct SocialSession {
     pub(crate) windows: Arc<Semaphore>,
     pub(crate) history_gates: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     pub(crate) read_samples: Mutex<HashMap<String, tokio::time::Instant>>,
+    pub(crate) personalization_dwells: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 #[derive(Default)]
@@ -79,6 +80,32 @@ impl SocialSession {
             samples.remove(&oldest);
         }
         samples.insert(key, expires);
+    }
+
+    pub(crate) fn reserve_personalization_dwell(&self, event_id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        let mut dwells = self.personalization_dwells.lock().unwrap();
+        dwells.retain(|_, expires| *expires > now);
+        if dwells.contains_key(event_id) {
+            return false;
+        }
+        if dwells.len() >= 512
+            && let Some(oldest) = dwells
+                .iter()
+                .min_by_key(|(_, expiration)| **expiration)
+                .map(|(key, _)| key.clone())
+        {
+            dwells.remove(&oldest);
+        }
+        dwells.insert(
+            event_id.to_owned(),
+            now + std::time::Duration::from_secs(8 * 60 * 60),
+        );
+        true
+    }
+
+    pub(crate) fn forget_personalization_dwell(&self, event_id: &str) {
+        self.personalization_dwells.lock().unwrap().remove(event_id);
     }
 
     pub(crate) fn network_changes(&self) -> watch::Receiver<u64> {
@@ -453,6 +480,7 @@ mod tests {
             windows: Arc::new(Semaphore::new(1)),
             history_gates: Default::default(),
             read_samples: Default::default(),
+            personalization_dwells: Default::default(),
         });
         let operation = |cancel| {
             Operation::new(

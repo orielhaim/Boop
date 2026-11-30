@@ -135,7 +135,6 @@ export const socialEn = {
   thread: "Thread",
   compose: "Write a post",
   offline: "You're offline. Showing saved posts.",
-  partial: "Some posts may be missing while relays catch up.",
   unavailable: "Your feed is unavailable right now.",
   sensitive: "Sensitive post",
   newPosts_one: "{{count}}{{more}} new post",
@@ -169,6 +168,10 @@ export const socialEn = {
     discover: {
       title: "Nothing to discover yet",
       detail: "Explore public feeds, lists, or search for people and topics.",
+    },
+    community: {
+      title: "No community posts yet",
+      detail: "Posts from this community will appear here when available.",
     },
     bookmarks: {
       title: "No bookmarks yet",

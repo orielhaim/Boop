@@ -19,6 +19,7 @@ pub enum PublicEventClass {
     Comment,
     Withdrawal,
     Report,
+    Community,
 }
 
 pub(crate) fn classify(kind: Kind) -> Result<PublicEventClass, SocialError> {
@@ -37,6 +38,7 @@ pub(crate) fn classify(kind: Kind) -> Result<PublicEventClass, SocialError> {
         10007 | 10063 => List,
         kind if crate::lists::is_list(Kind::from(kind)) => List,
         30023 => Article,
+        34550 => Community,
         _ => return Err(SocialError::InvalidEvent),
     })
 }

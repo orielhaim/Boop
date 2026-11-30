@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use nostr::prelude::{Coordinate, Event, Filter, Kind, PublicKey};
 use nostr_social_graph::{NostrEvent, SocialGraph};
@@ -46,13 +47,15 @@ pub struct DiscoveryCandidate {
 #[derive(serde::Serialize)]
 pub(crate) struct BrowsingCandidate {
     profile: crate::ProfileSummary,
-    distance: u8,
+    distance: Option<u8>,
     followed_by_connections: u32,
 }
 
 #[derive(serde::Serialize)]
 pub(crate) struct BrowsingCandidates {
     candidates: Vec<BrowsingCandidate>,
+    topics: Vec<crate::recommend::Topic>,
+    communities: Vec<crate::recommend::Community>,
     frontier_truncated: bool,
     coverage_complete: bool,
 }
@@ -81,6 +84,7 @@ pub struct GraphConnections {
 }
 
 pub(crate) struct Discover {
+    cache_key: Option<DiscoverCacheKey>,
     candidates: Vec<DiscoveryCandidate>,
     pub(crate) authors: Vec<PublicKey>,
     pub(crate) distances: BTreeMap<PublicKey, u8>,
@@ -88,6 +92,14 @@ pub(crate) struct Discover {
     pub(crate) next_expiration: Option<jiff::Timestamp>,
     frontier_truncated: bool,
     coverage_complete: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiscoverCacheKey {
+    graph_revision: (u64, u64),
+    moderation_revision: u64,
+    rotation: i64,
+    graph_expiration: Option<jiff::Timestamp>,
 }
 
 impl Discover {
@@ -189,6 +201,7 @@ impl GraphCache {
             revision: None,
             graph_expiration: None,
             discover: Discover {
+                cache_key: None,
                 candidates: Vec::new(),
                 authors: Vec::new(),
                 distances: BTreeMap::new(),
@@ -229,18 +242,13 @@ impl GraphCache {
             .filter_map(|event| time::expiration_cutoff(event.tags.expiration(), now))
             .min();
 
-        for event in [root_lists.get(&follow), root_lists.get(&mute)]
-            .into_iter()
-            .flatten()
-        {
-            if remaining == 0 {
-                truncated = true;
-                break;
-            }
-            let limit = remaining.min(MAX_OBSERVED_FRONTIER);
-            let (count, clipped) = add_bounded_list(&mut self.graph, event, limit);
-            remaining = remaining.saturating_sub(count);
-            truncated |= clipped;
+        // Mute-list entries are policy, not social edges. Keep them in the
+        // moderation snapshot, but never let them affect follow distance or
+        // the direct-follow frontier used by Discover.
+        if let Some(event) = root_lists.get(&follow) {
+            let (count, clipped) = add_bounded_list(&mut self.graph, event, MAX_OBSERVED_FRONTIER);
+            remaining -= count;
+            truncated = clipped;
         }
 
         let following = self.direct_followees();
@@ -315,6 +323,7 @@ impl GraphCache {
         read: &ReadView<'_>,
         revision: (u64, u64),
         viewer: PublicKey,
+        moderation_revision: u64,
         moderation: &crate::moderation::Moderation,
         operation: &Operation,
     ) -> Result<&Discover, SocialError> {
@@ -323,9 +332,18 @@ impl GraphCache {
             return Err(SocialError::ModerationUnavailable);
         }
         let wall_clock = time::now();
+        let rotation = wall_clock.as_second() / FRONTIER_WINDOW_SECONDS;
+        let key = DiscoverCacheKey {
+            graph_revision: revision,
+            moderation_revision,
+            rotation,
+            graph_expiration: self.graph_expiration,
+        };
+        if self.discover.cache_key == Some(key) {
+            return Ok(&self.discover);
+        }
         let following = self.direct_followees();
         let slices = following.len().div_ceil(MAX_FRONTIER);
-        let rotation = wall_clock.as_second() / FRONTIER_WINDOW_SECONDS;
         let offset = (rotation as usize % slices.max(1)) * MAX_FRONTIER;
         let frontier = &following[offset..(offset + MAX_FRONTIER).min(following.len())];
         self.discover.inputs = vec![
@@ -340,12 +358,18 @@ impl GraphCache {
                     .authors(keys.iter().copied())
             }));
         self.discover.candidates = self.rank_discover(moderation);
-        self.discover.authors = self
-            .discover
-            .candidates
+        let mut authors: BTreeSet<_> = frontier
             .iter()
-            .filter_map(|candidate| PublicKey::from_hex(&candidate.public_key).ok())
+            .copied()
+            .filter(|author| moderation.discovery_allowed(*author))
             .collect();
+        authors.extend(
+            self.discover
+                .candidates
+                .iter()
+                .filter_map(|candidate| PublicKey::from_hex(&candidate.public_key).ok()),
+        );
+        self.discover.authors = authors.into_iter().collect();
         let graph_expiration = self.graph_expiration;
         let rotation_expiration = (slices > 1)
             .then(|| jiff::Timestamp::from_second((rotation + 1) * FRONTIER_WINDOW_SECONDS).ok())
@@ -354,6 +378,7 @@ impl GraphCache {
             .into_iter()
             .chain(rotation_expiration)
             .min();
+        self.discover.cache_key = Some(key);
         Ok(&self.discover)
     }
 
@@ -366,9 +391,11 @@ impl GraphCache {
         let target = key.to_hex();
         let root = self.graph.get_root();
         let now = time::to_nostr(time::now());
-        let followed_by = active_lists(read, &[Coordinate::new(Kind::ContactList, key)], now)?
-            .values()
-            .next()
+        let their_follows = Coordinate::new(Kind::ContactList, key);
+        let public_mutes = Coordinate::new(Kind::MuteList, viewer);
+        let lists = active_lists(read, &[their_follows.clone(), public_mutes.clone()], now)?;
+        let followed_by = lists
+            .get(&their_follows)
             .map(|event| event.tags.public_keys().any(|key| key == viewer));
         let mutual_connections = self
             .graph
@@ -382,10 +409,9 @@ impl GraphCache {
                 .get_list_revision(root, 3)
                 .map(|_| self.graph.is_following(root, &target)),
             followed_by,
-            publicly_muted: self
-                .graph
-                .get_list_revision(root, 10000)
-                .map(|_| self.graph.get_muted_by_user(root).contains(&target)),
+            publicly_muted: lists
+                .get(&public_mutes)
+                .map(|event| event.tags.public_keys().any(|muted| muted == key)),
             distance: self.discover.distances.get(&key).copied(),
             mutual_connections,
             frontier_truncated: self.discover.frontier_truncated,
@@ -609,6 +635,7 @@ impl SocialSession {
                         &read,
                         revision,
                         viewer,
+                        store.moderation_revision.load(Ordering::Acquire),
                         &store.moderation,
                         &operation,
                     )?;
@@ -647,24 +674,47 @@ impl SocialSession {
                         &read,
                         revision,
                         viewer,
+                        store.moderation_revision.load(Ordering::Acquire),
                         &store.moderation,
                         &operation,
                     )?;
-                    let candidates = discover
-                        .candidates
-                        .iter()
-                        .take(24)
-                        .filter_map(|candidate| {
-                            PublicKey::from_hex(&candidate.public_key)
-                                .ok()
-                                .map(|key| (Coordinate::new(Kind::Metadata, key), candidate))
-                        })
-                        .collect::<Vec<_>>();
+                    let read = read.with_distances(Some(&discover.distances));
+                    let query =
+                        crate::feed::Source::Discover.query(&read, viewer, Some(discover))?;
+                    let interests = crate::personalization::Personalization::load(
+                        &store.private,
+                        store
+                            .personalization_revision
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    )?;
+                    let rows = query.page_excluding(
+                        &read,
+                        &operation,
+                        crate::feed::PageSelection::DiscoverSample,
+                        crate::recommend::SAMPLE_LIMIT,
+                        interests.hidden_ids(),
+                    )?;
+                    let ranked = crate::recommend::rank(&read, rows, &interests, 48)?;
+                    let suggestions = crate::recommend::suggestions(&read, &ranked)?;
+                    let mut authors = suggestions.authors;
+                    for key in discover.authors.iter().filter(|_| interests.enabled()) {
+                        if authors.len() == 24 {
+                            break;
+                        }
+                        if !authors.contains(key) {
+                            authors.push(*key);
+                        }
+                    }
                     let frontier_truncated = discover.frontier_truncated;
                     let coverage_complete = discover.coverage_complete;
-                    let coordinates = candidates
-                        .iter()
-                        .map(|(coordinate, _)| coordinate.clone())
+                    let coordinates = authors
+                        .into_iter()
+                        .filter(|author| {
+                            *author != viewer
+                                && (!interests.enabled()
+                                    || read.social_distance(*author) != Some(1))
+                        })
+                        .map(|author| Coordinate::new(Kind::Metadata, author))
                         .collect::<Vec<_>>();
                     let profiles = active_lists(
                         &read,
@@ -672,17 +722,25 @@ impl SocialSession {
                         crate::time::to_nostr(crate::time::now()),
                     )?;
                     Ok(BrowsingCandidates {
-                        candidates: candidates
+                        candidates: coordinates
                             .into_iter()
-                            .map(|(coordinate, candidate)| BrowsingCandidate {
+                            .map(|coordinate| BrowsingCandidate {
                                 profile: crate::presentation::profile(
                                     coordinate.public_key,
                                     profiles.get(&coordinate),
                                 ),
-                                distance: candidate.distance,
-                                followed_by_connections: candidate.followed_by_connections,
+                                distance: read.social_distance(coordinate.public_key),
+                                followed_by_connections: discover
+                                    .candidates
+                                    .iter()
+                                    .find(|candidate| {
+                                        coordinate.public_key.to_hex() == candidate.public_key
+                                    })
+                                    .map_or(0, |candidate| candidate.followed_by_connections),
                             })
                             .collect(),
+                        topics: suggestions.topics,
+                        communities: suggestions.communities,
                         frontier_truncated,
                         coverage_complete,
                     })

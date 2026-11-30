@@ -370,6 +370,8 @@ pub(crate) struct AccountStore {
     pub(crate) lists: crate::lists::ListCache,
     pub(crate) private_list_revision: Arc<AtomicU64>,
     pub(crate) notification_revision: watch::Sender<u64>,
+    pub(crate) personalization_revision: Arc<AtomicU64>,
+    pub(crate) personalization_changes: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -664,8 +666,8 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        const SCHEMA_VERSION: u32 = 10;
-        if !matches!(version, 0 | 9 | SCHEMA_VERSION) {
+        const SCHEMA_VERSION: u32 = 11;
+        if !matches!(version, 0 | 9 | 10 | SCHEMA_VERSION) {
             return Err(SocialError::UnsupportedSchema);
         }
         private
@@ -685,9 +687,10 @@ impl AccountStore {
                 crate::notifications::migrate(&schema)?;
                 crate::lists::migrate(&schema)?;
                 crate::compose::migrate(&schema)?;
-            } else {
+            } else if version == 9 {
                 crate::sync::migrate_retention(&schema)?;
             }
+            crate::personalization::migrate(&schema)?;
             schema
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(private_error)?;
@@ -713,6 +716,7 @@ impl AccountStore {
         }
         let changes = watch::channel(0).0;
         let notification_revision = watch::channel(0).0;
+        let personalization_changes = watch::channel(0).0;
         let signals = StoreSignals {
             changes: changes.clone(),
             notifications: notification_revision.clone(),
@@ -755,6 +759,8 @@ impl AccountStore {
             lists: Default::default(),
             private_list_revision: Arc::default(),
             notification_revision,
+            personalization_revision: Arc::default(),
+            personalization_changes,
         })
     }
 
@@ -1245,6 +1251,66 @@ mod tests {
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 
     use super::*;
+
+    #[test]
+    fn personalization_migration_preserves_existing_encrypted_account_state() {
+        for version in [9, 10] {
+            let dir = tempfile::tempdir().unwrap();
+            let keys = Keys::generate();
+            let account = keys.public_key().to_hex();
+            let open =
+                || AccountStore::open(dir.path(), &account, Zeroizing::new(vec![42; 32]), 16);
+            let store = open().unwrap();
+            let draft_id = "00000000000000000000000000000001";
+            let draft = r#"{"Post":{"post":{"text":"Retained pre-upgrade draft","hashtags":[],"mentioned_authors":[],"sensitive":false}}}"#;
+            store
+                .private
+                .execute(
+                    "INSERT INTO social_drafts(id,updated_at,content) VALUES (?1,100,?2)",
+                    rusqlite::params![draft_id, draft],
+                )
+                .unwrap();
+            store
+                .private
+                .execute_batch(
+                    "DROP TABLE personalization_settings;
+                 DROP TABLE personalization_affinity;
+                 DROP TABLE personalization_hidden;
+                 DROP TABLE personalization_mutations;",
+                )
+                .unwrap();
+            if version == 9 {
+                store
+                    .private
+                    .execute_batch(
+                        "DROP INDEX relay_coverage_lru;
+                     ALTER TABLE relay_coverage DROP COLUMN last_used;",
+                    )
+                    .unwrap();
+            }
+            store
+                .private
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            drop(store);
+
+            let upgraded = open().unwrap();
+            let retained: String = upgraded
+                .private
+                .query_row(
+                    "SELECT content FROM social_drafts WHERE id=?1",
+                    [draft_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(retained, draft);
+            assert!(
+                crate::personalization::Personalization::load(&upgraded.private, 0)
+                    .unwrap()
+                    .enabled()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn graph_commit_wakes_notification_observers_without_a_new_notification() {
