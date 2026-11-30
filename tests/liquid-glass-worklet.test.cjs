@@ -68,12 +68,22 @@ test("Android glass recovers when Expo registers the native module after startup
     (name) => dependencies[name] ?? require(name),
   );
 
-  expect(getGlassCapabilities().backend).toBe("opaque");
+  expect(getGlassCapabilities()).toMatchObject({
+    backend: "opaque",
+    fallbackReason: "android-module-unavailable",
+  });
   expect(registeredViews).toEqual([]);
-  nativeModule = { supportsRecordedBackdrop: true };
-  expect(getGlassCapabilities().backend).toBe("opaque");
+  nativeModule = { supportsRecordedBackdrop: true, packingVersion: 1 };
+  expect(getGlassCapabilities()).toMatchObject({
+    backend: "opaque",
+    packingVersion: 1,
+    fallbackReason: "packing-version-mismatch",
+  });
   nativeModule = { supportsRecordedBackdrop: true, packingVersion: 2 };
-  expect(getGlassCapabilities().backend).toBe("android-render-node");
+  expect(getGlassCapabilities()).toMatchObject({
+    backend: "android-render-node",
+    packingVersion: 2,
+  });
   expect(getGlassCapabilities().backend).toBe("android-render-node");
   expect(registeredViews).toEqual(["GlassBackdropView", "GlassOpticsView"]);
 });

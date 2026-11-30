@@ -183,3 +183,50 @@ export function readMenuMorph(
     overlay: at(morph.overlay, elapsed).value,
   };
 }
+
+// Bound the remaining displacement and velocity so a spring crossing its
+// target at speed cannot complete a transition early.
+export function menuMorphSettleTime(morph: MenuMorph): number {
+  "worklet";
+  let duration = 0;
+  for (const channel of Object.values(morph)) {
+    const leg = channel.release ?? channel;
+    const delay = channel.release?.at ?? 0;
+    const frequency = (2 * Math.PI) / Math.max(0.001, leg.response);
+    const displacement = leg.from.value - leg.target;
+    const velocity = leg.from.velocity / frequency;
+    const slope = velocity + leg.damping * displacement;
+    const oscillationSquared = 1 - leg.damping ** 2;
+    const amplitude = Math.max(Math.abs(displacement), Math.abs(velocity));
+    const drift =
+      Math.max(
+        Math.abs(slope),
+        Math.abs(displacement * oscillationSquared + slope * leg.damping),
+      ) / leg.damping;
+    const budget = (amplitude + drift) / 0.002;
+    let high = budget <= 1 ? 0 : 2 * Math.log(2 * budget);
+    // Beyond one decay time constant the linear envelope is monotonic.
+    let low = Math.min(1, high);
+    for (let step = 0; step < 10; step++) {
+      const middle = (low + high) / 2;
+      if (Math.exp(-middle) * (amplitude + middle * drift) > 0.002) {
+        low = middle;
+      } else {
+        high = middle;
+      }
+    }
+    const harmonicAmplitude =
+      oscillationSquared > 0
+        ? Math.hypot(displacement, slope / Math.sqrt(oscillationSquared))
+        : Infinity;
+    const decayTime = Math.min(
+      high,
+      Math.max(0, Math.log(harmonicAmplitude / 0.002)),
+    );
+    duration = Math.max(
+      duration,
+      delay + decayTime / (frequency * leg.damping),
+    );
+  }
+  return duration;
+}

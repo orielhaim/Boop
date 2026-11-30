@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 /**
  * State a component owns until its parent passes `value`; then the parent owns it. Either way
@@ -12,14 +12,18 @@ export function useControllableState<T>(
   const [uncontrolled, setUncontrolled] = useState(defaultValue);
   const controlled = value !== undefined;
   const current = controlled ? value : uncontrolled;
+  const onChangeRef = useRef(onChange);
+  useLayoutEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
 
   const setValue = useCallback(
     (next: T) => {
       if (!controlled) setUncontrolled(next);
 
-      onChange?.(next);
+      onChangeRef.current?.(next);
     },
-    [controlled, onChange],
+    [controlled],
   );
 
   return [current, setValue] as const;

@@ -1,12 +1,22 @@
 import {
   createContext,
+  type ComponentRef,
   type ReactNode,
+  useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
-import { BackHandler, StyleSheet, View, type ViewProps } from "react-native";
+import {
+  BackHandler,
+  StyleSheet,
+  useWindowDimensions,
+  View,
+  type ViewProps,
+} from "react-native";
+import type { AnchoredRect } from "./anchored-placement";
 import {
   createAnchoredOverlayRegistry,
   type AnchoredOverlayRegistry,
@@ -27,6 +37,11 @@ export type {
 const AnchoredOverlayContext = createContext<AnchoredOverlayRegistry | null>(
   null,
 );
+const AnchoredOverlayFrameContext = createContext<AnchoredRect | null>(null);
+
+export function useAnchoredOverlayFrame() {
+  return useContext(AnchoredOverlayFrameContext);
+}
 
 /** A same-window overlay layer. Nest one inside a native modal to host overlays in that window. */
 export function AnchoredOverlayProvider({ children }: { children: ReactNode }) {
@@ -52,6 +67,23 @@ export function AnchoredOverlayHost() {
     registry.getSnapshot,
   );
   const present = entries.length > 0;
+  const host = useRef<ComponentRef<typeof View>>(null);
+  const window = useWindowDimensions();
+  const [frame, setFrame] = useState<AnchoredRect | null>(null);
+  const measure = useCallback(() => {
+    host.current?.measureInWindow((x, y, width, height) => {
+      if (!host.current || width <= 0 || height <= 0) return;
+      setFrame((previous) =>
+        previous?.x === x &&
+        previous.y === y &&
+        previous.width === width &&
+        previous.height === height
+          ? previous
+          : { x, y, width, height },
+      );
+    });
+  }, []);
+  useEffect(measure, [measure, present, window.height, window.width]);
   useEffect(() => {
     if (!present) return;
     const back = BackHandler.addEventListener(
@@ -62,21 +94,27 @@ export function AnchoredOverlayHost() {
   }, [present, registry]);
   return (
     <View
+      ref={host}
+      collapsable={false}
+      onLayout={measure}
       pointerEvents="box-none"
       style={[StyleSheet.absoluteFill, styles.host]}
     >
-      {entries.map((entry, index) => (
-        <View
-          key={entry.key}
-          pointerEvents="box-none"
-          style={[
-            StyleSheet.absoluteFill,
-            { elevation: index + 1, zIndex: index + 1 },
-          ]}
-        >
-          {entry.scope ? entry.scope(entry.content) : entry.content}
-        </View>
-      ))}
+      <AnchoredOverlayFrameContext.Provider value={frame}>
+        {frame &&
+          entries.map((entry, index) => (
+            <View
+              key={entry.key}
+              pointerEvents="box-none"
+              style={[
+                StyleSheet.absoluteFill,
+                { elevation: index + 1, zIndex: index + 1 },
+              ]}
+            >
+              {entry.scope ? entry.scope(entry.content) : entry.content}
+            </View>
+          ))}
+      </AnchoredOverlayFrameContext.Provider>
     </View>
   );
 }

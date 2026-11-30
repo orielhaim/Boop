@@ -44,6 +44,7 @@ export type MenuContentProps = {
   alignment?: AnchoredPlacementInput["align"] | "auto";
   direction?: "ltr" | "rtl";
   offset?: number;
+  overlapAnchor?: boolean;
   edgePadding?: number;
   cornerRadius?: number;
   config?: GlassMenuConfig;

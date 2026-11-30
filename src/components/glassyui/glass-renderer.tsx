@@ -12,11 +12,11 @@ import { useGlassTheme } from "./glass-provider";
 
 const dockContentMaterial = {
   ...glassMaterials.lens,
-  refractionStrength: 0.6,
-  refractionDepth: 14,
-  thickness: 6,
-  magnification: 0.04,
-  chromaticAberration: 0.05,
+  refractionStrength: 0.9,
+  refractionDepth: 20,
+  thickness: 8,
+  magnification: 0.065,
+  chromaticAberration: 0.09,
 };
 
 export function DockContentLens({

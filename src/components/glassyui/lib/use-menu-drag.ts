@@ -13,11 +13,14 @@ type HitRow = Pick<LayoutRectangle, "y" | "height">;
 const plateSpring = { damping: 24, stiffness: 365, mass: 0.75 };
 const jellySpring = { damping: 14, stiffness: 195, mass: 1 };
 const dragFollow = { damping: 45.4, stiffness: 1218, mass: 1 };
+export const menuPlateInset = 8;
+export const menuPlateLightSize = 120;
 
 export function useMenuDrag({
   rows,
   width,
   height,
+  scrollable,
   reduceMotion,
   onSelect,
   onMove,
@@ -25,6 +28,7 @@ export function useMenuDrag({
   rows: readonly (string | null)[];
   width: number;
   height: number;
+  scrollable: boolean;
   reduceMotion: boolean;
   onSelect: (index: number) => void;
   onMove: () => void;
@@ -69,7 +73,9 @@ export function useMenuDrag({
       const measured = bounds.get();
       let selected = -1;
       let target: HitRow | undefined;
-      if (x >= 0 && x <= width && y >= 0 && y <= height) {
+      const previous = index.get();
+      const tolerance = previous >= 0 ? 12 : 0;
+      if (x >= -tolerance && x <= width + tolerance && y >= 0 && y <= height) {
         for (let i = 0; i < rows.length; i++) {
           const key = rows[i];
           const row = key === null ? undefined : measured[key];
@@ -80,7 +86,6 @@ export function useMenuDrag({
           }
         }
       }
-      const previous = index.get();
       if (selected === previous) return;
       index.set(selected);
       visibility.set(
@@ -107,7 +112,7 @@ export function useMenuDrag({
     return Gesture.Pan()
       .enabled(rows.some((key) => key !== null))
       .maxPointers(1)
-      .activateAfterLongPress(170)
+      .activateAfterLongPress(scrollable ? 170 : 0)
       .onTouchesDown(({ changedTouches }) => {
         const touch = changedTouches[0];
         if (!touch) return;
@@ -143,6 +148,7 @@ export function useMenuDrag({
     reduceMotion,
     rowHeight,
     rows,
+    scrollable,
     top,
     visibility,
     width,
@@ -151,8 +157,22 @@ export function useMenuDrag({
   const plate = useAnimatedStyle(() => ({
     top: top.get(),
     height: rowHeight.get(),
+    borderRadius: rowHeight.get() / 2,
     opacity: Math.min(1, Math.max(0, visibility.get())),
   }));
+  const plateLight = useAnimatedStyle(() => {
+    const touch = light.get();
+    return {
+      opacity: Math.min(1, Math.max(0, lightStrength.get())),
+      transform: [
+        { translateX: touch.x - menuPlateInset - menuPlateLightSize / 2 },
+        {
+          translateY:
+            touch.y + offset.get() - top.get() - menuPlateLightSize / 2,
+        },
+      ],
+    };
+  });
 
   return {
     gesture,
@@ -164,5 +184,6 @@ export function useMenuDrag({
     onScroll,
     resetScroll,
     plate,
+    plateLight,
   };
 }

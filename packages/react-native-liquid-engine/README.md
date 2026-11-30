@@ -78,6 +78,8 @@ Use `GlassContentLens` around content that should bend under a moving lens, such
 
 `passthrough` accepts a shared boolean for consumers that provide their own clipping at rest. When true, Android removes the foreground effect and draws the native children directly.
 
+`getGlassCapabilities()` includes the Android packing version and reports a fallback reason when the installed native module cannot use the optical renderer. The playground displays these values. Capture authorization, source validity, and secure-window checks still apply to each view.
+
 Use `clear`, `regular`, `frosted`, `thick`, `tinted`, `lens`, `liquid`, or `opaque` as a starting point. To animate material properties, write `scene.material` from a worklet. The optical backends mix tint and backdrop color, bend the backdrop along the surface normal, offset color channels, and add lighting and grain. Opacity controls output alpha. Use the renderer's disabled state when you require a fully opaque fallback independent of the source and material.
 
 Shapes have a top-left origin in layout points. Rotation is in radians around the shape center. Set an ellipse with `kind: "ellipse"`, a capsule with a radius equal to half the smaller dimension, or four clockwise corner radii. Set `radiusY` for independent vertical radii. The continuous profile uses a fourth-power corner with zero curvature where it meets a straight edge, then transitions to a circular cap when the corner radii fill the shape. The optical backends shade up to eight shapes as a single field. The refraction, shadows, and highlights follow the normal of that combined field. Set a shape's `material` to override individual optical properties and `materialSmoothness` to adjust mixing independently of geometry.

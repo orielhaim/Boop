@@ -66,17 +66,25 @@ function registerAndroidViews() {
 }
 
 let androidViews: ReturnType<typeof registerAndroidViews> | undefined;
+const androidPackingVersion = 2;
+
+function getAndroidModule() {
+  // A lookup while the JS bundle is loading can precede Expo's native registry.
+  // Only retain successful registration so mounting a screen can recover.
+  return requireOptionalNativeModule<{
+    supportsRecordedBackdrop: boolean;
+    packingVersion?: number;
+  }>(moduleName);
+}
 
 function getAndroidViews() {
   if (Platform.OS !== "android") return;
   if (androidViews) return androidViews;
-  // A lookup while the JS bundle is loading can precede Expo's native registry.
-  // Only retain successful registration so mounting a screen can recover.
-  const module = requireOptionalNativeModule<{
-    supportsRecordedBackdrop: boolean;
-    packingVersion: number;
-  }>(moduleName);
-  if (module?.supportsRecordedBackdrop && module.packingVersion === 2) {
+  const module = getAndroidModule();
+  if (
+    module?.supportsRecordedBackdrop &&
+    module.packingVersion === androidPackingVersion
+  ) {
     androidViews = registerAndroidViews();
   }
   return androidViews;
@@ -100,6 +108,7 @@ export function getGlassCapabilities() {
   if (getAndroidViews())
     return {
       backend: "android-render-node",
+      packingVersion: androidPackingVersion,
       maxShapes: MAX_GLASS_SHAPES,
       customOptics: true,
       gaussianFields: true,
@@ -117,8 +126,19 @@ export function getGlassCapabilities() {
       foregroundRefraction: false,
       foregroundFieldMask: false,
     } as const;
+  const androidModule = Platform.OS === "android" ? getAndroidModule() : null;
+  const fallbackReason =
+    Platform.OS !== "android"
+      ? "system-glass-unavailable"
+      : !androidModule
+        ? "android-module-unavailable"
+        : androidModule.packingVersion !== androidPackingVersion
+          ? "packing-version-mismatch"
+          : "recorded-backdrop-unavailable";
   return {
     backend: "opaque",
+    packingVersion: androidModule?.packingVersion ?? null,
+    fallbackReason,
     maxShapes: MAX_GLASS_SHAPES,
     customOptics: false,
     gaussianFields: false,

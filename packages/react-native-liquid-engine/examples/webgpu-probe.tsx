@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentRef } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { PixelRatio, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSharedValue } from "react-native-reanimated";
 import { importDevice } from "react-native-webgpu";
 import { rect, Skia, type SkImage } from "react-native-skia";
@@ -51,10 +51,17 @@ export function WebGPUProbe({ captureAllowed }: { captureAllowed: boolean }) {
     let retained = false;
     try {
       const device = importDevice(Skia.getNativeDevice());
+      const size = {
+        width: PixelRatio.getPixelSizeForLayoutSize(region.width),
+        height: PixelRatio.getPixelSizeForLayoutSize(region.height),
+      };
       texture = device.createTexture({
-        size: { width: region.width, height: region.height },
+        size,
         format: "rgba8unorm",
-        usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+        usage:
+          GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.RENDER_ATTACHMENT,
       });
       const start = performance.now();
       await device.queue.drawElementImageToTexture(
@@ -66,7 +73,7 @@ export function WebGPUProbe({ captureAllowed }: { captureAllowed: boolean }) {
           sourceHeight: region.height,
           afterScreenUpdates: false,
         },
-        { texture, size: { width: region.width, height: region.height } },
+        { texture, size, premultipliedAlpha: true },
       );
       const submitMs = performance.now() - start;
       await device.queue.onSubmittedWorkDone();

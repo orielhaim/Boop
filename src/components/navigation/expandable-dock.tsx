@@ -14,6 +14,7 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   cancelAnimation,
   interpolateColor,
+  useAnimatedReaction,
   useAnimatedStyle,
   useDerivedValue,
   useSharedValue,
@@ -129,6 +130,9 @@ export function ExpandableDock({
   const stripClarity = useDerivedValue(() => 1 - frame.get().progress);
   const iconClarity = useDerivedValue(() => frame.get().progress);
   const profileClarity = useDerivedValue(() => frame.get().focus);
+  const avatarClarity = useDerivedValue(
+    () => 1 - Math.sin(Math.PI * profileClarity.get()),
+  );
 
   const [profileOpen, setProfileOpen] = useState(false);
   const setProfile = useCallback(
@@ -165,6 +169,32 @@ export function ExpandableDock({
   }, [closeProfile, hidden, interactive, profileOpen]);
 
   const press = useSharedValue(0);
+  const slideVelocity = useSharedValue(0);
+  useAnimatedReaction(
+    () => {
+      const position = motion.slideIndex.get();
+      return {
+        position,
+        time: performance.now(),
+        moving:
+          !reduceMotion &&
+          !motion.dragging.get() &&
+          position !== motion.slideTarget.get(),
+      };
+    },
+    (current, previous) => {
+      if (!current.moving || !previous) {
+        slideVelocity.set(0);
+        return;
+      }
+      const elapsed = current.time - previous.time;
+      if (current.position !== previous.position && elapsed > 0) {
+        slideVelocity.set(
+          (1000 * (current.position - previous.position)) / elapsed,
+        );
+      }
+    },
+  );
   const dragOriginX = useSharedValue(0);
   const dragOriginIndex = useSharedValue(0);
   const detent = useSharedValue(-1);
@@ -209,17 +239,17 @@ export function ExpandableDock({
   const pressure = useDerivedValue(() => {
     if (reduceMotion || reduceTransparency) return { surface: 0, content: 0 };
     return dockLensIntensity(
-      motion.lensTravel.get(),
+      motion.dragging.get()
+        ? 0
+        : motion.slideTarget.get() - motion.slideIndex.get(),
+      motion.dragging.get()
+        ? motion.dragVelocity.get() / Math.max(1, itemWidth)
+        : slideVelocity.get(),
       press.get(),
       stripClarity.get(),
     );
   });
-  const lensIntensity = useDerivedValue(() => {
-    const resting = androidDock && !reduceTransparency ? 0.28 : 0;
-    return (
-      stripClarity.get() * resting + (1 - resting) * pressure.get().surface
-    );
-  });
+  const lensIntensity = useDerivedValue(() => pressure.get().surface);
   const lensScene = useDerivedValue(() => {
     const shape = thumb.get();
     return {
@@ -250,7 +280,7 @@ export function ExpandableDock({
         { scaleX: t.width / Math.max(1, itemWidth) },
         { scaleY: t.height / THUMB_HEIGHT },
       ],
-      opacity: stripClarity.get() * (1 - 0.25 * intensity),
+      opacity: stripClarity.get() * (androidDock ? 1 : 1 - intensity),
     };
   });
 
@@ -394,13 +424,9 @@ export function ExpandableDock({
     top: (frame.get().nav.height - EXPANDED_HEIGHT) / 2,
   }));
   const avatarStyle = useAnimatedStyle(() => {
-    const { avatar, focus } = frame.get();
+    const { avatar } = frame.get();
     return {
-      transform: [
-        { translateX: avatar.x },
-        { translateY: avatar.y },
-        { scale: reduceMotion ? 1 : 1 - 0.055 * Math.sin(Math.PI * focus) },
-      ],
+      transform: [{ translateX: avatar.x }, { translateY: avatar.y }],
     };
   });
 
@@ -432,7 +458,7 @@ export function ExpandableDock({
           enabled={interactive && !hidden}
           style={styles.glass}
         />
-        {!reduceTransparency && (
+        {!androidDock && !reduceTransparency && (
           <Animated.View
             pointerEvents="none"
             style={[styles.glass, lensAppearance]}
@@ -459,7 +485,19 @@ export function ExpandableDock({
             },
             thumbAppearance,
           ]}
-        />
+        >
+          {androidDock && !reduceTransparency && (
+            <Animated.View
+              style={[
+                styles.thumbRelief,
+                theme === "dark"
+                  ? styles.thumbReliefDark
+                  : styles.thumbReliefLight,
+                lensAppearance,
+              ]}
+            />
+          )}
+        </Animated.View>
         <GestureDetector gesture={gesture}>
           <Animated.View style={[styles.clip, navStyle]} collapsable={false}>
             <DockContentLens
@@ -619,7 +657,17 @@ export function ExpandableDock({
             }}
             style={styles.glyphButton}
           >
-            {accountAvatar}
+            <DockMorph
+              clarity={avatarClarity}
+              blur={14}
+              fade={false}
+              minScale={0.9}
+              reduceMotion={reduceMotion}
+              pointerEvents="none"
+              style={styles.avatarArtwork}
+            >
+              {accountAvatar}
+            </DockMorph>
           </Pressable>
         </Animated.View>
       </View>
@@ -763,6 +811,20 @@ const styles = StyleSheet.create({
     borderRadius: THUMB_HEIGHT / 2,
     transformOrigin: "top left",
   },
+  thumbRelief: {
+    ...StyleSheet.absoluteFill,
+    borderRadius: THUMB_HEIGHT / 2,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  thumbReliefDark: {
+    borderColor: "rgba(255,255,255,0.18)",
+    boxShadow: "0px 2px 6px rgba(0,0,0,0.45), 0px 5px 12px rgba(0,0,0,0.18)",
+  },
+  thumbReliefLight: {
+    borderColor: "rgba(65,73,87,0.22)",
+    boxShadow:
+      "0px 2px 5px rgba(32,42,59,0.17), 0px 5px 12px rgba(32,42,59,0.09)",
+  },
   tabButton: {
     flex: 1,
     flexDirection: "column",
@@ -799,6 +861,7 @@ const styles = StyleSheet.create({
     width: AVATAR_SIZE,
     height: AVATAR_SIZE,
   },
+  avatarArtwork: { width: AVATAR_SIZE, height: AVATAR_SIZE },
   details: {
     position: "absolute",
     top: 0,

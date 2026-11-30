@@ -2,8 +2,23 @@ import { expect, test } from "bun:test";
 import { createElement, Fragment } from "react";
 import {
   createMenuMorph,
+  menuMorphSettleTime,
   readMenuMorph,
 } from "../src/components/glassyui/lib/menu-morph";
+
+test("low damping settles before the open pose replaces the moving field", () => {
+  const opening = createMenuMorph(true, 1, 4, null, 0, false);
+  const end = menuMorphSettleTime(opening);
+  expect(readMenuMorph(opening, 0.62, true).travel).toBeLessThan(0.9);
+  expect(end).toBeGreaterThan(0.62);
+  const resting = readMenuMorph(null, 0, true);
+  for (const sample of [end, end + 0.016, end + 0.032, end + 0.15]) {
+    const frame = readMenuMorph(opening, sample, true);
+    expect(Math.abs(frame.travel - resting.travel)).toBeLessThanOrEqual(0.0021);
+    expect(Math.abs(frame.corner - resting.corner)).toBeLessThanOrEqual(0.0021);
+    expect(frame.neck).toBeLessThan(0.0021);
+  }
+});
 import {
   menuForegroundBlur,
   projectMenuContent,

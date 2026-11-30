@@ -85,6 +85,7 @@ export function GlassPlayground({
   const [outer, setOuter] = useState(0);
   const [sampling, setSampling] = useState(false);
   const [fps, setFps] = useState(0);
+  const capabilities = getGlassCapabilities();
   const firstFrame = useSharedValue(0);
   const frameCount = useSharedValue(0);
   const pan = useSharedValue(0);
@@ -384,7 +385,14 @@ export function GlassPlayground({
         </View>
       </GlassProvider>
       <Text style={{ color: ink }}>
-        {skia && image ? "Skia" : getGlassCapabilities().backend}
+        {skia && image ? "Skia" : capabilities.backend}
+        {!skia &&
+          "packingVersion" in capabilities &&
+          capabilities.packingVersion != null &&
+          ` · packing ${capabilities.packingVersion}`}
+        {!skia &&
+          "fallbackReason" in capabilities &&
+          ` · ${capabilities.fallbackReason}`}
         {sampling && fps > 0 ? ` · ${fps} FPS` : ""}
       </Text>
       <View style={styles.actions}>

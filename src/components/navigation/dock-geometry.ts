@@ -8,23 +8,26 @@ export const AVATAR_SIZE = 46;
 export const AVATAR_INSET = (EXPANDED_HEIGHT - AVATAR_SIZE) / 2;
 export const MAX_DOCK_WIDTH = 560;
 export const MORPH_SPRING = {
-  damping: 24,
+  damping: 20,
   mass: 0.9,
   stiffness: 260,
-  overshootClamping: true,
 };
 
 export function dockLensIntensity(
-  travel: number,
+  remaining: number,
+  velocity: number,
   pressure: number,
   visibility: number,
 ) {
   "worklet";
-  const pulse = Math.min(1, Math.max(0, travel));
+  const pulse = Math.min(
+    1,
+    Math.max(Math.abs(remaining), Math.abs(velocity) / 10),
+  );
   const press = Math.min(1, Math.max(0, pressure));
   return {
     surface: Math.max(press, pulse) * visibility,
-    content: Math.max(0.28 * press, 0.72 * pulse) * visibility,
+    content: Math.max(0.28 * press, pulse) * visibility,
   };
 }
 

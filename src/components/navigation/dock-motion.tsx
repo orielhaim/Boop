@@ -7,13 +7,10 @@ import {
   useMemo,
 } from "react";
 import {
-  Easing,
   ReduceMotion,
   useAnimatedScrollHandler,
   useSharedValue,
   withSpring,
-  withSequence,
-  withTiming,
   type SharedValue,
 } from "react-native-reanimated";
 import { useTheme } from "@/theme";
@@ -27,7 +24,6 @@ type DockMotion = {
   pageIntent: SharedValue<string | undefined>;
   slideTarget: SharedValue<number>;
   slideIndex: SharedValue<number>;
-  lensTravel: SharedValue<number>;
   profileExpanded: SharedValue<boolean>;
   dragging: SharedValue<boolean>;
   dragVelocity: SharedValue<number>;
@@ -43,7 +39,6 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
   const pageIntent = useSharedValue<string | undefined>(undefined);
   const slideTarget = useSharedValue(0);
   const slideIndex = useSharedValue(0);
-  const lensTravel = useSharedValue(0);
   const profileExpanded = useSharedValue(false);
   const dragging = useSharedValue(false);
   const dragVelocity = useSharedValue(0);
@@ -56,7 +51,6 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
       pageIntent,
       slideTarget,
       slideIndex,
-      lensTravel,
       profileExpanded,
       dragging,
       dragVelocity,
@@ -65,7 +59,6 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
       dragging,
       dragVelocity,
       minimized,
-      lensTravel,
       pageIntent,
       profileExpanded,
       profileProgress,
@@ -98,7 +91,7 @@ export function useTabBarMinimized() {
 export const LENS_SPRING = { damping: 20, mass: 0.7, stiffness: 320 };
 
 export function animateDockSelection(
-  motion: Pick<DockMotion, "slideTarget" | "slideIndex" | "lensTravel">,
+  motion: Pick<DockMotion, "slideTarget" | "slideIndex">,
   index: number,
   reduceMotion: boolean,
   velocity?: number,
@@ -110,16 +103,7 @@ export function animateDockSelection(
     motion.slideTarget.get() === index
   )
     return;
-  const moving = Math.abs(motion.slideIndex.get() - index) > 0.01;
   motion.slideTarget.set(index);
-  motion.lensTravel.set(
-    !reduceMotion && moving
-      ? withSequence(
-          withTiming(1, { duration: 70, easing: Easing.out(Easing.quad) }),
-          withTiming(0, { duration: 220, easing: Easing.inOut(Easing.quad) }),
-        )
-      : 0,
-  );
   motion.slideIndex.set(
     reduceMotion
       ? index

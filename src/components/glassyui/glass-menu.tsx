@@ -68,6 +68,7 @@ import {
 } from "./lib/menu-items";
 import {
   createMenuMorph,
+  menuMorphSettleTime,
   readMenuMorph,
   type MenuMorph,
 } from "./lib/menu-morph";
@@ -95,7 +96,11 @@ type AnchorRequest = {
   point?: AnchorPoint;
   rectangle?: GlassMenuRect;
 };
-type MenuPlacement = { anchor: GlassMenuRect; point?: AnchorPoint };
+type MenuPlacement = {
+  anchor: GlassMenuRect;
+  point?: AnchorPoint;
+  closeAnchor?: GlassMenuRect;
+};
 type MenuTriggerProps = {
   glass?: boolean;
   cornerRadius?: number;
@@ -409,6 +414,41 @@ function GlassMenuRoot({
   const damping = menu?.config?.damping;
   const present = placement !== null;
   const hasAnchor = Boolean(request.rectangle ?? trigger ?? request.node);
+  const waitingForCloseAnchor =
+    !open &&
+    allowed &&
+    surfaceReady &&
+    !reduceMotion &&
+    !request.rectangle &&
+    present &&
+    !placement.closeAnchor &&
+    hasAnchor;
+  useEffect(() => {
+    const source = trigger ?? request.node;
+    if (!waitingForCloseAnchor || !source) return;
+    let live = true;
+    const finish = (anchor?: GlassMenuRect) => {
+      if (!live) return;
+      live = false;
+      setPlacement((current) => {
+        if (!current) return current;
+        return {
+          ...current,
+          closeAnchor: anchor && validAnchor(anchor) ? anchor : current.anchor,
+        };
+      });
+    };
+    const timeout = setTimeout(finish, 80);
+    source.measureInWindow((x, y, width, height) => {
+      clearTimeout(timeout);
+      finish({ x, y, width, height });
+    });
+    return () => {
+      live = false;
+      clearTimeout(timeout);
+    };
+  }, [request.node, trigger, waitingForCloseAnchor]);
+
   useEffect(() => {
     if (!present) return;
     const run = ++transition.current;
@@ -437,6 +477,7 @@ function GlassMenuRoot({
       if (!open) finish(true);
       return;
     }
+    if (waitingForCloseAnchor) return;
     if (reduceMotion) {
       cancelAnimation(clock);
       morph.set(null);
@@ -447,18 +488,17 @@ function GlassMenuRoot({
     scheduleOnUI(() => {
       "worklet";
       const previous = morph.get();
-      morph.set(
-        createMenuMorph(
-          open,
-          speed,
-          damping,
-          previous,
-          clock.get(),
-          restingOpen.get(),
-        ),
+      const next = createMenuMorph(
+        open,
+        speed,
+        damping,
+        previous,
+        clock.get(),
+        restingOpen.get(),
       );
+      morph.set(next);
       clock.set(0);
-      const duration = (open ? 0.62 : 0.43) * speed;
+      const duration = menuMorphSettleTime(next);
       clock.set(
         withTiming(
           duration,
@@ -491,11 +531,19 @@ function GlassMenuRoot({
     restingOpen,
     speed,
     surfaceReady,
+    waitingForCloseAnchor,
   ]);
 
   useLayoutEffect(() => {
     if (!placement || !menu || !allowed) return;
     const source = options.current;
+    const anchor = open
+      ? placement.anchor
+      : (placement.closeAnchor ?? placement.anchor);
+    const point = placement.point && {
+      x: placement.point.x + anchor.x - placement.anchor.x,
+      y: placement.point.y + anchor.y - placement.anchor.y,
+    };
     const { scope: wrap, ...surface } = menu;
     const rows = menuRows(menu);
     const select = (action: MenuAction, index: number) => {
@@ -508,8 +556,9 @@ function GlassMenuRoot({
       key,
       <GlassMenuSurface
         {...surface}
-        anchor={placement.anchor}
-        point={placement.point}
+        anchor={anchor}
+        placementAnchor={placement.anchor}
+        point={point}
         rows={rows}
         direction={menu.direction ?? (I18nManager.isRTL ? "rtl" : "ltr")}
         colorScheme={scheme}

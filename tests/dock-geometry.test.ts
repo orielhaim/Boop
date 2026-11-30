@@ -4,14 +4,21 @@ import {
   resolveDockFrame,
 } from "../src/components/navigation/dock-geometry";
 
-test("the moving lens settles smoothly and fades as the row folds", () => {
-  expect(dockLensIntensity(1, 0, 1)).toEqual({ surface: 1, content: 0.72 });
-  expect(dockLensIntensity(0.5, 0, 0.5)).toEqual({
+test("the lens follows the remaining travel, drag speed, and row visibility", () => {
+  expect(dockLensIntensity(-1, 0, 0, 1)).toEqual({ surface: 1, content: 1 });
+  expect(dockLensIntensity(0.5, 0, 0, 0.5)).toEqual({
     surface: 0.25,
-    content: 0.18,
+    content: 0.25,
   });
-  expect(dockLensIntensity(0, 0, 1)).toEqual({ surface: 0, content: 0 });
-  expect(dockLensIntensity(0, 0.5, 1)).toEqual({ surface: 0.5, content: 0.14 });
+  expect(dockLensIntensity(0, 0, 0, 1)).toEqual({ surface: 0, content: 0 });
+  expect(dockLensIntensity(0, 0, 0.5, 1)).toEqual({
+    surface: 0.5,
+    content: 0.14,
+  });
+  expect(dockLensIntensity(0, -6, 0, 1)).toEqual({
+    surface: 0.6,
+    content: 0.6,
+  });
 });
 
 test("the profile expands in the same 62 point row and the gap stays constant", () => {

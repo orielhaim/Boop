@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { placeAnchoredOverlay } from "../src/components/glassyui/lib/anchored-placement";
+import {
+  anchoredPlacementInHost,
+  placeAnchoredOverlay,
+} from "../src/components/glassyui/lib/anchored-placement";
 import { createAnchoredOverlayRegistry } from "../src/components/glassyui/lib/anchored-overlay-registry";
 
 test("places below an anchor and flips above when the lower space is tight", () => {
@@ -47,7 +50,26 @@ test("uses logical RTL alignment and flips horizontal placement around collision
   });
   expect(flipped.side).toBe("end");
   expect(flipped.x).toBe(66);
+  expect(flipped.maxWidth).toBe(100);
 });
+
+test.each([
+  { direction: "ltr" as const, anchorX: 16, x: 66 },
+  { direction: "rtl" as const, anchorX: 330, x: 84 },
+])(
+  "retains the width on the logical end side in $direction",
+  ({ direction, anchorX, x }) => {
+    expect(
+      placeAnchoredOverlay({
+        anchor: { x: anchorX, y: 100, width: 44, height: 44 },
+        overlay: { width: 240, height: 200 },
+        viewport: { width: 390, height: 640 },
+        side: "end",
+        direction,
+      }),
+    ).toEqual({ x, y: 100, maxWidth: 240, maxHeight: 200, side: "end" });
+  },
+);
 
 test("keyboard and safe insets constrain placement and available height", () => {
   const placement = placeAnchoredOverlay({
@@ -63,6 +85,35 @@ test("keyboard and safe insets constrain placement and available height", () => 
   expect(placement.maxHeight).toBe(300);
 });
 
+test("an overlapping menu launches from the trigger's edge and flips with the same overlap", () => {
+  const request = {
+    anchor: { x: 70, y: 80, width: 44, height: 44 },
+    overlay: { width: 240, height: 200 },
+    viewport: { width: 390, height: 640 },
+    overlapAnchor: true,
+    offset: 0,
+  };
+  expect(placeAnchoredOverlay(request)).toEqual({
+    x: 70,
+    y: 80,
+    maxWidth: 240,
+    maxHeight: 200,
+    side: "bottom",
+  });
+  expect(
+    placeAnchoredOverlay({
+      ...request,
+      anchor: { ...request.anchor, y: 540 },
+    }),
+  ).toEqual({
+    x: 70,
+    y: 384,
+    maxWidth: 240,
+    maxHeight: 200,
+    side: "top",
+  });
+});
+
 test("recomputes coordinates for resized windows without retaining stale geometry", () => {
   const input = {
     anchor: { x: 300, y: 100, width: 40, height: 24 },
@@ -76,6 +127,28 @@ test("recomputes coordinates for resized windows without retaining stale geometr
   });
   expect(narrow.x).toBe(232);
   expect(wide.x).toBe(300);
+});
+
+test("a nested overlay uses local coordinates for both the trigger and keyboard", () => {
+  const placement = placeAnchoredOverlay({
+    ...anchoredPlacementInHost(
+      {
+        anchor: { x: 70, y: 300, width: 44, height: 44 },
+        viewport: { width: 390, height: 720 },
+        insets: { top: 30, bottom: 32 },
+        keyboardTop: 448,
+      },
+      { x: 40, y: 90, width: 270, height: 575 },
+    ),
+    overlay: { width: 240, height: 130 },
+  });
+  expect(placement).toEqual({
+    x: 22,
+    y: 74,
+    maxWidth: 240,
+    maxHeight: 130,
+    side: "top",
+  });
 });
 
 test("registry snapshots stay referentially stable and latest overlays are topmost", () => {

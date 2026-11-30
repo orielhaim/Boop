@@ -17,6 +17,8 @@ export type AnchoredPlacementInput = {
   align?: "start" | "center" | "end";
   offset?: number;
   edgePadding?: number;
+  /** Align the near edge to the trigger's corresponding edge on vertical placements. */
+  overlapAnchor?: boolean;
 };
 
 export type AnchoredPlacement = {
@@ -26,6 +28,37 @@ export type AnchoredPlacement = {
   maxHeight: number;
   maxWidth: number;
 };
+
+export function anchoredPlacementInHost(
+  {
+    anchor,
+    viewport,
+    insets = {},
+    keyboardTop,
+  }: Pick<
+    AnchoredPlacementInput,
+    "anchor" | "viewport" | "insets" | "keyboardTop"
+  >,
+  host: AnchoredRect,
+) {
+  return {
+    anchor: { ...anchor, x: anchor.x - host.x, y: anchor.y - host.y },
+    viewport: { width: host.width, height: host.height },
+    insets: {
+      left: Math.max(0, (insets.left ?? 0) - host.x),
+      top: Math.max(0, (insets.top ?? 0) - host.y),
+      right: Math.max(
+        0,
+        host.x + host.width - viewport.width + (insets.right ?? 0),
+      ),
+      bottom: Math.max(
+        0,
+        host.y + host.height - viewport.height + (insets.bottom ?? 0),
+      ),
+    },
+    keyboardTop: keyboardTop === undefined ? undefined : keyboardTop - host.y,
+  };
+}
 
 /** Places an overlay in window coordinates, flipping and clamping it to the usable viewport. */
 export function placeAnchoredOverlay({
@@ -39,6 +72,7 @@ export function placeAnchoredOverlay({
   align = "start",
   offset = 6,
   edgePadding = 8,
+  overlapAnchor = false,
 }: AnchoredPlacementInput): AnchoredPlacement {
   const left = (insets.left ?? 0) + edgePadding;
   const right = viewport.width - (insets.right ?? 0) - edgePadding;
@@ -52,10 +86,16 @@ export function placeAnchoredOverlay({
   );
   const width = Math.max(0, right - left);
   const height = Math.max(0, bottom - top);
+  const toLeft = anchor.x - offset - left;
+  const toRight = right - anchor.x - anchor.width - offset;
+  const belowStart = anchor.y + (overlapAnchor ? 0 : anchor.height) + offset;
+  const aboveEnd = anchor.y + (overlapAnchor ? anchor.height : 0) - offset;
+  const isLeft = (horizontalSide: "start" | "end") =>
+    (horizontalSide === "start") !== (direction === "rtl");
   let side = requestedSide;
   if (requestedSide === "bottom" || requestedSide === "top") {
-    const below = Math.max(0, bottom - (anchor.y + anchor.height + offset));
-    const above = Math.max(0, anchor.y - offset - top);
+    const below = Math.max(0, bottom - belowStart);
+    const above = Math.max(0, aboveEnd - top);
     if (requestedSide === "bottom" && below < overlay.height && above > below) {
       side = "top";
     } else if (
@@ -66,36 +106,32 @@ export function placeAnchoredOverlay({
       side = "bottom";
     }
   } else {
-    const startIsLeft = (requestedSide === "start") !== (direction === "rtl");
-    const before = startIsLeft
-      ? anchor.x - offset - left
-      : right - anchor.x - anchor.width - offset;
-    const after = startIsLeft
-      ? right - anchor.x - anchor.width - offset
-      : anchor.x - offset - left;
+    const leftSide = isLeft(requestedSide);
+    const before = leftSide ? toLeft : toRight;
+    const after = leftSide ? toRight : toLeft;
     if (before < overlay.width && after > before) {
       side = requestedSide === "start" ? "end" : "start";
     }
   }
 
   const availableWidth =
-    side === "start"
-      ? (side === "start") !== (direction === "rtl")
-        ? anchor.x - offset - left
-        : right - anchor.x - anchor.width - offset
-      : side === "end"
-        ? (side === "end") !== (direction === "rtl")
-          ? anchor.x - offset - left
-          : right - anchor.x - anchor.width - offset
-        : width;
+    side === "start" || side === "end"
+      ? isLeft(side)
+        ? toLeft
+        : toRight
+      : width;
   const availableHeight =
     side === "bottom"
-      ? bottom - anchor.y - anchor.height - offset
+      ? bottom - belowStart
       : side === "top"
-        ? anchor.y - offset - top
+        ? aboveEnd - top
         : height;
-  const maxWidth = Math.min(overlay.width, Math.max(0, availableWidth));
-  const maxHeight = Math.min(overlay.height, Math.max(0, availableHeight));
+  const maxWidth = Math.min(overlay.width, width, Math.max(0, availableWidth));
+  const maxHeight = Math.min(
+    overlay.height,
+    height,
+    Math.max(0, availableHeight),
+  );
 
   let x: number;
   let y: number;
@@ -110,13 +146,9 @@ export function placeAnchoredOverlay({
         : align === "end"
           ? logicalEnd
           : logicalStart;
-    y =
-      side === "bottom"
-        ? anchor.y + anchor.height + offset
-        : anchor.y - maxHeight - offset;
+    y = side === "bottom" ? belowStart : aboveEnd - maxHeight;
   } else {
-    const startIsLeft = (side === "start") !== (direction === "rtl");
-    x = startIsLeft
+    x = isLeft(side)
       ? anchor.x - maxWidth - offset
       : anchor.x + anchor.width + offset;
     y =

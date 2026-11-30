@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -19,6 +20,7 @@ import {
 } from "react-native";
 import { GestureDetector } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import Svg, { Defs, RadialGradient, Rect, Stop } from "react-native-svg";
 import { useTranslation } from "react-i18next";
 import {
   interpolateGlassMaterial,
@@ -32,6 +34,8 @@ import {
 import Animated, {
   useAnimatedStyle,
   useDerivedValue,
+  useSharedValue,
+  withSpring,
   type DerivedValue,
   type SharedValue,
 } from "react-native-reanimated";
@@ -39,7 +43,9 @@ import { Icon } from "@/components/ui/icon";
 import { tapFeedback } from "@/components/ui/tap-feedback";
 import { useTheme, type as typography } from "@/theme";
 import { themes } from "@/theme/tokens";
+import { useAnchoredOverlayFrame } from "./lib/anchored-overlay";
 import {
+  anchoredPlacementInHost,
   placeAnchoredOverlay,
   type AnchoredRect,
 } from "./lib/anchored-placement";
@@ -55,10 +61,15 @@ import {
   projectMenuContent,
 } from "./lib/menu-content-motion";
 import type { readMenuMorph } from "./lib/menu-morph";
-import { useMenuDrag } from "./lib/use-menu-drag";
+import {
+  menuPlateInset,
+  menuPlateLightSize,
+  useMenuDrag,
+} from "./lib/use-menu-drag";
 
 type SurfaceProps = Omit<MenuContentProps, "children" | "items"> & {
   anchor: AnchoredRect;
+  placementAnchor: AnchoredRect;
   point?: Pick<AnchoredRect, "x" | "y">;
   rows: MenuRow[];
   direction: "ltr" | "rtl";
@@ -88,9 +99,16 @@ function estimatedHeight(row: MenuRow) {
   return 44;
 }
 
+const placementSpring = {
+  damping: 27,
+  stiffness: 220,
+  mass: 0.8,
+};
+
 export function GlassMenuSurface({
-  anchor,
-  point,
+  anchor: windowAnchor,
+  placementAnchor: windowPlacementAnchor,
+  point: windowPoint,
   rows,
   direction,
   width = 250,
@@ -107,7 +125,8 @@ export function GlassMenuSurface({
   onSurfaceLayout,
   submenuBackRef,
   cornerRadius = 34,
-  offset = 4,
+  overlapAnchor = false,
+  offset = overlapAnchor ? 0 : 4,
   edgePadding = 16,
   side,
   alignment,
@@ -116,8 +135,18 @@ export function GlassMenuSurface({
   const { reduceTransparency, reduceMotion } = useTheme();
   const { colors } = themes[colorScheme];
   const { t } = useTranslation("common");
-  const insets = useSafeAreaInsets();
-  const viewport = useWindowDimensions();
+  const windowInsets = useSafeAreaInsets();
+  const window = useWindowDimensions();
+  const host = useAnchoredOverlayFrame() ?? { x: 0, y: 0, ...window };
+  const anchor = {
+    ...windowAnchor,
+    x: windowAnchor.x - host.x,
+    y: windowAnchor.y - host.y,
+  };
+  const point = windowPoint && {
+    x: windowPoint.x - host.x,
+    y: windowPoint.y - host.y,
+  };
   const [keyboardTop, setKeyboardTop] = useState(
     () => Keyboard.metrics()?.screenY,
   );
@@ -132,27 +161,47 @@ export function GlassMenuSurface({
     20 +
       (nested ? 44 : 0) +
       visibleRows.reduce((total, row) => total + estimatedHeight(row), 0);
-  const placement = placeAnchoredOverlay({
-    anchor,
-    viewport,
-    insets,
-    keyboardTop,
+  const {
+    x: targetX,
+    y: targetY,
+    maxWidth,
+    maxHeight,
+  } = placeAnchoredOverlay({
+    ...anchoredPlacementInHost(
+      {
+        anchor: windowPlacementAnchor,
+        viewport: window,
+        insets: windowInsets,
+        keyboardTop,
+      },
+      host,
+    ),
     direction,
     offset,
+    overlapAnchor,
     edgePadding,
     overlay: { width: Math.max(44, width), height: desiredHeight },
     side: side === "auto" ? undefined : side,
     align: alignment === "auto" ? undefined : alignment,
   });
-  const destination: GlassShape = {
-    x: placement.x,
-    y: placement.y,
-    width: placement.maxWidth,
-    height: placement.maxHeight,
-    radius: cornerRadius,
-    radiusY: cornerRadius,
-    kind: "continuous",
+  const destination = {
+    x: targetX,
+    y: targetY,
+    width: maxWidth,
+    height: maxHeight,
   };
+  const movingTarget = useSharedValue(destination);
+  useLayoutEffect(() => {
+    const target = {
+      x: targetX,
+      y: targetY,
+      width: maxWidth,
+      height: maxHeight,
+    };
+    movingTarget.set(
+      reduceMotion ? target : withSpring(target, placementSpring),
+    );
+  }, [maxHeight, maxWidth, movingTarget, reduceMotion, targetX, targetY]);
   const source: GlassShape = {
     ...anchor,
     radius: sourceRadius,
@@ -166,11 +215,6 @@ export function GlassMenuSurface({
     y: Math.min(
       anchor.y + anchor.height,
       Math.max(anchor.y, point?.y ?? anchor.y + anchor.height / 2),
-    ),
-    diameter: Math.max(
-      1,
-      (destination.width * 0.5 * anchor.height) /
-        Math.max(1, destination.width, destination.height),
     ),
   };
   const material = menuMaterial(colorScheme, destination, config ?? {});
@@ -187,14 +231,14 @@ export function GlassMenuSurface({
         onSelect(row.action, index);
       }
     },
-    [interactive, onSelect, page.keys, visibleRows],
+    [interactive, onSelect, page.keys, setMeasured, setPath, visibleRows],
   );
   const pop = useCallback(() => {
     if (!interactive || !nested) return false;
     setMeasured(undefined);
     setPath(page.keys.slice(0, -1));
     return true;
-  }, [interactive, nested, page.keys]);
+  }, [interactive, nested, page.keys, setMeasured, setPath]);
   useEffect(() => {
     submenuBackRef.current = pop;
     return () => {
@@ -213,6 +257,7 @@ export function GlassMenuSurface({
       ),
     [interactive, pageKey, visibleRows],
   );
+  const scrollable = desiredHeight > destination.height + 1;
   const {
     gesture,
     leanX,
@@ -223,10 +268,12 @@ export function GlassMenuSurface({
     onScroll,
     resetScroll,
     plate,
+    plateLight,
   } = useMenuDrag({
     rows: rowKeys,
     width: destination.width,
     height: destination.height,
+    scrollable,
     reduceMotion,
     onSelect: choose,
     onMove: tapFeedback,
@@ -260,6 +307,7 @@ export function GlassMenuSurface({
     gaussianBlur: material.gaussianBlur,
   };
   const morphGeometry = useDerivedValue(() => {
+    const destination = movingTarget.get();
     const frame = progress.get();
     const travel = Math.max(0, frame.travel);
     const t = clamp(travel);
@@ -279,7 +327,12 @@ export function GlassMenuSurface({
     const pullY = Math.abs(dragY);
     const stretchX = (16 * pullX - 21 * pullY) * jellyAmount;
     const stretchY = (16 * pullY - 21 * pullX) * jellyAmount;
-    const seedScale = origin.diameter / Math.max(1, destination.width);
+    const diameter = Math.max(
+      1,
+      (destination.width * 0.5 * anchor.height) /
+        Math.max(1, destination.width, destination.height),
+    );
+    const seedScale = diameter / Math.max(1, destination.width);
     const scale = Math.max(0.001, seedScale + (1 - seedScale) * travel);
     const growth = point ? Math.min(1.2, travel) : 1;
     const w = Math.max(
@@ -339,6 +392,7 @@ export function GlassMenuSurface({
     };
     const incoming: GlassShape = {
       ...destination,
+      kind: "continuous",
       x: centerX - w / 2,
       y: centerY - h / 2,
       width: w,
@@ -360,6 +414,7 @@ export function GlassMenuSurface({
     };
   });
   const scene = useDerivedValue<GlassScene>(() => {
+    const destination = movingTarget.get();
     const { incoming } = morphGeometry.get();
     const { travel, lens } = progress.get();
     const t = clamp(travel);
@@ -387,20 +442,6 @@ export function GlassMenuSurface({
       ],
     };
   });
-  // The portal samples foreground pixels, so it only needs room for its own displacement and blur.
-  const lensPadding = 28;
-  const left = Math.max(0, Math.min(anchor.x, destination.x) - lensPadding);
-  const top = Math.max(0, Math.min(anchor.y, destination.y) - lensPadding);
-  const right = Math.min(
-    viewport.width,
-    Math.max(anchor.x + anchor.width, destination.x + destination.width) +
-      lensPadding,
-  );
-  const bottom = Math.min(
-    viewport.height,
-    Math.max(anchor.y + anchor.height, destination.y + destination.height) +
-      lensPadding,
-  );
   const foreground = useDerivedValue<GlassScene>(() => {
     const frame = field.get();
     const motion = progress.get();
@@ -408,11 +449,6 @@ export function GlassMenuSurface({
     const distortion = lens > 0.015 ? clamp(lens) : 0;
     return {
       ...frame,
-      shapes: frame.shapes.map((shape) => ({
-        ...shape,
-        x: shape.x - left,
-        y: shape.y - top,
-      })),
       material: {
         ...glassMaterials.lens,
         blurRadius: menuForegroundBlur(motion),
@@ -463,11 +499,11 @@ export function GlassMenuSurface({
     const { incoming } = morphGeometry.get();
     const { rows, blur, travel } = progress.get();
     const opacity = Math.max(clamp(rows), 0.35 * clamp(travel));
-    if (reduceMotion || reduceTransparency) return { opacity };
+    if (reduceMotion) return { opacity };
     const frame = projectMenuContent(
-      incoming,
+      reduceTransparency ? movingTarget.get() : incoming,
       destination,
-      1 + zoomDelta * clamp(blur),
+      reduceTransparency ? 1 : 1 + zoomDelta * clamp(blur),
     );
     return {
       opacity,
@@ -493,13 +529,7 @@ export function GlassMenuSurface({
       ? `rgba(255, 255, 255, ${highlight})`
       : `rgba(25, 38, 63, ${highlight})`;
 
-  if (
-    destination.width <= 0 ||
-    destination.height <= 0 ||
-    right <= left ||
-    bottom <= top
-  )
-    return null;
+  if (destination.width <= 0 || destination.height <= 0) return null;
   return (
     <Animated.View
       pointerEvents="box-none"
@@ -529,13 +559,7 @@ export function GlassMenuSurface({
         enabled={!reduceTransparency}
         matteColor={colors.raised}
         pointerEvents="box-none"
-        style={{
-          position: "absolute",
-          left,
-          top,
-          width: right - left,
-          height: bottom - top,
-        }}
+        style={StyleSheet.absoluteFill}
       >
         {morphPreview != null && (
           <Animated.View
@@ -546,8 +570,8 @@ export function GlassMenuSurface({
               previewStyle,
               {
                 position: "absolute",
-                left: anchor.x - left,
-                top: anchor.y - top,
+                left: anchor.x,
+                top: anchor.y,
                 width: anchor.width,
                 height: anchor.height,
                 borderRadius: sourceRadius,
@@ -567,8 +591,8 @@ export function GlassMenuSurface({
             }
             style={{
               position: "absolute",
-              left: destination.x - left,
-              top: destination.y - top,
+              left: destination.x,
+              top: destination.y,
               width: destination.width,
               height: destination.height,
             }}
@@ -585,7 +609,7 @@ export function GlassMenuSurface({
                 bounces={false}
                 removeClippedSubviews={false}
                 keyboardShouldPersistTaps="handled"
-                scrollEnabled={desiredHeight > destination.height + 1}
+                scrollEnabled={scrollable}
                 contentContainerStyle={[styles.rows, { direction }]}
                 accessibilityRole="menu"
                 onScroll={onScroll}
@@ -597,7 +621,32 @@ export function GlassMenuSurface({
                 <Animated.View
                   pointerEvents="none"
                   style={[styles.plate, { backgroundColor: selected }, plate]}
-                />
+                >
+                  {!reduceTransparency && (
+                    <Animated.View style={[styles.plateLight, plateLight]}>
+                      <Svg
+                        width={menuPlateLightSize}
+                        height={menuPlateLightSize}
+                      >
+                        <Defs>
+                          <RadialGradient id="menu-touch-light">
+                            <Stop
+                              offset={0}
+                              stopColor="#fff"
+                              stopOpacity={colorScheme === "dark" ? 0.32 : 0.5}
+                            />
+                            <Stop offset={1} stopColor="#fff" stopOpacity={0} />
+                          </RadialGradient>
+                        </Defs>
+                        <Rect
+                          width={menuPlateLightSize}
+                          height={menuPlateLightSize}
+                          fill="url(#menu-touch-light)"
+                        />
+                      </Svg>
+                    </Animated.View>
+                  )}
+                </Animated.View>
                 {nested && (
                   <Pressable
                     accessibilityRole="menuitem"
@@ -726,7 +775,13 @@ const styles = StyleSheet.create({
   frame: { direction: "ltr" },
   body: { flex: 1, overflow: "hidden" },
   rows: { paddingVertical: 10, position: "relative" },
-  plate: { position: "absolute", left: 8, right: 8, borderRadius: 18 },
+  plate: {
+    position: "absolute",
+    left: menuPlateInset,
+    right: menuPlateInset,
+    overflow: "hidden",
+  },
+  plateLight: { position: "absolute", top: 0, left: 0 },
   back: { minHeight: 44, justifyContent: "center", paddingHorizontal: 16 },
   row: {
     minHeight: 44,
