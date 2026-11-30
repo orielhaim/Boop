@@ -1,7 +1,6 @@
 import { AsyncQueuer } from "@tanstack/pacer/async-queuer";
 import { Batcher } from "@tanstack/pacer/batcher";
-// The root export in 11.5.3 points Metro at a missing minified RN file.
-import { LRUCache } from "lru-cache/raw";
+import { LRUCache } from "lru-cache";
 import { createStore } from "zustand/vanilla";
 import { messagingMetric } from "../messaging/diagnostics";
 import { marmotErrorCode } from "./errors";
