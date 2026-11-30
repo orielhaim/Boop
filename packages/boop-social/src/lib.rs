@@ -13,6 +13,7 @@ mod identity;
 mod ingestion;
 mod lists;
 mod media;
+mod media_cache;
 mod moderation;
 mod notifications;
 mod personalization;

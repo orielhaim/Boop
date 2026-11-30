@@ -2,7 +2,6 @@
 import { arrangeSocial } from "@/core/features/navigation";
 
 export const EXPANDED_HEIGHT = 62;
-export const MINIMIZED_HEIGHT = 48;
 export const DOCK_GAP = 10;
 export const SCREEN_INSET = 16;
 export const STRIP_INSET = 4;
@@ -158,9 +157,7 @@ export function resolveDockFrame(
     : 0;
   const scroll = Math.min(Math.max(minimized, 0), 1) * (1 - focus);
   const progress = Math.max(focus + socialFocus, scroll);
-  const height =
-    EXPANDED_HEIGHT - (EXPANDED_HEIGHT - MINIMIZED_HEIGHT) * scroll;
-  const top = (EXPANDED_HEIGHT - height) / 2;
+  const height = EXPANDED_HEIGHT;
   const socialWidth = socialEnabled ? EXPANDED_HEIGHT : 0;
   const sectionCount = socialEnabled ? 3 : 2;
   const fixedWidth = EXPANDED_HEIGHT * (socialEnabled ? 2 : 1);
@@ -171,21 +168,17 @@ export function resolveDockFrame(
     (Math.min(EXPANDED_HEIGHT, collapsedStrip) - collapsedStrip) * progress;
   const profileWidth = Math.max(
     0,
-    EXPANDED_HEIGHT +
-      (collapsedStrip - EXPANDED_HEIGHT) * focus -
-      (EXPANDED_HEIGHT - MINIMIZED_HEIGHT) * scroll,
+    EXPANDED_HEIGHT + (collapsedStrip - EXPANDED_HEIGHT) * focus,
   );
   const expandedSocialWidth =
-    socialWidth +
-    Math.max(0, collapsedStrip - EXPANDED_HEIGHT) * socialFocus +
-    (EXPANDED_HEIGHT - MINIMIZED_HEIGHT) * scroll * socialFocus;
+    socialWidth + Math.max(0, collapsedStrip - EXPANDED_HEIGHT) * socialFocus;
   const logicalSocialBefore = socialEnabled && socialPlacement === "before";
   const profileStart = width - profileWidth;
   const navStart = logicalSocialBefore ? expandedSocialWidth + DOCK_GAP : 0;
   const socialStart = logicalSocialBefore ? 0 : navStart + navWidth + DOCK_GAP;
   const nav = {
     x: rtl ? width - navStart - navWidth : navStart,
-    y: top,
+    y: 0,
     width: navWidth,
     height,
     radius: height / 2,
@@ -193,7 +186,7 @@ export function resolveDockFrame(
   const social = socialEnabled
     ? {
         x: rtl ? width - socialStart - expandedSocialWidth : socialStart,
-        y: top,
+        y: 0,
         width: expandedSocialWidth,
         height,
         radius: height / 2,
@@ -201,7 +194,7 @@ export function resolveDockFrame(
     : undefined;
   const profile = {
     x: rtl ? 0 : profileStart,
-    y: top,
+    y: 0,
     width: profileWidth,
     height,
     radius: height / 2,
@@ -213,6 +206,5 @@ export function resolveDockFrame(
     focus,
     socialFocus,
     progress,
-    scroll,
   };
 }

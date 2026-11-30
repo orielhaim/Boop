@@ -156,12 +156,30 @@ impl SocialSession {
         attachment_json: String,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Arc<PublicMediaDownload>, SocialError> {
-        self.download_public_media(
-            read::<MediaAttachment>(&attachment_json)?,
-            None,
-            cancellation,
-        )
-        .await
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Request {
+            Post {
+                post_id: String,
+                attachment: MediaAttachment,
+            },
+            Standalone(MediaAttachment),
+        }
+        let (attachment, post) = match read::<Request>(&attachment_json)? {
+            Request::Post {
+                post_id,
+                attachment,
+            } => (
+                attachment,
+                Some(
+                    nostr::prelude::EventId::from_hex(&post_id)
+                        .map_err(|_| SocialError::InvalidConfiguration)?,
+                ),
+            ),
+            Request::Standalone(attachment) => (attachment, None),
+        };
+        self.open_public_media(attachment, None, post, cancellation)
+            .await
     }
 }
 

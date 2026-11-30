@@ -226,10 +226,26 @@ test("primary selection follows its stable name after reorder and falls back whe
   expect(resolvePrimaryDockItem("chats", withoutChats)).toBe("people");
 });
 
-test("scroll minimization releases its height when the account opens", () => {
+test("scroll minimization keeps all glass sections at the same height", () => {
+  for (const scroll of [0, 0.25, 0.5, 1]) {
+    const { nav, profile, social } = resolveDockFrame(
+      360,
+      0,
+      scroll,
+      true,
+      true,
+      "before",
+      1,
+    );
+    for (const section of [nav, profile, social]) {
+      expect(section?.height).toBe(62);
+      expect(section?.y).toBe(0);
+    }
+  }
   const scrolled = resolveDockFrame(360, 0, 1, false);
+  expect(scrolled.nav.width).toBeLessThan(
+    resolveDockFrame(360, 0, 0, false).nav.width,
+  );
   const opened = resolveDockFrame(360, 1, 1, false);
-  expect(scrolled.nav.height).toBe(48);
-  expect(opened.nav.height).toBe(62);
   expect(opened).toEqual(resolveDockFrame(360, 1, 0, false));
 });

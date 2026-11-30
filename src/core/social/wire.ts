@@ -299,7 +299,10 @@ const coverageState = z.enum([
   "interrupted",
   "uncommitted",
 ]);
-const relayCoverage = z.object({ relay_url: text, state: coverageState });
+export const relayCoverage = z.object({
+  relay_url: text,
+  state: coverageState,
+});
 const observation = z.object({
   matched_locally: z.boolean(),
   remote_relays: z.array(text),

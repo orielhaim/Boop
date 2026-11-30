@@ -140,7 +140,7 @@ function SocialBrowse() {
       />
     );
   } else if (view === "thread" && thread) {
-    heading = t("thread");
+    heading = t("post.title");
     body = <SocialFeed thread={thread} reply={replyId.data} active={focused} />;
   }
   return (

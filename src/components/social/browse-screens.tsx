@@ -1,3 +1,4 @@
+import { LegendList } from "@legendapp/list/react-native";
 import { useIsFocused } from "expo-router";
 import {
   useCallback,
@@ -7,20 +8,19 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import {
-  FlatList,
-  Pressable,
-  ScrollView,
-  View,
-  type FlatListProps,
-} from "react-native";
+import { Pressable, ScrollView, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Avatar, Icon, Ink, Search } from "@/components/ui/kit";
 import { CompactAction, QuietState } from "@/components/ui/messenger-ui";
 import { PreferenceToggle } from "@/components/ui/list-group";
 import { useDialog } from "@/components/ui/dialog";
-import { SocialPostRow } from "@/components/social/post";
+import {
+  postItemType,
+  postViewability,
+  SocialListPost,
+  SocialListPostScope,
+} from "@/components/social/list-post";
 import { SocialEmptyState } from "@/components/social/empty-state";
 import { useSocialNavigation } from "@/components/social/navigation";
 import {
@@ -58,8 +58,16 @@ type SearchScreenState = {
   loading: boolean;
   failed: boolean;
 };
-const searchViewabilityConfig = { itemVisiblePercentThreshold: 12 };
 const emptySubmitted = { text: "", token: 0 };
+const searchHitKey = (hit: SocialSearchResult["hits"][number]) =>
+  hit.kind === "post"
+    ? `post:${hit.post.id}`
+    : `profile:${hit.profile.public_key}`;
+const notificationKey = (notification: NotificationRecord) => notification.id;
+const notificationItemType = () => "notification";
+const libraryItemKey = (item: LibraryItem) =>
+  item.kind === "list" ? item.list.id : `relay:${item.url}`;
+const libraryItemType = (item: LibraryItem) => item.kind;
 
 function emptySearchState(generation: string | undefined): SearchScreenState {
   return {
@@ -146,24 +154,35 @@ export function SocialSearchScreen() {
   const result = current?.result ?? null;
   const loading = current?.loading ?? false;
   const failed = current?.failed ?? status === "failed";
-  const [visiblePostIds, setVisiblePostIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
+  const postScope = useMemo(
+    () => ({
+      active: focused,
+      recordReading: true,
+      session,
+      onTarget: navigation.onTarget,
+      onProfile: navigation.onProfile,
+      onHashtag: navigation.onHashtag,
+      openLink: navigation.openLink,
+    }),
+    [focused, navigation, session],
   );
-  const onViewableItemsChanged = useCallback<
-    NonNullable<
-      FlatListProps<
-        SocialSearchResult["hits"][number]
-      >["onViewableItemsChanged"]
-    >
-  >(({ viewableItems }) => {
-    setVisiblePostIds(
-      new Set(
-        viewableItems.flatMap(({ item }) =>
-          item.kind === "post" ? [item.post.id] : [],
-        ),
+  const renderHit = useCallback(
+    ({ item: hit }: { item: SocialSearchResult["hits"][number] }) =>
+      hit.kind === "post" ? (
+        <SocialListPost itemKey={searchHitKey(hit)} post={hit.post} />
+      ) : (
+        <ProfileResult
+          profile={hit.profile}
+          onPress={() => navigation.onProfile(hit.profile.public_key)}
+        />
       ),
-    );
-  }, []);
+    [navigation],
+  );
+  const hitType = useCallback(
+    (hit: SocialSearchResult["hits"][number]) =>
+      hit.kind === "post" ? postItemType(hit.post) : "profile",
+    [],
+  );
 
   useEffect(() => {
     const text = submitted.text.trim();
@@ -280,92 +299,77 @@ export function SocialSearchScreen() {
       result.relay_coverage.some((relay) => relay.state !== "complete"));
 
   return (
-    <FlatList
-      style={styles.flatList}
-      data={posts}
-      keyExtractor={(hit) =>
-        hit.kind === "post"
-          ? `post:${hit.post.id}`
-          : `profile:${hit.profile.public_key}`
-      }
-      renderItem={({ item: hit }) =>
-        hit.kind === "post" ? (
-          <SocialPostRow
-            post={hit.post}
-            visible={focused && visiblePostIds.has(hit.post.id)}
-            onTarget={navigation.onTarget}
-            onProfile={navigation.onProfile}
-            onHashtag={navigation.onHashtag}
-            openLink={navigation.openLink}
-          />
-        ) : (
-          <ProfileResult
-            profile={hit.profile}
-            onPress={() => navigation.onProfile(hit.profile.public_key)}
-          />
-        )
-      }
-      ListHeaderComponent={
-        <View style={styles.screen}>
-          <View style={styles.searchRow}>
-            <Search
-              label={t("searchLabel")}
-              autoCapitalize="none"
-              autoCorrect={false}
-              onChangeText={changeQuery}
-              onSubmitEditing={search}
-              placeholder={t("searchPlaceholder")}
-              returnKeyType="search"
-              style={styles.input}
-              value={query}
+    <SocialListPostScope value={postScope}>
+      <LegendList
+        style={styles.flatList}
+        data={posts}
+        dataKey={`${session?.generation ?? "inactive"}:${submitted.token}`}
+        keyExtractor={searchHitKey}
+        getItemType={hitType}
+        recycleItems
+        renderItem={renderHit}
+        extraData={renderHit}
+        ListHeaderComponent={
+          <View style={styles.screen}>
+            <View style={styles.searchRow}>
+              <Search
+                label={t("searchLabel")}
+                autoCapitalize="none"
+                autoCorrect={false}
+                onChangeText={changeQuery}
+                onSubmitEditing={search}
+                placeholder={t("searchPlaceholder")}
+                returnKeyType="search"
+                style={styles.input}
+                value={query}
+              />
+              <CompactAction
+                icon="search"
+                label={t("searchAction")}
+                onPress={search}
+                iconOnly
+              />
+            </View>
+            <PreferenceToggle
+              title={t("searchConfiguredRelays")}
+              detail={t("searchRelayConsentDetail")}
+              value={remoteConsent}
+              onChange={(value) => {
+                setState((previous) => {
+                  const currentState = stateForGeneration(
+                    previous,
+                    session?.generation,
+                  );
+                  return {
+                    ...currentState,
+                    remoteConsent: value,
+                    submitted: {
+                      ...currentState.submitted,
+                      token: currentState.submitted.token + 1,
+                    },
+                    result: null,
+                    loading: false,
+                    failed: false,
+                  };
+                });
+              }}
             />
-            <CompactAction
-              icon="search"
-              label={t("searchAction")}
-              onPress={search}
-              iconOnly
-            />
+            {hasPartialCoverage ? <Ink muted>{t("partialSearch")}</Ink> : null}
           </View>
-          <PreferenceToggle
-            title={t("searchConfiguredRelays")}
-            detail={t("searchRelayConsentDetail")}
-            value={remoteConsent}
-            onChange={(value) => {
-              setState((previous) => {
-                const currentState = stateForGeneration(
-                  previous,
-                  session?.generation,
-                );
-                return {
-                  ...currentState,
-                  remoteConsent: value,
-                  submitted: {
-                    ...currentState.submitted,
-                    token: currentState.submitted.token + 1,
-                  },
-                  result: null,
-                  loading: false,
-                  failed: false,
-                };
-              });
-            }}
+        }
+        ListEmptyComponent={
+          <BrowseState
+            loading={loading}
+            failed={failed || status === "failed"}
+            scene={submitted.text ? "noResults" : "search"}
           />
-          {hasPartialCoverage ? <Ink muted>{t("partialSearch")}</Ink> : null}
-        </View>
-      }
-      ListEmptyComponent={
-        <BrowseState
-          loading={loading}
-          failed={failed || status === "failed"}
-          scene={submitted.text ? "noResults" : "search"}
-        />
-      }
-      keyboardShouldPersistTaps="handled"
-      viewabilityConfig={searchViewabilityConfig}
-      onViewableItemsChanged={onViewableItemsChanged}
-      maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-      contentContainerStyle={styles.listContent}
-    />
+        }
+        keyboardShouldPersistTaps="handled"
+        viewabilityConfig={postViewability}
+        maintainVisibleContentPosition={{ data: true }}
+        contentContainerStyle={styles.listContent}
+      />
+    </SocialListPostScope>
   );
 }
 
@@ -687,10 +691,8 @@ export function SocialDiscoveryPreferences({
 }
 
 export function SocialDiscoveryHeader({
-  active = false,
   refreshKey = 0,
 }: {
-  active?: boolean;
   refreshKey?: number;
 }) {
   const { session, status } = useSocialSession();
@@ -718,7 +720,7 @@ export function SocialDiscoveryHeader({
         if (!controller.signal.aborted) setFailedGeneration(session.generation);
       });
     return () => controller.abort();
-  }, [active, refreshKey, retry, session, status]);
+  }, [refreshKey, retry, session, status]);
 
   const currentDiscovery =
     session && status === "active" && discoveryGeneration === session.generation
@@ -1003,75 +1005,86 @@ export function SocialNotificationsScreen() {
     status === "failed" ||
     (session !== null && failedGeneration === session.generation);
   const pageLoading = session !== null && status === "active" && loading;
-  const markReadAndOpen = (notification: NotificationRecord) => {
-    if (!notification.read && session) {
-      void browseSocial(
-        session,
-        { kind: "mark_read", ids: [notification.id] },
-        new AbortController().signal,
-      )
-        .then(() =>
-          setPage((current) =>
-            current
-              ? {
-                  ...current,
-                  notifications: current.notifications.map((item) =>
-                    item.id === notification.id
-                      ? { ...item, read: true }
-                      : item,
-                  ),
-                }
-              : current,
-          ),
+  const markReadAndOpen = useCallback(
+    (notification: NotificationRecord) => {
+      if (!notification.read && session) {
+        void browseSocial(
+          session,
+          { kind: "mark_read", ids: [notification.id] },
+          new AbortController().signal,
         )
-        .catch(() => {});
-    }
-    if (notification.target) navigation.onTarget(notification.target);
-    else navigation.onProfile(notification.author);
-  };
+          .then(() =>
+            setPage((current) =>
+              current
+                ? {
+                    ...current,
+                    notifications: current.notifications.map((item) =>
+                      item.id === notification.id
+                        ? { ...item, read: true }
+                        : item,
+                    ),
+                  }
+                : current,
+            ),
+          )
+          .catch(() => {});
+      }
+      if (notification.target) navigation.onTarget(notification.target);
+      else navigation.onProfile(notification.author);
+    },
+    [navigation, session],
+  );
 
-  const loadMore = () => {
-    if (!session || !pageValue?.next_cursor || pageLoading) return;
+  const nextCursor = pageValue?.next_cursor;
+  const loadMore = useCallback(() => {
+    if (!session || !nextCursor || pageLoading) return;
     pagination.current?.abort();
     const controller = new AbortController();
     pagination.current = controller;
-    void load(session, pageValue.next_cursor, controller.signal).finally(() => {
+    void load(session, nextCursor, controller.signal).finally(() => {
       if (pagination.current === controller) pagination.current = undefined;
     });
-  };
+  }, [load, nextCursor, pageLoading, session]);
+
+  const renderNotification = useCallback(
+    ({ item: notification }: { item: NotificationRecord }) => {
+      const createdAt = new Date(notification.created_at * 1000);
+      const date = Number.isFinite(createdAt.getTime())
+        ? dateFormatter.format(createdAt)
+        : t("unknownDate");
+      return (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => markReadAndOpen(notification)}
+          style={[styles.notification, !notification.read && styles.unread]}
+        >
+          <Avatar
+            name={notification.author.slice(0, 12)}
+            publicKey={notification.author}
+            autoLoad={false}
+            size="sm"
+          />
+          <View style={styles.profileCopy}>
+            <Ink kind="label">{t(notificationLabelKey(notification.kind))}</Ink>
+            <Ink muted>{t("notificationDate", { date })}</Ink>
+          </View>
+          {!notification.read ? <View style={styles.unreadDot} /> : null}
+        </Pressable>
+      );
+    },
+    [dateFormatter, markReadAndOpen, t],
+  );
 
   return (
-    <FlatList
+    <LegendList
       style={styles.flatList}
       data={pageValue?.notifications ?? []}
-      keyExtractor={(notification) => notification.id}
-      renderItem={({ item: notification }) => {
-        const createdAt = new Date(notification.created_at * 1000);
-        const date = Number.isFinite(createdAt.getTime())
-          ? dateFormatter.format(createdAt)
-          : t("unknownDate");
-        return (
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => markReadAndOpen(notification)}
-            style={[styles.notification, !notification.read && styles.unread]}
-          >
-            <Avatar
-              name={notification.author.slice(0, 12)}
-              publicKey={notification.author}
-              autoLoad={false}
-              size="sm"
-            />
-            <View style={styles.profileCopy}>
-              <Ink kind="label">
-                {t(notificationLabelKey(notification.kind))}
-              </Ink>
-              <Ink muted>{t("notificationDate", { date })}</Ink>
-            </View>
-            {!notification.read ? <View style={styles.unreadDot} /> : null}
-          </Pressable>
-        );
-      }}
+      dataKey={pageGeneration ?? "inactive"}
+      keyExtractor={notificationKey}
+      getItemType={notificationItemType}
+      recycleItems
+      renderItem={renderNotification}
+      extraData={renderNotification}
       ListHeaderComponent={
         <View style={styles.screen}>
           {pageValue?.resolution_incomplete ? (
@@ -1102,7 +1115,7 @@ export function SocialNotificationsScreen() {
           />
         ) : undefined
       }
-      maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+      maintainVisibleContentPosition={{ data: true }}
       contentContainerStyle={styles.listContent}
     />
   );
@@ -1164,7 +1177,7 @@ export function SocialLibraryScreen() {
     };
   }, [focused, loadInventory, session, status]);
 
-  const refresh = () => {
+  const refresh = useCallback(() => {
     if (
       !session ||
       status !== "active" ||
@@ -1179,7 +1192,7 @@ export function SocialLibraryScreen() {
       if (refreshController.current === controller)
         refreshController.current = undefined;
     });
-  };
+  }, [focused, loadInventory, loading, session, status]);
 
   const inventory =
     session && status === "active" && listsGeneration === session.generation
@@ -1203,71 +1216,74 @@ export function SocialLibraryScreen() {
     ],
     [inventory, relays],
   );
+  const renderItem = useCallback(
+    ({ item }: { item: LibraryItem }) =>
+      item.kind === "relay" ? (
+        <LibraryRow
+          title={item.url}
+          detail={t("readRelaySource")}
+          onPress={() =>
+            navigation.openFeed({ kind: "relay", url: item.url }, item.url)
+          }
+        />
+      ) : (
+        <LibraryRow
+          title={
+            item.list.title ??
+            t(
+              item.list.kind === "follow_set"
+                ? "untitledFollowSet"
+                : "untitledBookmarkSet",
+            )
+          }
+          detail={
+            item.list.kind === "follow_set" ? t("followSet") : t("bookmarkSet")
+          }
+          trailing={
+            item.list.kind === "bookmark_set" ? (
+              <CompactAction
+                icon="lock"
+                iconOnly
+                label={t("privateListEntries")}
+                onPress={() =>
+                  navigation.openFeed(
+                    {
+                      kind: "private_bookmarks",
+                      identifier: item.list.identifier,
+                    },
+                    t("privateListTitle", {
+                      name: item.list.title ?? t("untitledBookmarkSet"),
+                    }),
+                  )
+                }
+              />
+            ) : undefined
+          }
+          onPress={() =>
+            item.list.kind === "follow_set"
+              ? navigation.openFeed(
+                  { kind: "follow_set", coordinate: item.list.coordinate },
+                  item.list.title ?? t("followSet"),
+                )
+              : navigation.openFeed(
+                  { kind: "bookmarks", identifier: item.list.identifier },
+                  item.list.title ?? t("bookmarkSet"),
+                )
+          }
+        />
+      ),
+    [navigation, t],
+  );
   return (
-    <FlatList
+    <LegendList
       style={styles.flatList}
       data={items}
-      keyExtractor={(item) =>
-        item.kind === "list" ? item.list.id : `relay:${item.url}`
-      }
-      renderItem={({ item }) =>
-        item.kind === "relay" ? (
-          <LibraryRow
-            title={item.url}
-            detail={t("readRelaySource")}
-            onPress={() =>
-              navigation.openFeed({ kind: "relay", url: item.url }, item.url)
-            }
-          />
-        ) : (
-          <LibraryRow
-            title={
-              item.list.title ??
-              t(
-                item.list.kind === "follow_set"
-                  ? "untitledFollowSet"
-                  : "untitledBookmarkSet",
-              )
-            }
-            detail={
-              item.list.kind === "follow_set"
-                ? t("followSet")
-                : t("bookmarkSet")
-            }
-            trailing={
-              item.list.kind === "bookmark_set" ? (
-                <CompactAction
-                  icon="lock"
-                  iconOnly
-                  label={t("privateListEntries")}
-                  onPress={() =>
-                    navigation.openFeed(
-                      {
-                        kind: "private_bookmarks",
-                        identifier: item.list.identifier,
-                      },
-                      t("privateListTitle", {
-                        name: item.list.title ?? t("untitledBookmarkSet"),
-                      }),
-                    )
-                  }
-                />
-              ) : undefined
-            }
-            onPress={() =>
-              item.list.kind === "follow_set"
-                ? navigation.openFeed(
-                    { kind: "follow_set", coordinate: item.list.coordinate },
-                    item.list.title ?? t("followSet"),
-                  )
-                : navigation.openFeed(
-                    { kind: "bookmarks", identifier: item.list.identifier },
-                    item.list.title ?? t("bookmarkSet"),
-                  )
-            }
-          />
-        )
-      }
+      dataKey={session?.generation ?? "inactive"}
+      keyExtractor={libraryItemKey}
+      getItemType={libraryItemType}
+      recycleItems
+      renderItem={renderItem}
+      extraData={renderItem}
       ListHeaderComponent={
         <View style={styles.screen}>
           <LibraryRow

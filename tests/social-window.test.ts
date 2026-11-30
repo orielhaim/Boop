@@ -4,7 +4,10 @@ import {
   type SocialSnapshot,
   type SocialUpdate,
 } from "@/core/social/native";
-import { applySocialUpdate } from "@/core/social/projection";
+import {
+  applySocialUpdate,
+  threadDisplayOrder,
+} from "@/core/social/projection";
 import { browseResults } from "@/core/social/wire";
 
 const post = (id: string, text: string): SocialPost => ({
@@ -74,6 +77,57 @@ const initial: SocialSnapshot = {
 };
 
 describe("Social window updates", () => {
+  test("shows known ancestors, the selected post, and replies in conversation order", () => {
+    const root = post("1", "Root");
+    const missing = post("2", "Missing ancestor");
+    const parent = post("3", "Parent");
+    const focus = post("4", "Selected post");
+    const first = post("5", "First reply");
+    const nested = post("6", "Nested reply");
+    const last = post("7", "Later reply");
+    const rows = threadDisplayOrder(
+      [first, nested, last, parent, focus, root],
+      {
+        focus: { kind: "event", id: focus.id },
+        focus_id: focus.id,
+        root: { kind: "event", id: root.id },
+        root_id: root.id,
+        ancestors: [root.id, missing.id, parent.id],
+        replies: [
+          {
+            post_id: first.id,
+            parent: { kind: "event", id: focus.id },
+            depth: 3,
+            detached: false,
+          },
+          {
+            post_id: nested.id,
+            parent: { kind: "event", id: first.id },
+            depth: 4,
+            detached: false,
+          },
+          {
+            post_id: last.id,
+            parent: { kind: "event", id: focus.id },
+            depth: 3,
+            detached: false,
+          },
+        ],
+        incomplete: true,
+        limited: false,
+      },
+    );
+    expect(rows.map(({ content }) => content?.original)).toEqual([
+      "Root",
+      "Parent",
+      "Selected post",
+      "First reply",
+      "Nested reply",
+      "Later reply",
+    ]);
+    expect(rows[2]).toBe(focus);
+  });
+
   test("decodes a Discover suggestion with no known social connection", () => {
     const author = post("1", "Public post").author;
     const discovery = browseResults.discover.parse({
@@ -129,6 +183,28 @@ describe("Social window updates", () => {
     ]);
     expect(applied?.info.sync).toBe("current");
     expect(applied?.revision.sequence).toBe("9");
+  });
+
+  test("updates engagement without replacing any other post or its position", () => {
+    const [older, middle] = initial.posts;
+    const updated = {
+      ...middle,
+      engagement: { ...middle.engagement, known_replies: 5 },
+    };
+    const applied = applySocialUpdate(initial, {
+      kind: "delta",
+      delta: {
+        revision: { generation: "2", sequence: "9" },
+        previous_sequence: "8",
+        info: null,
+        upserted: [updated],
+        removed: [],
+        order: null,
+      },
+    });
+    expect(applied?.posts[0]).toBe(older);
+    expect(applied?.posts[1]).toBe(updated);
+    expect(applied?.info).toBe(initial.info);
   });
 
   test("requires a snapshot when the revision chain breaks", () => {

@@ -1,4 +1,12 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useRecyclingState } from "@legendapp/list/react-native";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import { Pressable, Text, View, type TextStyle } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
@@ -13,18 +21,26 @@ import type {
   SocialDocument,
   SocialPost,
   SocialProfile,
+  SocialSessionHandle,
   SocialTarget,
 } from "@/core/social/native";
-import { useTheme } from "@/theme";
-import { SocialMedia, SocialMediaGallery } from "./media";
-import { SocialPostInteractions } from "./interactions";
+import { space, useTheme } from "@/theme";
+import { SocialMedia, SocialMediaGallery, SocialMediaOwner } from "./media";
+import {
+  POST_MENU_SIZE,
+  SocialFollowButton,
+  SocialPostInteractions,
+} from "./interactions";
 
 type CustomEmoji = { label: string; url: string };
 
 export type SocialPostRowProps = {
   post: SocialPost;
+  session: SocialSessionHandle | null;
   focused?: boolean;
   visible?: boolean;
+  active: boolean;
+  showReplyReference?: boolean;
   onTarget(target: SocialTarget): void;
   onProfile(key: string): void;
   onHashtag(hashtag: string): void;
@@ -34,8 +50,11 @@ export type SocialPostRowProps = {
 
 export const SocialPostRow = memo(function SocialPostRow({
   post,
+  session,
   focused = false,
   visible = true,
+  active,
+  showReplyReference = true,
   onTarget,
   onProfile,
   onHashtag,
@@ -44,11 +63,27 @@ export const SocialPostRow = memo(function SocialPostRow({
 }: SocialPostRowProps) {
   const { t } = useTranslation("social");
   const { colors } = useTheme();
-  const [revealed, setRevealed] = useState<string>();
-  const [emoji, setEmoji] = useState<CustomEmoji>();
-  const showSensitive = revealed === post.id;
+  const [showSensitive, setRevealed] = useRecyclingState(false);
+  const [emoji, setEmoji] = useState<CustomEmoji & { postId: string }>();
+  const previewEmoji = useCallback(
+    (emoji: CustomEmoji) => setEmoji({ ...emoji, postId: post.id }),
+    [post.id],
+  );
+  const openThread = useCallback(
+    () => onTarget({ kind: "event", id: post.id }),
+    [onTarget, post.id],
+  );
+  const openAuthor = useCallback(
+    () => onProfile(post.author.public_key),
+    [onProfile, post.author.public_key],
+  );
   const supported =
     post.visibility === "visible" || post.visibility === "sensitive";
+  const contentRevealed = post.visibility !== "sensitive" || showSensitive;
+  const mediaOwner = useMemo(
+    () => ({ id: post.id, visible, session }),
+    [post.id, visible, session],
+  );
   const hiddenText = visibilityText(post.visibility, t);
   const authorLabel = profileLabel(post.author, t("post.unknownAuthor"));
   const quote =
@@ -60,150 +95,196 @@ export const SocialPostRow = memo(function SocialPostRow({
       ? post.repost.preview
       : undefined;
 
-  if (emoji && (!visible || !supported)) setEmoji(undefined);
+  if (emoji && (emoji.postId !== post.id || !active || !supported))
+    setEmoji(undefined);
 
   if (!supported) {
     return (
-      <View style={[styles.row, { borderColor: colors.line }]}>
+      <View style={styles.row}>
         <Ink muted>{hiddenText}</Ink>
       </View>
     );
   }
 
   return (
-    <View
-      style={[
-        styles.row,
-        focused && styles.focused,
-        { borderColor: colors.line },
-      ]}
-    >
-      <View style={styles.header}>
+    <SocialMediaOwner value={mediaOwner}>
+      <View style={[styles.row, focused && styles.detail]}>
         <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("post.openProfile", { name: authorLabel })}
-          onPress={() => onProfile(post.author.public_key)}
-          style={styles.author}
+          accessible={false}
+          focusable={false}
+          disabled={focused}
+          hitSlop={space.md}
+          onPress={openThread}
+          style={styles.content}
         >
-          <Avatar
-            name={authorLabel}
-            publicKey={post.author.public_key}
-            size="sm"
-            autoLoad={false}
-          />
-          <View style={styles.authorText}>
-            <Ink kind="label" numberOfLines={1}>
-              {authorLabel}
-            </Ink>
-            <PostTime seconds={post.created_at} visible={visible} />
-          </View>
-        </Pressable>
-        {post.kind !== "note" && (
-          <Ink kind="caption" muted>
-            {kindLabel(post.kind, t)}
-          </Ink>
-        )}
-      </View>
-
-      {post.title &&
-      supported &&
-      (post.visibility !== "sensitive" || showSensitive) ? (
-        <Ink kind="heading">{post.title}</Ink>
-      ) : null}
-
-      {post.content_warning ? (
-        <View style={[styles.warning, { backgroundColor: colors.selected }]}>
-          <Icon name="warning" size={18} />
-          <Ink kind="label" style={styles.warningText}>
-            {post.content_warning}
-          </Ink>
-        </View>
-      ) : null}
-
-      {post.visibility === "sensitive" && !showSensitive ? (
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => setRevealed(post.id)}
-          style={[styles.reveal, { backgroundColor: colors.selected }]}
-        >
-          <Icon name="warning" size={18} />
-          <Ink kind="label">{t("post.revealSensitive")}</Ink>
-        </Pressable>
-      ) : (
-        <>
-          {post.content ? (
-            <PostContent
-              post={post}
-              onTarget={onTarget}
-              onProfile={onProfile}
-              onHashtag={onHashtag}
-              openLink={openLink}
-              onEmoji={setEmoji}
-              visible={visible}
-              focused={focused}
-            />
-          ) : null}
-          {post.reply_to ? (
-            <TargetCard
-              label={t("post.replyingTo")}
-              target={post.reply_to}
-              onTarget={onTarget}
-            />
-          ) : null}
-          <SocialMediaGallery
-            attachments={post.attachments}
-            visible={visible}
-          />
-          {post.quote ? (
-            <ReferenceCard
-              label={t("post.quotedPost")}
-              profile={quote?.author}
-              text={quote?.title ?? quote?.excerpt}
-              target={post.quote.target}
-              onTarget={onTarget}
-              onProfile={onProfile}
-            />
-          ) : null}
-          {post.repost ? (
-            <ReferenceCard
-              label={t("post.repostedPost")}
-              profile={repost?.author}
-              text={repost?.title ?? repost?.excerpt}
-              target={post.repost.target}
-              onTarget={onTarget}
-              onProfile={onProfile}
-            />
-          ) : null}
-          <SocialPostInteractions
-            post={post}
-            visible={visible}
-            allowHideRecommendation={allowHideRecommendation}
-            openThread={
-              focused
-                ? undefined
-                : () => onTarget({ kind: "event", id: post.id })
-            }
-            previewReaction={setEmoji}
-          />
-          {emoji && visible ? (
-            <GlassSheet
-              open
-              onOpenChange={(open) => {
-                if (!open) setEmoji(undefined);
+          <View
+            style={[
+              styles.header,
+              session &&
+                contentRevealed &&
+                allowHideRecommendation &&
+                styles.headerWithMenu,
+            ]}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("post.openProfile", { name: authorLabel })}
+              accessibilityActions={
+                focused
+                  ? undefined
+                  : [{ name: "openPost", label: t("post.openPost") }]
+              }
+              onAccessibilityAction={(event) => {
+                if (!focused && event.nativeEvent.actionName === "openPost")
+                  openThread();
               }}
+              onPress={openAuthor}
+              style={[styles.author, focused && styles.detailAuthor]}
             >
-              <GlassSheetContent>
-                <GlassSheetTitle>{emoji.label}</GlassSheetTitle>
-                <SocialMedia
-                  attachment={inlineImage(emoji.url, emoji.label)}
-                  compact
-                />
-              </GlassSheetContent>
-            </GlassSheet>
+              <Avatar
+                name={authorLabel}
+                publicKey={post.author.public_key}
+                size={focused ? "md" : "sm"}
+                autoLoad={false}
+              />
+              <View style={styles.authorText}>
+                <Ink kind={focused ? "section" : "label"} numberOfLines={1}>
+                  {authorLabel}
+                </Ink>
+                {focused ? (
+                  post.author.name && post.author.name !== authorLabel ? (
+                    <Ink kind="caption" muted numberOfLines={1}>
+                      {post.author.name}
+                    </Ink>
+                  ) : null
+                ) : (
+                  <PostTime seconds={post.created_at} visible={visible} />
+                )}
+              </View>
+            </Pressable>
+            {post.kind !== "note" && (
+              <Ink kind="caption" muted>
+                {kindLabel(post.kind, t)}
+              </Ink>
+            )}
+            {focused &&
+            !post.relationship.is_self &&
+            post.relationship.follows !== null ? (
+              <SocialFollowButton
+                publicKey={post.author.public_key}
+                following={post.relationship.follows}
+                active={active}
+              />
+            ) : null}
+          </View>
+
+          {post.title && contentRevealed ? (
+            <Ink kind="heading">{post.title}</Ink>
           ) : null}
-        </>
-      )}
-    </View>
+
+          {post.content_warning ? (
+            <View
+              style={[styles.warning, { backgroundColor: colors.selected }]}
+            >
+              <Icon name="warning" size={18} />
+              <Ink kind="label" style={styles.warningText}>
+                {post.content_warning}
+              </Ink>
+            </View>
+          ) : null}
+
+          {!contentRevealed ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setRevealed(true)}
+              style={[styles.reveal, { backgroundColor: colors.selected }]}
+            >
+              <Icon name="warning" size={18} />
+              <Ink kind="label">{t("post.revealSensitive")}</Ink>
+            </Pressable>
+          ) : (
+            <>
+              {post.content ? (
+                <PostContent
+                  post={post}
+                  onTarget={onTarget}
+                  onProfile={onProfile}
+                  onHashtag={onHashtag}
+                  openLink={openLink}
+                  onEmoji={previewEmoji}
+                  focused={focused}
+                />
+              ) : null}
+              {post.reply_to && showReplyReference ? (
+                <TargetCard
+                  label={t("post.replyingTo")}
+                  target={post.reply_to}
+                  onTarget={onTarget}
+                />
+              ) : null}
+              <SocialMediaGallery
+                post={post}
+                authorLabel={authorLabel}
+                openThread={focused ? undefined : openThread}
+                openProfile={openAuthor}
+                previewReaction={previewEmoji}
+              />
+              {post.quote ? (
+                <ReferenceCard
+                  label={t("post.quotedPost")}
+                  profile={quote?.author}
+                  text={quote?.title ?? quote?.excerpt}
+                  target={post.quote.target}
+                  onTarget={onTarget}
+                  onProfile={onProfile}
+                />
+              ) : null}
+              {post.repost ? (
+                <ReferenceCard
+                  label={t("post.repostedPost")}
+                  profile={repost?.author}
+                  text={repost?.title ?? repost?.excerpt}
+                  target={post.repost.target}
+                  onTarget={onTarget}
+                  onProfile={onProfile}
+                />
+              ) : null}
+            </>
+          )}
+        </Pressable>
+        {focused ? <PostDate seconds={post.created_at} /> : null}
+        {contentRevealed ? (
+          <>
+            <SocialPostInteractions
+              post={post}
+              session={session}
+              visible={visible}
+              active={active}
+              allowHideRecommendation={allowHideRecommendation}
+              detail={focused}
+              menuStyle={[styles.menu, focused && styles.detailMenu]}
+              previewReaction={previewEmoji}
+            />
+            {emoji && active ? (
+              <GlassSheet
+                open
+                onOpenChange={(open) => {
+                  if (!open) setEmoji(undefined);
+                }}
+              >
+                <GlassSheetContent>
+                  <GlassSheetTitle>{emoji.label}</GlassSheetTitle>
+                  <SocialMedia
+                    attachment={inlineImage(emoji.url, emoji.label)}
+                    compact
+                  />
+                </GlassSheetContent>
+              </GlassSheet>
+            ) : null}
+          </>
+        ) : null}
+      </View>
+    </SocialMediaOwner>
   );
 });
 
@@ -222,28 +303,25 @@ const blockMarks: ReadonlySet<ContentMark["kind"]> = new Set([
 const POST_PREVIEW_LENGTH = 320;
 const PREVIEW_LINE_BREAK_COST = 32;
 
-function PostContent({
+const PostContent = memo(function PostContent({
   post,
   onTarget,
   onProfile,
   onHashtag,
   openLink,
   onEmoji,
-  visible,
   focused,
 }: Pick<
   SocialPostRowProps,
   "post" | "onTarget" | "onProfile" | "onHashtag" | "openLink"
 > & {
-  visible: boolean;
   focused: boolean;
   onEmoji: (emoji: CustomEmoji) => void;
 }) {
   const { t } = useTranslation("social");
-  const [expandedPost, setExpandedPost] = useState<string>();
-  const expandPreview = () => setExpandedPost(post.id);
-  let remaining =
-    focused || expandedPost === post.id ? Infinity : POST_PREVIEW_LENGTH;
+  const [expanded, setExpanded] = useRecyclingState(false);
+  const expandPreview = () => setExpanded(true);
+  let remaining = focused || expanded ? Infinity : POST_PREVIEW_LENGTH;
   let truncated = false;
   const blocks: ReactNode[] = [];
   let spans: ReactNode[] = [];
@@ -268,11 +346,10 @@ function PostContent({
         kind={
           marks.some(({ mark }) => mark.kind === "heading") ? "heading" : "body"
         }
-        style={
-          marks.some(({ mark }) => mark.kind === "quote")
-            ? styles.quoteBody
-            : undefined
-        }
+        style={[
+          focused && styles.detailText,
+          marks.some(({ mark }) => mark.kind === "quote") && styles.quoteBody,
+        ]}
       >
         {spans}
       </Ink>,
@@ -283,7 +360,10 @@ function PostContent({
     <Text
       key={key}
       accessibilityRole="link"
-      onPress={action}
+      onPress={(event) => {
+        event.stopPropagation();
+        action();
+      }}
       style={styles.link}
     >
       {label}
@@ -340,7 +420,6 @@ function PostContent({
             <SocialMedia
               key={blocks.length}
               attachment={inlineImage(mark.url, t("post.articleImage"))}
-              visible={visible}
               compact
             />,
           );
@@ -441,7 +520,10 @@ function PostContent({
       <Text
         key="read-more"
         accessibilityRole="button"
-        onPress={expandPreview}
+        onPress={(event) => {
+          event.stopPropagation();
+          expandPreview();
+        }}
         style={styles.readMore}
       >
         {t("post.readMore")}
@@ -452,7 +534,7 @@ function PostContent({
   return blocks.length > 0 ? (
     <View style={styles.content}>{blocks}</View>
   ) : null;
-}
+});
 
 function markStyle(
   marks: ContentMark["kind"][],
@@ -600,6 +682,24 @@ function PostTime({ seconds, visible }: { seconds: number; visible: boolean }) {
   );
 }
 
+function PostDate({ seconds }: { seconds: number }) {
+  const { i18n } = useTranslation("social");
+  const locale = i18n.resolvedLanguage;
+  const label = useMemo(() => {
+    const date = new Date(seconds * 1000);
+    if (!Number.isFinite(date.getTime())) return "";
+    return new Intl.DateTimeFormat(locale, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(date);
+  }, [locale, seconds]);
+  return label ? (
+    <Ink kind="caption" muted>
+      {label}
+    </Ink>
+  ) : null;
+}
+
 function inlineImage(url: string, alt: string): SocialAttachment {
   return {
     url,
@@ -678,23 +778,39 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     paddingVertical: space.md,
     paddingHorizontal: space.md,
     borderBottomWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
     gap: space.sm,
   },
-  focused: { borderRadius: 18, borderWidth: 1, borderBottomWidth: 1 },
+  detail: { paddingTop: space.lg, gap: space.md },
+  detailText: { fontSize: 18, lineHeight: 25 },
   header: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: space.sm,
   },
+  headerWithMenu: {
+    minHeight: POST_MENU_SIZE,
+    paddingEnd: POST_MENU_SIZE + space.xs,
+  },
+  menu: {
+    position: "absolute",
+    top: space.md,
+    end: space.md,
+    width: POST_MENU_SIZE,
+    height: POST_MENU_SIZE,
+    zIndex: 1,
+  },
+  detailMenu: { top: space.lg },
   author: {
-    flex: 1,
+    flexShrink: 1,
     minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: space.sm,
   },
-  authorText: { flex: 1, minWidth: 0, gap: 2 },
+  detailAuthor: { flex: 1 },
+  authorText: { flexShrink: 1, minWidth: 0, gap: 2 },
   warning: {
     flexDirection: "row",
     alignItems: "center",

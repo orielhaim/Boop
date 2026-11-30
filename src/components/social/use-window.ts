@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -57,6 +58,8 @@ type View = { lease: Lease; snapshot: SocialSnapshot };
 
 const retained = new Set<Lease>();
 const retainedLimit = 6;
+const visibilityReportInterval = 100;
+const preparationDeadline = 5_000;
 
 export function useSocialWindow(
   source: Source,
@@ -75,17 +78,23 @@ export function useSocialWindow(
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
   const mounted = useRef<Lease>(undefined);
+  const prepared = useRef(new WeakSet<Lease>());
   const recovered = useRef<SocialSessionHandle | undefined>(undefined);
   const latest = useRef<View>(undefined);
   const activityQueue = useRef(Promise.resolve());
   const commandWork = useRef<Promise<unknown> | undefined>(undefined);
   const visible = useRef<string[]>([]);
+  const visibleRows = useRef(new Set<string>());
+  const visibilityReport = useRef<ReturnType<typeof setTimeout>>(undefined);
   const activate = useRef<(ids: string[]) => void>(undefined);
   const activeRef = useRef(active);
-  useEffect(() => {
+  useLayoutEffect(() => {
     activeRef.current = active;
     if (mounted.current)
       mounted.current.priority = active ? 2 : keepWarm ? 1 : 0;
+    return () => {
+      activeRef.current = false;
+    };
   }, [active, keepWarm]);
   const shouldOpen = active || keepWarm;
 
@@ -157,24 +166,47 @@ export function useSocialWindow(
   const lease = current?.lease;
 
   useEffect(() => {
-    if (!lease?.window || !active) return;
+    if (!lease?.window) return;
+    const preparing =
+      !active &&
+      keepWarm &&
+      !prepared.current.has(lease) &&
+      !latest.current?.snapshot.posts.length;
+    if (!active && !preparing) return;
+    if (preparing) prepared.current.add(lease);
     const { window } = lease;
     const stop = new AbortController();
+    function suspend() {
+      if (stop.signal.aborted) return;
+      stop.abort();
+      activityQueue.current = activityQueue.current
+        .then(async () => {
+          if (!lease?.abort.signal.aborted) await window.activity("suspended");
+        })
+        .catch(() => {});
+    }
     function setActivity(ids: string[]) {
       activityQueue.current = activityQueue.current
         .then(async () => {
           if (
             !stop.signal.aborted &&
             !lease?.abort.signal.aborted &&
-            ids === visible.current
+            social.getState().session === lease?.session &&
+            (preparing || ids === visible.current)
           ) {
-            await window.activity("focused", ids);
+            await window.activity(
+              preparing ? "preparing" : "focused",
+              preparing ? [] : ids,
+            );
           }
         })
         .catch(() => {});
     }
-    activate.current = setActivity;
+    if (active) activate.current = setActivity;
     setActivity(visible.current);
+    const deadline = preparing
+      ? setTimeout(suspend, preparationDeadline)
+      : undefined;
 
     void (async () => {
       try {
@@ -193,10 +225,18 @@ export function useSocialWindow(
           const next = { lease, snapshot };
           latest.current = next;
           setView(next);
+          if (
+            preparing &&
+            (snapshot.info.sync === "current" ||
+              snapshot.info.sync === "local" ||
+              snapshot.info.sync === "offline")
+          )
+            break;
         }
       } catch (error) {
         if (stop.signal.aborted || lease.abort.signal.aborted) return;
         if (social.getState().session !== lease.session) return;
+        if (preparing) return;
         const revoked =
           error instanceof SocialBridgeError &&
           ["SocialCancelled", "SocialClosed", "SocialWindowClosed"].includes(
@@ -209,29 +249,40 @@ export function useSocialWindow(
           setFailed(true);
           await lease.leave();
         }
+      } finally {
+        clearTimeout(deadline);
+        if (preparing) suspend();
       }
     })();
 
     return () => {
-      stop.abort();
+      clearTimeout(deadline);
+      suspend();
       activate.current = undefined;
-      activityQueue.current = activityQueue.current
-        .then(async () => {
-          if (!lease.abort.signal.aborted) await window.activity("suspended");
-        })
-        .catch(() => {});
+      clearTimeout(visibilityReport.current);
+      visibilityReport.current = undefined;
+      visible.current = [];
     };
-  }, [active, lease, retry, social]);
+  }, [active, keepWarm, lease, retry, social]);
 
-  const reportVisible = useCallback((ids: string[]) => {
-    if (
-      ids.length === visible.current.length &&
-      ids.every((id, index) => id === visible.current[index])
-    )
-      return;
-    visible.current = ids.slice(0, 40);
-    activate.current?.(visible.current);
+  const reportVisible = useCallback((id: string, isVisible: boolean) => {
+    if (isVisible) visibleRows.current.add(id);
+    else visibleRows.current.delete(id);
+    if (!activeRef.current || visibilityReport.current !== undefined) return;
+    visibilityReport.current = setTimeout(() => {
+      visibilityReport.current = undefined;
+      const ids = [...visibleRows.current].slice(0, 40).sort();
+      if (
+        ids.length === visible.current.length &&
+        ids.every((id, index) => id === visible.current[index])
+      )
+        return;
+      visible.current = ids;
+      activate.current?.(ids);
+    }, visibilityReportInterval);
   }, []);
+
+  useEffect(() => () => clearTimeout(visibilityReport.current), []);
 
   const command = useCallback(
     async (command: SocialCommand, anchor?: string) => {

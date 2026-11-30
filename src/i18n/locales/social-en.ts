@@ -132,7 +132,6 @@ export const socialEn = {
   library: "Feeds and lists",
   profile: "Profile",
   myProfile: "Your public profile",
-  thread: "Thread",
   compose: "Write a post",
   offline: "You're offline. Showing saved posts.",
   unavailable: "Your feed is unavailable right now.",
@@ -148,7 +147,6 @@ export const socialEn = {
   loadMore: "Load more",
   retry: "Try again",
   commandUnavailable: "Couldn't update the feed. Try again.",
-  viewConversation: "View full conversation",
   openLink: "Open external link",
   cancel: "Cancel",
   emptyStates: {

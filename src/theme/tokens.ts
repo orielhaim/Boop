@@ -198,12 +198,14 @@ function buildTheme(name: ThemeName, colors: typeof lightColors) {
     glass: {
       dock: dark
         ? {
-            tint: "rgba(29, 29, 34, 0.38)",
+            tint: "rgba(29, 29, 34, 0.32)",
+            socialTint: "rgba(29, 29, 34, 0.58)",
             rim: "rgba(255, 255, 255, 0.20)",
             opaque: "#26262B",
           }
         : {
-            tint: "rgba(255, 255, 255, 0.32)",
+            tint: "rgba(255, 255, 255, 0.26)",
+            socialTint: "rgba(255, 255, 255, 0.54)",
             rim: "rgba(255, 255, 255, 0.72)",
             opaque: "#F5F5F7",
           },

@@ -52,6 +52,7 @@ pub enum WindowActivity {
     Suspended,
     Visible,
     Focused,
+    Preparing,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record, serde::Serialize)]
@@ -161,6 +162,9 @@ impl Plan {
             Kind::ContactList | Kind::MuteList | Kind::EventDeletion
         ) || (note.pubkey() == viewer.as_bytes() && crate::lists::is_list(kind))
         {
+            return true;
+        }
+        if self.network == FeedNetwork::Discovery && kind == Kind::Reaction {
             return true;
         }
         let possible = self
@@ -487,8 +491,10 @@ impl SocialWindow {
         {
             return Err(SocialError::InvalidConfiguration);
         }
-        if activity == WindowActivity::Suspended
-            || matches!(self.source, WindowSource::Feed(Source::Discover))
+        if matches!(
+            activity,
+            WindowActivity::Suspended | WindowActivity::Preparing
+        ) || matches!(self.source, WindowSource::Feed(Source::Discover))
         {
             visible_post_ids.clear();
         }
@@ -922,7 +928,7 @@ impl SocialWindow {
                         rows,
                         previous_cached,
                         next_cached,
-                        anchor,
+                        mut anchor,
                         pending,
                     } = if discover_source {
                         let interests = crate::personalization::Personalization::load(
@@ -935,9 +941,32 @@ impl SocialWindow {
                     } else {
                         self.feed_slice(state, &read, &query, operation, command, last_key)?
                     };
-                    let keys = rows.iter().map(|(key, _)| *key).collect();
+                    let mut keys = rows.iter().map(|(key, _)| *key).collect::<Vec<_>>();
                     let events = rows.into_iter().map(|(_, event)| event).collect::<Vec<_>>();
-                    let projection = read.posts(&events)?;
+                    let projection = if discover_source {
+                        read.discover_posts(&events)?
+                    } else {
+                        read.posts(&events)?
+                    };
+                    if discover_source && projection.posts.len() != keys.len() {
+                        let displayed = projection
+                            .posts
+                            .iter()
+                            .map(|post| post.id.as_str())
+                            .collect::<std::collections::BTreeSet<_>>();
+                        keys.retain(|key| displayed.contains(key.id.to_hex().as_str()));
+                        if anchor.as_deref().is_some_and(|id| !displayed.contains(id)) {
+                            anchor = None;
+                        }
+                        if state
+                            .navigation_target
+                            .as_deref()
+                            .is_some_and(|id| !displayed.contains(id))
+                        {
+                            state.navigation_target =
+                                projection.posts.first().map(|post| post.id.clone());
+                        }
+                    }
                     let engagement_hints = if discover_source {
                         BTreeMap::new()
                     } else {
@@ -1205,16 +1234,17 @@ impl SocialWindow {
                     .map(|event| (key, event))
             })
         };
+        let candidates = query.page_excluding(
+            read,
+            operation,
+            PageSelection::DiscoverSample,
+            crate::recommend::SAMPLE_LIMIT,
+            hidden,
+        )?;
+        let ranked = crate::recommend::rank(read, candidates, interests, state.page)?;
         let mut rows = Vec::new();
         if reveal || state.accepted.is_none() {
-            let candidates = query.page_excluding(
-                read,
-                operation,
-                PageSelection::DiscoverSample,
-                crate::recommend::SAMPLE_LIMIT,
-                hidden,
-            )?;
-            rows = crate::recommend::rank(read, candidates, interests, state.page)?;
+            rows = ranked;
             if !rows.is_empty() || reveal {
                 state.accepted = Some(last_key);
                 state.accepted_interests = interests.revision;
@@ -1232,13 +1262,17 @@ impl SocialWindow {
                     rows.push(row);
                 }
             }
+            crate::recommend::retain_eligible(read, &mut rows)?;
             let unaccepted =
                 query.pending_excluding(read, operation, PENDING_LIMIT, false, hidden)?;
             pending = PendingContent {
                 count: unaccepted.matching as u32,
                 more: unaccepted.more,
                 eligibility_changed: state.accepted_interests != interests.revision
-                    || *state.accepted_filters != query.network_filters,
+                    || *state.accepted_filters != query.network_filters
+                    || ranked
+                        .iter()
+                        .any(|(key, _)| !state.discover_head.contains(key)),
             };
         }
         let excluded = hidden
@@ -1246,8 +1280,22 @@ impl SocialWindow {
             .copied()
             .chain(state.discover_head.iter().map(|key| key.id))
             .collect();
-        let historical =
-            |selection, count| query.page_excluding(read, operation, selection, count, &excluded);
+        let historical = |selection, count| {
+            let mut page = query.page_excluding(
+                read,
+                operation,
+                selection,
+                crate::recommend::SAMPLE_LIMIT,
+                &excluded,
+            )?;
+            crate::recommend::retain_eligible(read, &mut page)?;
+            if matches!(selection, PageSelection::After(_, true)) {
+                page.drain(..page.len().saturating_sub(count));
+            } else {
+                page.truncate(count);
+            }
+            Ok::<_, SocialError>(page)
+        };
         let mut at_head = rows.first().and_then(|(key, _)| {
             state
                 .discover_head
@@ -1271,6 +1319,7 @@ impl SocialWindow {
                     ranked.push(row);
                 }
             }
+            crate::recommend::retain_eligible(read, &mut ranked)?;
             if let Some((key, _)) = ranked.first() {
                 at_head = state
                     .discover_head
@@ -1741,6 +1790,9 @@ async fn observe_store(
                         match changes {
                             ViewChanges::Invalidated => return Ok(true),
                             ViewChanges::Events(events) => {
+                                if state.plan.network == FeedNetwork::Discovery {
+                                    return Ok(true);
+                                }
                                 if window.update_reactions(&mut state, store, &events).is_err() {
                                     return Ok(true);
                                 }

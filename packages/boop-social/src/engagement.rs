@@ -5,7 +5,8 @@ use nostr::prelude::{Event, Filter, PublicKey};
 
 use crate::compose::{interaction_view, read_target};
 use crate::presentation::{
-    ReadView, Target, reaction_label, reaction_target, reference_filters, repost_reference,
+    POST_KINDS, ReadView, Target, post_kind, quote_reference, reaction_label, reaction_target,
+    reference_filters, repost_reference,
 };
 use crate::{
     ContentTarget, ReactionLabel, RelayReadCoverage, SocialCancellation, SocialError, SocialSession,
@@ -16,6 +17,8 @@ use crate::{
 pub enum EngagementDetailKind {
     Reactions,
     Reposts,
+    Likes,
+    RepostsAndQuotes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
@@ -24,6 +27,8 @@ pub struct EngagementDetail {
     pub author: String,
     pub created_at: u64,
     pub reaction: Option<ReactionLabel>,
+    pub reposted: bool,
+    pub quoted: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record, serde::Serialize)]
@@ -79,13 +84,15 @@ pub(crate) fn batch(filters: Vec<Filter>) -> Vec<Filter> {
 impl EngagementDetailKind {
     fn filters(self, target: &Event) -> Vec<Filter> {
         let kinds: &[u16] = match self {
-            Self::Reactions => &[7],
-            Self::Reposts => &[6, 16],
+            Self::Reactions | Self::Likes => &[7],
+            Self::Reposts | Self::RepostsAndQuotes => &[6, 16],
         };
-        reference_filters(
-            Target::aliases(target).collect::<Vec<_>>().iter(),
-            &[('e', kinds), ('a', kinds)],
-        )
+        let targets = Target::aliases(target).collect::<Vec<_>>();
+        let mut filters = reference_filters(targets.iter(), &[('e', kinds), ('a', kinds)]);
+        if self == Self::RepostsAndQuotes {
+            filters.extend(reference_filters(targets.iter(), &[('q', POST_KINDS)]));
+        }
+        filters
     }
 
     fn project(
@@ -97,41 +104,69 @@ impl EngagementDetailKind {
         let (events, mut scan_limited) = read.read_related(&self.filters(target), 256)?;
         let withdrawals = read.withdrawals(&events.iter().collect::<Vec<_>>())?;
         let mut reactions = HashSet::<(PublicKey, ReactionLabel)>::new();
-        let mut entries = Vec::new();
+        let mut authors = HashSet::<PublicKey>::new();
+        let mut entries = Vec::<EngagementDetail>::new();
+        let mut activity_by_author = BTreeMap::<PublicKey, usize>::new();
         for event in events {
             if withdrawals.contains(&event.id) || event.is_expired() || !read.permits_post(&event) {
                 continue;
             }
-            let reaction = match self {
-                Self::Reactions => {
+            let (reaction, reposted, quoted) = match self {
+                Self::Reactions | Self::Likes => {
                     if !reaction_target(&event).is_some_and(|reference| reference.matches(target)) {
                         continue;
                     }
                     let Some(label) = reaction_label(&event) else {
                         continue;
                     };
-                    if !reactions.insert((event.pubkey, label.clone())) {
+                    let include = match self {
+                        Self::Likes => label.text == "❤️" && authors.insert(event.pubkey),
+                        _ => reactions.insert((event.pubkey, label.clone())),
+                    };
+                    if !include {
                         continue;
                     }
-                    Some(label)
+                    (Some(label), false, false)
                 }
-                Self::Reposts => {
-                    if !repost_reference(&event).is_some_and(|reference| reference.matches(target))
-                    {
+                Self::Reposts | Self::RepostsAndQuotes => {
+                    let reposted =
+                        repost_reference(&event).is_some_and(|reference| reference.matches(target));
+                    let quoted = self == Self::RepostsAndQuotes
+                        && event.id != target.id
+                        && post_kind(event.kind)
+                        && event
+                            .tags
+                            .iter()
+                            .filter_map(quote_reference)
+                            .any(|reference| reference.matches(target));
+                    if !reposted && !quoted {
                         continue;
                     }
-                    None
+                    if let Some(&index) = activity_by_author.get(&event.pubkey) {
+                        entries[index].reposted |= reposted;
+                        entries[index].quoted |= quoted;
+                        continue;
+                    }
+                    (None, reposted, quoted)
                 }
             };
             if entries.len() == limit {
                 scan_limited = true;
+                if self == Self::RepostsAndQuotes {
+                    continue;
+                }
                 break;
+            }
+            if reposted || quoted {
+                activity_by_author.insert(event.pubkey, entries.len());
             }
             entries.push(EngagementDetail {
                 event_id: event.id.to_hex(),
                 author: event.pubkey.to_hex(),
                 created_at: event.created_at.as_secs(),
                 reaction,
+                reposted,
+                quoted,
             });
         }
         Ok(EngagementDetails {

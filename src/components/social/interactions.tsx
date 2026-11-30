@@ -1,6 +1,13 @@
 import { randomUUID } from "expo-crypto";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
+import { neventEncode } from "nostr-tools/nip19";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  Share,
+  View,
+} from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import {
@@ -9,6 +16,8 @@ import {
   GlassSheetTitle,
 } from "@/components/glassyui/glass-sheet";
 import { ActionMenu, type ActionMenuProps } from "@/components/ui/action-menu";
+import { usePersonIdentity } from "@/components/people/use-person";
+import { ListRow } from "@/components/ui/list-group";
 import type { IconName } from "@/components/ui/icon";
 import {
   Avatar,
@@ -35,7 +44,7 @@ import type {
 import { useSocialNavigation } from "./navigation";
 import { useSocialSession } from "./use-window";
 
-function targetForPost(post: SocialPost): SocialTarget {
+export function targetForPost(post: SocialPost): SocialTarget {
   return post.coordinate
     ? { kind: "address", coordinate: post.coordinate }
     : { kind: "event", id: post.id };
@@ -107,19 +116,27 @@ function definitiveFailure(error: unknown) {
   );
 }
 
-export function SocialPostInteractions(props: {
+export const POST_MENU_SIZE = 44;
+
+type PostInteractionsProps = {
   post: SocialPost;
+  session: SocialSessionHandle | null;
   visible?: boolean;
+  active?: boolean;
   allowHideRecommendation?: boolean;
-  openThread?: () => void;
+  detail?: boolean;
+  menuStyle?: ActionMenuProps["style"];
   previewReaction: (reaction: { label: string; url: string }) => void;
-}) {
-  const { session } = useSocialSession();
+  media?: { reply: () => void; share: () => void; close: () => void };
+};
+
+type PostTray = "repost_menu" | "likes" | "reposts_and_quotes";
+
+export function SocialPostInteractions(props: PostInteractionsProps) {
   return (
     <PostInteractions
-      key={`${session?.generation ?? "inactive"}:${props.post.id}`}
+      key={`${props.session?.generation ?? "inactive"}:${props.post.id}`}
       {...props}
-      session={session}
     />
   );
 }
@@ -127,19 +144,16 @@ export function SocialPostInteractions(props: {
 function PostInteractions({
   post,
   visible = true,
+  active = true,
   session,
   allowHideRecommendation,
-  openThread,
+  detail,
+  menuStyle,
   previewReaction,
-}: {
-  post: SocialPost;
-  visible?: boolean;
-  session: SocialSessionHandle | null;
-  allowHideRecommendation?: boolean;
-  openThread?: () => void;
-  previewReaction: (reaction: { label: string; url: string }) => void;
-}) {
+  media,
+}: PostInteractionsProps) {
   const { t, i18n } = useTranslation("social");
+  const { colors } = useTheme();
   const locale = i18n.resolvedLanguage;
   const countFormats = useMemo(
     () => ({
@@ -156,7 +170,7 @@ function PostInteractions({
   const [busy, setBusy] = useState(false);
   const [details, setDetails] = useState<SocialEngagementDetails>();
   const [detailsFailed, setDetailsFailed] = useState(false);
-  const [detailKind, setDetailKind] = useState<"reactions" | "reposts">();
+  const [tray, setTray] = useState<PostTray>();
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [lockedActions, setLockedActions] = useState<ReadonlySet<string>>(
@@ -172,7 +186,9 @@ function PostInteractions({
   }>();
   const tokens = useRef(new Map<string, string>());
   const detailCancellation = useRef<AbortController | undefined>(undefined);
-  const [afterDetailsClose, setAfterDetailsClose] = useState<() => void>();
+  const owner = useRef<AbortController>(undefined);
+  const routeActive = useRef(false);
+  const afterDetailsClose = useRef<() => void>(undefined);
   const [recommendationHidden, setRecommendationHidden] = useState(false);
   const target = targetForPost(post);
   const poll = post.poll;
@@ -199,16 +215,27 @@ function PostInteractions({
     return () => clearTimeout(timer);
   }, [pollDeadline, visible]);
 
-  useEffect(() => {
-    if (detailsOpen || !afterDetailsClose) return;
-    const timer = setTimeout(() => {
-      afterDetailsClose();
-      setAfterDetailsClose(undefined);
-    }, 280);
-    return () => clearTimeout(timer);
-  }, [afterDetailsClose, detailsOpen]);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    owner.current = controller;
+    return () => {
+      controller.abort();
+      detailCancellation.current?.abort();
+    };
+  }, []);
 
-  useEffect(() => () => detailCancellation.current?.abort(), []);
+  if (!active) {
+    if (detailsOpen) setDetailsOpen(false);
+    if (tray) setTray(undefined);
+  }
+  useLayoutEffect(() => {
+    routeActive.current = active;
+    return () => {
+      routeActive.current = false;
+      detailCancellation.current?.abort();
+      afterDetailsClose.current = undefined;
+    };
+  }, [active]);
 
   const pendingKey = pendingAction?.key;
   const pendingToken = pendingAction?.token;
@@ -286,11 +313,21 @@ function PostInteractions({
     key: string,
     operation: (token: string) => Promise<SocialPublication | null>,
   ) {
-    if (!session || lockedActions.has(key) || pendingAction) return null;
+    const signal = owner.current?.signal;
+    if (
+      !session ||
+      !signal ||
+      signal.aborted ||
+      !routeActive.current ||
+      lockedActions.has(key) ||
+      pendingAction
+    )
+      return null;
     const token = tokens.current.get(key) ?? randomUUID();
     tokens.current.set(key, token);
     try {
       const receipt = await operation(token);
+      if (signal.aborted) return receipt;
       if (receipt === null) {
         tokens.current.delete(key);
         return null;
@@ -322,6 +359,7 @@ function PostInteractions({
       }
       return receipt;
     } catch (error) {
+      if (signal.aborted) return null;
       if (definitiveFailure(error)) {
         tokens.current.delete(key);
         throw error;
@@ -329,11 +367,13 @@ function PostInteractions({
       setLockedActions((current) => new Set(current).add(key));
       setPendingAction({ key, token, state: "possibly_published" });
       try {
-        const receipt = await socialAction(session, {
-          kind: "publication",
-          token,
-        });
-        if (receipt) setPendingAction({ key, token, state: receipt.state });
+        const receipt = await socialAction(
+          session,
+          { kind: "publication", token },
+          signal,
+        );
+        if (receipt && !signal.aborted)
+          setPendingAction({ key, token, state: receipt.state });
       } catch {
         // Keep the action locked with its original token while the outcome is unknown.
       }
@@ -342,8 +382,12 @@ function PostInteractions({
   }
 
   async function act(work: () => Promise<unknown>, actionKey?: string) {
+    const signal = owner.current?.signal;
     if (
       !session ||
+      !signal ||
+      signal.aborted ||
+      !routeActive.current ||
       busy ||
       pendingAction ||
       (actionKey && lockedActions.has(actionKey))
@@ -353,6 +397,7 @@ function PostInteractions({
     try {
       await work();
     } catch (error) {
+      if (signal.aborted) return;
       if (actionKey && !definitiveFailure(error))
         setLockedActions((current) => new Set(current).add(actionKey));
       await dialog.show({
@@ -360,41 +405,27 @@ function PostInteractions({
         tone: "error",
       });
     } finally {
-      setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   }
 
-  function react(reaction: "like" | "dislike" | "emoji", text?: string) {
-    if (!session) return;
-    const key = reaction === "like" ? "like" : `reaction:${text ?? reaction}`;
-    const label =
-      reaction === "like" ? "❤️" : reaction === "dislike" ? "👎" : text;
-    if (
-      label &&
-      post.engagement.your_reactions.some(
-        ({ text: current }) => current === label,
-      )
-    )
-      return;
-    if (lockedActions.has(key) || optimisticActions.has(key)) return;
+  function like() {
+    if (!session || observedLike || lockedActions.has("like")) return;
     void act(
       () =>
-        submitAction(key, (token) =>
+        submitAction("like", (token) =>
           socialAction(session, {
             kind: "react",
             target,
-            reaction:
-              reaction === "emoji"
-                ? { kind: "emoji", text: text ?? "" }
-                : { kind: reaction },
+            reaction: { kind: "like" },
             token,
           }),
         ),
-      key,
+      "like",
     );
   }
 
-  function repost() {
+  function publishRepost(signal?: AbortSignal) {
     if (
       !session ||
       pendingAction ||
@@ -402,43 +433,23 @@ function PostInteractions({
       lockedActions.has("repost") ||
       optimisticActions.has("repost")
     )
-      return;
-    void dialog
-      .show({
-        title: t("post.repostConfirmTitle"),
-        actions: [
-          { label: t("cancel"), tone: "cancel" },
-          {
-            label: t("post.repost"),
-            tone: "primary",
-            run: async (signal) => {
-              setBusy(true);
-              try {
-                await submitAction("repost", (token) =>
-                  socialAction(
-                    session,
-                    { kind: "repost", target, token },
-                    signal,
-                  ),
-                );
-              } finally {
-                setBusy(false);
-              }
-            },
-          },
-        ],
-      })
-      .catch(() => {});
+      return Promise.resolve(null);
+    return submitAction("repost", (token) =>
+      socialAction(session, { kind: "repost", target, token }, signal),
+    );
   }
 
   function bookmark(privacy: "public" | "private"): Promise<void> {
     if (!session) return Promise.resolve();
     const address: SocialListAddress = { kind: "bookmarks", identifier: null };
     return act(async () => {
-      const list = await socialAction(session, {
-        kind: "read_list",
-        address,
-      });
+      const signal = owner.current?.signal;
+      const list = await socialAction(
+        session,
+        { kind: "read_list", address },
+        signal,
+      );
+      if (signal?.aborted) return;
       const entry = entryForPost(post);
       const entries =
         privacy === "public" ? list?.public_entries : list?.private_entries;
@@ -448,30 +459,37 @@ function PostInteractions({
             candidate.kind === entry.kind && candidate.value === entry.value,
         ) ?? false;
       return submitAction(`bookmark:${privacy}`, (token) =>
-        socialAction(session, {
-          kind: "edit_list",
-          address,
-          base: list?.event_id ?? null,
-          change: { kind: "entry", entry, privacy, present: !present },
-          token,
-        }),
+        socialAction(
+          session,
+          {
+            kind: "edit_list",
+            address,
+            base: list?.event_id ?? null,
+            change: { kind: "entry", entry, privacy, present: !present },
+            token,
+          },
+          signal,
+        ),
       );
     }, `bookmark:${privacy}`);
   }
 
-  async function showEngagement(detail: "reactions" | "reposts") {
-    if (!session) return;
-    setDetailKind(detail);
+  async function openTray(next: PostTray) {
+    if (!session || !routeActive.current) return;
+    detailCancellation.current?.abort();
+    detailCancellation.current = undefined;
+    afterDetailsClose.current = undefined;
+    setTray(next);
     setDetails(undefined);
     setDetailsFailed(false);
     setDetailsOpen(true);
+    if (next === "repost_menu") return;
     const controller = new AbortController();
-    detailCancellation.current?.abort();
     detailCancellation.current = controller;
     try {
       const value = await socialAction(
         session,
-        { kind: "engagement", target, detail },
+        { kind: "engagement", target, detail: next },
         controller.signal,
       );
       if (!controller.signal.aborted) setDetails(value);
@@ -486,8 +504,22 @@ function PostInteractions({
     if (!open) {
       detailCancellation.current?.abort();
       detailCancellation.current = undefined;
-      setDetails(undefined);
     }
+  }
+
+  function finishDetails(action: () => void) {
+    if (!detailsOpen) return;
+    afterDetailsClose.current = action;
+    closeDetails(false);
+  }
+
+  function detailsDismissed() {
+    const action = afterDetailsClose.current;
+    afterDetailsClose.current = undefined;
+    setTray(undefined);
+    setDetails(undefined);
+    if (routeActive.current && owner.current && !owner.current.signal.aborted)
+      action?.();
   }
 
   function vote() {
@@ -509,11 +541,17 @@ function PostInteractions({
 
   async function chooseBookmarkList() {
     if (!session) return;
+    const signal = owner.current?.signal;
     try {
-      const inventory = await browseSocial(session, {
-        kind: "lists",
-        refresh: false,
-      });
+      const inventory = await browseSocial(
+        session,
+        {
+          kind: "lists",
+          refresh: false,
+        },
+        signal,
+      );
+      if (signal?.aborted) return;
       const lists = inventory.lists.filter(
         (list) => list.kind === "bookmark_set",
       );
@@ -538,109 +576,75 @@ function PostInteractions({
         actions,
       });
     } catch {
-      await dialog.show({ title: t("post.actionFailed"), tone: "error" });
+      if (!signal?.aborted)
+        await dialog.show({ title: t("post.actionFailed"), tone: "error" });
     }
   }
 
   async function hideRecommendation() {
-    if (!session || !visible || busy || recommendationHidden) return;
+    if (!session || !routeActive.current || busy || recommendationHidden)
+      return;
+    const signal = owner.current?.signal;
     setBusy(true);
     try {
-      await socialAction(session, {
-        kind: "personalization_hide",
-        event_id: post.id,
-      });
-      setRecommendationHidden(true);
+      await socialAction(
+        session,
+        {
+          kind: "personalization_hide",
+          event_id: post.id,
+        },
+        signal,
+      );
+      if (!signal?.aborted) setRecommendationHidden(true);
     } catch {
-      await dialog.show({ title: t("post.actionFailed"), tone: "error" });
+      if (!signal?.aborted)
+        await dialog.show({ title: t("post.actionFailed"), tone: "error" });
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   }
 
-  const canInteract = Boolean(session && visible);
+  const canInteract = Boolean(session && active);
   const canMutate = canInteract && !pendingAction;
   const reposted =
     post.engagement.your_repost || optimisticActions.has("repost");
-  const reactionCount = post.engagement.reactions.reduce(
-    (sum, item) => sum + item.known_count,
-    0,
-  );
-  const overflow: ActionMenuProps["actions"] = [];
-  if (openThread) {
-    overflow.push({
-      id: "thread",
-      title: t("post.openThread"),
-      icon: "chat",
-    });
-  }
-  if (canInteract && !busy) {
-    overflow.push(
-      {
-        id: "quote",
-        title: t("post.quoteAction"),
-        icon: "quote",
-      },
-      {
-        id: "reposts",
-        title: t("post.viewReposts"),
-        icon: "repeat",
-      },
-      {
-        id: "reactions",
-        title: t("post.showReactions"),
-        icon: "heart",
-      },
-    );
-    if (allowHideRecommendation && !recommendationHidden) {
-      overflow.push({
-        id: "hide",
-        title: t("post.notInterested"),
-        icon: "subtract",
-      });
-    }
-  }
-  if (canMutate && !busy) {
-    overflow.push({
-      id: "emoji",
-      title: t("post.addReaction"),
-      icon: "emoji",
-    });
-  }
-  function selectPostAction(id: string) {
-    if (!overflow.some((action) => action.id === id)) return;
-    switch (id) {
-      case "thread":
-        openThread?.();
-        break;
-      case "quote":
-        navigation.compose("quote", target);
-        break;
-      case "reposts":
-      case "reactions":
-        void showEngagement(id);
-        break;
-      case "hide":
-        void hideRecommendation();
-        break;
-      case "emoji":
-        void dialog
-          .show({
-            title: t("post.addReaction"),
-            actions: [
-              { label: "😂", onSelect: () => react("emoji", "😂") },
-              { label: "🔥", onSelect: () => react("emoji", "🔥") },
-              { label: "👏", onSelect: () => react("emoji", "👏") },
-              { label: "💡", onSelect: () => react("emoji", "💡") },
-              { label: "👎", onSelect: () => react("dislike") },
-            ],
-          })
-          .catch(() => {});
-    }
-  }
+  const canRepost =
+    canMutate && !busy && !reposted && !lockedActions.has("repost");
+  const likeCount =
+    post.engagement.reactions.find(({ reaction }) => reaction.text === "❤️")
+      ?.known_count ?? 0;
+  const otherReactions =
+    tray === "likes"
+      ? post.engagement.reactions.filter(
+          ({ reaction }) => reaction.text !== "❤️",
+        )
+      : [];
+  const canHide = canInteract && !busy && !recommendationHidden;
   return (
     <>
-      {poll ? (
+      {!media && session && allowHideRecommendation ? (
+        <ActionMenu
+          label={t("post.moreActions")}
+          style={menuStyle}
+          actions={[
+            {
+              id: "hide",
+              title: t("post.notInterested"),
+              icon: "subtract",
+              attributes: { disabled: !canHide },
+            },
+          ]}
+          mountOnOpen
+          onSelect={(id) => {
+            if (id === "hide" && canHide) void hideRecommendation();
+          }}
+        >
+          <View style={styles.overflowButton}>
+            <Icon name="moreVertical" size={20} />
+          </View>
+        </ActionMenu>
+      ) : null}
+      {poll && !media ? (
         <View style={styles.pollCard}>
           <Ink kind="caption" muted>
             {t(
@@ -713,14 +717,15 @@ function PostInteractions({
           </Ink>
         </View>
       ) : null}
-      <View style={styles.actions}>
+      <View style={[styles.actions, media && styles.mediaActions]}>
         <CountedPostAction
           icon="reply"
           label={t("post.replyAction")}
           count={post.engagement.known_replies}
           formats={countFormats}
-          disabled={!canInteract || busy}
-          onPress={() => navigation.compose("reply", target)}
+          disabled={!canInteract}
+          onPress={media?.reply ?? (() => navigation.compose("reply", target))}
+          media={Boolean(media)}
         />
         <CountedPostAction
           icon="repeat"
@@ -728,23 +733,27 @@ function PostInteractions({
           count={post.engagement.known_reposts}
           formats={countFormats}
           active={reposted || lockedActions.has("repost")}
-          disabled={
-            !canMutate || busy || reposted || lockedActions.has("repost")
-          }
-          onPress={repost}
+          disabled={!canInteract}
+          onPress={() => void openTray("repost_menu")}
+          longPressLabel={canInteract ? t("post.repostsAndQuotes") : undefined}
+          onLongPress={() => void openTray("reposts_and_quotes")}
+          media={Boolean(media)}
         />
         <CountedPostAction
           icon="heart"
           label={t("post.like")}
-          count={reactionCount}
+          count={likeCount}
           formats={countFormats}
           active={observedLike}
           disabled={
             !canMutate || busy || observedLike || lockedActions.has("like")
           }
-          onPress={() => react("like")}
+          onPress={like}
+          longPressLabel={canInteract ? t("post.viewLikes") : undefined}
+          onLongPress={() => void openTray("likes")}
+          media={Boolean(media)}
         />
-        <View style={styles.iconSlot}>
+        <View style={media ? styles.mediaIconSlot : styles.iconSlot}>
           <IconButton
             icon="bookmark"
             label={t("post.bookmark")}
@@ -778,22 +787,29 @@ function PostInteractions({
             }
             tone="plain"
             iconSize={20}
+            iconColor={media ? colors.onMedia : undefined}
           />
         </View>
-        {overflow.length ? (
-          <ActionMenu
-            label={t("post.moreActions")}
-            style={styles.iconSlot}
-            actions={overflow}
-            onSelect={selectPostAction}
-          >
-            <View style={styles.overflowButton}>
-              <Icon name="more" size={20} />
-            </View>
-          </ActionMenu>
-        ) : (
-          <View style={styles.iconSlot} />
-        )}
+        {media || detail ? (
+          <View style={media ? styles.mediaIconSlot : styles.iconSlot}>
+            <IconButton
+              icon="share"
+              label={t("media.sharePost")}
+              disabled={detail && !canInteract}
+              tone="plain"
+              iconSize={20}
+              iconColor={media ? colors.onMedia : undefined}
+              onPress={
+                media?.share ??
+                (() => {
+                  void Share.share({
+                    message: "nostr:" + neventEncode({ id: post.id }),
+                  }).catch(() => {});
+                })
+              }
+            />
+          </View>
+        ) : null}
       </View>
       {pendingAction ? (
         <Pressable
@@ -810,101 +826,137 @@ function PostInteractions({
           <Icon name="next" size={16} />
         </Pressable>
       ) : null}
-      {post.engagement.scan_limited || post.poll?.scan_limited ? (
+      {!media && (post.engagement.scan_limited || post.poll?.scan_limited) ? (
         <Ink kind="caption" muted>
           {t("post.engagementPartial")}
         </Ink>
       ) : null}
-      <GlassSheet open={detailsOpen} onOpenChange={closeDetails}>
-        <GlassSheetContent>
-          <GlassSheetTitle>
-            {t(
-              detailKind === "reactions"
-                ? "post.reactions"
-                : "post.repostsLabel",
-            )}
-          </GlassSheetTitle>
-          {detailKind === "reposts" && post.engagement.known_quotes > 0 ? (
-            <Ink kind="caption" muted>
-              {t("post.quotes", { count: post.engagement.known_quotes })}
-            </Ink>
-          ) : null}
-          {detailKind === "reactions" &&
-          post.engagement.reactions.length > 0 ? (
-            <View style={styles.reactionSummary}>
-              {post.engagement.reactions.map(({ reaction, known_count }) => {
-                const label =
-                  reaction.text + " " + countFormats.full.format(known_count);
-                const url = reaction.emoji_url;
-                return url ? (
-                  <Pressable
-                    key={reaction.text + url}
-                    accessibilityRole="button"
-                    accessibilityLabel={t("post.customReaction", { label })}
-                    onPress={() => {
-                      setAfterDetailsClose(
-                        () => () => previewReaction({ label, url }),
+      {tray ? (
+        <GlassSheet open={detailsOpen} onOpenChange={closeDetails}>
+          <GlassSheetContent
+            onDismiss={detailsDismissed}
+            showCloseButton={tray !== "repost_menu"}
+          >
+            {tray === "repost_menu" ? (
+              <>
+                <ListRow
+                  icon="repeat"
+                  title={t(reposted ? "post.repostedByYou" : "post.repost")}
+                  showChevron={false}
+                  disabled={!canRepost}
+                  onPress={() =>
+                    finishDetails(() => {
+                      void act(
+                        () => publishRepost(owner.current?.signal),
+                        "repost",
                       );
-                      closeDetails(false);
-                    }}
-                    style={styles.reactionDetail}
-                  >
-                    <Ink kind="caption">{label}</Ink>
-                  </Pressable>
-                ) : (
-                  <Ink key={reaction.text} kind="caption" muted>
-                    {label}
-                  </Ink>
-                );
-              })}
-            </View>
-          ) : null}
-          {!details ? (
-            <Ink muted>
-              {t(detailsFailed ? "post.actionFailed" : "post.loading")}
-            </Ink>
-          ) : (
-            <ScrollView style={styles.entries}>
-              {details.entries.length ? (
-                details.entries.map((entry) => (
-                  <Pressable
-                    key={entry.event_id}
-                    onPress={() => {
-                      setAfterDetailsClose(
-                        () => () => navigation.onProfile(entry.author),
-                      );
-                      closeDetails(false);
-                    }}
-                    style={styles.entry}
-                  >
-                    <Avatar
-                      name={entry.author.slice(0, 12)}
-                      publicKey={entry.author}
-                      autoLoad={false}
-                      size="sm"
-                    />
-                    <Ink kind="label" numberOfLines={1}>
-                      {entry.author.slice(0, 16)}
+                    })
+                  }
+                />
+                <ListRow
+                  icon="quote"
+                  title={t("post.quoteAction")}
+                  showChevron={false}
+                  disabled={!canInteract}
+                  onPress={() =>
+                    finishDetails(() => {
+                      media?.close();
+                      navigation.compose("quote", target);
+                    })
+                  }
+                />
+              </>
+            ) : (
+              <>
+                <GlassSheetTitle>
+                  {t(tray === "likes" ? "post.likes" : "post.repostsAndQuotes")}
+                </GlassSheetTitle>
+                <ScrollView style={styles.entries}>
+                  {!details ? (
+                    <Ink muted>
+                      {t(detailsFailed ? "post.actionFailed" : "post.loading")}
                     </Ink>
-                    {entry.reaction ? (
-                      <Ink muted>{entry.reaction.text}</Ink>
-                    ) : null}
-                  </Pressable>
-                ))
-              ) : (
-                <Ink kind="caption" muted>
-                  {t("post.noEngagementDetails")}
-                </Ink>
-              )}
-              {details.scan_limited ? (
-                <Ink kind="caption" muted>
-                  {t("post.engagementPartial")}
-                </Ink>
-              ) : null}
-            </ScrollView>
-          )}
-        </GlassSheetContent>
-      </GlassSheet>
+                  ) : (
+                    <>
+                      {details.entries.length ? (
+                        details.entries.map((entry) => (
+                          <EngagementPerson
+                            key={entry.author}
+                            publicKey={entry.author}
+                            activity={
+                              entry.reposted && entry.quoted
+                                ? t("post.repostedAndQuoted")
+                                : entry.quoted
+                                  ? t("post.quotedByPerson")
+                                  : entry.reposted
+                                    ? t("post.repostedByPerson")
+                                    : undefined
+                            }
+                            onPress={() =>
+                              finishDetails(() => {
+                                media?.close();
+                                navigation.onProfile(entry.author);
+                              })
+                            }
+                          />
+                        ))
+                      ) : (
+                        <Ink kind="caption" muted>
+                          {t("post.noEngagementDetails")}
+                        </Ink>
+                      )}
+                      {details.scan_limited ||
+                      !details.relay_coverage.length ||
+                      details.relay_coverage.some(
+                        ({ state }) => state !== "complete",
+                      ) ? (
+                        <Ink kind="caption" muted>
+                          {t("post.engagementPartial")}
+                        </Ink>
+                      ) : null}
+                    </>
+                  )}
+                  {otherReactions.length ? (
+                    <View style={styles.reactionSummary}>
+                      <Ink kind="caption" muted>
+                        {t("post.otherReactions")}
+                      </Ink>
+                      {otherReactions.map(({ reaction, known_count }) => {
+                        const label =
+                          reaction.text +
+                          " " +
+                          countFormats.full.format(known_count);
+                        const url = reaction.emoji_url;
+                        return url ? (
+                          <Pressable
+                            key={reaction.text + url}
+                            accessibilityRole="button"
+                            accessibilityLabel={t("post.customReaction", {
+                              label,
+                            })}
+                            onPress={() =>
+                              finishDetails(() =>
+                                previewReaction({ label, url }),
+                              )
+                            }
+                            style={styles.reactionDetail}
+                          >
+                            <Ink kind="caption">{label}</Ink>
+                          </Pressable>
+                        ) : (
+                          <Ink key={reaction.text} kind="caption" muted>
+                            {label}
+                          </Ink>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+                </ScrollView>
+              </>
+            )}
+          </GlassSheetContent>
+        </GlassSheet>
+      ) : null}
     </>
   );
 
@@ -947,6 +999,7 @@ type FollowProps = {
   following: boolean | null;
   disabled?: boolean;
   active?: boolean;
+  media?: boolean;
 };
 
 export function SocialFollowButton(props: FollowProps) {
@@ -965,6 +1018,7 @@ function FollowButton({
   following,
   disabled = false,
   active = true,
+  media = false,
   session,
 }: FollowProps & { session: SocialSessionHandle | null }) {
   const { t } = useTranslation("social");
@@ -1115,9 +1169,17 @@ function FollowButton({
             setBusy(false);
           }
         }}
-        style={[styles.follow, current && styles.following]}
+        style={[
+          styles.follow,
+          current && styles.following,
+          media && styles.mediaFollow,
+        ]}
       >
-        <Ink kind="label">
+        <Ink
+          kind="label"
+          numberOfLines={1}
+          style={media && styles.mediaFollowText}
+        >
           {busy || pending
             ? t("post.saving")
             : t(current ? "post.unfollow" : "post.follow")}
@@ -1136,6 +1198,37 @@ function FollowButton({
   );
 }
 
+function EngagementPerson({
+  publicKey,
+  activity,
+  onPress,
+}: {
+  publicKey: string;
+  activity?: string;
+  onPress: () => void;
+}) {
+  const { name } = usePersonIdentity(publicKey);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={onPress}
+      style={styles.entry}
+    >
+      <Avatar name={name} publicKey={publicKey} autoLoad={false} size="sm" />
+      <View style={styles.entryName}>
+        <Ink kind="label" numberOfLines={1}>
+          {name}
+        </Ink>
+        {activity ? (
+          <Ink kind="caption" muted>
+            {activity}
+          </Ink>
+        ) : null}
+      </View>
+    </Pressable>
+  );
+}
+
 function CountedPostAction({
   icon,
   label,
@@ -1144,6 +1237,9 @@ function CountedPostAction({
   active = false,
   disabled,
   onPress,
+  longPressLabel,
+  onLongPress,
+  media = false,
 }: {
   icon: IconName;
   label: string;
@@ -1152,24 +1248,57 @@ function CountedPostAction({
   active?: boolean;
   disabled: boolean;
   onPress: () => void;
+  longPressLabel?: string;
+  onLongPress?: () => void;
+  media?: boolean;
 }) {
   const { colors } = useTheme();
   const fullCount = formats.full.format(count);
   const displayCount = count < 1000 ? fullCount : formats.compact.format(count);
-  const color = active ? colors.accent : colors.muted;
+  const openDetails =
+    longPressLabel && onLongPress
+      ? () => {
+          tapFeedback();
+          onLongPress();
+        }
+      : undefined;
+  const unavailable = disabled && !openDetails;
+  const color = active
+    ? media
+      ? "#B0C3FF"
+      : colors.accent
+    : media
+      ? colors.onMedia
+      : colors.muted;
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityValue={{ text: fullCount }}
-      accessibilityState={{ disabled, selected: active }}
-      disabled={disabled}
-      onPress={() => {
-        tapFeedback();
-        onPress();
-      }}
+      accessibilityState={{ disabled: unavailable, selected: active }}
+      accessibilityActions={
+        openDetails ? [{ name: "details", label: longPressLabel }] : undefined
+      }
+      onAccessibilityAction={
+        openDetails
+          ? (event) => {
+              if (event.nativeEvent.actionName === "details") openDetails();
+            }
+          : undefined
+      }
+      disabled={unavailable}
+      onLongPress={openDetails}
+      onPress={
+        disabled
+          ? undefined
+          : () => {
+              tapFeedback();
+              onPress();
+            }
+      }
       style={({ pressed }) => [
         styles.countedAction,
+        media && styles.mediaCountedAction,
         pressed && styles.actionPressed,
       ]}
     >
@@ -1188,10 +1317,27 @@ function CountedPostAction({
 }
 
 const styles = StyleSheet.create(({ colors, space }) => ({
+  mediaFollow: {
+    backgroundColor: "#2B303C",
+    borderColor: "transparent",
+    borderRadius: 24,
+  },
+  mediaFollowText: { color: colors.onMedia },
   actions: {
     flexDirection: "row",
     alignItems: "center",
-    marginTop: space.xs,
+  },
+  mediaActions: { gap: space.xs },
+  mediaCountedAction: {
+    backgroundColor: "rgba(82, 88, 108, 0.52)",
+    borderRadius: 24,
+    paddingHorizontal: space.xs,
+  },
+  mediaIconSlot: {
+    minWidth: 46,
+    alignItems: "center",
+    backgroundColor: "rgba(82, 88, 108, 0.52)",
+    borderRadius: 24,
   },
   countedAction: {
     flex: 1,
@@ -1206,8 +1352,8 @@ const styles = StyleSheet.create(({ colors, space }) => ({
   actionCount: { flexShrink: 1 },
   actionPressed: { opacity: 0.6 },
   overflowButton: {
-    width: 46,
-    height: 46,
+    width: POST_MENU_SIZE,
+    height: POST_MENU_SIZE,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -1264,6 +1410,7 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     alignItems: "center",
     gap: space.sm,
   },
+  entryName: { flexShrink: 1 },
   follow: {
     minHeight: 40,
     minWidth: 100,

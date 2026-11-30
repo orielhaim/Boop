@@ -10,6 +10,7 @@ import {
   encodeTarget,
   hexId,
   reactionLabelSchema,
+  relayCoverage,
   targetSchema,
   type SocialTarget,
 } from "./wire";
@@ -138,9 +139,12 @@ const engagement = z.object({
       author: hexId,
       created_at: integer,
       reaction: reactionLabelSchema.nullable(),
+      reposted: z.boolean(),
+      quoted: z.boolean(),
     }),
   ),
   scan_limited: z.boolean(),
+  relay_coverage: z.array(relayCoverage),
 });
 
 export type SocialDraft = z.infer<typeof draft>;
@@ -229,7 +233,10 @@ type Request =
   | ({ kind: "react"; reaction: SocialReaction } & Target & Token)
   | ({ kind: "repost" } & Target & Token)
   | ({ kind: "vote"; choices: string[] } & Target & Token)
-  | ({ kind: "engagement"; detail: "reactions" | "reposts" } & Target)
+  | ({
+      kind: "engagement";
+      detail: "likes" | "reactions" | "reposts" | "reposts_and_quotes";
+    } & Target)
   | { kind: "read_list"; address: SocialListAddress }
   | ({
       kind: "edit_list";

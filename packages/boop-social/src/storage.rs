@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -354,6 +354,7 @@ pub(crate) struct AccountStore {
     pub(crate) public: Option<PublicStore>,
     pub(crate) private: Connection,
     pub(crate) directory: PathBuf,
+    pub(crate) media_leases: HashMap<String, Weak<()>>,
     pub(crate) changes: watch::Sender<u64>,
     view_revision: AtomicU64,
     commit_sequence: u64,
@@ -666,8 +667,8 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        const SCHEMA_VERSION: u32 = 11;
-        if !matches!(version, 0 | 9 | 10 | SCHEMA_VERSION) {
+        const SCHEMA_VERSION: u32 = 12;
+        if !matches!(version, 0 | 9 | 10 | 11 | SCHEMA_VERSION) {
             return Err(SocialError::UnsupportedSchema);
         }
         private
@@ -690,7 +691,10 @@ impl AccountStore {
             } else if version == 9 {
                 crate::sync::migrate_retention(&schema)?;
             }
-            crate::personalization::migrate(&schema)?;
+            if version < 11 {
+                crate::personalization::migrate(&schema)?;
+            }
+            crate::media_cache::migrate(&schema)?;
             schema
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(private_error)?;
@@ -737,12 +741,14 @@ impl AccountStore {
         crate::publication::maintain(&private)?;
         remove_directory(&backup)?;
         crate::media::reset_downloads(&directory)?;
+        crate::media_cache::recover(&directory, &private)?;
         Ok(Self {
             viewer,
             graph: crate::graph::GraphCache::new(account),
             public: Some(public),
             private,
             directory,
+            media_leases: HashMap::new(),
             changes,
             view_revision: AtomicU64::new(0),
             commit_sequence: 0,
@@ -885,6 +891,7 @@ impl AccountStore {
         self.reset_epoch = self.cache_epoch();
         drop(self.public.take());
         clear_public_files(&self.directory)?;
+        crate::media_cache::clear(self)?;
         self.public = Some(PublicStore::open(
             &self.directory.join(PUBLIC),
             cache_mib,
@@ -1192,7 +1199,7 @@ impl AccountStore {
     }
 }
 
-fn ensure_directory(path: &Path) -> Result<(), SocialError> {
+pub(crate) fn ensure_directory(path: &Path) -> Result<(), SocialError> {
     match path.symlink_metadata() {
         Ok(meta) if meta.file_type().is_dir() => Ok(()),
         Ok(_) => Err(SocialError::Filesystem),
@@ -1254,7 +1261,7 @@ mod tests {
 
     #[test]
     fn personalization_migration_preserves_existing_encrypted_account_state() {
-        for version in [9, 10] {
+        for version in [9, 10, 11] {
             let dir = tempfile::tempdir().unwrap();
             let keys = Keys::generate();
             let account = keys.public_key().to_hex();
@@ -1272,13 +1279,19 @@ mod tests {
                 .unwrap();
             store
                 .private
-                .execute_batch(
-                    "DROP TABLE personalization_settings;
+                .execute_batch("DROP TABLE public_media_cache;")
+                .unwrap();
+            if version < 11 {
+                store
+                    .private
+                    .execute_batch(
+                        "DROP TABLE personalization_settings;
                  DROP TABLE personalization_affinity;
                  DROP TABLE personalization_hidden;
                  DROP TABLE personalization_mutations;",
-                )
-                .unwrap();
+                    )
+                    .unwrap();
+            }
             if version == 9 {
                 store
                     .private
@@ -1304,6 +1317,12 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(retained, draft);
+            assert!(
+                upgraded
+                    .private
+                    .prepare("SELECT key FROM public_media_cache")
+                    .is_ok()
+            );
             assert!(
                 crate::personalization::Personalization::load(&upgraded.private, 0)
                     .unwrap()

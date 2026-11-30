@@ -1,15 +1,25 @@
 import { Image } from "expo-image";
 import { useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
-import { useIsFocused } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
 import {
+  createContext,
   useCallback,
-  useEffect,
+  useContext,
+  memo,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
-import { ActivityIndicator, Modal, Pressable, View } from "react-native";
+import {
+  ActivityIndicator,
+  Modal,
+  Pressable,
+  ScrollView,
+  useWindowDimensions,
+  View,
+} from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
@@ -18,155 +28,182 @@ import {
   openSocialMedia,
   type SocialAttachment,
   type SocialSessionHandle,
+  type SocialPost,
 } from "@/core/social/native";
 import { useTheme } from "@/theme";
-import { useSocialSession } from "./use-window";
+import { SocialMediaViewer } from "./media-viewer";
 
 type Lease = Awaited<ReturnType<typeof openSocialMedia>>;
+type VideoPositions = RefObject<Map<string, number>>;
 
-export function SocialMedia({
+export const SocialMediaOwner = createContext<{
+  id: string;
+  visible: boolean;
+  session: SocialSessionHandle | null;
+} | null>(null);
+
+export const SocialMedia = memo(function SocialMedia({
   attachment,
-  visible = true,
   compact = false,
 }: {
   attachment: SocialAttachment;
-  visible?: boolean;
   compact?: boolean;
 }) {
-  const { colors } = useTheme();
-  const routeFocused = useIsFocused();
-  const { session } = useSocialSession();
-  if (!routeFocused || !visible || !session) {
-    return (
-      <View
-        style={[
-          compact ? mediaStyles.gridTile : mediaStyles.tile,
-          { backgroundColor: colors.selected },
-        ]}
-      >
-        <Icon
-          name={attachment.mime_type?.startsWith("video/") ? "play" : "media"}
-          size={24}
-        />
-        {attachment.alt ? (
-          <Ink muted numberOfLines={2} style={mediaStyles.tileText}>
-            {attachment.alt}
-          </Ink>
-        ) : null}
-      </View>
-    );
-  }
+  const owner = useContext(SocialMediaOwner);
+  const session = owner?.session;
+  const active = Boolean(owner?.visible && session);
+  const ownership = JSON.stringify([
+    session?.generation,
+    owner?.id,
+    attachment.url,
+    attachment.sha256,
+    attachment.mime_type,
+    attachment.size,
+    attachment.fallbacks,
+    attachment.blossom_author,
+  ]);
+  const [acquisition, setAcquisition] = useState<string>();
+  if (acquisition && (!active || acquisition !== ownership))
+    setAcquisition(undefined);
   return (
-    <ActiveSocialMedia
-      key={[session.generation, attachment.url, attachment.sha256].join(":")}
-      attachment={attachment}
-      session={session}
-      compact={compact}
-    />
+    <View style={attachmentFrame(attachment, compact)}>
+      {active && owner && session && acquisition === ownership ? (
+        <ActiveSocialMedia
+          key={ownership}
+          attachment={attachment}
+          session={session}
+          compact={compact}
+          postId={owner.id}
+        />
+      ) : (
+        <MediaLoadTile
+          attachment={attachment}
+          compact={compact}
+          onLoad={active ? () => setAcquisition(ownership) : undefined}
+        />
+      )}
+    </View>
   );
+});
+
+function useSocialMediaLease(
+  attachment: SocialAttachment,
+  session: SocialSessionHandle,
+  postId: string,
+) {
+  const [lease, setLease] = useState<Lease>();
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const request = useRef<AbortController | undefined>(undefined);
+  const ownedLease = useRef<Lease>(undefined);
+  const [acquiredAttachment] = useState(() => attachment);
+  const acquire = useCallback(
+    async (controller: AbortController) => {
+      try {
+        const opened = await openSocialMedia(
+          session,
+          postId,
+          acquiredAttachment,
+          controller.signal,
+        );
+        if (controller.signal.aborted) {
+          await opened.close().catch(() => {});
+          return;
+        }
+        ownedLease.current = opened;
+        setLease(opened);
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      } finally {
+        if (request.current === controller) request.current = undefined;
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    },
+    [acquiredAttachment, postId, session],
+  );
+
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    request.current = controller;
+    void Promise.resolve().then(() => {
+      if (!controller.signal.aborted) return acquire(controller);
+    });
+    return () => {
+      const pending = request.current;
+      request.current = undefined;
+      pending?.abort();
+      const owned = ownedLease.current;
+      ownedLease.current = undefined;
+      void owned?.close().catch(() => {});
+    };
+  }, [acquire]);
+
+  const retry = useCallback(() => {
+    if (request.current || ownedLease.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    setFailed(false);
+    void acquire(controller);
+  }, [acquire]);
+
+  return { lease, loading, failed, retry };
+}
+
+function mediaUri(lease: NonNullable<Lease>) {
+  return lease.path.startsWith("file:") ? lease.path : `file://${lease.path}`;
 }
 
 function ActiveSocialMedia({
   attachment,
   compact,
   session,
+  postId,
 }: {
   attachment: SocialAttachment;
   compact: boolean;
   session: SocialSessionHandle;
+  postId: string;
 }) {
   const { t } = useTranslation("social");
-  const { colors } = useTheme();
-  const [lease, setLease] = useState<Lease>();
-  const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const [fullscreen, setFullscreen] = useState(false);
-  const request = useRef<AbortController | undefined>(undefined);
-  const localUri = lease
-    ? lease.path.startsWith("file:")
-      ? lease.path
-      : `file://${lease.path}`
-    : null;
-  const isVideo = lease
-    ? lease.mime.startsWith("video/")
-    : (attachment.mime_type?.startsWith("video/") ?? false);
-  const isAudio = lease
-    ? lease.mime.startsWith("audio/")
-    : (attachment.mime_type?.startsWith("audio/") ?? false);
-
-  useEffect(
-    () => () => {
-      void lease?.close().catch(() => {});
-    },
-    [lease],
+  const { lease, loading, failed, retry } = useSocialMediaLease(
+    attachment,
+    session,
+    postId,
   );
-
-  useEffect(() => () => request.current?.abort(), []);
-
-  const load = useCallback(async () => {
-    if (request.current || lease) return;
-    const controller = new AbortController();
-    request.current = controller;
-    setLoading(true);
-    setFailed(false);
-    try {
-      const opened = await openSocialMedia(
-        session,
-        attachment,
-        controller.signal,
-      );
-      if (controller.signal.aborted) {
-        await opened.close().catch(() => {});
-        return;
-      }
-      setLease(opened);
-    } catch {
-      if (!controller.signal.aborted) setFailed(true);
-    } finally {
-      if (request.current === controller) request.current = undefined;
-      if (!controller.signal.aborted) setLoading(false);
-    }
-  }, [attachment, lease, session]);
-
+  const [fullscreen, setFullscreen] = useState(false);
+  const localUri = lease ? mediaUri(lease) : null;
+  const isVideo = lease?.mime.startsWith("video/");
+  const isAudio = lease?.mime.startsWith("audio/");
   const styles = mediaStyles;
 
   if (lease && localUri && isVideo) {
-    return (
-      <LoadedVideo
-        uri={localUri}
-        alt={attachment.alt}
-        compact={compact}
-        onClose={() => setLease(undefined)}
-      />
-    );
+    return <LoadedVideo uri={localUri} alt={attachment.alt} />;
   }
 
   if (lease && localUri && isAudio) {
     return (
-      <LoadedAudio
-        uri={localUri}
-        alt={attachment.alt}
-        compact={compact}
-        onClose={() => setLease(undefined)}
-      />
+      <LoadedAudio uri={localUri} alt={attachment.alt} compact={compact} />
     );
   }
 
   if (lease && localUri && lease.mime.startsWith("image/")) {
     return (
-      <View style={compact ? styles.gridFrame : styles.frame}>
+      <View style={styles.loaded}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("media.openImage")}
           onPress={() => setFullscreen(true)}
-          style={compact ? styles.gridFrame : styles.frame}
+          style={styles.loaded}
         >
           <Image
             source={{ uri: localUri }}
+            recyclingKey={localUri}
+            allowDownscaling
             cachePolicy="none"
             contentFit="contain"
             accessibilityLabel={attachment.alt ?? t("media.image")}
-            style={compact ? styles.gridImage : styles.image}
+            style={styles.fill}
           />
         </Pressable>
         {attachment.alt ? (
@@ -188,64 +225,351 @@ function ActiveSocialMedia({
             />
           </MediaFullscreen>
         ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("media.close")}
-          onPress={() => setLease(undefined)}
-          style={[styles.close, { backgroundColor: colors.raised }]}
-        >
-          <Icon name="close" size={18} />
-        </Pressable>
       </View>
     );
   }
 
   if (lease) {
     return (
-      <View
-        style={[
-          compact ? styles.gridTile : styles.tile,
-          { backgroundColor: colors.selected },
-        ]}
-      >
+      <View style={[styles.tile, compact && styles.compactTile]}>
         <Icon name="file" size={24} />
         <Ink kind="label">{lease.mime}</Ink>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("media.close")}
-          onPress={() => setLease(undefined)}
-        >
-          <Ink style={styles.link}>{t("media.close")}</Ink>
-        </Pressable>
       </View>
     );
   }
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={loading ? t("media.loading") : t("media.load")}
-      disabled={loading}
-      onPress={() => void load()}
-      style={[
-        compact ? styles.gridTile : styles.tile,
-        { backgroundColor: colors.selected },
-      ]}
-    >
+    <MediaLoadTile
+      attachment={attachment}
+      compact={compact}
+      loading={loading}
+      failed={failed}
+      onLoad={retry}
+    />
+  );
+}
+
+function MediaLoadTile({
+  attachment,
+  compact,
+  loading,
+  failed,
+  onLoad,
+}: {
+  attachment: SocialAttachment;
+  compact: boolean;
+  loading?: boolean;
+  failed?: boolean;
+  onLoad?: () => void;
+}) {
+  const { t } = useTranslation("social");
+  const { colors } = useTheme();
+  const label = loading
+    ? t("media.loading")
+    : failed
+      ? t("media.failed")
+      : t("media.load");
+  const content = (
+    <>
       {loading ? (
         <ActivityIndicator color={colors.accent} />
       ) : (
-        <Icon name={isVideo ? "play" : "media"} size={24} />
+        <Icon
+          name={attachment.mime_type?.startsWith("video/") ? "play" : "media"}
+          size={24}
+        />
       )}
-      <Ink kind="label" style={styles.tileText}>
-        {loading
-          ? t("media.loading")
-          : failed
-            ? t("media.failed")
-            : t("media.load")}
+      <Ink kind="label" style={mediaStyles.tileText}>
+        {label}
       </Ink>
       {attachment.alt ? (
-        <Ink kind="caption" numberOfLines={2} style={styles.caption}>
+        <Ink kind="caption" numberOfLines={2} style={mediaStyles.caption}>
+          {attachment.alt}
+        </Ink>
+      ) : null}
+    </>
+  );
+  const style = [mediaStyles.tile, compact && mediaStyles.compactTile];
+  return onLoad ? (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      disabled={loading}
+      onPress={onLoad}
+      style={style}
+    >
+      {content}
+    </Pressable>
+  ) : (
+    <View style={style}>{content}</View>
+  );
+}
+
+export type GalleryMedia =
+  | { kind: "ready"; uri: string; mime: string }
+  | { kind: "loading" }
+  | { kind: "failed"; retry: () => void };
+
+type GalleryProps = {
+  post: SocialPost;
+  authorLabel: string;
+  openThread?: () => void;
+  openProfile: () => void;
+  previewReaction: (reaction: { label: string; url: string }) => void;
+};
+
+export const SocialMediaGallery = memo(function SocialMediaGallery(
+  props: GalleryProps,
+) {
+  const owner = useContext(SocialMediaOwner);
+  if (!props.post.attachments.length) return null;
+  if (!owner?.visible || !owner.session) {
+    return (
+      <GalleryLayout key={props.post.id} attachments={props.post.attachments}>
+        {(attachment, compact) => (
+          <MediaLoadTile attachment={attachment} compact={compact} />
+        )}
+      </GalleryLayout>
+    );
+  }
+  return (
+    <ActiveGallery
+      key={JSON.stringify([
+        owner.session.account,
+        owner.session.generation,
+        owner.id,
+        props.post.attachments,
+      ])}
+      {...props}
+      session={owner.session}
+    />
+  );
+});
+
+function ActiveGallery({
+  post,
+  session,
+  ...chrome
+}: GalleryProps & { session: SocialSessionHandle }) {
+  const [media, setMedia] = useState<ReadonlyMap<number, GalleryMedia>>(
+    () => new Map(),
+  );
+  const [opened, setOpened] = useState<number>();
+  const videoPositions = useRef(new Map<string, number>());
+  const publish = useCallback((index: number, item: GalleryMedia) => {
+    setMedia((current) =>
+      item.kind === "loading" && current.get(index)?.kind === "loading"
+        ? current
+        : new Map(current).set(index, item),
+    );
+  }, []);
+  const load = (index: number) => {
+    setMedia((current) =>
+      current.has(index)
+        ? current
+        : new Map(current).set(index, { kind: "loading" }),
+    );
+  };
+  const open = (index: number) => {
+    if (media.get(index)?.kind === "ready") setOpened(index);
+  };
+  return (
+    <>
+      <GalleryLayout attachments={post.attachments}>
+        {(attachment, compact, index) => (
+          <>
+            {media.has(index) ? (
+              <GalleryAcquisition
+                attachment={attachment}
+                index={index}
+                postId={post.id}
+                session={session}
+                publish={publish}
+              />
+            ) : null}
+            <GalleryTile
+              attachment={attachment}
+              compact={compact}
+              media={media.get(index)}
+              viewerOpen={opened !== undefined}
+              videoPositions={videoPositions}
+              onLoad={() => load(index)}
+              onOpen={() => open(index)}
+            />
+          </>
+        )}
+      </GalleryLayout>
+      {opened !== undefined ? (
+        <SocialMediaViewer
+          {...chrome}
+          post={post}
+          session={session}
+          initialIndex={opened}
+          media={media}
+          renderSlide={(attachment, index, selected) => (
+            <GallerySlide
+              attachment={attachment}
+              media={media.get(index)}
+              selected={selected}
+              load={() => load(index)}
+              videoPositions={videoPositions}
+            />
+          )}
+          onClose={() => setOpened(undefined)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function GalleryAcquisition({
+  attachment,
+  index,
+  postId,
+  session,
+  publish,
+}: {
+  attachment: SocialAttachment;
+  index: number;
+  postId: string;
+  session: SocialSessionHandle;
+  publish: (index: number, media: GalleryMedia) => void;
+}) {
+  const { lease, failed, retry } = useSocialMediaLease(
+    attachment,
+    session,
+    postId,
+  );
+  useLayoutEffect(() => {
+    publish(
+      index,
+      lease
+        ? { kind: "ready", uri: mediaUri(lease), mime: lease.mime }
+        : failed
+          ? { kind: "failed", retry }
+          : { kind: "loading" },
+    );
+  }, [lease, failed, retry, index, publish]);
+  return null;
+}
+
+function GalleryLayout({
+  attachments,
+  children,
+}: {
+  attachments: SocialAttachment[];
+  children: (
+    attachment: SocialAttachment,
+    compact: boolean,
+    index: number,
+  ) => ReactNode;
+}) {
+  const { width } = useWindowDimensions();
+  const compact = attachments.length > 1;
+  const [first] = attachments;
+  if (!first) return null;
+  if (!compact)
+    return (
+      <View style={attachmentFrame(first, false)}>
+        {children(first, false, 0)}
+      </View>
+    );
+  return (
+    <ScrollView
+      horizontal
+      nestedScrollEnabled
+      showsHorizontalScrollIndicator={false}
+      style={mediaStyles.gallery}
+      contentContainerStyle={mediaStyles.galleryTrack}
+    >
+      {attachments.map((attachment, index) => (
+        <View
+          key={`${attachment.url}:${index}`}
+          style={[
+            attachmentFrame(attachment, true),
+            { width: Math.min(264, width * 0.59) },
+          ]}
+        >
+          {children(attachment, true, index)}
+        </View>
+      ))}
+    </ScrollView>
+  );
+}
+
+function GalleryTile({
+  attachment,
+  compact,
+  media,
+  viewerOpen,
+  videoPositions,
+  onLoad,
+  onOpen,
+}: {
+  attachment: SocialAttachment;
+  compact: boolean;
+  media: GalleryMedia | undefined;
+  viewerOpen: boolean;
+  videoPositions: VideoPositions;
+  onLoad: () => void;
+  onOpen: () => void;
+}) {
+  const { t } = useTranslation("social");
+  if (media?.kind !== "ready") {
+    return (
+      <MediaLoadTile
+        attachment={attachment}
+        compact={compact}
+        loading={media?.kind === "loading"}
+        failed={media?.kind === "failed"}
+        onLoad={media?.kind === "failed" ? media.retry : onLoad}
+      />
+    );
+  }
+  const isImage = media.mime.startsWith("image/");
+  if (!viewerOpen && media.mime.startsWith("video/"))
+    return (
+      <LoadedVideo
+        uri={media.uri}
+        alt={attachment.alt}
+        onOpen={onOpen}
+        positions={videoPositions}
+      />
+    );
+  if (!viewerOpen && media.mime.startsWith("audio/")) {
+    return (
+      <View style={mediaStyles.loaded}>
+        <LoadedAudio uri={media.uri} alt={attachment.alt} compact={compact} />
+        <MediaExpandButton onPress={onOpen} label={t("media.openGallery")} />
+      </View>
+    );
+  }
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={t(isImage ? "media.openImage" : "media.openGallery")}
+      onPress={onOpen}
+      style={mediaStyles.loaded}
+    >
+      {isImage ? (
+        <Image
+          source={{ uri: media.uri }}
+          recyclingKey={media.uri}
+          allowDownscaling
+          cachePolicy="none"
+          contentFit="contain"
+          style={mediaStyles.fill}
+        />
+      ) : (
+        <View style={mediaStyles.tile}>
+          <Icon
+            name={media.mime.startsWith("audio/") ? "audio" : "play"}
+            size={24}
+          />
+        </View>
+      )}
+      {attachment.alt ? (
+        <Ink kind="caption" numberOfLines={2} style={mediaStyles.caption}>
           {attachment.alt}
         </Ink>
       ) : null}
@@ -253,58 +577,140 @@ function ActiveSocialMedia({
   );
 }
 
-export function SocialMediaGallery({
-  attachments,
-  visible = true,
+function GallerySlide({
+  attachment,
+  media,
+  selected,
+  load,
+  videoPositions,
 }: {
-  attachments: SocialAttachment[];
-  visible?: boolean;
+  attachment: SocialAttachment;
+  media: GalleryMedia | undefined;
+  selected: boolean;
+  load: () => void;
+  videoPositions: VideoPositions;
 }) {
-  if (attachments.length === 0) return null;
-  const [first] = attachments;
-  if (attachments.length === 1 && first) {
-    return <SocialMedia attachment={first} visible={visible} />;
+  const { t } = useTranslation("social");
+  const { colors } = useTheme();
+  if (media?.kind !== "ready") {
+    const label = t(
+      media?.kind === "loading"
+        ? "media.loading"
+        : media?.kind === "failed"
+          ? "media.failed"
+          : "media.load",
+    );
+    return (
+      <View style={mediaStyles.viewerPlaceholder}>
+        {media?.kind === "loading" ? (
+          <ActivityIndicator
+            accessibilityLabel={label}
+            color={colors.onMedia}
+          />
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            onPress={media?.kind === "failed" ? media.retry : load}
+            style={mediaStyles.viewerLoad}
+          >
+            <Icon name="download" color={colors.onMedia} size={24} />
+            <Ink kind="label" style={{ color: colors.onMedia }}>
+              {label}
+            </Ink>
+          </Pressable>
+        )}
+      </View>
+    );
+  }
+  if (media.mime.startsWith("image/")) {
+    return (
+      <Image
+        source={{ uri: media.uri }}
+        recyclingKey={media.uri}
+        allowDownscaling
+        cachePolicy="none"
+        contentFit="contain"
+        accessibilityLabel={attachment.alt ?? t("media.image")}
+        style={mediaStyles.fill}
+      />
+    );
+  }
+  if (selected && media.mime.startsWith("video/"))
+    return <GalleryVideo uri={media.uri} positions={videoPositions} />;
+  if (selected && media.mime.startsWith("audio/")) {
+    return (
+      <View style={mediaStyles.viewerPlaceholder}>
+        <View style={mediaStyles.viewerAudio}>
+          <LoadedAudio uri={media.uri} alt={attachment.alt} compact={false} />
+        </View>
+      </View>
+    );
   }
   return (
-    <View style={mediaStyles.gallery}>
-      {attachments.map((attachment, index) => (
-        <View
-          key={[attachment.url, attachment.sha256, index].join(":")}
-          style={mediaStyles.galleryItem}
-        >
-          <SocialMedia attachment={attachment} visible={visible} compact />
-        </View>
-      ))}
+    <View style={mediaStyles.viewerPlaceholder}>
+      <Icon
+        name={media.mime.startsWith("video/") ? "play" : "file"}
+        color={colors.onMedia}
+        size={30}
+      />
     </View>
   );
 }
 
+function GalleryVideo({
+  uri,
+  positions,
+}: {
+  uri: string;
+  positions: VideoPositions;
+}) {
+  const player = usePositionedVideo(uri, positions);
+  return (
+    <VideoView
+      player={player}
+      style={mediaStyles.fill}
+      contentFit="contain"
+      nativeControls
+      surfaceType="textureView"
+      fullscreenOptions={{ enable: false }}
+    />
+  );
+}
+
+function attachmentFrame(attachment: SocialAttachment, compact: boolean) {
+  const { width, height, mime_type } = attachment;
+  const aspectRatio =
+    !compact &&
+    width &&
+    height &&
+    width > 0 &&
+    height > 0 &&
+    !mime_type?.startsWith("audio/")
+      ? Math.max(0.8, Math.min(2.4, width / height))
+      : undefined;
+  return [
+    mediaStyles.frame,
+    compact && mediaStyles.compactFrame,
+    aspectRatio ? { aspectRatio } : { height: compact ? 156 : 220 },
+  ];
+}
 const mediaStyles = StyleSheet.create(({ colors, space }) => ({
   frame: {
-    height: 220,
+    width: "100%",
     borderRadius: 18,
     overflow: "hidden",
-    backgroundColor: colors.raised,
-    justifyContent: "center",
+    backgroundColor: colors.selected,
   },
-  image: { width: "100%", height: 220 },
-  video: { width: "100%", height: 220 },
-  gridFrame: {
-    width: "100%",
-    height: 156,
-    borderRadius: 16,
-    overflow: "hidden",
-    backgroundColor: colors.raised,
-    justifyContent: "center",
-  },
-  gridImage: { width: "100%", height: 156 },
+  compactFrame: { borderRadius: 16 },
+  loaded: { flex: 1, backgroundColor: colors.raised },
+  fill: { width: "100%", height: "100%" },
   gallery: {
     width: "100%",
-    flexDirection: "row",
-    flexWrap: "wrap",
+    flexGrow: 0,
+  },
+  galleryTrack: {
     gap: space.xs,
   },
-  galleryItem: { width: "48%", minWidth: 120, flexGrow: 1 },
   caption: {
     position: "absolute",
     bottom: 0,
@@ -326,26 +732,14 @@ const mediaStyles = StyleSheet.create(({ colors, space }) => ({
     justifyContent: "center",
   },
   tile: {
-    height: 220,
+    flex: 1,
     padding: space.md,
-    borderRadius: 18,
-    overflow: "hidden",
     justifyContent: "center",
     alignItems: "center",
     gap: space.xs,
   },
+  compactTile: { padding: space.sm },
   tileText: { textAlign: "center" },
-  gridTile: {
-    width: "100%",
-    height: 156,
-    padding: space.sm,
-    borderRadius: 16,
-    overflow: "hidden",
-    justifyContent: "center",
-    alignItems: "center",
-    gap: space.xs,
-    backgroundColor: colors.selected,
-  },
   fullScreen: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.96)",
@@ -368,22 +762,31 @@ const mediaStyles = StyleSheet.create(({ colors, space }) => ({
     justifyContent: "center",
   },
   fullOpen: { position: "absolute", top: space.sm, start: space.sm },
-  link: { color: colors.accent, textDecorationLine: "underline" },
+  viewerPlaceholder: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  viewerLoad: {
+    padding: space.lg,
+    gap: space.sm,
+    alignItems: "center",
+    backgroundColor: "rgba(45, 49, 63, 0.88)",
+    borderRadius: 24,
+  },
+  viewerAudio: {
+    width: "80%",
+    height: 128,
+    borderRadius: 20,
+    overflow: "hidden",
+  },
   audio: {
-    height: 220,
-    borderRadius: 18,
+    flex: 1,
     padding: space.md,
     justifyContent: "center",
     gap: space.sm,
   },
-  gridAudio: {
-    width: "100%",
-    height: 156,
-    padding: space.sm,
-    borderRadius: 16,
-    justifyContent: "center",
-    gap: space.xs,
-  },
+  compactAudio: { padding: space.sm, gap: space.xs },
   audioButton: {
     flexDirection: "row",
     alignItems: "center",
@@ -443,28 +846,21 @@ function MediaFullscreen({
 function LoadedVideo({
   uri,
   alt,
-  compact,
-  onClose,
+  onOpen,
+  positions,
 }: {
   uri: string;
   alt?: string | null;
-  compact: boolean;
-  onClose(): void;
+  onOpen?: () => void;
+  positions?: VideoPositions;
 }) {
   const { t } = useTranslation("social");
-  const { colors } = useTheme();
-  const player = useVideoPlayer(uri);
+  const player = usePositionedVideo(uri, positions);
   const [fullscreen, setFullscreen] = useState(false);
-  const video = (full: boolean) => (
+  const video = () => (
     <VideoView
       player={player}
-      style={
-        full
-          ? mediaStyles.fullImage
-          : compact
-            ? mediaStyles.gridImage
-            : mediaStyles.video
-      }
+      style={mediaStyles.fill}
       contentFit="contain"
       nativeControls
       allowsPictureInPicture={false}
@@ -472,41 +868,63 @@ function LoadedVideo({
     />
   );
   return (
-    <View style={compact ? mediaStyles.gridFrame : mediaStyles.frame}>
+    <View style={mediaStyles.loaded}>
       {fullscreen ? (
         <MediaFullscreen alt={alt} onClose={() => setFullscreen(false)}>
-          {video(true)}
+          {video()}
         </MediaFullscreen>
       ) : (
-        video(false)
+        video()
       )}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={t("media.openVideo")}
-        onPress={() => setFullscreen(true)}
-        style={[
-          mediaStyles.close,
-          mediaStyles.fullOpen,
-          { backgroundColor: colors.raised },
-        ]}
-        hitSlop={6}
-      >
-        <Icon name="fullscreen" size={18} />
-      </Pressable>
+      <MediaExpandButton
+        label={t("media.openVideo")}
+        onPress={onOpen ?? (() => setFullscreen(true))}
+      />
       {alt ? (
         <Ink muted style={mediaStyles.caption}>
           {alt}
         </Ink>
       ) : null}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={t("media.close")}
-        onPress={onClose}
-        style={[mediaStyles.close, { backgroundColor: colors.raised }]}
-      >
-        <Icon name="close" size={18} />
-      </Pressable>
     </View>
+  );
+}
+
+function usePositionedVideo(uri: string, positions?: VideoPositions) {
+  const player = useVideoPlayer(uri);
+  useLayoutEffect(() => {
+    if (!positions) return;
+    const times = positions.current;
+    const time = times.get(uri);
+    if (time) player.seekBy(time - player.currentTime);
+    return () => {
+      times.set(uri, player.currentTime);
+    };
+  }, [player, positions, uri]);
+  return player;
+}
+
+function MediaExpandButton({
+  label,
+  onPress,
+}: {
+  label: string;
+  onPress: () => void;
+}) {
+  const { colors } = useTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      style={[
+        mediaStyles.close,
+        mediaStyles.fullOpen,
+        { backgroundColor: colors.raised },
+      ]}
+      hitSlop={6}
+    >
+      <Icon name="fullscreen" size={18} />
+    </Pressable>
   );
 }
 
@@ -514,12 +932,10 @@ function LoadedAudio({
   uri,
   alt,
   compact,
-  onClose,
 }: {
   uri: string;
   alt?: string | null;
   compact: boolean;
-  onClose(): void;
 }) {
   const { t } = useTranslation("social");
   const { colors } = useTheme();
@@ -528,7 +944,8 @@ function LoadedAudio({
   return (
     <View
       style={[
-        compact ? mediaStyles.gridAudio : mediaStyles.audio,
+        mediaStyles.audio,
+        compact && mediaStyles.compactAudio,
         { backgroundColor: colors.selected },
       ]}
     >
@@ -544,14 +961,6 @@ function LoadedAudio({
         </Ink>
       </Pressable>
       {alt ? <Ink muted>{alt}</Ink> : null}
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={t("media.close")}
-        onPress={onClose}
-        style={mediaStyles.close}
-      >
-        <Icon name="close" size={18} />
-      </Pressable>
     </View>
   );
 }

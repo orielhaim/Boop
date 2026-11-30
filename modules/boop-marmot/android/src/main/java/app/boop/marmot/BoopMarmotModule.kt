@@ -259,6 +259,7 @@ class BoopMarmotModule : Module() {
       socialProtocol {
         val mode = when (activity) {
           "suspended" -> WindowActivity.SUSPENDED
+          "preparing" -> WindowActivity.PREPARING
           "visible" -> WindowActivity.VISIBLE
           "focused" -> WindowActivity.FOCUSED
           else -> throw problem("SocialInvalidArgument")

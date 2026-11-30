@@ -6,6 +6,7 @@ import { StyleSheet } from "react-native-unistyles";
 import Animated from "react-native-reanimated";
 import { Card, Icon, Row, Section, tapFeedback } from "@/components/ui/kit";
 import { IllustratedEmptyState } from "@/components/ui/illustrated-empty-state";
+import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { PersonAvatar } from "@/components/people/person-avatar";
 import { usePerson } from "@/components/people/use-person";
 import { useAvatarVisibility } from "@/core/avatars/use-avatar";
@@ -47,6 +48,7 @@ export function CallHistory({
     (entry) => entry.peerKey,
   );
   const { colors, reduceMotion } = useTheme();
+  const dockClearance = useTabBarClearance();
 
   return (
     <Animated.FlatList
@@ -61,6 +63,10 @@ export function CallHistory({
       contentContainerStyle={[
         styles.list,
         calls.length === 0 && styles.emptyList,
+        {
+          paddingBottom:
+            dockClearance + (calls.length === 0 ? space.sm : space.lg),
+        },
       ]}
       ListHeaderComponent={
         calls.length > 0 ? <Section>{t("calls:recents")}</Section> : undefined
@@ -156,8 +162,7 @@ const styles = StyleSheet.create({
   list: {
     paddingHorizontal: space.lg,
     paddingTop: space.sm,
-    paddingBottom: space.lg,
     gap: space.xs,
   },
-  emptyList: { flexGrow: 1, paddingBottom: space.sm },
+  emptyList: { flexGrow: 1 },
 });

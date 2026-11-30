@@ -31,6 +31,7 @@ import { ClockCounterClockwiseIcon } from "phosphor-react-native/src/icons/Clock
 import { ClosedCaptioningIcon } from "phosphor-react-native/src/icons/ClosedCaptioning";
 import { CopyIcon } from "phosphor-react-native/src/icons/Copy";
 import { DotsThreeIcon } from "phosphor-react-native/src/icons/DotsThree";
+import { DotsThreeVerticalIcon } from "phosphor-react-native/src/icons/DotsThreeVertical";
 import { DotsSixVerticalIcon } from "phosphor-react-native/src/icons/DotsSixVertical";
 import { DesktopIcon } from "phosphor-react-native/src/icons/Desktop";
 import { DeviceMobileIcon } from "phosphor-react-native/src/icons/DeviceMobile";
@@ -145,6 +146,7 @@ const icons = {
   compass: CompassIcon,
   hashtag: HashIcon,
   more: DotsThreeIcon,
+  moreVertical: DotsThreeVerticalIcon,
   back: ArrowLeftIcon,
   previous: CaretLeftIcon,
   language: GlobeIcon,

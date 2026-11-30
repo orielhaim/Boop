@@ -23,6 +23,7 @@ import { Platform, Pressable, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useBlankStackStore } from "react-native-screen-transitions";
 import { Action, Icon, IconButton, Ink, Screen } from "@/components/ui/kit";
+import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { QuietState } from "@/components/ui/messenger-ui";
 import { useTabFabVisibility } from "@/components/navigation/tab-fab-visibility";
 import { useIdentitySheet } from "@/components/people/identity-sheet";
@@ -151,6 +152,7 @@ export function MarmotInbox({
   );
   const kit = useChatAppearance();
   const onScroll = useMinimizeOnScroll();
+  const dockClearance = useTabBarClearance();
   const [archived, setArchived] = useState(false);
   const [search, setSearch] = useState<string | null>(null);
   const term = useDeferredValue(search)?.trim();
@@ -526,7 +528,10 @@ export function MarmotInbox({
           onViewableItemsChanged,
           contentContainerStyle: invitations
             ? undefined
-            : [styles.listWithFab, showEmptyInbox && styles.grow],
+            : [
+                { paddingBottom: 88 + dockClearance },
+                showEmptyInbox && styles.grow,
+              ],
           // Chat Kit inserts a synthetic Archive row when only archived chats exist.
           ListFooterComponent: chats.length > 0 ? emptyInbox : undefined,
           ListFooterComponentStyle:
@@ -670,7 +675,6 @@ function MarmotChatCell({
 
 const styles = StyleSheet.create({
   previewIcon: { marginEnd: space.xs },
-  listWithFab: { paddingBottom: 88 },
   grow: { flexGrow: 1 },
   empty: { padding: space.xl },
   syncStatus: {

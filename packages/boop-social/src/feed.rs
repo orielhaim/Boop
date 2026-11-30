@@ -435,6 +435,7 @@ impl FeedQuery {
             more: false,
         };
         let mut seen = BTreeSet::new();
+        let mut discovery = Vec::new();
         let mut inspect = |note: &Note<'_>, time_ordered: bool| -> Result<bool, SocialError> {
             if reveal
                 && time_ordered
@@ -481,6 +482,11 @@ impl FeedQuery {
             }
             if read.withdrawals(&[&event])?.contains(&event.id) {
                 return Ok(false);
+            }
+            if self.network == FeedNetwork::Discovery {
+                seen.insert(*note.id());
+                discovery.push((key, event));
+                return Ok(discovery.len() >= crate::recommend::SCAN_LIMIT);
             }
             if pending
                 .newest
@@ -536,9 +542,6 @@ impl FeedQuery {
                     break;
                 }
             }
-            if self.network == FeedNetwork::Discovery && scanned > crate::recommend::SCAN_LIMIT {
-                pending.more = true;
-            }
         } else if !self.filters.is_empty() {
             for (index, note) in notes.chain(read.relay_arrival_notes()).enumerate() {
                 if index.is_multiple_of(64) {
@@ -548,6 +551,12 @@ impl FeedQuery {
                     break;
                 }
             }
+        }
+        if self.network == FeedNetwork::Discovery {
+            crate::recommend::retain_eligible(read, &mut discovery)?;
+            pending.more = discovery.len() > limit;
+            pending.matching = discovery.len().min(limit);
+            pending.newest = discovery.into_iter().max_by_key(|(key, _)| *key);
         }
         Ok(pending)
     }

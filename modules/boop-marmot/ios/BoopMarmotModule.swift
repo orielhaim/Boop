@@ -319,6 +319,7 @@ public final class BoopMarmotModule: Module {
         let mode: WindowActivity
         switch activity {
         case "suspended": mode = .suspended
+        case "preparing": mode = .preparing
         case "visible": mode = .visible
         case "focused": mode = .focused
         default: throw problem("SocialInvalidArgument")

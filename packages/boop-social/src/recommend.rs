@@ -10,7 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::SocialError;
 use crate::feed::Key;
 use crate::personalization::Personalization;
-use crate::presentation::ReadView;
+use crate::presentation::{ReadView, RecommendationEngagement};
 
 const ROOT_KINDS: [u16; 9] = [1, 20, 21, 22, 1068, 1111, 30023, 34235, 34236];
 pub(crate) const SAMPLE_LIMIT: usize = 192;
@@ -192,6 +192,30 @@ struct Entry {
     negative: bool,
 }
 
+fn eligible(read: &ReadView<'_>, event: &Event, engagement: RecommendationEngagement) -> bool {
+    read.in_close_circle(event.pubkey) || engagement.qualifies()
+}
+
+pub(crate) fn retain_eligible(
+    read: &ReadView<'_>,
+    rows: &mut Vec<(Key, Event)>,
+) -> Result<(), SocialError> {
+    let engagement = read.recommendation_engagement(
+        rows.iter()
+            .map(|(_, event)| event)
+            .filter(|event| !read.in_close_circle(event.pubkey)),
+        false,
+    )?;
+    rows.retain(|(_, event)| {
+        eligible(
+            read,
+            event,
+            engagement.get(&event.id).copied().unwrap_or_default(),
+        )
+    });
+    Ok(())
+}
+
 pub(crate) fn rank(
     read: &ReadView<'_>,
     rows: Vec<(Key, Event)>,
@@ -203,16 +227,16 @@ pub(crate) fn rank(
     let now = crate::time::to_nostr(crate::time::now()).as_secs();
     let mut entries = Vec::new();
     for (index, (_, event)) in rows.iter().enumerate() {
-        if interests.hidden(event.id) {
+        let observed = engagement.get(&event.id).copied().unwrap_or_default();
+        if interests.hidden(event.id) || !eligible(read, event, observed) {
             continue;
         }
         let topics = interest_features(event);
         let age = now.saturating_sub(event.created_at.as_secs()) as f64 / 3600.0;
-        let freshness = 2.2 / (1.0 + age / 18.0).sqrt();
+        let freshness = 0.3 / (1.0 + age / 18.0).sqrt();
         let fingerprint = fingerprint(event);
         let size = fingerprint.chars().count() as f64;
         let quality = (size / 45.0).ln_1p().min(1.6);
-        let observed = engagement.get(&event.id).copied().unwrap_or_default();
         let distance = interests
             .enabled()
             .then(|| read.social_distance(event.pubkey))
@@ -228,7 +252,12 @@ pub(crate) fn rank(
             author: event.pubkey,
             fingerprint,
             topics,
-            score: freshness + quality + observed.ln_1p() * 0.60 + graph + affinity,
+            score: quality
+                + observed.score.ln_1p() * 2.5
+                + f64::from(observed.likes + observed.replies).ln_1p() * 1.5
+                + graph
+                + affinity
+                + freshness,
             redundancy: 0.0,
             unfamiliar: graph == 0.0 && affinity < 0.5,
             negative: affinity < -0.5,

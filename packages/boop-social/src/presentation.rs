@@ -105,6 +105,19 @@ pub struct EngagementSummary {
     pub scan_limited: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RecommendationEngagement {
+    pub(crate) score: f64,
+    pub(crate) likes: u32,
+    pub(crate) replies: u32,
+}
+
+impl RecommendationEngagement {
+    pub(crate) fn qualifies(self) -> bool {
+        self.likes >= 4 || self.replies >= 2
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct PostPreview {
     pub id: String,
@@ -662,6 +675,10 @@ impl<'a> ReadView<'a> {
             .copied()
     }
 
+    pub(crate) fn in_close_circle(&self, author: PublicKey) -> bool {
+        author == self.viewer || self.social_distance(author) == Some(1)
+    }
+
     pub(crate) fn event(&self, id: EventId) -> Result<Option<Event>, SocialError> {
         read_event(self.db, &self.transaction, id)
     }
@@ -830,6 +847,18 @@ impl<'a> ReadView<'a> {
     }
 
     pub(crate) fn posts(&self, events: &[Event]) -> Result<ProjectedPosts, SocialError> {
+        self.project_posts(events, false)
+    }
+
+    pub(crate) fn discover_posts(&self, events: &[Event]) -> Result<ProjectedPosts, SocialError> {
+        self.project_posts(events, true)
+    }
+
+    fn project_posts(
+        &self,
+        events: &[Event],
+        discover: bool,
+    ) -> Result<ProjectedPosts, SocialError> {
         let now = crate::time::to_nostr(crate::time::now());
         let events: Vec<_> = events
             .iter()
@@ -1045,6 +1074,20 @@ impl<'a> ReadView<'a> {
             &visibility,
             scan_limited,
         );
+        let discover_engagement = discover.then(|| {
+            let targets = post_targets
+                .iter()
+                .filter_map(|target| {
+                    let event = resolved.get(target)?;
+                    (!self.in_close_circle(event.pubkey)).then(|| (target.clone(), event))
+                })
+                .collect();
+            self.collect_recommendation_engagement(
+                &targets,
+                related.iter().filter(|event| visibility(event).visible()),
+                false,
+            )
+        });
         let mut votes = BTreeMap::<EventId, Vec<&Event>>::new();
         for vote in &vote_events {
             if let Some(id) = crate::polls::response_target(vote) {
@@ -1062,6 +1105,14 @@ impl<'a> ReadView<'a> {
             ContentReference { target, preview }
         };
         for (event, input) in events.into_iter().zip(post_inputs) {
+            if let Some(engagement) = &discover_engagement
+                && !self.in_close_circle(event.pubkey)
+                && !engagement
+                    .get(&event.id)
+                    .is_some_and(|value| value.qualifies())
+            {
+                continue;
+            }
             let state = visibility(event);
             let is_public_content = state.visible();
             if is_public_content {
@@ -1233,18 +1284,30 @@ impl<'a> ReadView<'a> {
         &self,
         events: impl Iterator<Item = &'e Event>,
         personalize: bool,
-    ) -> Result<HashMap<EventId, f64>, SocialError> {
+    ) -> Result<HashMap<EventId, RecommendationEngagement>, SocialError> {
         let targets: BTreeMap<_, _> = events
             .flat_map(|event| Target::aliases(event).map(move |target| (target, event)))
             .collect();
         let (observed, _) = self.read_related(&engagement_filters(targets.keys()), 240)?;
         let removed = self.withdrawals(&observed.iter().collect::<Vec<_>>())?;
-        let mut engaged = BTreeMap::<(EventId, PublicKey), f64>::new();
-        for event in &observed {
-            if event.is_expired() || removed.contains(&event.id) || !self.permits_post(event) {
-                continue;
-            }
-            let mut credit = |target: &Event, weight: f64| {
+        Ok(self.collect_recommendation_engagement(
+            &targets,
+            observed.iter().filter(|event| {
+                !event.is_expired() && !removed.contains(&event.id) && self.permits_post(event)
+            }),
+            personalize,
+        ))
+    }
+
+    fn collect_recommendation_engagement<'e>(
+        &self,
+        targets: &BTreeMap<Target, &Event>,
+        observed: impl Iterator<Item = &'e Event>,
+        personalize: bool,
+    ) -> HashMap<EventId, RecommendationEngagement> {
+        let mut engaged = BTreeMap::<(EventId, PublicKey), RecommendationEngagement>::new();
+        for event in observed {
+            let mut credit = |target: &Event, weight: f64, like: bool, reply: bool| {
                 if target.pubkey == event.pubkey
                     || event.pubkey == self.viewer
                     || event.created_at < target.created_at
@@ -1259,17 +1322,19 @@ impl<'a> ReadView<'a> {
                     Some(2) => 0.65,
                     _ => 0.25,
                 };
-                let score = engaged.entry((target.id, event.pubkey)).or_default();
-                *score = score.max(weight * trust);
+                let actor = engaged.entry((target.id, event.pubkey)).or_default();
+                actor.score = actor.score.max(weight * trust);
+                actor.likes |= u32::from(like);
+                actor.replies |= u32::from(reply);
             };
             match event.kind {
                 Kind::Reaction => {
-                    if event.content != "-"
-                        && reaction_label(event).is_some()
+                    if let Some(label) = reaction_label(event)
+                        && label.text != "👎"
                         && let Some(target) =
                             reaction_target(event).and_then(|target| targets.get(&target))
                     {
-                        credit(target, 0.6);
+                        credit(target, 0.6, label.text == "❤️", false);
                     }
                 }
                 Kind::Repost | Kind::GenericRepost => {
@@ -1277,7 +1342,7 @@ impl<'a> ReadView<'a> {
                         && let Some(target) = targets.get(&reference.target)
                         && reference.matches(target)
                     {
-                        credit(target, 0.9);
+                        credit(target, 0.9, false, false);
                     }
                 }
                 Kind::TextNote | Kind::Comment => {
@@ -1285,7 +1350,7 @@ impl<'a> ReadView<'a> {
                         && let Some(target) = targets.get(&parent.target)
                         && valid_reply(event, target)
                     {
-                        credit(target, 1.0);
+                        credit(target, 1.0, false, true);
                     }
                 }
                 _ => {}
@@ -1294,16 +1359,18 @@ impl<'a> ReadView<'a> {
                 if let Some(target) = targets.get(&reference.target)
                     && reference.matches(target)
                 {
-                    credit(target, 0.9);
+                    credit(target, 0.9, false, false);
                 }
             }
         }
-        let mut scores = HashMap::<EventId, f64>::new();
-        for ((id, _), weight) in engaged {
-            let score = scores.entry(id).or_default();
-            *score = (*score + weight).min(4.0);
+        let mut scores = HashMap::<EventId, RecommendationEngagement>::new();
+        for ((id, _), actor) in engaged {
+            let summary = scores.entry(id).or_default();
+            summary.score = (summary.score + actor.score).min(4.0);
+            summary.likes += actor.likes;
+            summary.replies += actor.replies;
         }
-        Ok(scores)
+        scores
     }
 
     pub(crate) fn withdrawals(&self, targets: &[&Event]) -> Result<HashSet<EventId>, SocialError> {
@@ -1682,7 +1749,7 @@ fn tagged_target(tag: &Tag) -> Option<Target> {
 
 pub(crate) fn reaction_label(event: &Event) -> Option<ReactionLabel> {
     let label = match event.content.as_str() {
-        "" | "+" => "❤️",
+        "" | "+" | "❤" => "❤️",
         "-" => "👎",
         text if text.chars().count() <= 32
             && !text.chars().any(char::is_control)
@@ -1779,6 +1846,7 @@ fn aggregate_engagement(
     let mut reactions: HashMap<EventId, BTreeMap<ReactionLabel, u32>> = HashMap::new();
     let mut your_reactions: HashMap<EventId, BTreeSet<ReactionLabel>> = HashMap::new();
     let mut seen_reactions = HashSet::new();
+    let mut seen_reposts = HashSet::new();
     for event in related.iter().filter(|event| visibility(event).visible()) {
         let repost = matches!(event.kind, Kind::Repost | Kind::GenericRepost).then(|| {
             repost_reference(event).filter(|reference| {
@@ -1814,7 +1882,9 @@ fn aggregate_engagement(
                         }
                     }
                 }
-                Kind::Repost | Kind::GenericRepost => {
+                Kind::Repost | Kind::GenericRepost
+                    if seen_reposts.insert((target.id, event.pubkey)) =>
+                {
                     summary.known_reposts += 1;
                     summary.your_repost |= event.pubkey == viewer;
                 }

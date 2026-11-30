@@ -497,6 +497,9 @@ function MarmotConversationContent({
   const translateError = useMarmotError();
   const [reply, setReply] = useState<ChatMessage | null>(null);
   const [paging, setPaging] = useState(false);
+  const [failedHistoryWindow, setFailedHistoryWindow] =
+    useState<typeof window>(undefined);
+  const historyFailed = Boolean(window && failedHistoryWindow === window);
   const pagingWindow = useRef<typeof window>(undefined);
   const [busy, setBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number>();
@@ -1479,6 +1482,7 @@ function MarmotConversationContent({
     )
       return;
     pagingWindow.current = window;
+    setFailedHistoryWindow(undefined);
     setPaging(true);
     try {
       const anchor = messages.find((item) => visible.has(item._id))?._id;
@@ -1495,6 +1499,7 @@ function MarmotConversationContent({
         setJump({ latest: true });
       }
     } catch (reason) {
+      if (direction === "older") setFailedHistoryWindow(window);
       showError(reason);
     } finally {
       if (pagingWindow.current === window) {
@@ -2550,6 +2555,7 @@ function MarmotConversationContent({
                 saveDraft(text, reply?._id ?? null);
               }}
               listProps={{
+                onStartReachedThreshold: 1.5,
                 onViewableItemsChanged: onVisible,
                 onScrollEndDrag: rememberScroll,
                 onMomentumScrollEnd: rememberScroll,
@@ -2646,9 +2652,18 @@ function MarmotConversationContent({
                 isAvailable:
                   snapshot.hasMoreBefore && (!invited || requestVisible),
                 isLoading: paging,
-                isInfiniteScrollEnabled: focused && foreground && !locked,
+                isInfiniteScrollEnabled: Boolean(
+                  window && focused && foreground && !locked && !historyFailed,
+                ),
                 onPress: () => void page("older"),
               }}
+              renderLoadEarlier={({ onPress }) =>
+                historyFailed ? (
+                  <Action size="sm" onPress={onPress}>
+                    {t("common:retry")}
+                  </Action>
+                ) : null
+              }
               onSend={
                 canSend
                   ? (batch) => {

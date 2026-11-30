@@ -429,12 +429,12 @@ async fn update(
         return Ok((false, WindowSync::Offline));
     }
     let replaced = state.cache_epoch.replace(cache_epoch) != Some(cache_epoch);
-    network.update_live(
-        demand.owner,
-        routes.live.clone(),
-        routes.focused.clone(),
-        session,
-    );
+    let (live, focused) = if demand.activity == WindowActivity::Preparing {
+        (Routes::new(), Routes::new())
+    } else {
+        (routes.live.clone(), routes.focused.clone())
+    };
+    network.update_live(demand.owner, live, focused, session);
     let mut history_routes = routes.feed.clone();
     if lane == sync::WindowHistoryLane::Older && plan.network == FeedNetwork::Discovery {
         for (url, filters) in &routes.discovery_posts {
@@ -1237,6 +1237,7 @@ async fn sync_discovery(
             let result = with_peer(network, &relay_url, operation, |peer| {
                 Box::pin(async move {
                     let mut authors = BTreeSet::new();
+                    let mut targets = BTreeSet::new();
                     let coverage = sync::read_matching_observed(
                         session,
                         &peer,
@@ -1245,17 +1246,19 @@ async fn sync_discovery(
                         operation,
                         |event| {
                             // Only observe the fixed public sample. Ranked rows and
-                            // private feedback never enter profile requests.
-                            if hydrate_profiles
-                                && authors.len() < sync::AUTHORS_PER_FILTER
-                                && crate::recommend::candidate(event)
-                            {
-                                authors.insert(event.pubkey);
+                            // private feedback never enter these requests.
+                            if hydrate_profiles && crate::recommend::candidate(event) {
+                                if authors.len() < sync::AUTHORS_PER_FILTER {
+                                    authors.insert(event.pubkey);
+                                }
+                                if targets.len() < 32 {
+                                    targets.extend(crate::presentation::Target::aliases(event));
+                                }
                             }
                         },
                     )
                     .await;
-                    Ok((coverage, authors))
+                    Ok((coverage, authors, targets))
                 })
             })
             .await;
@@ -1266,9 +1269,16 @@ async fn sync_discovery(
         .await;
     let now = Instant::now();
     let mut profile_authors = BTreeSet::new();
+    let mut lookups = Routes::new();
     for (key, result) in reports.into_iter().flatten() {
-        let complete = if let Ok((coverage, authors)) = result {
+        let complete = if let Ok((coverage, authors, targets)) = result {
             profile_authors.extend(authors);
+            for filter in crate::presentation::reference_filters(
+                targets.iter(),
+                &[('e', &[1, 7, 1111]), ('a', &[7, 1111])],
+            ) {
+                add(&mut lookups, &key.0, filter.limit(96));
+            }
             matches!(coverage, Ok(CoverageState::Complete))
         } else {
             false
@@ -1295,27 +1305,32 @@ async fn sync_discovery(
             .kind(Kind::Metadata)
             .limit(profile_authors.len() * 2)
             .authors(profile_authors);
-        stream::iter(profile_relays)
-            .for_each_concurrent(HISTORY_CONCURRENCY, |url| {
-                let profiles = &profiles;
-                async move {
-                    let read_url = url.clone();
-                    let _ = with_peer(network, &url, operation, |peer| {
-                        Box::pin(async move {
-                            sync::read_matching(
-                                session,
-                                &peer,
-                                &read_url,
-                                std::slice::from_ref(profiles),
-                                operation,
-                            )
-                            .await
-                        })
+        for url in profile_relays {
+            add(&mut lookups, &url, profiles.clone());
+        }
+        let coverage = stream::iter(lookups)
+            .map(|(url, filters)| async move {
+                let read_url = url.clone();
+                let result = with_peer(network, &url, operation, |peer| {
+                    Box::pin(async move {
+                        sync::read_matching(session, &peer, &read_url, &filters, operation).await
                     })
-                    .await;
-                }
+                })
+                .await;
+                (url, result)
             })
+            .buffer_unordered(HISTORY_CONCURRENCY)
+            .collect::<Vec<_>>()
             .await;
+        for (url, result) in coverage {
+            if !matches!(result, Ok(CoverageState::Complete)) {
+                for ((relay, _), attempt) in attempted.iter_mut() {
+                    if relay == &url {
+                        *attempt = (now + CATCH_UP, false);
+                    }
+                }
+            }
+        }
     }
     ReadProgress {
         complete: attempted.len() == keys.len()

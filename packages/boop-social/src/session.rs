@@ -160,6 +160,10 @@ impl SocialSession {
                     &self.runtime,
                 );
                 self.tasks.spawn_on(
+                    crate::media_cache::maintain(self.clone(), token.clone()),
+                    &self.runtime,
+                );
+                self.tasks.spawn_on(
                     crate::notifications::observe_inbox(self.clone(), network, token),
                     &self.runtime,
                 );

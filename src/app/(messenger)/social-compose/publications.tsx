@@ -1,6 +1,7 @@
 import { useIsFocused, router } from "expo-router";
+import { LegendList } from "@legendapp/list/react-native";
 import { useCallback, useEffect, useState } from "react";
-import { FlatList, View } from "react-native";
+import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import {
@@ -38,6 +39,9 @@ function hostLabel(value: string) {
     return value;
   }
 }
+
+const publicationKey = (item: SocialPublication) => item.token;
+const publicationItemType = () => "publication";
 
 export default function SocialPublicationsRoute() {
   const { session, status } = useSocialSession();
@@ -81,37 +85,121 @@ export default function SocialPublicationsRoute() {
     };
   }, [focused, refresh]);
 
-  async function update(
-    item: SocialPublication,
-    kind: "retry_publication" | "cancel_publication",
-  ) {
-    if (!session || working) return;
-    setWorking(item.token);
-    setFailed(false);
-    try {
-      await socialAction(session, { kind, token: item.token });
-      setPublications(await socialAction(session, { kind: "publications" }));
-    } catch {
-      setFailed(true);
-    } finally {
-      setWorking(undefined);
-    }
-  }
+  const update = useCallback(
+    async (
+      item: SocialPublication,
+      kind: "retry_publication" | "cancel_publication",
+    ) => {
+      if (!session || working) return;
+      setWorking(item.token);
+      setFailed(false);
+      try {
+        await socialAction(session, { kind, token: item.token });
+        setPublications(await socialAction(session, { kind: "publications" }));
+      } catch {
+        setFailed(true);
+      } finally {
+        setWorking(undefined);
+      }
+    },
+    [session, working],
+  );
 
-  async function confirmCancel(item: SocialPublication) {
-    await dialog.show({
-      title: t("composer.cancelConfirmTitle"),
-      message: t("composer.cancelConfirmDetail"),
-      actions: [
-        { label: t("composer.keep"), tone: "cancel" },
-        {
-          label: t("composer.cancelPublication"),
-          tone: "danger",
-          onSelect: () => update(item, "cancel_publication"),
-        },
-      ],
-    });
-  }
+  const confirmCancel = useCallback(
+    async (item: SocialPublication) => {
+      await dialog.show({
+        title: t("composer.cancelConfirmTitle"),
+        message: t("composer.cancelConfirmDetail"),
+        actions: [
+          { label: t("composer.keep"), tone: "cancel" },
+          {
+            label: t("composer.cancelPublication"),
+            tone: "danger",
+            onSelect: () => update(item, "cancel_publication"),
+          },
+        ],
+      });
+    },
+    [dialog, t, update],
+  );
+
+  const renderPublication = useCallback(
+    ({ item }: { item: SocialPublication }) => (
+      <Card style={styles.publicationCard}>
+        <View style={styles.statusRow}>
+          <View
+            style={[
+              styles.statusDot,
+              {
+                backgroundColor:
+                  item.state === "rejected"
+                    ? colors.danger
+                    : item.state === "replicated" ||
+                        item.state === "acknowledged"
+                      ? colors.positive
+                      : colors.accent,
+              },
+            ]}
+          />
+          <Ink kind="label" style={styles.stateText}>
+            {t(`composer.state.${item.state}`)}
+          </Ink>
+        </View>
+        {item.event_id ? (
+          <Ink kind="caption" muted numberOfLines={1}>
+            {t("composer.event")}: {item.event_id}
+          </Ink>
+        ) : null}
+        {item.state === "possibly_published" ? (
+          <Ink kind="caption" style={{ color: colors.warning }}>
+            {t("composer.uncertainHelp")}
+          </Ink>
+        ) : null}
+        <Ink kind="caption" muted>
+          {t("composer.stateHelp")}
+        </Ink>
+        {item.relays.length ? (
+          <View style={styles.relayList}>
+            {item.relays.slice(0, 4).map((relay) => (
+              <Ink key={relay.url} kind="caption" muted numberOfLines={1}>
+                {hostLabel(relay.url)} · {t(`composer.relay.${relay.state}`)}
+              </Ink>
+            ))}
+            {item.relays.length > 4 ? (
+              <Ink kind="caption" muted>
+                {t("composer.moreRelays", {
+                  count: item.relays.length - 4,
+                })}
+              </Ink>
+            ) : null}
+          </View>
+        ) : null}
+        <View style={styles.actions}>
+          {mayRetry(item.state) ? (
+            <Action
+              variant="soft"
+              disabled={working === item.token}
+              onPress={() => void update(item, "retry_publication")}
+            >
+              {working === item.token
+                ? t("composer.working")
+                : t("composer.retry")}
+            </Action>
+          ) : null}
+          {mayCancel(item.state) ? (
+            <Action
+              variant="soft"
+              disabled={working === item.token}
+              onPress={() => void confirmCancel(item)}
+            >
+              {t("composer.cancelPublication")}
+            </Action>
+          ) : null}
+        </View>
+      </Card>
+    ),
+    [colors, confirmCancel, t, update, working],
+  );
 
   return (
     <Screen
@@ -131,9 +219,12 @@ export default function SocialPublicationsRoute() {
         />
       }
     >
-      <FlatList
+      <LegendList
         data={publications}
-        keyExtractor={(item) => item.token}
+        dataKey={session?.generation ?? "inactive"}
+        keyExtractor={publicationKey}
+        getItemType={publicationItemType}
+        recycleItems
         contentContainerStyle={styles.page}
         refreshing={loading}
         onRefresh={() => void refresh()}
@@ -165,81 +256,8 @@ export default function SocialPublicationsRoute() {
             </SocialEmptyState>
           )
         }
-        renderItem={({ item }) => (
-          <Card style={styles.publicationCard}>
-            <View style={styles.statusRow}>
-              <View
-                style={[
-                  styles.statusDot,
-                  {
-                    backgroundColor:
-                      item.state === "rejected"
-                        ? colors.danger
-                        : item.state === "replicated" ||
-                            item.state === "acknowledged"
-                          ? colors.positive
-                          : colors.accent,
-                  },
-                ]}
-              />
-              <Ink kind="label" style={styles.stateText}>
-                {t(`composer.state.${item.state}`)}
-              </Ink>
-            </View>
-            {item.event_id ? (
-              <Ink kind="caption" muted numberOfLines={1}>
-                {t("composer.event")}: {item.event_id}
-              </Ink>
-            ) : null}
-            {item.state === "possibly_published" ? (
-              <Ink kind="caption" style={{ color: colors.warning }}>
-                {t("composer.uncertainHelp")}
-              </Ink>
-            ) : null}
-            <Ink kind="caption" muted>
-              {t("composer.stateHelp")}
-            </Ink>
-            {item.relays.length ? (
-              <View style={styles.relayList}>
-                {item.relays.slice(0, 4).map((relay) => (
-                  <Ink key={relay.url} kind="caption" muted numberOfLines={1}>
-                    {hostLabel(relay.url)} ·{" "}
-                    {t(`composer.relay.${relay.state}`)}
-                  </Ink>
-                ))}
-                {item.relays.length > 4 ? (
-                  <Ink kind="caption" muted>
-                    {t("composer.moreRelays", {
-                      count: item.relays.length - 4,
-                    })}
-                  </Ink>
-                ) : null}
-              </View>
-            ) : null}
-            <View style={styles.actions}>
-              {mayRetry(item.state) ? (
-                <Action
-                  variant="soft"
-                  disabled={working === item.token}
-                  onPress={() => void update(item, "retry_publication")}
-                >
-                  {working === item.token
-                    ? t("composer.working")
-                    : t("composer.retry")}
-                </Action>
-              ) : null}
-              {mayCancel(item.state) ? (
-                <Action
-                  variant="soft"
-                  disabled={working === item.token}
-                  onPress={() => void confirmCancel(item)}
-                >
-                  {t("composer.cancelPublication")}
-                </Action>
-              ) : null}
-            </View>
-          </Card>
-        )}
+        renderItem={renderPublication}
+        extraData={renderPublication}
         ListFooterComponent={
           failed && !loading && publications.length > 0 ? (
             <Ink accessibilityRole="alert" style={{ color: colors.danger }}>

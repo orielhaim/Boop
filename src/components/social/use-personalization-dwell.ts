@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { AppState } from "react-native";
 import { socialAction } from "@/core/social/mutations";
+import { useLocal } from "@/services/local-context";
 import { useSocialSession } from "./use-window";
 
 type DwellTarget =
@@ -15,10 +16,8 @@ export function useSocialPersonalizationDwell(
   eligible: boolean,
 ) {
   const { session } = useSocialSession();
-  const [foreground, setForeground] = useState(
-    () => AppState.currentState === "active",
-  );
-  const recorded = useRef(new Set<string>());
+  const { social } = useLocal();
+  const recorded = useRef<string>(undefined);
   const targetKind = target?.kind;
   const targetValue = target
     ? target.kind === "post"
@@ -28,20 +27,25 @@ export function useSocialPersonalizationDwell(
         : target.topic
     : undefined;
 
-  useEffect(() => {
-    const subscription = AppState.addEventListener("change", (state) =>
-      setForeground(state === "active"),
-    );
-    return () => subscription.remove();
-  }, []);
-
-  useEffect(() => {
-    if (!targetKind || !targetValue || !session || !eligible || !foreground)
+  useLayoutEffect(() => {
+    if (
+      !targetKind ||
+      !targetValue ||
+      !session ||
+      !eligible ||
+      AppState.currentState !== "active"
+    )
       return;
     const key = `${session.generation}:${targetKind}:${targetValue}`;
-    if (recorded.current.has(key)) return;
+    if (recorded.current === key) return;
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      recorded.current.add(key);
+      if (
+        AppState.currentState !== "active" ||
+        social.getState().session !== session
+      )
+        return;
+      recorded.current = key;
       const action =
         targetKind === "post"
           ? {
@@ -60,8 +64,11 @@ export function useSocialPersonalizationDwell(
                 topic: targetValue,
                 foreground_seconds: 8,
               };
-      void socialAction(session, action).catch(() => {});
+      void socialAction(session, action, controller.signal).catch(() => {});
     }, dwellMs);
-    return () => clearTimeout(timer);
-  }, [eligible, foreground, session, targetKind, targetValue]);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [eligible, session, social, targetKind, targetValue]);
 }

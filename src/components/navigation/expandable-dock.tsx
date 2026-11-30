@@ -381,20 +381,14 @@ export function ExpandableDock({
     const { nav } = frame.get();
     return {
       left: nav.x,
-      top: nav.y,
       width: nav.width,
-      height: nav.height,
-      borderRadius: nav.radius,
     };
   });
   const profileStyle = useAnimatedStyle(() => {
     const { profile } = frame.get();
     return {
       left: profile.x,
-      top: profile.y,
       width: profile.width,
-      height: profile.height,
-      borderRadius: profile.radius,
     };
   });
   const socialStyle = useAnimatedStyle(() => {
@@ -402,27 +396,15 @@ export function ExpandableDock({
     return social
       ? {
           left: social.x,
-          top: social.y,
           width: social.width,
-          height: social.height,
-          borderRadius: social.radius,
           display: "flex",
         }
       : { display: "none" as const };
   });
-  const foldedGlyphPosition = useAnimatedStyle(() => ({
-    top: (frame.get().nav.height - EXPANDED_HEIGHT) / 2,
-  }));
   const avatarStyle = useAnimatedStyle(() => {
-    const { profile } = frame.get();
-    const center = profile.x + (profile.width - AVATAR_SIZE) / 2;
     const p = profileClarity.get();
     return {
-      left:
-        frame.get().scroll > 0
-          ? center
-          : closedAvatarX + (openAvatarX - closedAvatarX) * p,
-      top: profile.y + (profile.height - AVATAR_SIZE) / 2,
+      left: closedAvatarX + (openAvatarX - closedAvatarX) * p,
     };
   });
 
@@ -452,6 +434,7 @@ export function ExpandableDock({
           >
             <GlassRenderer
               preset="dock"
+              overSocial={socialIsActive}
               scene={scene}
               shapeCount={socialEnabled ? 3 : 2}
               style={styles.glass}
@@ -540,7 +523,6 @@ export function ExpandableDock({
                   styles.activeGlyph,
                   styles.foldedAction,
                   rtl ? { right: 0 } : { left: 0 },
-                  foldedGlyphPosition,
                 ]}
               >
                 <Pressable
@@ -873,7 +855,13 @@ const styles = StyleSheet.create({
     right: -GLASS_BLEED,
     bottom: -GLASS_BLEED,
   },
-  clip: { position: "absolute", overflow: "hidden" },
+  clip: {
+    position: "absolute",
+    top: 0,
+    height: EXPANDED_HEIGHT,
+    borderRadius: EXPANDED_HEIGHT / 2,
+    overflow: "hidden",
+  },
   strip: {
     position: "absolute",
     top: 0,
@@ -946,13 +934,19 @@ const styles = StyleSheet.create({
   },
   activeGlyph: {
     position: "absolute",
+    top: 0,
   },
   foldedAction: {
     width: EXPANDED_HEIGHT,
     height: EXPANDED_HEIGHT,
   },
   glyphButton: { flex: 1, justifyContent: "center", alignItems: "center" },
-  avatar: { position: "absolute", width: AVATAR_SIZE, height: AVATAR_SIZE },
+  avatar: {
+    position: "absolute",
+    top: AVATAR_INSET,
+    width: AVATAR_SIZE,
+    height: AVATAR_SIZE,
+  },
   avatarContent: { width: AVATAR_SIZE, height: AVATAR_SIZE },
   details: {
     position: "absolute",

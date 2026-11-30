@@ -187,7 +187,7 @@ fn select_retained_head(
     .transpose()
 }
 
-fn retained_heads(
+pub(crate) fn retained_heads(
     db: &Connection,
     owner: PublicKey,
     kind: Kind,

@@ -91,12 +91,6 @@ export function useDockMotion() {
   return motion;
 }
 
-export function useTabBarMinimized() {
-  const motion = useContext(DockMotionContext);
-  const fallback = useSharedValue(0);
-  return motion?.minimized ?? fallback;
-}
-
 export const LENS_SPRING = { damping: 20, mass: 0.7, stiffness: 320 };
 
 export function animateDockSelection(
@@ -151,20 +145,18 @@ export function setMinimized(
 }
 
 export function useMinimizeOnScroll() {
-  const contextMotion = useContext(DockMotionContext);
-  const hasDock = contextMotion !== null;
-  const fallbackMinimized = useSharedValue(0);
-  const fallbackTarget = useSharedValue(0);
-  const motion = contextMotion ?? {
-    minimized: fallbackMinimized,
-    target: fallbackTarget,
-  };
+  const motion = useContext(DockMotionContext);
   const { reduceMotion } = useTheme();
   const previousY = useSharedValue(0);
 
   return useAnimatedScrollHandler({
     onScroll: (event) => {
-      if (!hasDock) return;
+      if (
+        !motion ||
+        motion.profileOpen.get() ||
+        motion.committedRoute.get() === "social"
+      )
+        return;
       const maxY = Math.max(
         event.contentSize.height - event.layoutMeasurement.height,
         0,

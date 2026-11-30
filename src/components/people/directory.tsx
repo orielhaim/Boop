@@ -39,6 +39,7 @@ import {
 import { useAvatar, useAvatarVisibility } from "@/core/avatars/use-avatar";
 import { IllustratedEmptyState } from "@/components/ui/illustrated-empty-state";
 import { CompactHeader } from "@/components/ui/messenger-ui";
+import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { toNpub } from "@/core/identity/keys";
 import {
   contactByKey,
@@ -67,6 +68,7 @@ type DirectoryItem = PersonItem | { carousel: true };
 
 export function PeopleDirectory() {
   const onScroll = useMinimizeOnScroll();
+  const dockClearance = useTabBarClearance();
   const { t, i18n } = useTranslation(namespaces);
   const { colors } = useTheme();
   const [favoritesDisplay, setFavoritesDisplay] = useState(
@@ -271,6 +273,10 @@ export function PeopleDirectory() {
             contentContainerStyle={[
               styles.list,
               items.length === 0 && !term && styles.emptyList,
+              {
+                paddingBottom:
+                  dockClearance + (items.length === 0 && !term ? space.sm : 72),
+              },
             ]}
             ListEmptyComponent={
               term ? (
@@ -507,9 +513,8 @@ const styles = StyleSheet.create({
   list: {
     paddingHorizontal: space.lg,
     paddingTop: space.sm,
-    paddingBottom: 72,
   },
-  emptyList: { flexGrow: 1, paddingBottom: space.sm },
+  emptyList: { flexGrow: 1 },
   row: {
     flexDirection: "row",
     alignItems: "center",

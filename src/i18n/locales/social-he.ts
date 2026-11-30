@@ -129,7 +129,6 @@ export const socialHe = {
   library: "פידים ורשימות",
   profile: "פרופיל",
   myProfile: "הפרופיל הציבורי שלך",
-  thread: "שרשור",
   compose: "כתיבת פוסט",
   offline: "אין חיבור לאינטרנט. מוצגים פוסטים שמורים.",
   unavailable: "הפיד שלך אינו זמין כרגע.",
@@ -147,7 +146,6 @@ export const socialHe = {
   loadMore: "טעינת פוסטים נוספים",
   retry: "ניסיון חוזר",
   commandUnavailable: "לא ניתן לעדכן את הפיד. כדאי לנסות שוב.",
-  viewConversation: "הצגת השרשור המלא",
   openLink: "פתיחת קישור חיצוני",
   cancel: "ביטול",
   emptyStates: {

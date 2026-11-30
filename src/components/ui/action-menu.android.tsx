@@ -6,7 +6,7 @@ import {
   SelectableDropdownMenuItem,
   Text,
 } from "@expo/ui/jetpack-compose";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Icon } from "@/components/ui/icon";
 import type { ActionMenuProps } from "./action-menu";
@@ -14,20 +14,75 @@ import { useTheme } from "@/theme";
 
 const popupProperties = { clippingEnabled: true, focusable: true };
 
-export function ActionMenu({
+function MenuTrigger({
+  label,
+  value,
+  children,
+  open = false,
+  onPress,
+}: Pick<ActionMenuProps, "label" | "value" | "children"> & {
+  open?: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityValue={{ text: value }}
+      accessibilityState={{ expanded: open }}
+      onPress={onPress}
+    >
+      {children}
+    </Pressable>
+  );
+}
+
+export function ActionMenu(props: ActionMenuProps) {
+  const [mounted, setMounted] = useState(false);
+  if (!props.mountOnOpen || mounted)
+    return <MountedActionMenu {...props} initiallyOpen={mounted} />;
+  return (
+    <View style={props.style}>
+      <MenuTrigger
+        label={props.label}
+        value={props.value}
+        onPress={() => setMounted(true)}
+      >
+        {props.children}
+      </MenuTrigger>
+    </View>
+  );
+}
+
+function MountedActionMenu({
   label,
   value,
   style,
   actions,
   onSelect,
   children,
-}: ActionMenuProps) {
+  initiallyOpen,
+}: ActionMenuProps & { initiallyOpen: boolean }) {
   const { colors, theme } = useTheme();
   const [open, setOpen] = useState(false);
+  const pendingOpen = useRef(initiallyOpen);
 
   return (
     <View style={style}>
-      <Host matchContents colorScheme={theme} seedColor={colors.accent}>
+      <Host
+        matchContents
+        colorScheme={theme}
+        seedColor={colors.accent}
+        onLayoutContent={
+          initiallyOpen
+            ? ({ nativeEvent: { width, height } }) => {
+                if (!pendingOpen.current || width <= 0 || height <= 0) return;
+                pendingOpen.current = false;
+                setOpen(true);
+              }
+            : undefined
+        }
+      >
         <DropdownMenu
           expanded={open}
           onDismissRequest={() => setOpen(false)}
@@ -37,15 +92,16 @@ export function ActionMenu({
         >
           <DropdownMenu.Trigger>
             <RNHostView matchContents>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={label}
-                accessibilityValue={{ text: value }}
-                accessibilityState={{ expanded: open }}
-                onPress={() => setOpen(true)}
+              <MenuTrigger
+                label={label}
+                value={value}
+                open={open}
+                onPress={() => {
+                  if (!pendingOpen.current) setOpen(true);
+                }}
               >
                 {children}
-              </Pressable>
+              </MenuTrigger>
             </RNHostView>
           </DropdownMenu.Trigger>
           <DropdownMenu.Items>
@@ -59,6 +115,7 @@ export function ActionMenu({
                   <SelectableDropdownMenuItem
                     key={id ?? title}
                     selected={state === "on"}
+                    enabled={!attributes?.disabled}
                     shapes={{ index, count: actions.length }}
                     colors={{
                       textColor: colors.text,
@@ -95,6 +152,7 @@ export function ActionMenu({
               return (
                 <DropdownMenuItem
                   key={id ?? title}
+                  enabled={!attributes?.disabled}
                   onClick={select}
                   elementColors={
                     attributes?.destructive

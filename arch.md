@@ -589,8 +589,9 @@ Use `SocialWindow` as the authoritative feed presentation model.
 
 Use the existing route preloading to prepare the initial Social feed and a
 bounded number of adjacent feed windows before selection. Preloaded windows
-render the local cache and start suspended. Only the active, visible window
-requests live relay data. Opening Social and switching feeds must present the
+render the local cache and start suspended. An empty home feed can briefly
+prepare with bounded relay history queries before focus. Only the active, visible
+window subscribes to live relay data. Opening Social and switching feeds must present the
 prepared content immediately while synchronization runs asynchronously, without
 blocking loading screens or indicators during normal navigation.
 
@@ -832,9 +833,9 @@ Discover opens from the verified public cache. When the cache is empty or stale,
 
 The public graph stores edges from verified contact lists. Mutes apply through moderation. The separate personalization model stores bounded, decaying interest weights in the account's encrypted database. It learns from Social interactions and deliberate foreground reading and exploration. Explicit hide decisions apply to Discover. Turning personalization off suspends learning and removes graph and interest boosts. Reset clears the learned weights and Discover hide decisions. Neither control changes follows, published events or the public cache.
 
-On device, Discover ranks eligible root posts by freshness, content quality, bounded unique-author engagement, graph distance and interest confidence. Diversity reranking limits repeated authors and near-identical recommendations and reserves opportunities for unfamiliar authors. Suggestions come from ranked public posts and known public community definitions. Following remains chronological.
+Discover requires four verified likes from distinct people or two verified direct replies from distinct people for posts by anyone the viewer does not follow directly. The viewer's own posts are exempt. The viewer's own activity and the post author's activity do not satisfy the threshold. The SDK applies the threshold even when personalization is disabled and checks that the qualifying activity is included in the presented engagement. Discover gives engagement and content quality more weight than freshness, with graph distance and interest confidence as additional signals. Diversity reranking limits repeated authors and near-identical recommendations and reserves opportunities for unfamiliar authors. Suggestions come from ranked public posts and known public community definitions. Following remains chronological.
 
-Discover loads cached posts immediately and distinguishes a completed empty sample from partial or failed reads. Personalized candidates, visible post identifiers and private signals do not shape automatic Discover relay requests. Explicit navigation can use the destination's normal public lookup. Feed windows keep accepted ordering stable and use pending content to offer reranking. Older pages remain chronological and keep their independent acceptance boundary.
+Discover loads cached posts immediately and distinguishes a completed empty sample from partial or failed reads. Bounded engagement lookups use posts from the fixed public relay sample. Personalized candidates, visible post identifiers and private signals do not shape automatic Discover relay requests. Explicit navigation can use the destination's normal public lookup. Feed windows keep accepted ordering stable and use pending content to offer reranking. Older pages remain chronological and keep their independent acceptance boundary.
 
 See the SDK guide for the host contract. [Social SDK developer guide](packages/boop-social/docs.md)
 

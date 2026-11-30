@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -140,6 +141,18 @@ fn note(keys: &Keys, time: u64, content: &str) -> Event {
         content,
     ))
     .unwrap()
+}
+
+fn discover_reaction(actor: &Keys, post: &Event, content: &str) -> Event {
+    EventBuilder::new(Kind::Reaction, content)
+        .custom_created_at(post.created_at)
+        .tag(Tag::event(post.id))
+        .finalize(actor)
+        .unwrap()
+}
+
+fn discover_likes(post: &Event) -> [Event; 4] {
+    std::array::from_fn(|_| discover_reaction(&Keys::generate(), post, "+"))
 }
 
 #[rstest]
@@ -1059,6 +1072,11 @@ async fn discover_cold_start_reads_signed_posts_and_distinguishes_empty_from_off
         now - 6,
         "MkF2Y0U5b1BIQTVtcWVoWUhWdElmS0VYdkxudHVpRWhlNkR6MFFUSWFybDVpRDRZV0JHZ2JVUVFYWkdObA==",
     );
+    let recent_unproven = note(
+        &Keys::generate(),
+        now - 1,
+        "A newer field note with no readers yet",
+    );
     let profile = EventBuilder::new(
         Kind::Metadata,
         r#"{"name":"radio","display_name":"Radio Builder"}"#,
@@ -1068,7 +1086,18 @@ async fn discover_cold_start_reads_signed_posts_and_distinguishes_empty_from_off
     .unwrap();
     let mut eligible = TestRelay::run(
         History::Eose,
-        vec![spam.clone(), opaque, useful.clone(), profile],
+        [
+            vec![
+                spam.clone(),
+                opaque,
+                useful.clone(),
+                profile,
+                recent_unproven.clone(),
+            ],
+            discover_likes(&useful).to_vec(),
+            discover_likes(&spam).to_vec(),
+        ]
+        .concat(),
         false,
     )
     .await;
@@ -1092,8 +1121,16 @@ async fn discover_cold_start_reads_signed_posts_and_distinguishes_empty_from_off
         .unwrap();
     let window = session
         .clone()
-        .open_feed(FeedSource::Discover, 8, SocialCancellation::new())
+        .open_browsing_feed(
+            r#"{"kind":"discover"}"#.into(),
+            8,
+            SocialCancellation::new(),
+        )
         .await
+        .unwrap();
+    assert!(window.snapshot().unwrap().posts.is_empty());
+    window
+        .set_activity(boop_social::WindowActivity::Preparing, Vec::new())
         .unwrap();
     let loaded = wait_window(&window, |snapshot| !snapshot.posts.is_empty()).await;
     assert_eq!(
@@ -1104,12 +1141,9 @@ async fn discover_cold_start_reads_signed_posts_and_distinguishes_empty_from_off
             .collect::<Vec<_>>(),
         [useful.id.to_hex()]
     );
-    assert!(
-        !loaded
-            .posts
-            .iter()
-            .any(|post| post.id == spam.id.to_hex() || post.id == blocked_source.id.to_hex())
-    );
+    assert!(!loaded.posts.iter().any(|post| post.id == spam.id.to_hex()
+        || post.id == blocked_source.id.to_hex()
+        || post.id == recent_unproven.id.to_hex()));
     let request = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let request = eligible.requests.recv().await.unwrap();
@@ -1136,24 +1170,52 @@ async fn discover_cold_start_reads_signed_posts_and_distinguishes_empty_from_off
     })
     .await;
     assert_eq!(named.posts[0].id, loaded.posts[0].id);
-    let profile_request = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let request = eligible.requests.recv().await.unwrap();
-            if request
-                .kinds
-                .as_ref()
-                .is_some_and(|kinds| kinds.contains(&Kind::Metadata))
-            {
-                return request;
+    let (profile_request, engagement_request) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut metadata = None;
+            let mut engagement = None;
+            while metadata.is_none() || engagement.is_none() {
+                let request = eligible.requests.recv().await.unwrap();
+                if request
+                    .kinds
+                    .as_ref()
+                    .is_some_and(|kinds| kinds.contains(&Kind::Metadata))
+                {
+                    metadata = Some(request);
+                } else if request
+                    .kinds
+                    .as_ref()
+                    .is_some_and(|kinds| kinds.contains(&Kind::Reaction))
+                    && !request.generic_tags.is_empty()
+                {
+                    engagement = Some(request);
+                }
             }
-        }
-    })
-    .await
-    .unwrap();
+            (metadata.unwrap(), engagement.unwrap())
+        })
+        .await
+        .unwrap();
     assert!(profile_request.since.is_none());
     let authors = profile_request.authors.unwrap();
-    assert_eq!(authors.len(), 1);
-    assert!(authors.contains(&writer.public_key()));
+    assert_eq!(
+        authors,
+        BTreeSet::from([writer.public_key(), recent_unproven.pubkey])
+    );
+    assert!(engagement_request.as_json().contains(&useful.id.to_hex()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(350), eligible.live_requests.recv())
+            .await
+            .is_err(),
+        "preparing Discover must not open a live subscription"
+    );
+    window
+        .set_activity(boop_social::WindowActivity::Focused, Vec::new())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), eligible.live_requests.recv())
+        .await
+        .expect("focused Discover should open a live subscription")
+        .unwrap();
+    assert_eq!(window.snapshot().unwrap().posts[0].id, useful.id.to_hex());
     window.close_window();
     let cached = session
         .clone()
@@ -1211,6 +1273,232 @@ async fn discover_cold_start_reads_signed_posts_and_distinguishes_empty_from_off
 
 #[rstest]
 #[tokio::test]
+async fn repost_and_quote_activity_lists_each_verified_actor_once(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let now = Timestamp::now().as_secs();
+    let target = note(&Keys::generate(), now - 5, "post");
+    let both = Keys::generate();
+    let quote_only = Keys::generate();
+    let repost_only = Keys::generate();
+    let repost = |actor: &Keys, time| {
+        EventBuilder::new(Kind::Repost, "")
+            .tag(Tag::event(target.id))
+            .custom_created_at(Timestamp::from(time))
+            .finalize(actor)
+            .unwrap()
+    };
+    let quote = |actor: &Keys, time| {
+        EventBuilder::new(Kind::TextNote, "A useful point")
+            .tag(Tag::parse(["q", &target.id.to_hex()]).unwrap())
+            .custom_created_at(Timestamp::from(time))
+            .finalize(actor)
+            .unwrap()
+    };
+    for event in [
+        target.clone(),
+        repost(&both, now - 4),
+        repost(&both, now - 3),
+        quote(&both, now - 2),
+        quote(&quote_only, now - 1),
+        repost(&repost_only, now),
+    ] {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let details = session
+        .clone()
+        .engagement_details(
+            boop_social::ContentTarget::Event {
+                id: target.id.to_hex(),
+            },
+            boop_social::EngagementDetailKind::RepostsAndQuotes,
+            3,
+            false,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!details.scan_limited);
+    assert_eq!(
+        details
+            .entries
+            .into_iter()
+            .map(|entry| (entry.author, (entry.reposted, entry.quoted)))
+            .collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([
+            (both.public_key().to_hex(), (true, true)),
+            (quote_only.public_key().to_hex(), (false, true)),
+            (repost_only.public_key().to_hex(), (true, false)),
+        ])
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn discover_requires_independent_engagement_and_prioritizes_it_over_recency(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let now = Timestamp::now().as_secs();
+    let author = Keys::generate();
+    let repeat = Keys::generate();
+    let old = note(
+        &Keys::generate(),
+        now - 4 * 86_400,
+        "The repaired telescope has a stable mount",
+    );
+    let recent = note(
+        &Keys::generate(),
+        now - 2,
+        "Notes on a short trail through the valley",
+    );
+    let discussed = note(
+        &Keys::generate(),
+        now - 10,
+        "Patterns in the migration of coastal birds",
+    );
+    let unproven = note(
+        &author,
+        now - 1,
+        "My collected observations from this morning",
+    );
+    let reply = |target: &Event, actor: &Keys, content| {
+        EventBuilder::new(Kind::TextNote, content)
+            .custom_created_at(Timestamp::from(now))
+            .tag(Tag::parse(["e", &target.id.to_hex(), "", "reply"]).unwrap())
+            .finalize(actor)
+            .unwrap()
+    };
+    let events = [
+        vec![
+            old.clone(),
+            recent.clone(),
+            discussed.clone(),
+            unproven.clone(),
+            reply(
+                &discussed,
+                &Keys::generate(),
+                "I saw the same migration pattern last year",
+            ),
+            reply(&discussed, &Keys::generate(), "Our observations agree"),
+            reply(&unproven, &repeat, "Interesting observations"),
+            reply(&unproven, &repeat, "One more thought"),
+        ],
+        discover_likes(&recent).to_vec(),
+        (0..12)
+            .map(|_| discover_reaction(&Keys::generate(), &old, "+"))
+            .collect(),
+        vec![
+            discover_reaction(&repeat, &unproven, "+"),
+            discover_reaction(&repeat, &unproven, "❤️"),
+            discover_reaction(&Keys::generate(), &unproven, "+"),
+            discover_reaction(&Keys::generate(), &unproven, "+"),
+            discover_reaction(&Keys::generate(), &unproven, "🔥"),
+            discover_reaction(&author, &unproven, "+"),
+            discover_reaction(&signer.0, &unproven, "+"),
+        ],
+    ]
+    .concat();
+    for event in events {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    session
+        .clone()
+        .action_json(
+            r#"{"kind":"personalization_enable","enabled":false}"#.into(),
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let window = session
+        .clone()
+        .open_feed(FeedSource::Discover, 8, SocialCancellation::new())
+        .await
+        .unwrap();
+    let first = window.snapshot().unwrap();
+    assert_eq!(first.posts[0].id, old.id.to_hex());
+    assert_eq!(
+        first
+            .posts
+            .iter()
+            .map(|post| post.id.clone())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([old.id.to_hex(), recent.id.to_hex(), discussed.id.to_hex()]),
+    );
+    assert!(!first.info.next_cached);
+    let fourth_actor = Keys::generate();
+    let decisive_like = discover_reaction(&fourth_actor, &unproven, "+");
+    session
+        .clone()
+        .ingest_event(decisive_like.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let ready = wait_window(&window, |snapshot| {
+        snapshot.info.pending.eligibility_changed
+    })
+    .await;
+    assert_eq!(ready.posts, first.posts);
+    window.clone().jump_to_start(ready.revision).await.unwrap();
+    let admitted = window.snapshot().unwrap();
+    let shown = admitted
+        .posts
+        .iter()
+        .find(|post| post.id == unproven.id.to_hex())
+        .unwrap();
+    assert!(
+        shown
+            .engagement
+            .reactions
+            .iter()
+            .any(|item| { item.reaction.text == "❤️" && item.known_count >= 4 })
+    );
+    let withdrawal = EventBuilder::new(Kind::EventDeletion, "")
+        .tag(Tag::event(decisive_like.id))
+        .finalize(&fourth_actor)
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(withdrawal.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let cleaned = wait_window(&window, |snapshot| {
+        snapshot
+            .posts
+            .iter()
+            .all(|post| post.id != unproven.id.to_hex())
+    })
+    .await;
+    assert_eq!(
+        cleaned.posts,
+        admitted
+            .posts
+            .into_iter()
+            .filter(|post| post.id != unproven.id.to_hex())
+            .collect::<Vec<_>>()
+    );
+    window.close_window();
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn discover_learning_is_account_local_and_only_reorders_on_acceptance(
     #[future(awt)] account: TestAccount,
 ) {
@@ -1244,7 +1532,15 @@ async fn discover_learning_is_account_local_and_only_reorders_on_acceptance(
         "weather",
         "Morning clouds across the valley",
     );
-    for event in [&example, &related, &neutral] {
+    let neutral_likes = discover_likes(&neutral);
+    for event in [
+        [example.clone(), related.clone(), neutral.clone()].to_vec(),
+        discover_likes(&example).to_vec(),
+        discover_likes(&related).to_vec(),
+        neutral_likes.to_vec(),
+    ]
+    .concat()
+    {
         session
             .clone()
             .ingest_event(event.as_json(), SocialCancellation::new())
@@ -1313,6 +1609,13 @@ async fn discover_learning_is_account_local_and_only_reorders_on_acceptance(
         .ingest_event(neutral.as_json(), SocialCancellation::new())
         .await
         .unwrap();
+    for event in &neutral_likes {
+        other
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
     let fresh = other
         .open_feed(FeedSource::Discover, 2, SocialCancellation::new())
         .await
@@ -1402,6 +1705,12 @@ async fn discover_limits_author_dominance_and_pages_without_reordering_the_ranke
             &format!("A field discovery from expedition number {index}"),
         ));
     }
+    let engagement = candidates
+        .iter()
+        .filter(|event| matches!(event.kind, Kind::TextNote | Kind::Comment))
+        .flat_map(discover_likes)
+        .collect::<Vec<_>>();
+    candidates.extend(engagement);
     for event in &candidates {
         session
             .clone()
@@ -1445,6 +1754,13 @@ async fn discover_limits_author_dominance_and_pages_without_reordering_the_ranke
         .ingest_event(live.as_json(), SocialCancellation::new())
         .await
         .unwrap();
+    for event in discover_likes(&live) {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
     let pending = wait_window(&discover, |snapshot| snapshot.info.pending.count == 1).await;
     assert_eq!(pending.posts, paged.posts);
     discover.close_window();
@@ -2542,6 +2858,7 @@ async fn discover_uses_graph_as_a_signal_without_requiring_second_degree_edges(
     let popular_note = note(&popular, time, "popular");
     let recent_note = note(&recent, time + 1, "recent");
     let outsider_note = note(&outsider, time + 2, "out of scope");
+    let direct_note = note(&alice, time + 3, "from a direct follow");
     for event in [
         list(&signer.0, Kind::ContactList, &[&alice, &bob], 0),
         list(&alice, Kind::ContactList, &[&popular, &recent], 0),
@@ -2549,7 +2866,11 @@ async fn discover_uses_graph_as_a_signal_without_requiring_second_degree_edges(
         popular_note.clone(),
         recent_note.clone(),
         outsider_note.clone(),
-    ] {
+        direct_note.clone(),
+    ]
+    .into_iter()
+    .chain(discover_likes(&outsider_note))
+    {
         session
             .clone()
             .ingest_event(event.as_json(), SocialCancellation::new())
@@ -2582,15 +2903,43 @@ async fn discover_uses_graph_as_a_signal_without_requiring_second_degree_edges(
         .await
         .unwrap();
     let before = window.snapshot().unwrap();
-    assert_eq!(before.posts.len(), 3);
-    assert_ne!(before.posts[0].id, outsider_note.id.to_hex());
+    assert_eq!(
+        before
+            .posts
+            .iter()
+            .map(|post| post.id.clone())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([direct_note.id.to_hex(), outsider_note.id.to_hex()])
+    );
+    for reaction in discover_likes(&recent_note) {
+        session
+            .clone()
+            .ingest_event(reaction.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let available = wait_window(&window, |snapshot| {
+        snapshot.info.pending.eligibility_changed
+    })
+    .await;
+    window
+        .clone()
+        .jump_to_start(available.revision)
+        .await
+        .unwrap();
+    let admitted = window.snapshot().unwrap();
+    assert!(
+        admitted
+            .posts
+            .iter()
+            .any(|post| post.id == recent_note.id.to_hex())
+    );
     let mute = list(&signer.0, Kind::MuteList, &[&popular], 2);
     session
         .clone()
         .ingest_event(mute.as_json(), SocialCancellation::new())
         .await
         .unwrap();
-    let muted = wait_window(&window, |snapshot| snapshot.posts.len() == 2).await;
     let relationship = session
         .clone()
         .graph_relationship(popular.public_key().to_hex(), SocialCancellation::new())
@@ -2598,18 +2947,6 @@ async fn discover_uses_graph_as_a_signal_without_requiring_second_degree_edges(
         .unwrap();
     assert_eq!(relationship.publicly_muted, Some(true));
     assert_eq!(relationship.distance, Some(2));
-    assert!(
-        muted
-            .posts
-            .iter()
-            .any(|post| post.id == recent_note.id.to_hex())
-    );
-    assert!(
-        muted
-            .posts
-            .iter()
-            .any(|post| post.id == outsider_note.id.to_hex())
-    );
     let replacement = list(&alice, Kind::ContactList, &[&popular], 3);
     session
         .clone()
@@ -2625,14 +2962,34 @@ async fn discover_uses_graph_as_a_signal_without_requiring_second_degree_edges(
             .candidates
             .is_empty()
     );
-    let before_jump = window.snapshot().unwrap();
-    assert_eq!(before_jump.posts, muted.posts);
+    let unfollow = list(&signer.0, Kind::ContactList, &[&bob], 4);
+    session
+        .clone()
+        .ingest_event(unfollow.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let before_jump = wait_window(&window, |snapshot| snapshot.posts.len() == 2).await;
+    assert!(
+        before_jump
+            .posts
+            .iter()
+            .all(|post| post.id != direct_note.id.to_hex())
+    );
     window
         .clone()
         .jump_to_start(before_jump.revision)
         .await
         .unwrap();
-    assert_eq!(window.snapshot().unwrap().posts.len(), 2);
+    assert_eq!(
+        window
+            .snapshot()
+            .unwrap()
+            .posts
+            .iter()
+            .map(|post| post.id.clone())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([recent_note.id.to_hex(), outsider_note.id.to_hex()])
+    );
     let known = session
         .clone()
         .graph_connections(
@@ -2663,7 +3020,8 @@ async fn discover_uses_graph_as_a_signal_without_requiring_second_degree_edges(
         .graph_relationship(alice_key.clone(), SocialCancellation::new())
         .await
         .unwrap();
-    assert_eq!(relationship.distance, Some(1));
+    assert_eq!(relationship.follows, Some(false));
+    assert_eq!(relationship.distance, None);
     let withdrawal = alice
         .sign_event(UnsignedEvent::new(
             alice.public_key(),
@@ -2837,6 +3195,33 @@ async fn cached_window_pages_colliding_ids_and_replays_after_cancel_or_gap(
         .unwrap();
     assert_eq!(details.entries.len(), 1);
     assert_eq!(details.entries[0].event_id, reaction.id.to_hex());
+    let target_id = nostr::prelude::EventId::from_hex(&ids[2]).unwrap();
+    let other = Keys::generate();
+    for (actor, content) in [(&reactor, "❤"), (&other, "🔥"), (&other, "-")] {
+        let event = EventBuilder::new(Kind::Reaction, content)
+            .tag(Tag::event(target_id))
+            .finalize(actor)
+            .unwrap();
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let likes = session
+        .clone()
+        .engagement_details(
+            boop_social::ContentTarget::Event { id: ids[2].clone() },
+            boop_social::EngagementDetailKind::Likes,
+            10,
+            false,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(likes.entries.len(), 1);
+    assert_eq!(likes.entries[0].author, reactor.public_key().to_hex());
+    assert_eq!(likes.entries[0].reaction.as_ref().unwrap().text, "❤️");
     for _ in 0..7 {
         window
             .clone()

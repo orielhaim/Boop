@@ -203,7 +203,8 @@ impl SocialEngine {
                     {
                         return Err(SocialError::Filesystem);
                     }
-                    crate::storage::clear_public_files(&directory)
+                    crate::storage::clear_public_files(&directory)?;
+                    remove_directory(&directory.join(crate::media_cache::DIRECTORY))
                 } else {
                     remove_directory(&directory)
                 }

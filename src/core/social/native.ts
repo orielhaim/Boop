@@ -319,13 +319,14 @@ export function browseSocial(
 
 export function openSocialMedia(
   handle: SocialSessionHandle,
+  postId: string,
   attachment: SocialAttachment,
   signal?: AbortSignal,
 ) {
   return cancellable(signal, async (cancellationId) => {
     const result = await native().socialOpenMedia(
       handle.generation,
-      JSON.stringify(attachment),
+      JSON.stringify({ post_id: postId, attachment }),
       cancellationId,
     );
     const { id } = handleSchema.parse(result);
@@ -389,7 +390,7 @@ export class SocialWindow {
   }
 
   activity(
-    activity: "suspended" | "visible" | "focused",
+    activity: "suspended" | "preparing" | "visible" | "focused",
     visibleIds: string[] = [],
   ) {
     return socialCall(() =>
