@@ -1,6 +1,6 @@
 import { GaussianBlurView } from "expo-backdrop";
 import type { ReactNode } from "react";
-import { StyleSheet, View, type ViewProps } from "react-native";
+import { Platform, StyleSheet, type ViewProps } from "react-native";
 import Animated, {
   useAnimatedProps,
   useAnimatedStyle,
@@ -13,8 +13,8 @@ const AnimatedBlur = Animated.createAnimatedComponent(GaussianBlurView);
 export function DockMorph({
   clarity,
   blur = 18,
-  minScale,
   fade = true,
+  minScale,
   reduceMotion,
   children,
   style,
@@ -23,8 +23,8 @@ export function DockMorph({
   style?: AnimatedProps<ViewProps>["style"];
   clarity: SharedValue<number>;
   blur?: number;
-  minScale: number;
   fade?: boolean;
+  minScale: number;
   reduceMotion: boolean;
   children: ReactNode;
 }) {
@@ -37,23 +37,25 @@ export function DockMorph({
       ],
     };
   });
-  const animatedProps = useAnimatedProps(() => ({
-    blurRadius: reduceMotion ? 0 : blur * (1 - clarity.get()),
-  }));
-  if (reduceMotion) {
-    return (
-      <Animated.View {...props} style={[style, appearance]}>
-        {children}
-      </Animated.View>
-    );
-  }
+  const animatedProps = useAnimatedProps(() => {
+    const value = clarity.get();
+    const radius = blur * (1 - value);
+    return {
+      blurRadius:
+        reduceMotion || radius <= 0.02 || (fade && value <= 0.01) ? 0 : radius,
+    };
+  });
   return (
     <Animated.View {...props} style={[style, appearance]}>
-      <AnimatedBlur animatedProps={animatedProps} style={styles.fill}>
-        <View style={styles.fill}>{children}</View>
-      </AnimatedBlur>
+      {reduceMotion || Platform.OS === "web" ? (
+        children
+      ) : (
+        <AnimatedBlur animatedProps={animatedProps} style={styles.content}>
+          {children}
+        </AnimatedBlur>
+      )}
     </Animated.View>
   );
 }
 
-const styles = StyleSheet.create({ fill: { flex: 1 } });
+const styles = StyleSheet.create({ content: { flex: 1 } });

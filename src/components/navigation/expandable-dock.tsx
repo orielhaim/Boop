@@ -14,6 +14,7 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   cancelAnimation,
   interpolateColor,
+  useAnimatedReaction,
   useAnimatedStyle,
   useDerivedValue,
   useSharedValue,
@@ -100,7 +101,7 @@ export function ExpandableDock({
   onTabSelect,
   ...props
 }: DockProps) {
-  const { colors, reduceMotion, theme } = useTheme();
+  const { colors, reduceMotion, reduceTransparency, theme } = useTheme();
   const motion = useDockMotion();
   const tabNames = useMemo(() => items.map(({ name }) => name), [items]);
   const insets = useSafeAreaInsets();
@@ -115,10 +116,6 @@ export function ExpandableDock({
   const closedFrame = resolveDockFrame(width, 0, 0, rtl);
   const openAccount = resolveDockFrame(width, 1, 0, rtl).profile;
   const collapsedNav = closedFrame.nav;
-  const closedAvatarX = closedFrame.profile.x + AVATAR_INSET;
-  const openAvatarX =
-    openAccount.x +
-    (rtl ? openAccount.width - AVATAR_INSET - AVATAR_SIZE : AVATAR_INSET);
   const stripWidth = Math.max(0, collapsedNav.width - STRIP_INSET * 2);
   const itemCount = Math.max(items.length, 1);
   const itemWidth = stripWidth / itemCount;
@@ -141,10 +138,15 @@ export function ExpandableDock({
   const setProfile = useCallback(
     (open: boolean) => {
       setProfileOpen(open);
-      motion.profileProgress.set(
-        reduceMotion ? Number(open) : withSpring(Number(open), MORPH_SPRING),
-      );
-      if (open) setMinimized(motion, 0, reduceMotion);
+      scheduleOnUI(() => {
+        "worklet";
+        if (motion.profileExpanded.get() === open && !reduceMotion) return;
+        motion.profileExpanded.set(open);
+        if (open) setMinimized(motion, 0, reduceMotion);
+        motion.profileProgress.set(
+          reduceMotion ? Number(open) : withSpring(Number(open), MORPH_SPRING),
+        );
+      });
     },
     [motion, reduceMotion],
   );
@@ -167,6 +169,32 @@ export function ExpandableDock({
   }, [closeProfile, hidden, interactive, profileOpen]);
 
   const press = useSharedValue(0);
+  const slideVelocity = useSharedValue(0);
+  useAnimatedReaction(
+    () => {
+      const position = motion.slideIndex.get();
+      return {
+        position,
+        time: performance.now(),
+        moving:
+          !reduceMotion &&
+          !motion.dragging.get() &&
+          position !== motion.slideTarget.get(),
+      };
+    },
+    (current, previous) => {
+      if (!current.moving || !previous) {
+        slideVelocity.set(0);
+        return;
+      }
+      const elapsed = current.time - previous.time;
+      if (current.position !== previous.position && elapsed > 0) {
+        slideVelocity.set(
+          (1000 * (current.position - previous.position)) / elapsed,
+        );
+      }
+    },
+  );
   const dragOriginX = useSharedValue(0);
   const dragOriginIndex = useSharedValue(0);
   const detent = useSharedValue(-1);
@@ -209,17 +237,19 @@ export function ExpandableDock({
     };
   });
   const pressure = useDerivedValue(() => {
-    if (reduceMotion || stripClarity.get() <= 0.5)
-      return { surface: 0, content: 0 };
+    if (reduceMotion || reduceTransparency) return { surface: 0, content: 0 };
     return dockLensIntensity(
-      motion.slideIndex.get(),
-      motion.slideTarget.get(),
+      motion.dragging.get()
+        ? 0
+        : motion.slideTarget.get() - motion.slideIndex.get(),
+      motion.dragging.get()
+        ? motion.dragVelocity.get() / Math.max(1, itemWidth)
+        : slideVelocity.get(),
       press.get(),
+      stripClarity.get(),
     );
   });
-  const lensIntensity = useDerivedValue(
-    () => pressure.get().surface * stripClarity.get(),
-  );
+  const lensIntensity = useDerivedValue(() => pressure.get().surface);
   const lensScene = useDerivedValue(() => {
     const shape = thumb.get();
     return {
@@ -230,9 +260,7 @@ export function ExpandableDock({
       light: { x: shape.x + shape.width / 2 + GLASS_BLEED, y: 0 },
     };
   });
-  const contentLensIntensity = useDerivedValue(
-    () => pressure.get().content * stripClarity.get(),
-  );
+  const contentLensIntensity = useDerivedValue(() => pressure.get().content);
   const contentLensScene = useDerivedValue(() => {
     if (contentLensIntensity.get() <= 0.01) return { shapes: [] };
     const shape = thumb.get();
@@ -260,9 +288,7 @@ export function ExpandableDock({
     const select = (index: number) => {
       "worklet";
       const name = tabNames[index];
-      if (name === undefined) return;
-      if (!reduceMotion) motion.pageIntent.set(name);
-      scheduleOnRN(onTabSelect, name);
+      if (name !== undefined) scheduleOnRN(onTabSelect, name);
     };
     const lift = (next: number) => {
       "worklet";
@@ -291,7 +317,7 @@ export function ExpandableDock({
         const index = collapsed
           ? motion.selectedIndex.get()
           : pickIndex(absoluteX);
-        if (motion.profileProgress.get() > 0.5) scheduleOnRN(closeProfile);
+        if (motion.profileExpanded.get()) scheduleOnRN(closeProfile);
         setMinimized(motion, 0, reduceMotion);
         cancelAnimation(motion.slideIndex);
         dragOriginX.set(absoluteX);
@@ -346,7 +372,7 @@ export function ExpandableDock({
       .onEnd(({ absoluteX }, success) => {
         if (!success) return;
         lift(0);
-        if (motion.profileProgress.get() > 0.5) {
+        if (motion.profileExpanded.get()) {
           scheduleOnRN(closeProfile);
         } else if (motion.minimized.get() > 0.5) {
           setMinimized(motion, 0, reduceMotion);
@@ -398,15 +424,9 @@ export function ExpandableDock({
     top: (frame.get().nav.height - EXPANDED_HEIGHT) / 2,
   }));
   const avatarStyle = useAnimatedStyle(() => {
-    const { profile } = frame.get();
-    const center = profile.x + (profile.width - AVATAR_SIZE) / 2;
-    const p = profileClarity.get();
+    const { avatar } = frame.get();
     return {
-      left:
-        frame.get().scroll > 0
-          ? center
-          : closedAvatarX + (openAvatarX - closedAvatarX) * p,
-      top: profile.y + (profile.height - AVATAR_SIZE) / 2,
+      transform: [{ translateX: avatar.x }, { translateY: avatar.y }],
     };
   });
 
@@ -435,8 +455,23 @@ export function ExpandableDock({
           preset="dock"
           scene={scene}
           shapeCount={2}
+          enabled={interactive && !hidden}
           style={styles.glass}
         />
+        {!androidDock && !reduceTransparency && (
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.glass, lensAppearance]}
+          >
+            <GlassRenderer
+              preset="lens"
+              scene={lensScene}
+              shapeCount={1}
+              enabled={interactive && !hidden}
+              style={StyleSheet.absoluteFill}
+            />
+          </Animated.View>
+        )}
         <Animated.View
           pointerEvents="none"
           style={[
@@ -451,8 +486,7 @@ export function ExpandableDock({
             thumbAppearance,
           ]}
         >
-          {/* Android refracts the tab artwork over the dock's existing backdrop. */}
-          {androidDock && (
+          {androidDock && !reduceTransparency && (
             <Animated.View
               style={[
                 styles.thumbRelief,
@@ -464,25 +498,12 @@ export function ExpandableDock({
             />
           )}
         </Animated.View>
-        {!androidDock && (
-          <Animated.View
-            pointerEvents="none"
-            style={[styles.glass, lensAppearance]}
-          >
-            <GlassRenderer
-              preset="lens"
-              scene={lensScene}
-              shapeCount={1}
-              style={StyleSheet.absoluteFill}
-            />
-          </Animated.View>
-        )}
         <GestureDetector gesture={gesture}>
           <Animated.View style={[styles.clip, navStyle]} collapsable={false}>
             <DockContentLens
               scene={contentLensScene}
               intensity={contentLensIntensity}
-              enabled={!reduceMotion}
+              enabled={!reduceMotion && interactive && !hidden}
               style={StyleSheet.absoluteFill}
               pointerEvents="box-none"
             >
@@ -557,7 +578,14 @@ export function ExpandableDock({
               closeProfile();
               onSettingsPress();
             }}
-            style={[styles.details, { direction }]}
+            style={[
+              styles.details,
+              {
+                direction,
+                width: openAccount.width,
+                ...(rtl ? { right: 0 } : { left: 0 }),
+              },
+            ]}
           >
             <DockMorph
               clarity={profileClarity}
@@ -631,11 +659,12 @@ export function ExpandableDock({
           >
             <DockMorph
               clarity={avatarClarity}
-              minScale={0.9}
               blur={14}
               fade={false}
+              minScale={0.9}
               reduceMotion={reduceMotion}
-              style={styles.avatarContent}
+              pointerEvents="none"
+              style={styles.avatarArtwork}
             >
               {accountAvatar}
             </DockMorph>
@@ -787,14 +816,14 @@ const styles = StyleSheet.create({
     borderRadius: THUMB_HEIGHT / 2,
     borderWidth: StyleSheet.hairlineWidth,
   },
+  thumbReliefDark: {
+    borderColor: "rgba(255,255,255,0.18)",
+    boxShadow: "0px 2px 6px rgba(0,0,0,0.45), 0px 5px 12px rgba(0,0,0,0.18)",
+  },
   thumbReliefLight: {
     borderColor: "rgba(65,73,87,0.22)",
     boxShadow:
       "0px 2px 5px rgba(32,42,59,0.17), 0px 5px 12px rgba(32,42,59,0.09)",
-  },
-  thumbReliefDark: {
-    borderColor: "rgba(255,255,255,0.18)",
-    boxShadow: "0px 2px 6px rgba(0,0,0,0.45), 0px 5px 12px rgba(0,0,0,0.18)",
   },
   tabButton: {
     flex: 1,
@@ -825,12 +854,16 @@ const styles = StyleSheet.create({
     height: EXPANDED_HEIGHT,
   },
   glyphButton: { flex: 1, justifyContent: "center", alignItems: "center" },
-  avatar: { position: "absolute", width: AVATAR_SIZE, height: AVATAR_SIZE },
-  avatarContent: { width: AVATAR_SIZE, height: AVATAR_SIZE },
-  details: {
+  avatar: {
     position: "absolute",
     left: 0,
-    right: 0,
+    top: 0,
+    width: AVATAR_SIZE,
+    height: AVATAR_SIZE,
+  },
+  avatarArtwork: { width: AVATAR_SIZE, height: AVATAR_SIZE },
+  details: {
+    position: "absolute",
     top: 0,
     height: EXPANDED_HEIGHT,
     paddingStart: AVATAR_INSET + AVATAR_SIZE + 10,

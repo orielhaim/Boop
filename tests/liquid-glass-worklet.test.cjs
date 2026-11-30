@@ -14,7 +14,7 @@ function loadEngineFile(name, loadDependency = require) {
 
 test("the Expo worklet transform preserves geometry helpers on the first render", () => {
   const materials = loadEngineFile("material.ts");
-  const { packScene, packSceneOptics } = loadEngineFile(
+  const { GLASS_SCENE_HEADER, packScene, packSceneOptics } = loadEngineFile(
     "geometry.ts",
     (name) => (name === "./material" ? materials : require(name)),
   );
@@ -30,10 +30,14 @@ test("the Expo worklet transform preserves geometry helpers on the first render"
       },
     ],
   };
-  expect(packScene(frame).slice(7)).toEqual([
-    4, 8, 48, 24, 12, 12, 12, 12, 0, 0,
+  expect(packScene(frame).slice(GLASS_SCENE_HEADER)).toEqual([
+    4, 8, 48, 24, 12, 12, 12, 12, 0, 0, 12, 12, 12, 12,
   ]);
-  expect(packSceneOptics(frame, materials.glassMaterials.clear)[22]).toBe(5);
+  expect(
+    packSceneOptics(frame, materials.glassMaterials.clear)[
+      materials.GLASS_MATERIAL_STRIDE
+    ],
+  ).toBe(5);
 });
 
 test("Android glass recovers when Expo registers the native module after startup", () => {
@@ -64,10 +68,22 @@ test("Android glass recovers when Expo registers the native module after startup
     (name) => dependencies[name] ?? require(name),
   );
 
-  expect(getGlassCapabilities().backend).toBe("opaque");
+  expect(getGlassCapabilities()).toMatchObject({
+    backend: "opaque",
+    fallbackReason: "android-module-unavailable",
+  });
   expect(registeredViews).toEqual([]);
-  nativeModule = { supportsRecordedBackdrop: true };
-  expect(getGlassCapabilities().backend).toBe("android-render-node");
+  nativeModule = { supportsRecordedBackdrop: true, packingVersion: 1 };
+  expect(getGlassCapabilities()).toMatchObject({
+    backend: "opaque",
+    packingVersion: 1,
+    fallbackReason: "packing-version-mismatch",
+  });
+  nativeModule = { supportsRecordedBackdrop: true, packingVersion: 2 };
+  expect(getGlassCapabilities()).toMatchObject({
+    backend: "android-render-node",
+    packingVersion: 2,
+  });
   expect(getGlassCapabilities().backend).toBe("android-render-node");
   expect(registeredViews).toEqual(["GlassBackdropView", "GlassOpticsView"]);
 });

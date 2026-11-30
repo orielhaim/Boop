@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import {
   MAX_GLASS_SHAPES,
+  GLASS_SCENE_HEADER,
+  GLASS_SHAPE_STRIDE,
   packScene,
   packSceneOptics,
   smoothUnion,
@@ -12,6 +14,7 @@ import {
   packMaterial,
   resolveGlassMaterial,
 } from "../src/material";
+import { createGlassMorphScene } from "../src/motion";
 
 test("smooth union closes a narrow gap and preserves distant contours", () => {
   expect(smoothUnion(2, 2, 16)).toBe(-2);
@@ -24,20 +27,29 @@ test("scene holds bounded shape and light slots in renderer-local units", () => 
   const packed = packScene({
     shapes: [
       { ...shape, width: 0 },
-      { ...shape, radius: [2, 4, 8, 12], kind: "continuous", rotation: 0.5 },
+      {
+        ...shape,
+        radius: [2, 4, 8, 12],
+        radiusY: 6,
+        kind: "continuous",
+        rotation: 0.5,
+      },
     ],
     mergeSmoothness: 12,
+    fieldSmoothing: 3,
+    materialSmoothness: 7,
     lights: [
       { x: 3, y: 9, intensity: 0.7 },
       { x: 8, y: 12, intensity: 0.3 },
     ],
   });
   expect(packed).toEqual([
-    12, 3, 9, 0.7, 8, 12, 0.3, 10, 20, 50, 30, 2, 4, 8, 12, 0.5, 2,
+    12, 3, 9, 0.7, 8, 12, 0.3, 3, 7, 10, 20, 50, 30, 2, 4, 8, 12, 0.5, 2, 6, 6,
+    6, 6,
   ]);
   expect(
     packScene({ shapes: Array.from({ length: 20 }, () => shape) }),
-  ).toHaveLength(7 + 10 * MAX_GLASS_SHAPES);
+  ).toHaveLength(GLASS_SCENE_HEADER + GLASS_SHAPE_STRIDE * MAX_GLASS_SHAPES);
 });
 
 test("velocity stretches the shape in local axes while preserving its center", () => {
@@ -73,6 +85,9 @@ test("material interpolation blends every packed optical parameter and preserves
     blurRadius: 15,
     tint: [0, 0.5, 0, 0.8],
     opacity: 0.5,
+    lensProfile: 1,
+    outerRefraction: 20,
+    faceFill: [0.4, 0.5, 0.6, 0.2],
   });
   const expected = packMaterial(a).map(
     (value, i) => (value + packMaterial(b)[i]) / 2,
@@ -84,4 +99,50 @@ test("material interpolation blends every packed optical parameter and preserves
   }
   expect(interpolateGlassMaterial(a, b, -1)).toEqual(a);
   expect(interpolateGlassMaterial(a, b, 2)).toEqual(b);
+});
+
+test("morph retains the source center, independent radius axes, and channel endpoints", () => {
+  const origin = { x: 20, y: 10, width: 60, height: 32, radius: 16 };
+  const destination = {
+    x: 80,
+    y: 40,
+    width: 250,
+    height: 170,
+    radius: [24, 30, 32, 34] as const,
+    radiusY: 40,
+  };
+  const options = {
+    origin,
+    destination,
+    incoming: { x: 55, y: 26, radiusX: 10, radiusY: 14 },
+    sourceMaterial: glassMaterials.clear,
+    destinationMaterial: glassMaterials.frosted,
+    fieldSmoothing: 8,
+  };
+  const middle = createGlassMorphScene({
+    ...options,
+    progress: { geometry: 0.5, content: 0.75, optics: 0, merge: 0.5 },
+  });
+  expect(middle.scene.shapes[0]).toMatchObject({
+    x: 35,
+    y: 18,
+    width: 30,
+    height: 16,
+  });
+  expect(middle.scene.shapes[1]).toMatchObject({
+    radius: [17, 20, 21, 22],
+    radiusY: 27,
+  });
+  expect(middle.scene.fieldSmoothing).toBe(4);
+  expect(middle.scene.material).toBe(glassMaterials.clear);
+  expect(middle.contentProgress).toBe(0.75);
+
+  const rest = createGlassMorphScene({
+    ...options,
+    progress: { geometry: 1, content: 1, optics: 1, merge: 0 },
+  });
+  expect(rest.scene.shapes[0]).toMatchObject({ width: 0, height: 0 });
+  expect(rest.scene.shapes[1]).toEqual(destination);
+  expect(rest.scene.fieldSmoothing).toBe(0);
+  expect(rest.scene.material).toBe(glassMaterials.frosted);
 });

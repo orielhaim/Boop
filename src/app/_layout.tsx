@@ -26,6 +26,11 @@ import { CallIndicator } from "@/components/calls/call-indicator";
 import { DeviceBadge } from "@/components/devices/presentation";
 import { DeviceSecurityBanner } from "@/components/devices/security-banner";
 import { GlassProvider } from "@/components/glassyui/glass-provider";
+import {
+  AnchoredOverlayBackground,
+  AnchoredOverlayHost,
+  AnchoredOverlayProvider,
+} from "@/components/glassyui/lib/anchored-overlay";
 import { MarmotChatLists } from "@/components/messages/marmot-chat-lists";
 import { IdentitySheetProvider } from "@/components/people/identity-sheet";
 import { LockScreen } from "@/components/settings/lock-screen";
@@ -288,12 +293,15 @@ function BootSurface({ children }: { children: ReactNode }) {
         },
       }}
     >
-      <StatusBar style={theme === "dark" ? "light" : "dark"} />
-      <View
-        style={[styles.root, { backgroundColor: openingPalette[theme].base }]}
-      >
-        {children}
-      </View>
+      <AnchoredOverlayProvider>
+        <StatusBar style={theme === "dark" ? "light" : "dark"} />
+        <AnchoredOverlayBackground
+          style={[styles.root, { backgroundColor: openingPalette[theme].base }]}
+        >
+          {children}
+        </AnchoredOverlayBackground>
+        <AnchoredOverlayHost />
+      </AnchoredOverlayProvider>
     </ThemeProvider>
   );
 }

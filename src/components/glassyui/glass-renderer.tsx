@@ -27,6 +27,7 @@ export function DockContentLens({
   intensity: SharedValue<number>;
 }) {
   const { colors, preferences } = useGlassTheme();
+  const passthrough = useDerivedValue(() => intensity.get() <= 0.01);
   const opticalScene = useDerivedValue(() => ({
     ...scene.get(),
     material: {
@@ -41,6 +42,7 @@ export function DockContentLens({
       {...props}
       enabled={props.enabled !== false && !preferences.reduceTransparency}
       scene={opticalScene}
+      passthrough={passthrough}
       matteColor={colors.dock.opaque}
     />
   );
@@ -78,6 +80,15 @@ export function GlassRenderer({
         ...glassMaterials.lens,
         refractionDepth: 16,
         thickness: 8,
+        lensProfile: 1,
+        outerRefraction: 3.5,
+        fresnelStrength: 0.68,
+        highlightWidth: 1.8,
+        rimIntensity: dark ? 0.22 : 0.15,
+        outerRimIntensity: 0.1,
+        outerRimWidth: 1.2,
+        rimAngle: -0.35,
+        vibrantHighlight: 0.4,
         tint: [r, g, b, dark ? 0.19 : 0.12] as const,
         outerShadow: 0.07,
       }
@@ -88,6 +99,11 @@ export function GlassRenderer({
         thickness: 7,
         fresnelStrength: dark ? 0.6 : 0.25,
         specularIntensity: 0.32,
+        rimIntensity: dark ? 0.1 : 0.08,
+        outerRimIntensity: 0.06,
+        outerRimWidth: 1.2,
+        rimAngle: -0.3,
+        vibrantHighlight: 0.4,
         innerShadow: 0.13,
         outerShadow: dark ? 0.15 : 0.04,
         brightness: dark ? 0.84 : 1,

@@ -54,6 +54,7 @@ export const GlassSurface = forwardRef<
     const { colors, preferences } = useGlassTheme();
     const cinematic = preset === "cinematic";
     const shape = StyleSheet.flatten(style);
+    const continuous = shape?.borderCurve === "continuous";
     const base = numericRadius(shape?.borderRadius, radius.control);
     const corners: GlassCorners = [
       numericRadius(shape?.borderTopLeftRadius, base),
@@ -90,10 +91,12 @@ export const GlassSurface = forwardRef<
                 : colors.shadow,
           },
           style,
-          { borderCurve: "circular" },
         ]}
         enabled={!preferences.reduceTransparency}
-        shape={{ radius: corners, kind: "roundedRect" }}
+        shape={{
+          radius: corners,
+          kind: continuous ? "continuous" : "roundedRect",
+        }}
         material={{
           ...optics[preset],
           tint: tint ? [red, green, blue, 0.92] : glassTint(fill),
