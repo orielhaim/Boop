@@ -452,6 +452,9 @@ export function createNostrRelays(signer: NDKSigner) {
     },
     findInbox,
     findCallInbox,
+    cancelCallDiscovery() {
+      callInboxes.clear();
+    },
     lookupLists,
     safeTargets,
     setRetiredHosts(hosts: readonly string[]) {

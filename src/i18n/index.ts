@@ -21,6 +21,7 @@ export const namespaces = [
   "downloads",
   "audio",
   "devices",
+  "social",
 ] as const satisfies readonly (keyof (typeof resources)["en"])[];
 
 export const languages = ["en", "he"] as const;

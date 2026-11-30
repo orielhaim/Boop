@@ -94,9 +94,9 @@ export default function MessengerLayout() {
                 overlay: ProfilePhotoControls,
               }}
             />
-            <BlankStack.Screen name="connect" options={modal} />
             <BlankStack.Screen name="add-contact" options={modal} />
             <BlankStack.Protected guard={chats}>
+              <BlankStack.Screen name="connect" options={modal} />
               <BlankStack.Screen
                 name="chat/[key]"
                 dangerouslySingular={(_, params) =>

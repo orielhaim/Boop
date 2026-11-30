@@ -4,7 +4,6 @@ import { settings } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 
-const key = "chat.enabled";
 const presentationKey = "chat.presentation";
 const groupCreationKey = (group: string) => `chat.created.${group}`;
 
@@ -36,7 +35,6 @@ function readPresentation(db: Database): ChatPresentation {
 }
 
 export function createChatPreferences(db: Database) {
-  let enabled = preference(db, key) !== "false";
   const listeners = new Set<() => void>();
   const presentationListeners = new Set<() => void>();
   let presentation = readPresentation(db);
@@ -117,13 +115,6 @@ export function createChatPreferences(db: Database) {
         .int()
         .positive()
         .safeParse(preference(db, groupCreationKey(group))).data;
-    },
-    enabled: () => enabled,
-    setEnabled(value: boolean) {
-      if (enabled === value) return;
-      setPreference(db, key, String(value));
-      enabled = value;
-      for (const listener of listeners) listener();
     },
     subscribe(listener: () => void) {
       listeners.add(listener);

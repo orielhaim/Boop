@@ -34,6 +34,12 @@ import { countSecurityItems } from "@/components/devices/presentation";
 
 const categoryRows = [
   {
+    category: "features",
+    titleKey: "settings:featuresAndLayout",
+    detailKey: "settings:categoryFeaturesHelp",
+    route: "/settings/features",
+  },
+  {
     category: "appearance",
     titleKey: "settings:appearance",
     detailKey: "settings:categoryAppearanceHelp",
@@ -269,9 +275,9 @@ export default function Settings() {
               </Ink>
             </View>
             {[
-              categoryRows.slice(0, 5),
-              categoryRows.slice(5, 9),
-              categoryRows.slice(9),
+              categoryRows.slice(0, 6),
+              categoryRows.slice(6, 10),
+              categoryRows.slice(10),
             ].map((group) => (
               <ListGroup key={group[0]?.category} dividers="none">
                 {group.map((row) => (

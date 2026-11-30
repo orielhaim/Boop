@@ -18,6 +18,7 @@ enum AccountTransitionOperation {
 public final class BoopMarmotModule: Module {
   private let runtime = Runtime()
   private let socialLifecycleGate = SocialTransitionGate()
+  private let socialBridge = SocialBridge()
   private let socialOwnerLock = NSLock()
   private var storedSocialOwner: SocialNativeOwner?
   private var draftStages: Set<String> = [] // Guarded by uploadLock.
@@ -92,6 +93,126 @@ public final class BoopMarmotModule: Module {
   public func definition() -> ModuleDefinition {
     Name("BoopMarmot")
     Events("windowChanged", "windowClosed", "attachmentProgress", "directorySearchResults", "relayLiveness", "blockedUsers", "backupRestore", "accountSecurityEvent")
+    AsyncFunction("socialActivate") { (account: String) async throws -> String in
+      return try await socialProtocolCall {
+        guard account.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+          throw problem("SocialInvalidArgument")
+        }
+        let session = try await self.activateSocialForNativeOwner(account: account)
+        await self.socialBridge.install(session)
+        return String(session.generation())
+      }
+    }
+    AsyncFunction("socialSetAuthorization") { (generation: String, enabled: Bool, unlocked: Bool) async throws in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        try await self.setSocialAuthorizationForNativeOwner(current: session, enabled: enabled, unlocked: unlocked)
+      }
+    }
+    AsyncFunction("socialConfigureRelays") { (generation: String, relays: [[String: Any]]) async throws in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        let config = try relays.map { relay -> RelayConfig in
+          guard let url = relay["url"] as? String,
+            let read = relay["read"] as? Bool,
+            let write = relay["write"] as? Bool,
+            let discovery = relay["discovery"] as? Bool else { throw problem("SocialInvalidArgument") }
+          return RelayConfig(url: url, read: read, write: write, discovery: discovery)
+        }
+        try await session.configureRelays(relays: config)
+      }
+    }
+    AsyncFunction("socialRetire") { (generation: String) async throws in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        session.invalidate()
+        await self.socialBridge.retire(generation)
+        try await self.existingSocialHost()?.retire(account: session.account())
+      }
+    }
+    AsyncFunction("socialOpenFeed") { (generation: String, size: Int, cancellationId: String) async throws -> Document in
+      return try await socialProtocolCall {
+        guard (1...40).contains(size) else { throw problem("SocialInvalidArgument") }
+        let session = try await self.socialBridge.session(generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let window = try await session.openFeed(source: .following, pageSize: UInt32(size), cancellation: token)
+        return try await self.socialBridge.opened(generation, window: window)
+      }
+    }
+    AsyncFunction("socialOpenThread") { (generation: String, eventId: String, size: Int, cancellationId: String) async throws -> Document in
+      return try await socialProtocolCall {
+        guard (1...80).contains(size), eventId.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+          throw problem("SocialInvalidArgument")
+        }
+        let session = try await self.socialBridge.session(generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let window = try await session.openThread(target: .event(id: eventId), limit: UInt32(size), cancellation: token)
+        return try await self.socialBridge.opened(generation, window: window)
+      }
+    }
+    AsyncFunction("socialWindowSnapshot") { (generation: String, id: String) async throws -> Document in
+      return try await socialProtocolCall {
+        let window = try await self.socialBridge.window(generation, id: id)
+        let snapshot = try window.snapshot()
+        _ = try await self.socialBridge.window(generation, id: id)
+        return socialSnapshot(snapshot)
+      }
+    }
+    AsyncFunction("socialWindowObserve") { (generation: String, id: String, revisionGeneration: String, sequence: String, cancellationId: String) async throws -> Document in
+      return try await socialProtocolCall {
+        let window = try await self.socialBridge.window(generation, id: id)
+        let revision = try socialRevision(revisionGeneration, sequence)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let update = try await window.observe(after: revision, cancellation: token)
+        _ = try await self.socialBridge.window(generation, id: id)
+        switch update {
+        case .snapshot(let snapshot): return ["kind": "snapshot", "snapshot": socialSnapshot(snapshot)]
+        case .delta(let delta): return ["kind": "delta", "delta": socialDelta(delta)]
+        }
+      }
+    }
+    AsyncFunction("socialWindowCommand") { (generation: String, id: String, command: String, revisionGeneration: String, sequence: String) async throws -> Document in
+      return try await socialProtocolCall {
+        let window = try await self.socialBridge.window(generation, id: id)
+        let revision = try socialRevision(revisionGeneration, sequence)
+        let next: WindowRevision
+        switch command {
+        case "next": next = try await window.loadNext(revision: revision)
+        case "previous": next = try await window.loadPrevious(revision: revision)
+        case "refresh": next = try await window.refresh(revision: revision)
+        case "jump": next = try await window.jumpToStart(revision: revision).revision
+        default: throw problem("SocialInvalidArgument")
+        }
+        _ = try await self.socialBridge.window(generation, id: id)
+        return socialRevisionDocument(next)
+      }
+    }
+    AsyncFunction("socialWindowActivity") { (generation: String, id: String, activity: String, visibleIds: [String]) async throws in
+      try await socialProtocolCall {
+        let window = try await self.socialBridge.window(generation, id: id)
+        let mode: WindowActivity
+        switch activity {
+        case "suspended": mode = .suspended
+        case "visible": mode = .visible
+        case "focused": mode = .focused
+        default: throw problem("SocialInvalidArgument")
+        }
+        try window.setActivity(activity: mode, visiblePostIds: visibleIds)
+      }
+    }
+    AsyncFunction("socialCloseWindow") { (generation: String, id: String) async throws in
+      try await socialProtocolCall {
+        try await self.socialBridge.close(generation, id: id)
+      }
+    }
+    AsyncFunction("socialCancel") { (cancellationId: String) async throws in
+      try await socialProtocolCall {
+        await self.socialBridge.cancel(cancellationId)
+      }
+    }
     OnAppEntersBackground {
       self.directoryLock.withLock { self.observations.values.filter { !$0.accountScoped }.forEach { $0.task?.cancel() } }
       let (pending, generation) = self.attachmentLock.withLock { () -> ([AttachmentCancellation], UInt64) in

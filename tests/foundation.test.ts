@@ -83,7 +83,7 @@ test("requires a secure relay URL", () => {
     expect(relayUrl.safeParse(invalid).success).toBe(false);
   }
 });
-test("Expo Router discovers the primary routes including the optional Calls tab", () => {
+test("Expo Router discovers the feature tabs and the separate launch route", () => {
   const context = Object.assign(() => ({}), {
     keys: () =>
       Array.from(
@@ -123,8 +123,10 @@ test("Expo Router discovers the primary routes including the optional Calls tab"
   const tabs = messenger?.children.find((route) => route.route === "(tabs)");
   expect(tabs?.children.map((route) => route.route).sort()).toEqual([
     "calls",
+    "chats",
     "index",
     "people",
+    "social",
   ]);
   expect(
     messenger?.children
@@ -139,6 +141,7 @@ test("Expo Router discovers the primary routes including the optional Calls tab"
     "connections/media-storage",
     "devices",
     "edit-profile",
+    "features",
     "identity",
     "identity-keys",
     "identity/backup",

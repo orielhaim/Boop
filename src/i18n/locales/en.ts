@@ -1,8 +1,10 @@
 import { speechEn } from "./speech-en";
 import { devicesEn } from "./devices-en";
+import { socialEn } from "./social-en";
 
 export const en = {
   devices: devicesEn,
+  social: socialEn,
   speech: speechEn,
   translation: {
     onDevice: "On-device translation",
@@ -205,6 +207,8 @@ export const en = {
     dialogActionFailed: "Could not complete the action. Try again.",
   },
   navigation: {
+    social: "Social",
+    showPrimaryTabs: "Return to primary tabs",
     calls: "Calls",
     messages: "Messages",
     contacts: "Contacts",
@@ -1079,9 +1083,30 @@ export const en = {
     favoritesBoring: "Boring",
     favoritesCool: "Cool",
     favoritesDisplaySaveError: "Could not save the Favorites display setting.",
-    separateCallsTab: "Show Calls in the bottom bar",
-    defaultScreen: "Default screen on launch",
-    saveCallNavigationError: "Could not save call navigation settings.",
+    featuresAndLayout: "Features & Layout",
+    categoryFeaturesHelp: "Choose your features and arrange the dock.",
+    featuresTitle: "Features",
+    layoutTitle: "Dock layout",
+    featureHelp_chats:
+      "Private, encrypted messages and groups. Turn off to disconnect Chats and keep your messages and drafts on this device.",
+    featureHelp_calls:
+      "Voice and video calls. Turn off to stop making and receiving calls.",
+    featureHelp_social:
+      "A public Nostr feed. Turn off to disconnect Social and keep your follows, posts, and drafts.",
+    disableCallsTitle: "Turn off Calls?",
+    disableCallsMessage: "Your current call will end.",
+    endCallAndDisable: "End call and turn off",
+    moveDockEarlier: "Move earlier in the dock",
+    moveDockLater: "Move later in the dock",
+    reorderDockHint:
+      "Drag to reorder the main tabs or move Social to either side.",
+    separateCallsTab: "Separate Calls tab",
+    separateCallsTabHelp: "When off, call history appears in People.",
+    restoreDockLayout: "Restore default arrangement",
+    featureLaunchDestination: "Open on launch",
+    featureLaunchFallback:
+      "Boop opens {{destination}} while your preferred feature is off.",
+    saveFeaturesError: "Could not save Features & Layout.",
     publicAddress: "Public address",
     yourAddress: "Your Boop address",
     addressCopied: "Address copied.",
@@ -1246,7 +1271,6 @@ export const en = {
     nobody: "Nobody",
     initiatedOnly: "Only people I’ve contacted first",
     messageRequests: "Message requests",
-    chatsHelp: "Turning this off disconnects chats completely.",
     pendingRequests: "Pending Requests",
     requestsCount: "Pending Requests ({{count}})",
     requestsHelp:

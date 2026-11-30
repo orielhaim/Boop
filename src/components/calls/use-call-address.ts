@@ -4,7 +4,7 @@ import { parsePublicKey } from "@/core/identity/keys";
 import { useLocal } from "@/services/local-context";
 
 export function useCallAddress() {
-  const { identity, lock, privacy } = useLocal();
+  const { identity, lock, privacy, features } = useLocal();
   const submitted = useRef(false);
 
   return (address: string) => {
@@ -13,7 +13,13 @@ export function useCallAddress() {
     if (!key) return "contacts:invalidAddress";
     if (key === identity.publicKey) return "contacts:ownAddress";
     const { active, locked } = lock.getState();
-    if (!active || locked || privacy.isBlocked(key)) return "calls:unavailable";
+    if (
+      !features.getSnapshot().enabled.calls ||
+      !active ||
+      locked ||
+      privacy.isBlocked(key)
+    )
+      return "calls:unavailable";
 
     submitted.current = true;
     router.replace({ pathname: "/call/[key]", params: { key } });

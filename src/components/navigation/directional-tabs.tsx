@@ -1,5 +1,12 @@
 import { TabSlot, type TabSlotProps } from "expo-router/ui";
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AppState, type ViewStyle } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import Animated, {
@@ -30,8 +37,9 @@ export function DirectionalTabs({
 }) {
   const frame = useSharedValue<TabFrame>({ to: active, sign: 1 });
   const progress = useSharedValue(1);
-  const { pageIntent } = useDockMotion();
-  const committed = useSharedValue(active);
+  const orderKey = useMemo(() => order.join("\u0000"), [order]);
+  const previousOrderKey = useRef(orderKey);
+  const { pageIntent, committedRoute } = useDockMotion();
   const foreground = useSharedValue(true);
   const ready = useSharedValue<readonly string[]>([]);
   const [warm, setWarm] = useState(false);
@@ -42,12 +50,30 @@ export function DirectionalTabs({
   }, []);
 
   useLayoutEffect(() => {
+    const orderChanged = previousOrderKey.current !== orderKey;
+    previousOrderKey.current = orderKey;
     scheduleOnUI(() => {
       "worklet";
-      pageIntent.set(undefined);
-      committed.set(active);
+      committedRoute.set(active);
+      if (orderChanged || pageIntent.get() === active)
+        pageIntent.set(undefined);
+      if (orderChanged) {
+        ready.set(ready.get().filter((name) => order.includes(name)));
+        cancelAnimation(progress);
+        progress.set(1);
+        frame.set({ to: active, sign: 1 });
+      }
     });
-  }, [active, committed, pageIntent]);
+  }, [
+    active,
+    committedRoute,
+    frame,
+    order,
+    orderKey,
+    pageIntent,
+    progress,
+    ready,
+  ]);
 
   useAnimatedReaction(
     () => {
@@ -58,7 +84,7 @@ export function DirectionalTabs({
         to:
           !instant && requested && ready.get().includes(requested)
             ? requested
-            : committed.get(),
+            : committedRoute.get(),
       };
     },
     ({ to, instant }) => {
@@ -103,9 +129,10 @@ export function DirectionalTabs({
   const render = useCallback<NonNullable<TabSlotProps["renderFn"]>>(
     (descriptor, { isFocused, loaded }) => {
       const { name } = descriptor.route;
+      if (!order.includes(name)) return null;
       if (
         !isFocused &&
-        !(warm && warmRoutes.includes(name)) &&
+        !((warm || name === "social") && warmRoutes.includes(name)) &&
         (!loaded || !order.includes(name))
       )
         return null;

@@ -1,8 +1,10 @@
 import { speechHe } from "./speech-he";
 import { devicesHe } from "./devices-he";
+import { socialHe } from "./social-he";
 
 export const he = {
   devices: devicesHe,
+  social: socialHe,
   speech: speechHe,
   translation: {
     excluded: "שפות שלא יתורגמו",
@@ -199,6 +201,8 @@ export const he = {
     closeSheet: "סגירת החלונית",
   },
   navigation: {
+    social: "חברתי",
+    showPrimaryTabs: "חזרה ללשוניות הראשיות",
     calls: "שיחות",
     messages: "הודעות",
     contacts: "אנשי קשר",
@@ -1059,9 +1063,31 @@ export const he = {
     favoritesBoring: "משעמם",
     favoritesCool: "מגניב",
     favoritesDisplaySaveError: "לא ניתן לשמור את הגדרת תצוגת המועדפים.",
-    separateCallsTab: "הצגת שיחות בסרגל התחתון",
-    defaultScreen: "מסך ברירת המחדל בפתיחה",
-    saveCallNavigationError: "לא ניתן לשמור את הגדרות הניווט לשיחות.",
+    featuresAndLayout: "תכונות ופריסה",
+    categoryFeaturesHelp: "בחירת תכונות וסידור הסרגל התחתון.",
+    featuresTitle: "תכונות",
+    layoutTitle: "פריסת הסרגל",
+    featureHelp_chats:
+      "הודעות וקבוצות פרטיות ומוצפנות. כיבוי מנתק את הצ׳אטים ושומר את ההודעות והטיוטות במכשיר.",
+    featureHelp_calls:
+      "שיחות קול ווידאו. כיבוי מפסיק את האפשרות להוציא ולקבל שיחות.",
+    featureHelp_social:
+      "פיד Nostr ציבורי. כיבוי מנתק את הפיד ושומר על המעקבים, הפוסטים והטיוטות.",
+    disableCallsTitle: "לכבות את השיחות?",
+    disableCallsMessage: "השיחה הנוכחית תסתיים.",
+    endCallAndDisable: "סיום השיחה וכיבוי",
+    moveDockEarlier: "העברה לתחילת הסרגל",
+    moveDockLater: "העברה לסוף הסרגל",
+    reorderDockHint:
+      "אפשר לגרור כדי לסדר את הלשוניות הראשיות או להעביר את הלשונית החברתית לצדן השני.",
+    separateCallsTab: "לשונית נפרדת לשיחות",
+    separateCallsTabHelp:
+      "כשהאפשרות כבויה, היסטוריית השיחות מופיעה במסך אנשים.",
+    restoreDockLayout: "שחזור פריסת ברירת המחדל",
+    featureLaunchDestination: "מסך בפתיחה",
+    featureLaunchFallback:
+      "Boop נפתח במסך {{destination}} כשהתכונה המועדפת כבויה.",
+    saveFeaturesError: "לא ניתן לשמור את התכונות והפריסה.",
     publicAddress: "כתובת ציבורית",
     yourAddress: "כתובת ה־Boop שלך",
     addressCopied: "הכתובת הועתקה.",
@@ -1221,7 +1247,6 @@ export const he = {
     nobody: "אף אחד",
     initiatedOnly: "רק אנשים שפניתי אליהם קודם",
     messageRequests: "בקשות להודעות",
-    chatsHelp: "כיבוי האפשרות מנתק את הצ׳אטים לגמרי.",
     pendingRequests: "בקשות ממתינות",
     requestsCount: "בקשות ממתינות ({{count}})",
     requestsHelp:

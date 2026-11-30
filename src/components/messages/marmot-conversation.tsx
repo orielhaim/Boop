@@ -134,7 +134,11 @@ import {
   saveOpenLaterSubmission,
 } from "@/db/open-later";
 import { namespaces } from "@/i18n";
-import { useChatPresentation, useLocal } from "@/services/local-context";
+import {
+  useChatPresentation,
+  useFeatureEnabled,
+  useLocal,
+} from "@/services/local-context";
 import { radius, space } from "@/theme";
 import { conversationMaterials, useChatAppearance } from "./appearance";
 import { GroupCallHeaderButton, MarmotActiveCall } from "./marmot-active-call";
@@ -176,7 +180,7 @@ const noVisibleMessages: ReadonlySet<string> = new Set();
 
 export function OpenMarmotDirect({ peer }: { peer: string }) {
   const { t } = useTranslation(namespaces);
-  const { marmotSession, identity, privacy, lock } = useLocal();
+  const { features, marmotSession, identity, privacy, lock } = useLocal();
   const focused = useIsFocused();
   const foreground = useSyncExternalStore(subscribeForeground, isForeground);
   useSyncExternalStore(privacy.subscribe, privacy.revision);
@@ -192,6 +196,7 @@ export function OpenMarmotDirect({ peer }: { peer: string }) {
       .then(() => {
         if (
           !active ||
+          !features.getSnapshot().enabled.chats ||
           !isForeground() ||
           lock.getState().locked ||
           privacy.isBlocked(peer)
@@ -200,7 +205,8 @@ export function OpenMarmotDirect({ peer }: { peer: string }) {
         return marmot.startDirect(peer);
       })
       .then((group) => {
-        if (active && group) router.replace(conversationRoute(group));
+        if (active && group && features.getSnapshot().enabled.chats)
+          router.replace(conversationRoute(group));
       })
       .catch((reason) => {
         if (active) setError({ reason });
@@ -208,7 +214,17 @@ export function OpenMarmotDirect({ peer }: { peer: string }) {
     return () => {
       active = false;
     };
-  }, [allowed, focused, foreground, lock, marmotSession, peer, privacy, retry]);
+  }, [
+    allowed,
+    features,
+    focused,
+    foreground,
+    lock,
+    marmotSession,
+    peer,
+    privacy,
+    retry,
+  ]);
   const title = allowed
     ? t("messages:marmot.newDirect")
     : t("messages:unavailable");
@@ -365,12 +381,14 @@ function MarmotConversationContent({
   messageTarget,
 }: MarmotConversationScreenProps) {
   const { t } = useTranslation(namespaces);
+  const callsEnabled = useFeatureEnabled("calls");
   const dialog = useDialog();
   const navigation = useNavigation();
   const {
     identity,
     privacy,
     mediaSdk,
+    features,
     lock,
     marmotViewport,
     chatPreferences,
@@ -405,7 +423,7 @@ function MarmotConversationContent({
     if (!navigation.isFocused()) return;
     if (returnsToTabs && dismiss?.({ route, immediate: true })) return;
     if (router.canGoBack()) router.back();
-    else router.replace("/");
+    else router.replace("/chats");
   }, [dismiss, navigation, returnsToTabs, route]);
   const reopenClosingRoute = useBlankStackStore(
     (stack) => stack.reopenClosingRoute,
@@ -1019,7 +1037,10 @@ function MarmotConversationContent({
     return () => cancelAnimationFrame(task);
   }, [focused, foreground, jump, lock, locked, messages, navigation]);
   const canSend = Boolean(snapshot?.canSend && !blocked && !snapshot.invited);
-  const groupCalls = useGroupCallWindow(id, keepChatWindow && !peer && canSend);
+  const groupCalls = useGroupCallWindow(
+    id,
+    callsEnabled && keepChatWindow && !peer && canSend,
+  );
   const pendingMedia = pendingMediaDraft(snapshot?.draft);
   const canCompose = canSend && !pendingMedia && !textSending;
   const canAttach = canSend && !textSending;
@@ -1180,6 +1201,7 @@ function MarmotConversationContent({
     const state = window?.getState();
     return Boolean(
       state?.status === "ready" &&
+      features.getSnapshot().enabled.chats &&
       isCurrent() &&
       state.snapshot.canSend &&
       !state.snapshot.invited &&
@@ -2102,7 +2124,7 @@ function MarmotConversationContent({
               lensTint={material.headerTint}
               style={[styles.headerCapsule, styles.headerActions]}
             >
-              {peer && !blocked && (
+              {callsEnabled && peer && !blocked && (
                 <IconButton
                   icon="phone"
                   label={t("messages:call")}
@@ -2116,7 +2138,7 @@ function MarmotConversationContent({
                   }}
                 />
               )}
-              {!peer && canSend && (
+              {callsEnabled && !peer && canSend && (
                 <GroupCallHeaderButton
                   canDispatch={() => navigation.isFocused() && canDispatch()}
                 />
@@ -2157,7 +2179,7 @@ function MarmotConversationContent({
           ]}
         />
       )}
-      {!peer && !searching && canSend ? (
+      {callsEnabled && !peer && !searching && canSend ? (
         <MarmotActiveCall
           group={id}
           discovery={groupCalls}

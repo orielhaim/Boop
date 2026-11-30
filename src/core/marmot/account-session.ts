@@ -72,6 +72,7 @@ export function createMarmotSession({
   open,
   close,
   beforeClose,
+  canOpen = () => true,
   canRetry = () => true,
 }: {
   open: (
@@ -80,6 +81,7 @@ export function createMarmotSession({
   ) => Promise<MarmotReadiness>;
   close: (pauseMessaging: boolean) => Promise<void>;
   beforeClose: () => Promise<void> | undefined;
+  canOpen?: () => boolean;
   canRetry?: () => boolean;
 }) {
   let desired: Configuration | null = null;
@@ -99,6 +101,7 @@ export function createMarmotSession({
     const { state } = getState();
     if (
       desired &&
+      canOpen() &&
       canRetry() &&
       state.status === "failed" &&
       !terminal.has(marmotErrorCode(state.cause))
@@ -114,7 +117,7 @@ export function createMarmotSession({
     recovery.cancel();
     const next = desired;
     transition = transition.then(async () => {
-      if (next !== desired) return;
+      if (next !== desired && !pauseMessaging) return;
       try {
         if ((active && active !== next) || pauseMessaging) {
           if (active) await beforeClose();
@@ -123,6 +126,7 @@ export function createMarmotSession({
         }
         if (next !== desired) return;
         if (next && active !== next) {
+          if (!canOpen()) throw new Error("AccountClosed");
           await open(next.discovery, next.mediaOrigin);
           active = next;
         }
@@ -147,6 +151,7 @@ export function createMarmotSession({
 
   return {
     start(discovery: readonly string[], mediaOrigin: string | null) {
+      if (!canOpen()) return transition;
       if (
         desired?.mediaOrigin === mediaOrigin &&
         sameRelays(discovery, desired.discovery)
@@ -176,8 +181,10 @@ export function createMarmotSession({
     revision: () => getState().revision,
     subscribe,
     async ready() {
+      if (!canOpen()) throw new Error("AccountClosed");
       await Promise.resolve();
       await transition;
+      if (!canOpen()) throw new Error("AccountClosed");
       const { state } = getState();
       if (state.status === "failed") throw state.cause;
       if (state.status !== "ready") throw new Error("AccountClosed");

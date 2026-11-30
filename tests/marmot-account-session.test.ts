@@ -157,6 +157,33 @@ test("configuration changes drain the previous session before opening its replac
   await session.stop();
 });
 
+test("a rapid Chats re-enable still pauses the previous native messaging generation", async () => {
+  let enabled = true;
+  const events: string[] = [];
+  const session = createMarmotSession({
+    canOpen: () => enabled,
+    async open() {
+      events.push("open");
+      return "local_ready";
+    },
+    async close(pauseMessaging) {
+      events.push(pauseMessaging ? "pause" : "close");
+    },
+    beforeClose() {
+      events.push("drain");
+      return undefined;
+    },
+  });
+  await session.start(discovery, null);
+  enabled = false;
+  await expect(session.ready()).rejects.toThrow("AccountClosed");
+  const stopped = session.stop(true);
+  enabled = true;
+  await Promise.all([stopped, session.start(discovery, null)]);
+  await session.ready();
+  expect(events).toEqual(["open", "drain", "pause", "open"]);
+});
+
 test("a signed-out account stays unavailable when connectivity returns", async () => {
   let attempts = 0;
   const session = createMarmotSession({

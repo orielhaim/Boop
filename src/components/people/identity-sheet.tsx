@@ -10,7 +10,7 @@ import {
   GlassSheetContent,
 } from "@/components/glassyui/glass-sheet";
 import { PeerActions } from "@/components/ui/peer-actions";
-import { useLocal } from "@/services/local-context";
+import { useChatsEnabled, useLocal } from "@/services/local-context";
 import { AddressSheetContent } from "./address-sheet";
 
 type SheetContent = "address" | "qr" | "newConversation";
@@ -32,17 +32,28 @@ export function IdentitySheetProvider({
   obscured: boolean;
   children: ReactNode;
 }) {
-  const { identity } = useLocal();
+  const { identity, features } = useLocal();
+  const chatsEnabled = useChatsEnabled();
   const [sheet, setSheet] = useState<{
     open: boolean;
     content: SheetContent;
   }>({ open: false, content: "qr" });
 
-  if (obscured && sheet.open) setSheet({ ...sheet, open: false });
+  const available =
+    !obscured && (chatsEnabled || sheet.content !== "newConversation");
+  if (!available && sheet.open) setSheet({ ...sheet, open: false });
 
-  const show = useCallback((content: SheetContent) => {
-    setSheet({ open: true, content });
-  }, []);
+  const show = useCallback(
+    (content: SheetContent) => {
+      if (
+        content === "newConversation" &&
+        !features.getSnapshot().enabled.chats
+      )
+        return;
+      setSheet({ open: true, content });
+    },
+    [features],
+  );
   const close = useCallback(
     () => setSheet((previous) => ({ ...previous, open: false })),
     [],
@@ -51,7 +62,7 @@ export function IdentitySheetProvider({
   return (
     <IdentitySheetContext.Provider value={show}>
       {children}
-      {!obscured && (
+      {available && (
         <GlassSheet open={sheet.open} onOpenChange={close}>
           <GlassSheetContent>
             {sheet.content === "newConversation" ? (

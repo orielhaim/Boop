@@ -12,68 +12,16 @@ import { Screen } from "@/components/ui/kit";
 import { setPreference } from "@/db/queries";
 import { namespaces } from "@/i18n";
 import { useLocal } from "@/services/local-context";
-import {
-  callNavigationKeys,
-  launchScreens,
-  useAppPreferences,
-} from "@/stores/preferences";
+import { useAppPreferences } from "@/stores/preferences";
 
 export default function CallsAndSounds() {
   const { t } = useTranslation(namespaces);
   const { db } = useLocal();
   const haptics = useAppPreferences((state) => state.haptics);
-  const separateCallsTab = useAppPreferences((state) => state.separateCallsTab);
-  const defaultScreen = useAppPreferences((state) => state.defaultScreen);
   const [error, setError] = useState("");
 
-  function saveNavigation(
-    choice:
-      { separateCallsTab: boolean } | { defaultScreen: typeof defaultScreen },
-  ) {
-    try {
-      if ("separateCallsTab" in choice) {
-        setPreference(
-          db,
-          callNavigationKeys.separateTab,
-          choice.separateCallsTab ? "on" : "off",
-        );
-      } else {
-        setPreference(
-          db,
-          callNavigationKeys.defaultScreen,
-          choice.defaultScreen,
-        );
-      }
-      useAppPreferences.setState(choice);
-      setError("");
-    } catch {
-      setError(t("settings:saveCallNavigationError"));
-    }
-  }
   return (
     <Screen navigationHeader={<ScreenHeader title={t("settings:calls")} />}>
-      <ListGroup>
-        <PreferenceToggle
-          title={t("settings:separateCallsTab")}
-          icon="phone"
-          value={separateCallsTab}
-          onChange={(value) => saveNavigation({ separateCallsTab: value })}
-        />
-      </ListGroup>
-      {separateCallsTab && (
-        <ListGroup title={t("settings:defaultScreen")}>
-          {launchScreens.map((screen) => (
-            <ListRow
-              key={screen}
-              title={t(
-                screen === "chats" ? "common:chats" : "navigation:calls",
-              )}
-              selected={defaultScreen === screen}
-              onPress={() => saveNavigation({ defaultScreen: screen })}
-            />
-          ))}
-        </ListGroup>
-      )}
       <ListGroup>
         <ListRow
           title={t("settings:incomingRingtone")}

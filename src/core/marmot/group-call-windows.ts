@@ -9,7 +9,11 @@ type Entry = {
   readers: number;
 };
 
-export function createGroupCallWindows(open: Open, revision: () => number) {
+export function createGroupCallWindows(
+  open: Open,
+  revision: () => number,
+  canOpen: () => boolean = () => true,
+) {
   const entries = new Map<string, Entry>();
 
   function current(group: string) {
@@ -23,9 +27,10 @@ export function createGroupCallWindows(open: Open, revision: () => number) {
 
   return {
     peek(group: string) {
-      return current(group)?.window;
+      return canOpen() ? current(group)?.window : undefined;
     },
     async acquire(group: string): Promise<Window> {
+      if (!canOpen()) throw new Error("AccountClosed");
       let entry = current(group);
       if (!entry) {
         entry = { revision: revision(), opening: open(group), readers: 0 };
@@ -45,6 +50,10 @@ export function createGroupCallWindows(open: Open, revision: () => number) {
       try {
         const window = await shared.opening;
         shared.window = window;
+        if (!canOpen() || shared.revision !== revision()) {
+          await release();
+          throw new Error("AccountClosed");
+        }
         return { ...window, close: release };
       } catch (error) {
         await release();

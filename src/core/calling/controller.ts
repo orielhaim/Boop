@@ -141,6 +141,7 @@ export function createCallController({
   hasRecord,
   tone,
   isBlocked = () => false,
+  canAct = () => true,
   authorizeGroup,
   now = Date.now,
   connectTimeout = 28_000,
@@ -158,6 +159,7 @@ export function createCallController({
   hasRecord?: (callId: string, invitationId?: string) => boolean;
   tone: (mode: "incoming" | "ringing" | "silent") => void;
   isBlocked?: (key: string) => boolean;
+  canAct?: () => boolean;
   authorizeGroup?: (group: string, peers: string[]) => Promise<boolean>;
   now?: () => number;
   connectTimeout?: number;
@@ -193,14 +195,18 @@ export function createCallController({
   }
 
   function groupAllowed(group: string, peers: string[]) {
+    if (!canAct()) return Promise.resolve(false);
     return (
       authorizeGroup?.(group, peers).catch(() => false) ??
       Promise.resolve(false)
     );
   }
 
-  const publish = (signal: CallSignal, live = () => available) =>
-    send(signal, live).catch(() => false);
+  const publish = (
+    signal: CallSignal,
+    live = () => available,
+    teardown = false,
+  ) => send(signal, () => (canAct() || teardown) && live()).catch(() => false);
 
   function response(
     type: CallResponse,
@@ -208,6 +214,7 @@ export function createCallController({
     callId: string,
     live?: () => boolean,
     invitationId?: string,
+    teardown = false,
   ) {
     const createdAt = Math.floor(now() / 1_000) * 1_000;
     return publish(
@@ -223,6 +230,7 @@ export function createCallController({
         expiresAt: createdAt + inviteLifetime,
       },
       live,
+      teardown,
     );
   }
 
@@ -349,13 +357,15 @@ export function createCallController({
   }
 
   async function connect(attempt: Attempt, answering: boolean) {
-    if (active !== attempt || now() >= attempt.invite.expiresAt) return;
+    if (!canAct() || active !== attempt || now() >= attempt.invite.expiresAt)
+      return;
     if (attempt.invite.groupId) {
       const roster = attempt.invite.conference?.roster ?? [
         attempt.base.peerKey,
       ];
       const allowed = await groupAllowed(attempt.invite.groupId, roster);
       if (
+        !canAct() ||
         active !== attempt ||
         now() >= attempt.invite.expiresAt ||
         store.getState().call?.phase === "connecting"
@@ -529,6 +539,7 @@ export function createCallController({
   }
 
   function receive(signal: CallSignal) {
+    if (!canAct()) return;
     if (signal.type === "call.join") {
       const attempt = active;
       const lobby = store.getState().groupLobby;
@@ -585,6 +596,7 @@ export function createCallController({
   function receiveAuthorized(signal: Exclude<CallSignal, JoinSignal>) {
     const receivedAt = now();
     if (
+      !canAct() ||
       isBlocked(signal.senderKey) ||
       signal.expiresAt <= receivedAt ||
       signal.recipientKey !== localKey
@@ -841,6 +853,7 @@ export function createCallController({
     const { call, participants } = store.getState();
     if (
       !available ||
+      !canAct() ||
       !attempt ||
       !media ||
       call?.phase !== "connected" ||
@@ -960,7 +973,7 @@ export function createCallController({
     isRequestingMicrophone: () => active?.microphonePrompt === true,
     inspect: () => active?.media?.inspect?.(),
     setForeground(value: boolean) {
-      available = value;
+      available = value && canAct();
       if (!value) closeLobby();
       const request = store.getState().joining;
       if (!value && request) clearJoinRequest(request);
@@ -994,6 +1007,8 @@ export function createCallController({
     },
     async dial(peerKey: string, groupId?: string) {
       if (
+        !canAct() ||
+        !available ||
         active ||
         store.getState().groupLobby ||
         store.getState().joining ||
@@ -1044,6 +1059,7 @@ export function createCallController({
     invite: inviteParticipant,
     async startGroup(groupId: string) {
       const idle = () =>
+        canAct() &&
         available &&
         !active &&
         !store.getState().groupLobby &&
@@ -1055,6 +1071,7 @@ export function createCallController({
     },
     async join(groupId: string, callId: string, routes: readonly string[]) {
       const idle = () =>
+        canAct() &&
         available &&
         !active &&
         !store.getState().joining &&
@@ -1163,7 +1180,7 @@ export function createCallController({
       active?.media?.conference?.volume(key, volume);
     },
     accept() {
-      if (active && store.getState().call?.phase === "incoming") {
+      if (canAct() && active && store.getState().call?.phase === "incoming") {
         callMetric("answer_pressed");
         void connect(active, true);
       }
@@ -1186,9 +1203,10 @@ export function createCallController({
             attempt.answeredAt === null ? "cancelled" : "completed",
           );
         attempt.timer = setTimeout(done, 600);
-        if (attempt.notifyHangup) void attempt.notifyHangup().then(done, done);
-        else done();
-        return;
+        if (attempt.notifyHangup)
+          return attempt.notifyHangup().then(done, done);
+        done();
+        return Promise.resolve();
       }
       const type =
         call?.phase === "incoming"
@@ -1204,13 +1222,23 @@ export function createCallController({
             ? "cancelled"
             : "completed",
       );
-      void response(
+      return response(
         type,
         attempt.base.peerKey,
         attempt.base.id,
         undefined,
         attempt.invite.conference?.id,
+        true,
       );
+    },
+    revoke() {
+      closeLobby();
+      const request = store.getState().joining;
+      if (request) clearJoinRequest(request);
+      const attempt = active;
+      if (!attempt) return;
+      void attempt.notifyHangup?.().catch(() => undefined);
+      finish(attempt, attempt.answeredAt === null ? "cancelled" : "completed");
     },
     mute() {
       const { call } = store.getState();

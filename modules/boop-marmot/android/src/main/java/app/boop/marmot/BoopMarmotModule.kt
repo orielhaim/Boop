@@ -25,6 +25,17 @@ import app.boop.social.ffi.IdentityKind
 import app.boop.social.ffi.ListEntry
 import app.boop.social.ffi.ListPrivacy
 import app.boop.social.ffi.SocialSession
+import app.boop.social.ffi.SocialException
+import app.boop.social.ffi.SocialWindow
+import app.boop.social.ffi.SocialCancellation
+import app.boop.social.ffi.FeedSource
+import app.boop.social.ffi.ContentTarget
+import app.boop.social.ffi.RelayConfig
+import app.boop.social.ffi.WindowActivity
+import app.boop.social.ffi.WindowRevision
+import app.boop.social.ffi.WindowSnapshot
+import app.boop.social.ffi.WindowDelta
+import app.boop.social.ffi.WindowUpdate
 import dev.ipf.marmotkit.*
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.functions.Coroutine
@@ -73,6 +84,9 @@ class BoopMarmotModule : Module() {
   private class SignerCalls(var count: Int = 0, val drained: CompletableDeferred<Unit> = CompletableDeferred())
   private val socialSignerCalls = mutableMapOf<Long, SignerCalls>()
   @Volatile private var socialOwner: SocialNativeOwner? = null
+  private val socialWindows = SocialWindowRegistry<SocialWindow>()
+  private val socialCancellations = ConcurrentHashMap<String, SocialCancellation>()
+  @Volatile private var socialBridgeSession: SocialSession? = null
   private var socialOwnerClosing = false // Guarded by this@BoopMarmotModule.
   private var marmotRuntime: Marmot? = null
   private var identityImport: Pair<String, PreparedIdentityImport>? = null
@@ -121,9 +135,128 @@ class BoopMarmotModule : Module() {
     }
   }
 
+  private fun ModuleDefinitionBuilder.defineSocial() {
+    AsyncFunction("socialActivate") Coroutine { account: String ->
+      socialProtocol {
+        if (!Regex("[0-9a-f]{64}").matches(account)) throw problem("SocialInvalidArgument")
+        val opened = activateSocialForNativeOwner(account)
+        socialWindows.activate(opened.generation()).forEach { it.closeWindow() }
+        socialBridgeSession = opened
+        opened.generation().toString()
+      }
+    }
+    AsyncFunction("socialSetAuthorization") Coroutine { generation: String, enabled: Boolean, unlocked: Boolean ->
+      socialProtocol {
+        setSocialAuthorizationForNativeOwner(socialSession(generation), enabled, unlocked)
+      }
+    }
+    AsyncFunction("socialConfigureRelays") Coroutine { generation: String, relays: List<Map<String, Any>> ->
+      socialProtocol {
+        socialSession(generation).configureRelays(relays.map { relay ->
+          RelayConfig(
+            url = relay["url"] as? String ?: throw problem("SocialInvalidArgument"),
+            read = relay["read"] as? Boolean ?: throw problem("SocialInvalidArgument"),
+            write = relay["write"] as? Boolean ?: throw problem("SocialInvalidArgument"),
+            discovery = relay["discovery"] as? Boolean ?: throw problem("SocialInvalidArgument"),
+          )
+        })
+      }
+    }
+    AsyncFunction("socialRetire") Coroutine { generation: String ->
+      socialProtocol {
+        val active = socialSession(generation)
+        active.invalidate()
+        socialWindows.retire(active.generation()).forEach { it.closeWindow() }
+        socialCancellations.values.forEach { it.cancel() }
+        socialCancellations.clear()
+        socialOwner?.retire(active.account())
+        if (socialBridgeSession === active) socialBridgeSession = null
+      }
+    }
+    AsyncFunction("socialOpenFeed") Coroutine { generation: String, size: Int, cancellationId: String ->
+      socialProtocol {
+        val active = socialSession(generation)
+        val token = socialCancellation(cancellationId)
+        try {
+          val window = active.openFeed(FeedSource.Following, size.toUInt(), token)
+          socialOpened(generation, active, window)
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialOpenThread") Coroutine { generation: String, eventId: String, size: Int, cancellationId: String ->
+      socialProtocol {
+        val active = socialSession(generation)
+        val token = socialCancellation(cancellationId)
+        try {
+          val window = active.openThread(ContentTarget.Event(eventId), size.toUInt(), token)
+          socialOpened(generation, active, window)
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialWindowSnapshot") Coroutine { generation: String, id: String ->
+      socialProtocol {
+        val snapshot = socialWindow(generation, id).snapshot()
+        socialWindow(generation, id)
+        socialSnapshot(snapshot)
+      }
+    }
+    AsyncFunction("socialWindowObserve") Coroutine { generation: String, id: String, revisionGeneration: String, sequence: String, cancellationId: String ->
+      socialProtocol {
+        val window = socialWindow(generation, id)
+        val token = socialCancellation(cancellationId)
+        try {
+          val update = window.observe(WindowRevision(revisionGeneration.toULong(), sequence.toULong()), token)
+          socialWindow(generation, id)
+          when (update) {
+            is WindowUpdate.Snapshot -> mapOf("kind" to "snapshot", "snapshot" to socialSnapshot(update.snapshot))
+            is WindowUpdate.Delta -> mapOf("kind" to "delta", "delta" to socialDelta(update.delta))
+          }
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialWindowCommand") Coroutine { generation: String, id: String, command: String, revisionGeneration: String, sequence: String ->
+      socialProtocol {
+        val window = socialWindow(generation, id)
+        val revision = WindowRevision(revisionGeneration.toULong(), sequence.toULong())
+        val next = when (command) {
+          "next" -> window.loadNext(revision)
+          "previous" -> window.loadPrevious(revision)
+          "refresh" -> window.refresh(revision)
+          "jump" -> window.jumpToStart(revision).revision
+          else -> throw problem("SocialInvalidArgument")
+        }
+        socialWindow(generation, id)
+        mapOf("generation" to next.generation.toString(), "sequence" to next.sequence.toString())
+      }
+    }
+    AsyncFunction("socialWindowActivity") Coroutine { generation: String, id: String, activity: String, visibleIds: List<String> ->
+      socialProtocol {
+        val mode = when (activity) {
+          "suspended" -> WindowActivity.SUSPENDED
+          "visible" -> WindowActivity.VISIBLE
+          "focused" -> WindowActivity.FOCUSED
+          else -> throw problem("SocialInvalidArgument")
+        }
+        socialWindow(generation, id).setActivity(mode, visibleIds)
+      }
+    }
+    AsyncFunction("socialCloseWindow") Coroutine { generation: String, id: String ->
+      socialProtocol {
+        val active = socialSession(generation)
+        (socialWindows.remove(active.generation(), id) ?: throw problem("SocialWindowClosed")).closeWindow()
+      }
+    }
+    AsyncFunction("socialCancel") Coroutine { cancellationId: String ->
+      socialProtocol {
+        socialCancellations.remove(cancellationId)?.cancel()
+      }
+    }
+  }
+
   override fun definition() = ModuleDefinition {
     Name("BoopMarmot")
     Events("windowChanged", "windowClosed", "attachmentProgress", "directorySearchResults", "relayLiveness", "blockedUsers", "backupRestore", "memoryPressure", "accountSecurityEvent")
+    defineSocial()
     OnStartObserving("memoryPressure") {
       if (pressureContext == null) {
         pressureContext = appContext.reactContext?.applicationContext
@@ -1973,7 +2106,7 @@ class BoopMarmotModule : Module() {
   }
 
   private fun markPendingSocialCleanup(account: String) {
-    require(Regex("[0-9a-f]{64}").matches(account))
+    if (!Regex("[0-9a-f]{64}").matches(account)) throw problem("SocialInvalidArgument")
     val context = appContext.reactContext?.applicationContext ?: throw problem("AccountClosed")
     val directory = File(File(context.noBackupFilesDir, "boop-social"), "pending-cleanup")
     check(directory.exists() || directory.mkdirs())
@@ -2143,6 +2276,102 @@ class BoopMarmotModule : Module() {
   internal fun setSocialAuthorizationForNativeOwner(current: SocialSession, enabled: Boolean, unlocked: Boolean) {
     socialOwner?.setAuthorization(current, enabled, unlocked)
   }
+
+  private fun socialSession(generation: String): SocialSession {
+    val active = socialBridgeSession ?: throw problem("SocialSessionClosed")
+    if (active.generation().toString() != generation) throw problem("SocialSessionClosed")
+    return active
+  }
+
+  private fun socialWindow(generation: String, id: String): SocialWindow {
+    val active = socialSession(generation)
+    return socialWindows.get(active.generation(), id) ?: throw problem("SocialWindowClosed")
+  }
+
+  private fun socialOpened(generation: String, active: SocialSession, window: SocialWindow): Map<String, Any?> {
+    try {
+      socialSession(generation)
+      val id = socialWindows.put(active.generation(), window) ?: throw problem("SocialSessionClosed")
+      try {
+        val snapshot = window.snapshot()
+        socialWindow(generation, id)
+        return mapOf("id" to id, "snapshot" to socialSnapshot(snapshot))
+      } catch (error: Throwable) {
+        socialWindows.remove(active.generation(), id)
+        throw error
+      }
+    } catch (error: Throwable) {
+      window.closeWindow()
+      throw error
+    }
+  }
+
+  private fun socialCancellation(id: String): SocialCancellation {
+    if (id.length !in 1..100) throw problem("SocialInvalidArgument")
+    val token = SocialCancellation()
+    if (socialCancellations.putIfAbsent(id, token) != null) throw problem("SocialCancellationInUse")
+    return token
+  }
+
+  private suspend fun <T> socialProtocol(work: suspend () -> T): T = try {
+    work()
+  } catch (error: CancellationException) {
+    throw problem("SocialCancelled")
+  } catch (error: SocialException) {
+    throw problem("Social${error.javaClass.simpleName}")
+  } catch (error: CodedException) {
+    throw error
+  } catch (error: IllegalArgumentException) {
+    throw problem("SocialInvalidArgument")
+  } catch (error: Exception) {
+    throw problem("SocialNativeFailure")
+  }
+
+  private fun socialRevision(revision: WindowRevision) = mapOf(
+    "generation" to revision.generation.toString(), "sequence" to revision.sequence.toString(),
+  )
+
+  private fun socialPost(post: app.boop.social.ffi.PostView): Map<String, Any?> = mapOf(
+    "id" to post.id,
+    "kind" to post.kind.name.lowercase(),
+    "createdAt" to post.createdAt.toString(),
+    "title" to post.title,
+    "text" to post.content?.original,
+    "contentWarning" to post.contentWarning,
+    "author" to mapOf(
+      "publicKey" to post.author.publicKey,
+      "name" to post.author.name,
+      "displayName" to post.author.displayName,
+    ),
+    "visibility" to post.visibility.name.lowercase(),
+  )
+
+  private fun socialInfo(info: app.boop.social.ffi.WindowInfo): Map<String, Any?> = mapOf(
+    "anchor" to info.anchor,
+    "previousCached" to info.previousCached,
+    "nextCached" to info.nextCached,
+    "sync" to info.sync.name.lowercase(),
+    "pending" to mapOf(
+      "count" to info.pending.count.toInt(),
+      "more" to info.pending.more,
+      "eligibilityChanged" to info.pending.eligibilityChanged,
+    ),
+  )
+
+  private fun socialSnapshot(snapshot: WindowSnapshot): Map<String, Any?> = mapOf(
+    "revision" to socialRevision(snapshot.revision),
+    "info" to socialInfo(snapshot.info),
+    "posts" to snapshot.posts.map(::socialPost),
+  )
+
+  private fun socialDelta(delta: WindowDelta): Map<String, Any?> = mapOf(
+    "revision" to socialRevision(delta.revision),
+    "previousSequence" to delta.previousSequence.toString(),
+    "info" to delta.info?.let(::socialInfo),
+    "upserted" to delta.upserted.map(::socialPost),
+    "removed" to delta.removed,
+    "order" to delta.order,
+  )
 
   internal suspend fun <T> withSecurityAccount(key: String, work: suspend (Marmot) -> T): T = lifecycle.withLock {
     protocol {

@@ -1,30 +1,39 @@
 import {
+  createContext,
   forwardRef,
   type ComponentRef,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useState,
 } from "react";
 import { type TabListProps, type TabTriggerSlotProps } from "expo-router/ui";
-import { BackHandler, Platform, Pressable, Text, View } from "react-native";
-import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import {
+  BackHandler,
+  Platform,
+  Pressable,
+  Text,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
+import { GestureDetector } from "react-native-gesture-handler";
 import Animated, {
-  cancelAnimation,
   interpolateColor,
+  useAnimatedReaction,
   useAnimatedStyle,
   useDerivedValue,
   useSharedValue,
   withSpring,
+  type SharedValue,
 } from "react-native-reanimated";
 import {
   useSafeAreaFrame,
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
 import { StyleSheet } from "react-native-unistyles";
-import { scheduleOnRN, scheduleOnUI } from "react-native-worklets";
+import { scheduleOnUI } from "react-native-worklets";
 import {
   DockContentLens,
   GlassRenderer,
@@ -36,25 +45,36 @@ import {
   AVATAR_INSET,
   AVATAR_SIZE,
   EXPANDED_HEIGHT,
-  MAX_DOCK_WIDTH,
   MORPH_SPRING,
-  SCREEN_INSET,
+  type DockSectionPlacement,
   STRIP_INSET,
   dockLensIntensity,
   resolveDockFrame,
+  resolveDockStripFrame,
+  resolveDockThumbFrame,
+  resolveDockWidth,
+  resolvePrimaryDockItem,
 } from "./dock-geometry";
 import {
   animateDockSelection,
   LENS_SPRING,
+  setDockProfile,
   setMinimized,
   useDockMotion,
 } from "./dock-motion";
 import { DockMorph } from "./dock-morph";
+import { useDockGestures } from "./use-dock-gestures";
 
 const GLASS_BLEED = 18;
 const THUMB_HEIGHT = EXPANDED_HEIGHT - 2 * STRIP_INSET;
 const TAB_ICON_SIZE = 22;
+const SOCIAL_LABEL_GAP = 6;
 const androidDock = Platform.OS === "android";
+const DockTabsContext = createContext<{
+  rtl: boolean;
+  socialLayout: SharedValue<{ width: number; progress: number }> | null;
+  select: (name: string) => void;
+}>({ rtl: false, socialLayout: null, select: () => {} });
 
 export type DockItem = {
   name: string;
@@ -65,7 +85,12 @@ export type DockItem = {
 
 type DockProps = Omit<TabListProps, "asChild" | "children"> & {
   children: ReactNode;
+  socialChild?: ReactNode;
   items: readonly DockItem[];
+  socialActive?: boolean;
+  primaryLabel: string;
+  socialItem?: DockItem;
+  socialPlacement?: DockSectionPlacement;
   bottomOffset: number;
   hidden: boolean;
   interactive: boolean;
@@ -83,8 +108,12 @@ type DockProps = Omit<TabListProps, "asChild" | "children"> & {
 
 export function ExpandableDock({
   children,
+  socialChild,
   style,
   items,
+  socialActive,
+  socialItem,
+  socialPlacement = "after",
   bottomOffset,
   hidden,
   interactive,
@@ -95,6 +124,7 @@ export function ExpandableDock({
   settingsLabel,
   qrLabel,
   closeLabel,
+  primaryLabel,
   onSettingsPress,
   onQrPress,
   onTabSelect,
@@ -102,18 +132,37 @@ export function ExpandableDock({
 }: DockProps) {
   const { colors, reduceMotion, theme } = useTheme();
   const motion = useDockMotion();
-  const tabNames = useMemo(() => items.map(({ name }) => name), [items]);
+  const tabOrder = items.map(({ name }) => name).join("\u0000");
+  const tabNames = useMemo(
+    () => (tabOrder ? tabOrder.split("\u0000") : []),
+    [tabOrder],
+  );
+  const socialEnabled = Boolean(socialItem);
+  const socialIsActive = socialEnabled && socialActive === true;
+  const showPrimaryHighlight = items.length > 1;
   const insets = useSafeAreaInsets();
   const viewport = useSafeAreaFrame();
   const available = Math.max(0, viewport.width - insets.left - insets.right);
-  const width = Math.min(
-    MAX_DOCK_WIDTH,
-    Math.max(0, available - 2 * SCREEN_INSET),
-  );
+  const { width } = resolveDockWidth(available, items.length, socialEnabled);
   const left = insets.left + (available - width) / 2;
   const rtl = direction === "rtl";
-  const closedFrame = resolveDockFrame(width, 0, 0, rtl);
-  const openAccount = resolveDockFrame(width, 1, 0, rtl).profile;
+  const closedFrame = resolveDockFrame(
+    width,
+    0,
+    0,
+    rtl,
+    socialEnabled,
+    socialPlacement,
+  );
+  const openAccount = resolveDockFrame(
+    width,
+    1,
+    0,
+    rtl,
+    socialEnabled,
+    socialPlacement,
+    0,
+  ).profile;
   const collapsedNav = closedFrame.nav;
   const closedAvatarX = closedFrame.profile.x + AVATAR_INSET;
   const openAvatarX =
@@ -128,8 +177,15 @@ export function ExpandableDock({
       motion.profileProgress.get(),
       motion.minimized.get(),
       rtl,
+      socialEnabled,
+      socialPlacement,
+      motion.socialProgress.get(),
     ),
   );
+  const socialLayout = useDerivedValue(() => {
+    const { social, socialFocus } = frame.get();
+    return { width: social?.width ?? EXPANDED_HEIGHT, progress: socialFocus };
+  });
   const stripClarity = useDerivedValue(() => 1 - frame.get().progress);
   const iconClarity = useDerivedValue(() => frame.get().progress);
   const profileClarity = useDerivedValue(() => frame.get().focus);
@@ -138,24 +194,55 @@ export function ExpandableDock({
   );
 
   const [profileOpen, setProfileOpen] = useState(false);
+  useAnimatedReaction(
+    () =>
+      socialEnabled &&
+      (motion.pageIntent.get() ?? motion.committedRoute.get()) === "social",
+    (selected, previous) => {
+      if (selected === previous) return;
+      const target = Number(selected);
+      motion.socialSelected.set(
+        reduceMotion ? target : withSpring(target, LENS_SPRING),
+      );
+      motion.socialProgress.set(
+        reduceMotion ? target : withSpring(target, MORPH_SPRING),
+      );
+    },
+  );
+  useAnimatedReaction(
+    () => motion.committedRoute.get(),
+    (route) => {
+      const name = resolvePrimaryDockItem(
+        route === "social" ? motion.selectedName.get() : route,
+        tabNames,
+      );
+      const index = tabNames.indexOf(name ?? "");
+      if (index < 0) return;
+      motion.selectedName.set(name);
+      motion.selectedIndex.set(index);
+      const intent = motion.pageIntent.get();
+      if (!motion.dragging.get() && (!intent || intent === route))
+        animateDockSelection(motion, index, reduceMotion);
+    },
+  );
   const setProfile = useCallback(
     (open: boolean) => {
       setProfileOpen(open);
-      motion.profileProgress.set(
-        reduceMotion ? Number(open) : withSpring(Number(open), MORPH_SPRING),
-      );
-      if (open) setMinimized(motion, 0, reduceMotion);
+      scheduleOnUI(() => {
+        "worklet";
+        setDockProfile(motion, open, reduceMotion);
+        if (open) setMinimized(motion, 0, reduceMotion);
+      });
     },
     [motion, reduceMotion],
   );
   const closeProfile = useCallback(() => setProfile(false), [setProfile]);
   useEffect(() => {
-    if (!profileOpen) return;
+    if (!profileOpen || !interactive) return;
     if (hidden) {
       const pending = requestAnimationFrame(closeProfile);
       return () => cancelAnimationFrame(pending);
     }
-    if (!interactive) return;
     const subscription = BackHandler.addEventListener(
       "hardwareBackPress",
       () => {
@@ -167,19 +254,50 @@ export function ExpandableDock({
   }, [closeProfile, hidden, interactive, profileOpen]);
 
   const press = useSharedValue(0);
-  const dragOriginX = useSharedValue(0);
-  const dragOriginIndex = useSharedValue(0);
-  const detent = useSharedValue(-1);
+  const commitSelection = useCallback(
+    (name: string) => {
+      setProfileOpen(false);
+      onTabSelect(name);
+    },
+    [onTabSelect],
+  );
+  const { gesture, select } = useDockGestures({
+    frame,
+    motion,
+    primary: tabNames,
+    socialEnabled,
+    stripWidth,
+    rtl,
+    reduceMotion,
+    press,
+    onSelect: commitSelection,
+  });
+  const primaryFolded = profileOpen || socialIsActive;
 
   const scene = useDerivedValue(() => {
-    const { nav, profile, focus } = frame.get();
-    const fusion = Math.sin(Math.PI * focus);
+    const { nav, social, profile, focus, socialFocus } = frame.get();
+    const socialFusion = Math.sin(Math.PI * socialFocus);
+    const profileFusion =
+      !socialEnabled || socialPlacement === "before"
+        ? Math.sin(Math.PI * focus)
+        : 0;
     return {
       shapes: [
         { ...nav, x: nav.x + GLASS_BLEED, y: nav.y + GLASS_BLEED },
+        ...(social
+          ? [
+              {
+                ...social,
+                x: social.x + GLASS_BLEED,
+                y: social.y + GLASS_BLEED,
+              },
+            ]
+          : []),
         { ...profile, x: profile.x + GLASS_BLEED, y: profile.y + GLASS_BLEED },
       ],
-      mergeSmoothness: reduceMotion ? 0 : 31 * fusion,
+      mergeSmoothness: reduceMotion
+        ? 0
+        : 31 * Math.max(socialFusion, profileFusion),
       light: { x: width * 0.38 + GLASS_BLEED, y: GLASS_BLEED - 68 },
     };
   });
@@ -187,29 +305,29 @@ export function ExpandableDock({
   const thumb = useDerivedValue(() => {
     const { nav, progress } = frame.get();
     const scale = 1 - 0.45 * progress;
-    const slot = motion.slideIndex.get() * itemWidth;
     const dragStretch =
       Math.min(13, Math.abs(motion.dragVelocity.get()) * 0.009) * press.get();
-    const w = itemWidth * scale + dragStretch;
-    const h = Math.max(0, THUMB_HEIGHT * scale + 4 * press.get());
-    const stripLeft = rtl
-      ? nav.x + nav.width - (stripWidth + STRIP_INSET) * scale
-      : nav.x + STRIP_INSET * scale;
-    const start = stripLeft + slot * scale - dragStretch / 2;
-    const x = Math.max(start, nav.x + STRIP_INSET);
-    return {
-      x,
-      y: nav.y + (nav.height - h) / 2,
-      width: Math.max(
-        0,
-        Math.min(start + w, nav.x + nav.width - STRIP_INSET) - x,
-      ),
-      height: h,
-      radius: h / 2,
-    };
+    const stripFrame = resolveDockStripFrame(
+      nav,
+      stripWidth,
+      scale,
+      rtl,
+      STRIP_INSET,
+    );
+    return resolveDockThumbFrame(
+      nav,
+      stripFrame.x,
+      itemWidth,
+      motion.slideIndex.get(),
+      scale,
+      dragStretch,
+      STRIP_INSET,
+      THUMB_HEIGHT,
+      press.get(),
+    );
   });
   const pressure = useDerivedValue(() => {
-    if (reduceMotion || stripClarity.get() <= 0.5)
+    if (!showPrimaryHighlight || reduceMotion || stripClarity.get() <= 0.5)
       return { surface: 0, content: 0 };
     return dockLensIntensity(
       motion.slideIndex.get(),
@@ -252,127 +370,12 @@ export function ExpandableDock({
         { scaleX: t.width / Math.max(1, itemWidth) },
         { scaleY: t.height / THUMB_HEIGHT },
       ],
-      opacity: stripClarity.get() * (androidDock ? 1 : 1 - intensity),
+      opacity:
+        stripClarity.get() *
+        (androidDock ? 1 : 1 - intensity) *
+        (1 - motion.socialProgress.get()),
     };
   });
-
-  const gesture = useMemo(() => {
-    const select = (index: number) => {
-      "worklet";
-      const name = tabNames[index];
-      if (name === undefined) return;
-      if (!reduceMotion) motion.pageIntent.set(name);
-      scheduleOnRN(onTabSelect, name);
-    };
-    const lift = (next: number) => {
-      "worklet";
-      press.set(reduceMotion ? next : withSpring(next, LENS_SPRING));
-    };
-    const pickIndex = (x: number) => {
-      "worklet";
-      return Math.min(
-        Math.max(
-          Math.floor(
-            (x - left - collapsedNav.x - STRIP_INSET) / Math.max(1, itemWidth),
-          ),
-          0,
-        ),
-        itemCount - 1,
-      );
-    };
-    const pan = Gesture.Pan()
-      .activeOffsetX([-10, 10])
-      .failOffsetY([-14, 14])
-      .onTouchesDown(() => {
-        if (frame.get().progress < 0.5) lift(1);
-      })
-      .onStart(({ absoluteX }) => {
-        const collapsed = frame.get().progress > 0.5;
-        const index = collapsed
-          ? motion.selectedIndex.get()
-          : pickIndex(absoluteX);
-        if (motion.profileProgress.get() > 0.5) scheduleOnRN(closeProfile);
-        setMinimized(motion, 0, reduceMotion);
-        cancelAnimation(motion.slideIndex);
-        dragOriginX.set(absoluteX);
-        dragOriginIndex.set(index);
-        detent.set(index);
-        motion.dragging.set(true);
-        motion.slideIndex.set(index);
-        lift(1);
-      })
-      .onUpdate(({ absoluteX, velocityX }) => {
-        const index = Math.min(
-          Math.max(
-            dragOriginIndex.get() +
-              (absoluteX - dragOriginX.get()) / Math.max(1, itemWidth),
-            0,
-          ),
-          itemCount - 1,
-        );
-        motion.slideIndex.set(index);
-        motion.dragVelocity.set(velocityX);
-        const next = Math.round(index);
-        if (next !== detent.get()) {
-          detent.set(next);
-          scheduleOnRN(tapFeedback);
-        }
-      })
-      .onFinalize(({ velocityX }, success) => {
-        lift(0);
-        if (!motion.dragging.get()) return;
-        motion.dragging.set(false);
-        const velocity = velocityX / Math.max(1, itemWidth);
-        const index = success
-          ? Math.min(
-              Math.max(
-                Math.round(motion.slideIndex.get() + velocity * 0.08),
-                0,
-              ),
-              itemCount - 1,
-            )
-          : motion.selectedIndex.get();
-        motion.dragVelocity.set(reduceMotion ? 0 : withSpring(0, LENS_SPRING));
-        animateDockSelection(
-          motion,
-          index,
-          reduceMotion,
-          success ? velocity * 0.35 : 0,
-        );
-        if (success) select(index);
-      });
-    const tap = Gesture.Tap()
-      .maxDistance(14)
-      .onEnd(({ absoluteX }, success) => {
-        if (!success) return;
-        lift(0);
-        if (motion.profileProgress.get() > 0.5) {
-          scheduleOnRN(closeProfile);
-        } else if (motion.minimized.get() > 0.5) {
-          setMinimized(motion, 0, reduceMotion);
-        } else {
-          const index = pickIndex(absoluteX);
-          animateDockSelection(motion, index, reduceMotion);
-          if (androidDock) select(index);
-        }
-      });
-    return Gesture.Race(pan, tap);
-  }, [
-    closeProfile,
-    collapsedNav.x,
-    detent,
-    dragOriginIndex,
-    dragOriginX,
-    frame,
-    itemCount,
-    itemWidth,
-    left,
-    motion,
-    onTabSelect,
-    press,
-    reduceMotion,
-    tabNames,
-  ]);
 
   const navStyle = useAnimatedStyle(() => {
     const { nav } = frame.get();
@@ -394,6 +397,19 @@ export function ExpandableDock({
       borderRadius: profile.radius,
     };
   });
+  const socialStyle = useAnimatedStyle(() => {
+    const social = frame.get().social;
+    return social
+      ? {
+          left: social.x,
+          top: social.y,
+          width: social.width,
+          height: social.height,
+          borderRadius: social.radius,
+          display: "flex",
+        }
+      : { display: "none" as const };
+  });
   const foldedGlyphPosition = useAnimatedStyle(() => ({
     top: (frame.get().nav.height - EXPANDED_HEIGHT) / 2,
   }));
@@ -411,253 +427,284 @@ export function ExpandableDock({
   });
 
   return (
-    <View
-      {...props}
-      pointerEvents={interactive ? "box-none" : "none"}
-      accessibilityElementsHidden={!interactive}
-      importantForAccessibility={interactive ? "auto" : "no-hide-descendants"}
-      style={[styles.root, style, hidden && styles.hidden]}
-    >
-      {profileOpen && (
-        <Pressable
-          accessible={false}
-          importantForAccessibility="no"
-          style={StyleSheet.absoluteFill}
-          onPress={closeProfile}
-        />
-      )}
+    <DockTabsContext.Provider value={{ rtl, socialLayout, select }}>
       <View
-        pointerEvents="box-none"
-        onAccessibilityEscape={closeProfile}
-        style={[styles.stage, { left, width, bottom: bottomOffset }]}
+        {...props}
+        pointerEvents={interactive ? "box-none" : "none"}
+        accessibilityElementsHidden={!interactive}
+        importantForAccessibility={interactive ? "auto" : "no-hide-descendants"}
+        style={[styles.root, style, hidden && styles.hidden]}
       >
-        <GlassRenderer
-          preset="dock"
-          scene={scene}
-          shapeCount={2}
-          style={styles.glass}
-        />
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            styles.thumb,
-            {
-              width: itemWidth,
-              backgroundColor:
-                theme === "dark"
-                  ? "rgba(255,255,255,0.13)"
-                  : "rgba(20,24,32,0.06)",
-            },
-            thumbAppearance,
-          ]}
-        >
-          {/* Android refracts the tab artwork over the dock's existing backdrop. */}
-          {androidDock && (
-            <Animated.View
-              style={[
-                styles.thumbRelief,
-                theme === "dark"
-                  ? styles.thumbReliefDark
-                  : styles.thumbReliefLight,
-                lensAppearance,
-              ]}
-            />
-          )}
-        </Animated.View>
-        {!androidDock && (
-          <Animated.View
-            pointerEvents="none"
-            style={[styles.glass, lensAppearance]}
-          >
-            <GlassRenderer
-              preset="lens"
-              scene={lensScene}
-              shapeCount={1}
-              style={StyleSheet.absoluteFill}
-            />
-          </Animated.View>
+        {profileOpen && (
+          <Pressable
+            accessible={false}
+            importantForAccessibility="no"
+            style={StyleSheet.absoluteFill}
+            onPress={closeProfile}
+          />
         )}
         <GestureDetector gesture={gesture}>
-          <Animated.View style={[styles.clip, navStyle]} collapsable={false}>
-            <DockContentLens
-              scene={contentLensScene}
-              intensity={contentLensIntensity}
-              enabled={!reduceMotion}
-              style={StyleSheet.absoluteFill}
-              pointerEvents="box-none"
-            >
-              <DockMorph
-                clarity={stripClarity}
-                minScale={0.55}
-                reduceMotion={reduceMotion}
-                pointerEvents={profileOpen ? "none" : "auto"}
-                accessibilityElementsHidden={profileOpen}
-                importantForAccessibility={
-                  profileOpen ? "no-hide-descendants" : "auto"
-                }
+          <View
+            collapsable={false}
+            pointerEvents="box-none"
+            onAccessibilityEscape={closeProfile}
+            style={[styles.stage, { left, width, bottom: bottomOffset }]}
+          >
+            <GlassRenderer
+              preset="dock"
+              scene={scene}
+              shapeCount={socialEnabled ? 3 : 2}
+              style={styles.glass}
+            />
+            {showPrimaryHighlight && (
+              <Animated.View
+                pointerEvents="none"
                 style={[
-                  styles.strip,
+                  styles.thumb,
                   {
-                    width: stripWidth,
-                    transformOrigin: rtl ? "right center" : "left center",
-                    ...(rtl ? { right: STRIP_INSET } : { left: STRIP_INSET }),
+                    width: itemWidth,
+                    backgroundColor:
+                      theme === "dark"
+                        ? "rgba(255,255,255,0.13)"
+                        : "rgba(20,24,32,0.06)",
                   },
+                  thumbAppearance,
                 ]}
               >
-                <View style={styles.tabRow}>{children}</View>
+                {/* Android refracts the tab artwork over the dock's existing backdrop. */}
+                {androidDock && (
+                  <Animated.View
+                    style={[
+                      styles.thumbRelief,
+                      theme === "dark"
+                        ? styles.thumbReliefDark
+                        : styles.thumbReliefLight,
+                      lensAppearance,
+                    ]}
+                  />
+                )}
+              </Animated.View>
+            )}
+            {!androidDock && showPrimaryHighlight && (
+              <Animated.View
+                pointerEvents="none"
+                style={[styles.glass, lensAppearance]}
+              >
+                <GlassRenderer
+                  preset="lens"
+                  scene={lensScene}
+                  shapeCount={1}
+                  style={StyleSheet.absoluteFill}
+                />
+              </Animated.View>
+            )}
+            <Animated.View style={[styles.clip, navStyle]} collapsable={false}>
+              <DockContentLens
+                scene={contentLensScene}
+                intensity={contentLensIntensity}
+                enabled={showPrimaryHighlight && !reduceMotion}
+                style={StyleSheet.absoluteFill}
+                pointerEvents="box-none"
+              >
+                <DockMorph
+                  clarity={stripClarity}
+                  minScale={0.55}
+                  reduceMotion={reduceMotion}
+                  pointerEvents={primaryFolded ? "none" : "auto"}
+                  accessibilityElementsHidden={primaryFolded}
+                  importantForAccessibility={
+                    primaryFolded ? "no-hide-descendants" : "auto"
+                  }
+                  style={[
+                    styles.strip,
+                    {
+                      width: stripWidth,
+                      transformOrigin: rtl ? "right center" : "left center",
+                      ...(rtl ? { right: STRIP_INSET } : { left: STRIP_INSET }),
+                    },
+                  ]}
+                >
+                  <View style={styles.tabRow}>{children}</View>
+                </DockMorph>
+              </DockContentLens>
+              <DockMorph
+                clarity={iconClarity}
+                minScale={0.5}
+                reduceMotion={reduceMotion}
+                pointerEvents={primaryFolded ? "auto" : "none"}
+                accessibilityElementsHidden={!primaryFolded}
+                importantForAccessibility={
+                  primaryFolded ? "auto" : "no-hide-descendants"
+                }
+                style={[
+                  styles.activeGlyph,
+                  styles.foldedAction,
+                  rtl ? { right: 0 } : { left: 0 },
+                  foldedGlyphPosition,
+                ]}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    socialIsActive ? primaryLabel : closeLabel
+                  }
+                  onPress={(event) => {
+                    if (
+                      Platform.OS !== "web" &&
+                      event.nativeEvent.changedTouches?.length
+                    )
+                      return;
+                    const name = resolvePrimaryDockItem(
+                      motion.selectedName.get(),
+                      tabNames,
+                    );
+                    if (name) select(name);
+                  }}
+                  style={styles.foldedAction}
+                >
+                  {items.map((item) => (
+                    <CollapsedGlyph
+                      key={item.name}
+                      item={item}
+                      availableNames={tabNames}
+                      fallbackName={tabNames[0]}
+                      color={colors.text}
+                    />
+                  ))}
+                </Pressable>
               </DockMorph>
-            </DockContentLens>
-            <DockMorph
-              clarity={iconClarity}
-              minScale={0.5}
-              reduceMotion={reduceMotion}
-              pointerEvents={profileOpen ? "auto" : "none"}
+            </Animated.View>
+            {socialItem && socialChild && (
+              <Animated.View
+                collapsable={false}
+                style={[styles.clip, socialStyle]}
+              >
+                {socialChild}
+              </Animated.View>
+            )}
+            <Animated.View
+              pointerEvents={profileOpen ? "box-none" : "none"}
+              style={[styles.clip, profileStyle]}
               accessibilityElementsHidden={!profileOpen}
               importantForAccessibility={
                 profileOpen ? "auto" : "no-hide-descendants"
               }
-              style={[
-                styles.activeGlyph,
-                styles.foldedAction,
-                rtl ? { right: 0 } : { left: 0 },
-                foldedGlyphPosition,
-              ]}
             >
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={closeLabel}
-                onPress={closeProfile}
-                style={styles.foldedAction}
+                accessibilityLabel={settingsLabel}
+                accessibilityHint={accountName}
+                onPress={onSettingsPress}
+                style={[styles.details, { direction }]}
               >
-                {items.map((item, index) => (
-                  <CollapsedGlyph
-                    key={item.name}
-                    item={item}
-                    index={index}
-                    color={colors.text}
-                  />
-                ))}
+                <DockMorph
+                  clarity={profileClarity}
+                  minScale={0.78}
+                  reduceMotion={reduceMotion}
+                  pointerEvents="none"
+                  style={styles.detailButton}
+                >
+                  <View style={styles.profileRow}>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.name, { color: colors.text }]}
+                    >
+                      {accountName}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.caption, { color: colors.muted }]}
+                    >
+                      {settingsLabel}
+                    </Text>
+                  </View>
+                </DockMorph>
               </Pressable>
-            </DockMorph>
-          </Animated.View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={qrLabel}
+                onPress={() => {
+                  closeProfile();
+                  onQrPress();
+                }}
+                style={[styles.qr, rtl ? { left: 6 } : { right: 6 }]}
+              >
+                <DockMorph
+                  clarity={profileClarity}
+                  minScale={0.5}
+                  reduceMotion={reduceMotion}
+                  pointerEvents="none"
+                  style={styles.detailButton}
+                >
+                  <View style={[styles.profileRow, styles.centered]}>
+                    <View
+                      style={[
+                        styles.qrFace,
+                        {
+                          backgroundColor:
+                            theme === "dark"
+                              ? "rgba(255,255,255,0.12)"
+                              : "rgba(20,24,32,0.06)",
+                        },
+                      ]}
+                    >
+                      <Icon name="qr" size={18} color={colors.text} />
+                    </View>
+                  </View>
+                </DockMorph>
+              </Pressable>
+            </Animated.View>
+            <Animated.View style={[styles.avatar, avatarStyle]}>
+              <Pressable
+                accessibilityLabel={accountLabel}
+                accessibilityRole="button"
+                accessibilityHint={accountName}
+                accessibilityState={{ expanded: profileOpen }}
+                hitSlop={3}
+                onPress={() => {
+                  tapFeedback();
+                  setProfile(!profileOpen);
+                }}
+                style={styles.glyphButton}
+              >
+                <DockMorph
+                  clarity={avatarClarity}
+                  minScale={0.9}
+                  blur={14}
+                  fade={false}
+                  reduceMotion={reduceMotion}
+                  style={styles.avatarContent}
+                >
+                  {accountAvatar}
+                </DockMorph>
+              </Pressable>
+            </Animated.View>
+          </View>
         </GestureDetector>
-        <Animated.View
-          pointerEvents={profileOpen ? "box-none" : "none"}
-          style={[styles.clip, profileStyle]}
-          accessibilityElementsHidden={!profileOpen}
-          importantForAccessibility={
-            profileOpen ? "auto" : "no-hide-descendants"
-          }
-        >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={settingsLabel}
-            accessibilityHint={accountName}
-            onPress={() => {
-              closeProfile();
-              onSettingsPress();
-            }}
-            style={[styles.details, { direction }]}
-          >
-            <DockMorph
-              clarity={profileClarity}
-              minScale={0.78}
-              reduceMotion={reduceMotion}
-              pointerEvents="none"
-              style={styles.detailButton}
-            >
-              <View style={styles.profileRow}>
-                <Text
-                  numberOfLines={1}
-                  style={[styles.name, { color: colors.text }]}
-                >
-                  {accountName}
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={[styles.caption, { color: colors.muted }]}
-                >
-                  {settingsLabel}
-                </Text>
-              </View>
-            </DockMorph>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={qrLabel}
-            onPress={() => {
-              closeProfile();
-              onQrPress();
-            }}
-            style={[styles.qr, rtl ? { left: 6 } : { right: 6 }]}
-          >
-            <DockMorph
-              clarity={profileClarity}
-              minScale={0.5}
-              reduceMotion={reduceMotion}
-              pointerEvents="none"
-              style={styles.detailButton}
-            >
-              <View style={[styles.profileRow, styles.centered]}>
-                <View
-                  style={[
-                    styles.qrFace,
-                    {
-                      backgroundColor:
-                        theme === "dark"
-                          ? "rgba(255,255,255,0.12)"
-                          : "rgba(20,24,32,0.06)",
-                    },
-                  ]}
-                >
-                  <Icon name="qr" size={18} color={colors.text} />
-                </View>
-              </View>
-            </DockMorph>
-          </Pressable>
-        </Animated.View>
-        <Animated.View style={[styles.avatar, avatarStyle]}>
-          <Pressable
-            accessibilityLabel={accountLabel}
-            accessibilityRole="button"
-            accessibilityHint={accountName}
-            accessibilityState={{ expanded: profileOpen }}
-            hitSlop={3}
-            onPress={() => {
-              tapFeedback();
-              setProfile(!profileOpen);
-            }}
-            style={styles.glyphButton}
-          >
-            <DockMorph
-              clarity={avatarClarity}
-              minScale={0.9}
-              blur={14}
-              fade={false}
-              reduceMotion={reduceMotion}
-              style={styles.avatarContent}
-            >
-              {accountAvatar}
-            </DockMorph>
-          </Pressable>
-        </Animated.View>
       </View>
-    </View>
+    </DockTabsContext.Provider>
   );
 }
 
 function CollapsedGlyph({
   item,
-  index,
+  availableNames,
+  fallbackName,
   color,
 }: {
   item: DockItem;
-  index: number;
+  availableNames: readonly string[];
+  fallbackName: string | undefined;
   color: string;
 }) {
-  const { selectedIndex } = useDockMotion();
+  const { selectedName } = useDockMotion();
   const visibility = useAnimatedStyle(() => ({
-    opacity: selectedIndex.get() === index ? 1 : 0,
+    opacity:
+      selectedName.get() === item.name ||
+      (!availableNames.includes(selectedName.get() ?? "") &&
+        item.name === fallbackName)
+        ? 1
+        : 0,
   }));
   return (
     <Animated.View
@@ -672,21 +719,30 @@ function CollapsedGlyph({
 type DockTabButtonProps = Omit<TabTriggerSlotProps, "ref"> & {
   item: DockItem;
   index: number;
-  onTabSelect: (name: string) => void;
 };
 
 export const DockTabButton = forwardRef<
   ComponentRef<typeof View>,
   DockTabButtonProps
->(function DockTabButton(
-  { item, index, isFocused, onTabSelect, ...props },
-  ref,
-) {
-  const { colors, reduceMotion } = useTheme();
+>(function DockTabButton({ item, index, isFocused, ...props }, ref) {
+  const { colors } = useTheme();
   const motion = useDockMotion();
+  const { rtl, socialLayout, select } = useContext(DockTabsContext);
+  const isSocial = item.name === "social";
+  const socialLabelWidth = useSharedValue(0);
+  const measureSocialLabel = useCallback(
+    (event: LayoutChangeEvent) => {
+      socialLabelWidth.set(event.nativeEvent.layout.width);
+    },
+    [socialLabelWidth],
+  );
   const selectedWeight = useDerivedValue(() => {
+    if (isSocial) return motion.socialSelected.get();
     const distance = Math.min(1, Math.abs(motion.slideIndex.get() - index));
-    return 1 - distance * distance * (3 - 2 * distance);
+    return (
+      (1 - distance * distance * (3 - 2 * distance)) *
+      (1 - motion.socialSelected.get())
+    );
   });
   const idleIcon = useAnimatedStyle(() => ({
     opacity: 1 - selectedWeight.get(),
@@ -701,16 +757,45 @@ export const DockTabButton = forwardRef<
       [colors.text, colors.accent],
     ),
   }));
-  useLayoutEffect(() => {
-    if (!isFocused) return;
-    scheduleOnUI(() => {
-      "worklet";
-      motion.selectedIndex.set(index);
-      if (!motion.dragging.get())
-        animateDockSelection(motion, index, reduceMotion);
-    });
-  }, [index, isFocused, motion, reduceMotion]);
-
+  const socialArtwork = useDerivedValue(() => {
+    const layout = socialLayout?.get();
+    const progress = layout?.progress ?? 0;
+    const sectionWidth = layout?.width ?? EXPANDED_HEIGHT;
+    const compactLeft = (EXPANDED_HEIGHT - TAB_ICON_SIZE) / 2;
+    const scale = 1 + 0.18 * progress;
+    const iconWidth = TAB_ICON_SIZE * scale;
+    const expandedLeft = Math.max(
+      8,
+      (sectionWidth - (iconWidth + SOCIAL_LABEL_GAP + socialLabelWidth.get())) /
+        2,
+    );
+    const left = compactLeft + (expandedLeft - compactLeft) * progress;
+    return { progress, scale, left, iconWidth };
+  });
+  const socialIconPosition = useAnimatedStyle(() => {
+    const { scale, left, iconWidth } = socialArtwork.get();
+    const iconOrigin = left + (iconWidth - TAB_ICON_SIZE) / 2;
+    return {
+      transform: [
+        {
+          translateX: (iconOrigin - 8) * (rtl ? -1 : 1),
+        },
+        { scale },
+      ],
+    };
+  });
+  const socialLabelAppearance = useAnimatedStyle(() => {
+    const { progress, left, iconWidth } = socialArtwork.get();
+    return {
+      opacity: progress,
+      transform: [
+        {
+          translateX: (left + iconWidth + SOCIAL_LABEL_GAP) * (rtl ? -1 : 1),
+        },
+        { scale: 0.94 + 0.06 * progress },
+      ],
+    };
+  });
   return (
     <Pressable
       {...props}
@@ -719,18 +804,18 @@ export const DockTabButton = forwardRef<
       accessibilityState={{ selected: isFocused }}
       onLongPress={undefined}
       onPress={(event) => {
-        // Android's dock gesture owns touch release. Non-touch clicks still
-        // reach the Pressable via keyboard and accessibility activation.
-        if (androidDock && event.nativeEvent.changedTouches?.length) return;
-        scheduleOnUI(animateDockSelection, motion, index, reduceMotion);
-        onTabSelect(item.name);
+        if (Platform.OS !== "web" && event.nativeEvent.changedTouches?.length)
+          return;
+        select(item.name);
       }}
       style={(state) => [
         typeof props.style === "function" ? props.style(state) : props.style,
         styles.tabButton,
+        isSocial && styles.socialButton,
+        isSocial && { direction: rtl ? "rtl" : "ltr" },
       ]}
     >
-      <View style={styles.glyph}>
+      <Animated.View style={[styles.glyph, isSocial && socialIconPosition]}>
         <Animated.View
           pointerEvents="none"
           style={[StyleSheet.absoluteFill, idleIcon]}
@@ -748,10 +833,31 @@ export const DockTabButton = forwardRef<
             {item.renderIconOverlay()}
           </View>
         )}
-      </View>
-      <Animated.Text numberOfLines={1} style={[styles.label, labelAppearance]}>
-        {item.label}
-      </Animated.Text>
+      </Animated.View>
+      {isSocial ? (
+        <Animated.View
+          accessible={false}
+          pointerEvents="none"
+          style={[styles.socialLabel, socialLabelAppearance]}
+        >
+          <Animated.Text
+            accessible={false}
+            onLayout={measureSocialLabel}
+            style={[styles.socialLabelText, labelAppearance]}
+          >
+            {item.label}
+          </Animated.Text>
+        </Animated.View>
+      ) : (
+        <Animated.Text
+          accessible={false}
+          pointerEvents="none"
+          numberOfLines={1}
+          style={[styles.label, labelAppearance]}
+        >
+          {item.label}
+        </Animated.Text>
+      )}
     </Pressable>
   );
 });
@@ -804,6 +910,11 @@ const styles = StyleSheet.create({
     gap: 2,
     minWidth: 0,
   },
+  socialButton: {
+    flexDirection: "row",
+    justifyContent: "flex-start",
+    paddingHorizontal: 8,
+  },
   glyph: {
     width: TAB_ICON_SIZE,
     height: TAB_ICON_SIZE,
@@ -816,6 +927,22 @@ const styles = StyleSheet.create({
     includeFontPadding: false,
     fontWeight: "500",
     maxWidth: "96%",
+  },
+  socialLabel: {
+    position: "absolute",
+    start: 0,
+    top: 0,
+    bottom: 0,
+    justifyContent: "center",
+    alignItems: "flex-start",
+    alignSelf: "flex-start",
+  },
+  socialLabelText: {
+    flexShrink: 0,
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: "600",
+    textAlign: "start",
   },
   activeGlyph: {
     position: "absolute",

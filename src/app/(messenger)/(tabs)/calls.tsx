@@ -1,20 +1,24 @@
 import { useMinimizeOnScroll } from "@/components/navigation/dock-motion";
-import { Redirect } from "expo-router";
+import { FeatureScreen } from "@/components/navigation/feature-screen";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { CallHistory } from "@/components/calls/call-history";
 import { Screen } from "@/components/ui/kit";
 import { CompactHeader } from "@/components/ui/messenger-ui";
-import { useAppPreferences } from "@/stores/preferences";
 import { space } from "@/theme";
 
 export default function Calls() {
-  const { t } = useTranslation("navigation");
-  const separateCallsTab = useAppPreferences((state) => state.separateCallsTab);
-  const onScroll = useMinimizeOnScroll();
+  return (
+    <FeatureScreen feature="calls">
+      <CallsTab />
+    </FeatureScreen>
+  );
+}
 
-  if (!separateCallsTab) return <Redirect href="/people" />;
+function CallsTab() {
+  const { t } = useTranslation("navigation");
+  const onScroll = useMinimizeOnScroll();
 
   return (
     <Screen tab scroll={false}>

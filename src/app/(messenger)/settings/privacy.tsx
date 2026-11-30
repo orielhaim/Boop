@@ -21,7 +21,7 @@ import { useChatsEnabled, useLocal } from "@/services/local-context";
 export default function Privacy() {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { lock, chatPreferences } = useLocal();
+  const { lock } = useLocal();
   const chatsEnabled = useChatsEnabled();
   const privacy = usePrivacy();
   const selected = privacy.preferences();
@@ -82,12 +82,6 @@ export default function Privacy() {
         />
       </ListGroup>
       <ListGroup>
-        <PreferenceToggle
-          title={t("common:chats")}
-          detail={t("security:chatsHelp")}
-          value={chatsEnabled}
-          onChange={(value) => save(() => chatPreferences.setEnabled(value))}
-        />
         <SettingsMenuRow
           title={t("security:whoCanMessage")}
           value={selected.messages}

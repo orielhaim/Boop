@@ -1,14 +1,18 @@
 import { CircularList } from "@/components/ui/molecules/circular-list";
 import Transition from "react-native-screen-transitions";
 import { useMinimizeOnScroll } from "@/components/navigation/dock-motion";
-import { router, useFocusEffect, useIsFocused } from "expo-router";
+import {
+  router,
+  useFocusEffect,
+  useIsFocused,
+  useLocalSearchParams,
+} from "expo-router";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { Keyboard, View, useWindowDimensions } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useTabFabVisibility } from "@/components/navigation/tab-fab-visibility";
 import { CallHistory } from "@/components/calls/call-history";
 import {
   GlassSheet,
@@ -43,7 +47,11 @@ import {
 } from "@/db/queries";
 import { useContacts } from "@/db/contacts";
 import { directionFor, namespaces, resolveLanguage } from "@/i18n";
-import { useChatsEnabled, useLocal } from "@/services/local-context";
+import {
+  useChatsEnabled,
+  useFeatureNavigation,
+  useLocal,
+} from "@/services/local-context";
 import { useAppPreferences } from "@/stores/preferences";
 import { space, useTheme } from "@/theme";
 import { ContactCardArtwork } from "./contact-card-artwork";
@@ -61,13 +69,13 @@ export function PeopleDirectory() {
   const onScroll = useMinimizeOnScroll();
   const { t, i18n } = useTranslation(namespaces);
   const { colors } = useTheme();
-  const tabs = useTabFabVisibility();
   const [favoritesDisplay, setFavoritesDisplay] = useState(
     () => useAppPreferences.getState().favoritesDisplay,
   );
-  const separateCallsTab = useAppPreferences((state) => state.separateCallsTab);
-  const section = tabs?.peopleSection ?? "contacts";
-  const showCalls = !separateCallsTab && section === "calls";
+  const { callsInsidePeople } = useFeatureNavigation();
+  const params = useLocalSearchParams<{ section?: string }>();
+  const showCalls = callsInsidePeople && params.section === "calls";
+  const section = showCalls ? "calls" : "contacts";
   const { db, lock, privacy, profiles } = useLocal();
   const contacts = useContacts();
   const enabled = useChatsEnabled();
@@ -199,14 +207,14 @@ export function PeopleDirectory() {
     <Screen tab scroll={false}>
       <View style={styles.header}>
         <CompactHeader title={t("messenger:people")} />
-        {!separateCallsTab && (
+        {callsInsidePeople && (
           <GlassSegmentedControl
             value={section}
             onValueChange={(next) => {
               if (next !== "contacts" && next !== "calls") return;
               if (next === "calls") Keyboard.dismiss();
               tapFeedback();
-              tabs?.setPeopleSection(next);
+              router.setParams({ section: next });
             }}
           >
             <GlassSegmentedControlItem value="contacts">

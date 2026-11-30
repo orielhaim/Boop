@@ -88,3 +88,35 @@ test("a retired runtime's window cannot be reused or remove its replacement", as
   await current.close();
   expect(replacement.closes()).toBe(1);
 });
+
+test("chat revocation closes a group window that finishes opening late", async () => {
+  const opening = Promise.withResolvers<Window>();
+  const native = fixture("pending");
+  let allowed = true;
+  const windows = createGroupCallWindows(
+    () => opening.promise,
+    () => 1,
+    () => allowed,
+  );
+  const pending = windows.acquire("group");
+  allowed = false;
+  opening.resolve(native.window);
+  await expect(pending).rejects.toThrow("AccountClosed");
+  expect(native.closes()).toBe(1);
+  expect(windows.peek("group")).toBeUndefined();
+});
+
+test("a reopened feature rejects a window from the previous session revision", async () => {
+  const opening = Promise.withResolvers<Window>();
+  const native = fixture("old");
+  let revision = 1;
+  const windows = createGroupCallWindows(
+    () => opening.promise,
+    () => revision,
+  );
+  const pending = windows.acquire("group");
+  revision++;
+  opening.resolve(native.window);
+  await expect(pending).rejects.toThrow("AccountClosed");
+  expect(native.closes()).toBe(1);
+});

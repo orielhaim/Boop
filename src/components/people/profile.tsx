@@ -60,7 +60,11 @@ import {
   updateContactPreferences,
 } from "@/db/queries";
 import { namespaces } from "@/i18n";
-import { useChatsEnabled, useLocal } from "@/services/local-context";
+import {
+  useChatsEnabled,
+  useFeatureEnabled,
+  useLocal,
+} from "@/services/local-context";
 import { space, useTheme } from "@/theme";
 import { AddressSheetContent } from "./address-sheet";
 import { PersonCallHistory, PersonGroups } from "./person-context";
@@ -141,6 +145,7 @@ function ProfileContent({
     publicKey,
   );
   const chatsEnabled = useChatsEnabled();
+  const callsEnabled = useFeatureEnabled("calls");
   const sessionStatus = useSyncExternalStore(
     marmotSession.subscribe,
     marmotSession.status,
@@ -621,18 +626,20 @@ function ProfileContent({
           }
         />
       )}
-      <CompactAction
-        iconOnly
-        icon="phone"
-        label={t("messenger:voice")}
-        disabled={restricted}
-        onPress={() =>
-          router.push({
-            pathname: "/call/[key]",
-            params: { key: publicKey },
-          })
-        }
-      />
+      {callsEnabled && (
+        <CompactAction
+          iconOnly
+          icon="phone"
+          label={t("messenger:voice")}
+          disabled={restricted}
+          onPress={() =>
+            router.push({
+              pathname: "/call/[key]",
+              params: { key: publicKey },
+            })
+          }
+        />
+      )}
     </View>
   );
   const profileTabs = (
@@ -722,7 +729,9 @@ function ProfileContent({
               )}
             </View>
           )}
-          {active && !restricted && <PersonCallHistory publicKey={publicKey} />}
+          {callsEnabled && active && !restricted && (
+            <PersonCallHistory publicKey={publicKey} />
+          )}
           {!contact && !restricted && canManageProfile && (
             <Action
               onPress={confirmAddContact}

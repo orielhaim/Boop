@@ -44,6 +44,7 @@ import { FlagIcon } from "phosphor-react-native/src/icons/Flag";
 import { GearIcon } from "phosphor-react-native/src/icons/Gear";
 import { PuzzlePieceIcon } from "phosphor-react-native/src/icons/PuzzlePiece";
 import { GlobeIcon } from "phosphor-react-native/src/icons/Globe";
+import { GlobeHemisphereWestIcon } from "phosphor-react-native/src/icons/GlobeHemisphereWest";
 import { HardDriveIcon } from "phosphor-react-native/src/icons/HardDrive";
 import { HeadphonesIcon } from "phosphor-react-native/src/icons/Headphones";
 import { InfoIcon } from "phosphor-react-native/src/icons/Info";
@@ -121,6 +122,7 @@ const icons = {
   devices: DevicesIcon,
   phone: PhoneIcon,
   chat: ChatCircleIcon,
+  social: GlobeHemisphereWestIcon,
   calendar: CalendarBlankIcon,
   invitations: EnvelopeIcon,
   person: UserCircleIcon,

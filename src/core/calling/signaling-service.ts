@@ -48,11 +48,15 @@ export function createCallSignalingService({
   relays,
   isBlocked,
   canReceiveCall,
+  canAct = () => true,
+  canTeardown = () => false,
 }: {
   signer: NDKSigner;
   relays: RelayService;
   isBlocked: (key: string) => boolean;
   canReceiveCall: (key: string) => boolean;
+  canAct?: () => boolean;
+  canTeardown?: (signal: CallSignal) => boolean;
 }) {
   const { transport } = relays;
   const listeners = new Set<(signal: CallSignal) => void>();
@@ -64,15 +68,17 @@ export function createCallSignalingService({
   const pending = new Set<string>();
   const watches = new Map<NDKRelay, () => void>();
   let disconnect: (() => void) | undefined;
+  let receiving = false;
   let generation = 0;
   let relayGeneration = relays.generation();
 
   async function receive(id: string, input: unknown, active: () => boolean) {
-    if (!active() || pending.has(id) || pending.size >= 256) return;
+    if (!canAct() || !active() || pending.has(id) || pending.size >= 256)
+      return;
     pending.add(id);
     try {
       const opened = await unwrapCallSignal(input, signer, isBlocked);
-      if (!opened || !active()) return;
+      if (!opened || !canAct() || !active()) return;
       const { signal, replyRelays } = opened;
       const now = Date.now();
       if (
@@ -136,7 +142,7 @@ export function createCallSignalingService({
       relayGeneration = current;
       replyRoutes.clear();
     }
-    const wanted = new Set(relays.inboxRelays());
+    const wanted = new Set(receiving ? relays.inboxRelays() : []);
     for (const [relay, close] of watches) {
       if (wanted.has(relay)) continue;
       close();
@@ -170,6 +176,7 @@ export function createCallSignalingService({
     const publicKey = signer.userSync.pubkey;
     const live = () =>
       disconnect !== undefined &&
+      (canAct() || canTeardown(signal)) &&
       active() &&
       session === generation &&
       relaySession === relays.generation() &&
@@ -213,12 +220,24 @@ export function createCallSignalingService({
 
   return {
     start() {
-      if (disconnect) return;
+      if (!canAct()) return;
+      receiving = true;
+      if (disconnect) {
+        syncWatches();
+        return;
+      }
       disconnect = relays.subscribe(syncWatches);
+      syncWatches();
+    },
+    suspendIncoming() {
+      receiving = false;
+      transport.cancelCallDiscovery();
       syncWatches();
     },
     stop() {
       generation++;
+      receiving = false;
+      transport.cancelCallDiscovery();
       disconnect?.();
       disconnect = undefined;
       for (const close of watches.values()) close();
@@ -227,7 +246,11 @@ export function createCallSignalingService({
     },
     send,
     async prepareRoute(callId: string, recipient: string) {
-      if (!isBlocked(recipient) && !replyTargets(callId, recipient).length)
+      if (
+        canAct() &&
+        !isBlocked(recipient) &&
+        !replyTargets(callId, recipient).length
+      )
         await discoverRoute(callId, recipient);
     },
     subscribe(listener: (signal: CallSignal) => void) {
