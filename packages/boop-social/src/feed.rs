@@ -16,7 +16,8 @@ use crate::{SocialError, relay};
 const LOCAL_AUTHORS: usize = 12;
 const BOOKMARK_BATCH: usize = 48;
 
-#[derive(Clone, Debug, uniffi::Enum)]
+#[derive(Clone, Debug, uniffi::Enum, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FeedSource {
     Following,
     Profile { public_key: String },

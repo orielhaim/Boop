@@ -80,7 +80,8 @@ impl SyncQuery {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CoverageState {
     Complete,
     Partial,
@@ -120,7 +121,7 @@ pub struct Coverage {
     pub used_negentropy: bool,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug, uniffi::Record, serde::Serialize)]
 pub struct RelayReadCoverage {
     pub relay_url: String,
     pub state: CoverageState,

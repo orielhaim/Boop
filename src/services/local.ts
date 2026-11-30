@@ -99,9 +99,11 @@ import {
   configureSocialRelays,
   retireSocial,
   setSocialAuthorization,
-  type SocialRelayConfig,
 } from "@/core/social/native";
-import { createSocialRuntime } from "@/core/social/runtime";
+import {
+  createSocialRuntime,
+  socialRelayConfiguration,
+} from "@/core/social/runtime";
 import {
   createMarmotCatchUp,
   createMarmotSession,
@@ -253,31 +255,11 @@ async function start() {
       featureEnabled("social") &&
       deviceController.getState().connection !== "unlinked";
     const socialAuthorized = () => socialEnabled() && active();
-    function socialRelays(): SocialRelayConfig[] {
-      const config = relays.configuration();
-      const entries = new Map<string, SocialRelayConfig>();
-      for (const [role, urls] of [
-        ["read", config.general],
-        ["write", config.write],
-        ["discovery", config.discovery],
-      ] as const) {
-        for (const url of urls) {
-          const entry = entries.get(url) ?? {
-            url,
-            read: false,
-            write: false,
-            discovery: false,
-          };
-          entries.set(url, { ...entry, [role]: true });
-        }
-      }
-      return [...entries.values()];
-    }
     const social = createSocialRuntime({
       account: account.key,
       enabled: socialEnabled,
       authorized: socialAuthorized,
-      relays: socialRelays,
+      relays: () => socialRelayConfiguration(relays.configuration()),
       bridge: {
         activate: activateSocial,
         authorize: setSocialAuthorization,

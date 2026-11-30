@@ -35,7 +35,7 @@ pub enum ContentTarget {
     External { identifier: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct ProfileSummary {
     pub public_key: String,
     pub metadata_event_id: Option<String>,
@@ -50,7 +50,8 @@ pub struct ProfileSummary {
     pub media: Vec<MediaAttachment>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PostVisibility {
     Visible,
     Sensitive,
@@ -72,7 +73,7 @@ impl PostVisibility {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct AuthorRelationship {
     pub is_self: bool,
     pub follows: Option<bool>,
@@ -81,19 +82,19 @@ pub struct AuthorRelationship {
     pub social_distance: Option<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Record, serde::Serialize)]
 pub struct ReactionLabel {
     pub text: String,
     pub emoji_url: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct ReactionSummary {
     pub reaction: ReactionLabel,
     pub known_count: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct EngagementSummary {
     pub known_replies: u32,
     pub known_reposts: u32,
@@ -103,7 +104,7 @@ pub struct EngagementSummary {
     pub scan_limited: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct PostPreview {
     pub id: String,
     pub kind: PostKind,
@@ -115,13 +116,14 @@ pub struct PostPreview {
     pub visibility: PostVisibility,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct ContentReference {
     pub target: ContentTarget,
     pub preview: Option<PostPreview>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PostKind {
     Note,
     Picture,
@@ -147,7 +149,7 @@ impl PostKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct PostView {
     pub id: String,
     pub coordinate: Option<String>,

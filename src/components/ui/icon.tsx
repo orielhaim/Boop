@@ -14,6 +14,9 @@ import { AndroidLogoIcon } from "phosphor-react-native/src/icons/AndroidLogo";
 import { BackspaceIcon } from "phosphor-react-native/src/icons/Backspace";
 import { BellIcon } from "phosphor-react-native/src/icons/Bell";
 import { BellSlashIcon } from "phosphor-react-native/src/icons/BellSlash";
+import { BookmarkSimpleIcon } from "phosphor-react-native/src/icons/BookmarkSimple";
+import { CompassIcon } from "phosphor-react-native/src/icons/Compass";
+import { HashIcon } from "phosphor-react-native/src/icons/Hash";
 import { BroadcastIcon } from "phosphor-react-native/src/icons/Broadcast";
 import { CalendarBlankIcon } from "phosphor-react-native/src/icons/CalendarBlank";
 import { CameraIcon } from "phosphor-react-native/src/icons/Camera";
@@ -134,6 +137,9 @@ const icons = {
   media: ImagesIcon,
   bell: BellIcon,
   bellOff: BellSlashIcon,
+  bookmark: BookmarkSimpleIcon,
+  compass: CompassIcon,
+  hashtag: HashIcon,
   more: DotsThreeIcon,
   back: ArrowLeftIcon,
   previous: CaretLeftIcon,

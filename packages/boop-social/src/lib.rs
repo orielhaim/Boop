@@ -1,3 +1,4 @@
+mod browsing;
 mod compose;
 mod config;
 mod content;

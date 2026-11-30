@@ -1,10 +1,12 @@
 import { speechEn } from "./speech-en";
 import { devicesEn } from "./devices-en";
 import { socialEn } from "./social-en";
+import { socialBrowseEn } from "./social-browse-en";
 
 export const en = {
   devices: devicesEn,
   social: socialEn,
+  socialBrowse: socialBrowseEn,
   speech: speechEn,
   translation: {
     onDevice: "On-device translation",

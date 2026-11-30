@@ -20,11 +20,15 @@ func socialProtocolCall<T>(_ work: () async throws -> T) async throws -> T {
 actor SocialBridge {
   private var active: SocialSession?
   private var windows: [String: (UInt64, SocialWindow)] = [:]
+  private var media: [String: (UInt64, PublicMediaDownload)] = [:]
+  private var mediaEpoch: UInt64 = 0
   private var cancellations: [String: SocialCancellation] = [:]
 
   func install(_ session: SocialSession) {
     for (_, window) in windows.values { window.closeWindow() }
     windows.removeAll()
+    releaseMedia()
+    mediaEpoch &+= 1
     for token in cancellations.values { token.cancel() }
     cancellations.removeAll()
     active = session
@@ -39,9 +43,20 @@ actor SocialBridge {
 
   func retire(_ generation: String) {
     guard let active, String(active.generation()) == generation else { return }
+    retireActive(active)
+  }
+
+  func retire(account: String) {
+    guard let active, active.account() == account else { return }
+    retireActive(active)
+  }
+
+  private func retireActive(_ active: SocialSession) {
     active.invalidate()
     for (_, window) in windows.values { window.closeWindow() }
     windows.removeAll()
+    releaseMedia()
+    mediaEpoch &+= 1
     for token in cancellations.values { token.cancel() }
     cancellations.removeAll()
     self.active = nil
@@ -60,20 +75,96 @@ actor SocialBridge {
 
   func cancel(_ id: String) { cancellations.removeValue(forKey: id)?.cancel() }
 
-  func opened(_ generation: String, window: SocialWindow) throws -> Document {
+  func revokeMedia(_ generation: String) {
+    guard let active, String(active.generation()) == generation else { return }
+    mediaEpoch &+= 1
+    releaseMedia()
+  }
+
+  func revokeCurrentMedia() {
+    guard active != nil else { return }
+    mediaEpoch &+= 1
+    releaseMedia()
+  }
+
+  func mediaEpoch(for generation: String) throws -> UInt64 {
+    _ = try session(generation)
+    return mediaEpoch
+  }
+
+  func validate(_ generation: String, epoch: UInt64, cancellationId: String, token: SocialCancellation) throws {
+    _ = try session(generation)
+    guard epoch == mediaEpoch else { throw problem("SocialSessionClosed") }
+    guard cancellations[cancellationId] === token else { throw problem("SocialCancelled") }
+  }
+
+  func validate(_ generation: String, epoch: UInt64) throws {
+    _ = try session(generation)
+    guard epoch == mediaEpoch else { throw problem("SocialSessionClosed") }
+  }
+
+  func registerMedia(
+    _ generation: String,
+    epoch: UInt64,
+    download: PublicMediaDownload,
+    cancellationId: String,
+    token: SocialCancellation
+  ) throws -> Document {
+    let active = try session(generation)
+    guard epoch == mediaEpoch else { throw problem("SocialSessionClosed") }
+    guard cancellations[cancellationId] === token else { throw problem("SocialCancelled") }
+    let id = UUID().uuidString.lowercased()
+    media[id] = (active.generation(), download)
+    do {
+      return ["id": id, "path": try download.localPath(), "mime": download.mimeType()]
+    } catch {
+      media.removeValue(forKey: id)?.1.release()
+      throw error
+    }
+  }
+
+  func closeMedia(_ generation: String, id: String) throws {
+    let active = try session(generation)
+    guard let entry = media[id], entry.0 == active.generation() else { throw problem("SocialMediaClosed") }
+    media.removeValue(forKey: id)
+    entry.1.release()
+  }
+
+  private func releaseMedia() {
+    for (_, download) in media.values { download.release() }
+    media.removeAll()
+  }
+
+  func opened(
+    _ generation: String,
+    window: SocialWindow,
+    epoch: UInt64,
+    cancellationId: String,
+    token: SocialCancellation
+  ) throws -> Document {
     let active: SocialSession
-    do { active = try session(generation) } catch {
+    do {
+      try validate(generation, epoch: epoch, cancellationId: cancellationId, token: token)
+      active = try session(generation)
+    } catch {
       window.closeWindow()
       throw error
     }
-    let snapshot: WindowSnapshot
-    do { snapshot = try window.snapshot() } catch {
+    let snapshot: String
+    do { snapshot = try window.snapshotJson() } catch {
       window.closeWindow()
       throw error
     }
     let id = UUID().uuidString.lowercased()
     windows[id] = (active.generation(), window)
-    return ["id": id, "snapshot": socialSnapshot(snapshot)]
+    do {
+      try validate(generation, epoch: epoch, cancellationId: cancellationId, token: token)
+    } catch {
+      windows.removeValue(forKey: id)
+      window.closeWindow()
+      throw error
+    }
+    return ["id": id, "snapshot": snapshot]
   }
 
   func window(_ generation: String, id: String) throws -> SocialWindow {
@@ -100,72 +191,6 @@ func socialRevision(_ generation: String, _ sequence: String) throws -> WindowRe
 
 func socialRevisionDocument(_ revision: WindowRevision) -> Document {
   ["generation": String(revision.generation), "sequence": String(revision.sequence)]
-}
-
-private func socialPost(_ post: PostView) -> Document {
-  [
-    "id": post.id,
-    "kind": String(describing: post.kind),
-    "createdAt": String(post.createdAt),
-    "title": socialNullable(post.title),
-    "text": socialNullable(post.content?.original),
-    "contentWarning": socialNullable(post.contentWarning),
-    "author": [
-      "publicKey": post.author.publicKey,
-      "name": socialNullable(post.author.name),
-      "displayName": socialNullable(post.author.displayName),
-    ],
-    "visibility": socialVisibility(post.visibility),
-  ]
-}
-
-private func socialVisibility(_ visibility: PostVisibility) -> String {
-  return switch visibility {
-  case .visible: "visible"
-  case .sensitive: "sensitive"
-  case .expired: "expired"
-  case .withdrawn: "withdrawn"
-  case .muted: "muted"
-  case .superseded: "superseded"
-  case .blocked: "blocked"
-  case .hidden: "hidden"
-  case .filtered: "filtered"
-  case .distanceUnavailable: "distance_unavailable"
-  case .moderationUnavailable: "moderation_unavailable"
-  }
-}
-
-private func socialInfo(_ info: WindowInfo) -> Document {
-  [
-    "anchor": socialNullable(info.anchor),
-    "previousCached": info.previousCached,
-    "nextCached": info.nextCached,
-    "sync": String(describing: info.sync),
-    "pending": [
-      "count": info.pending.count,
-      "more": info.pending.more,
-      "eligibilityChanged": info.pending.eligibilityChanged,
-    ],
-  ]
-}
-
-func socialSnapshot(_ snapshot: WindowSnapshot) -> Document {
-  [
-    "revision": socialRevisionDocument(snapshot.revision),
-    "info": socialInfo(snapshot.info),
-    "posts": snapshot.posts.map(socialPost),
-  ]
-}
-
-func socialDelta(_ delta: WindowDelta) -> Document {
-  [
-    "revision": socialRevisionDocument(delta.revision),
-    "previousSequence": String(delta.previousSequence),
-    "info": delta.info.map { socialInfo($0) as Any } ?? NSNull(),
-    "upserted": delta.upserted.map(socialPost),
-    "removed": delta.removed,
-    "order": delta.order.map { $0 as Any } ?? NSNull(),
-  ]
 }
 
 private func socialNullable(_ value: String?) -> Any { value.map { $0 as Any } ?? NSNull() }

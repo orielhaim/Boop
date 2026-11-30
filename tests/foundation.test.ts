@@ -118,6 +118,7 @@ test("Expo Router discovers the feature tabs and the separate launch route", () 
     "requests",
     "settings",
     "shared-media",
+    "social-browse/[view]",
     "video-player",
   ]);
   const tabs = messenger?.children.find((route) => route.route === "(tabs)");

@@ -9,13 +9,19 @@ type IconName = ComponentProps<typeof Icon>["name"];
 export function CompactHeader({
   title,
   children,
+  wrapActions,
 }: {
   title: string;
   children?: ReactNode;
+  wrapActions?: boolean;
 }) {
   return (
-    <View style={styles.header}>
-      <Ink kind="heading" accessibilityRole="header" style={styles.title}>
+    <View style={[styles.header, wrapActions && styles.wrapHeader]}>
+      <Ink
+        kind="heading"
+        accessibilityRole="header"
+        style={[styles.title, wrapActions && styles.wrapTitle]}
+      >
         {title}
       </Ink>
       <View style={styles.trailing}>{children}</View>
@@ -118,6 +124,8 @@ const styles = StyleSheet.create({
     gap: space.sm,
   },
   title: { flexShrink: 1, fontSize: 22 },
+  wrapHeader: { flexWrap: "wrap" },
+  wrapTitle: { flexShrink: 0 },
   trailing: { flexDirection: "row", gap: space.xs },
   quiet: {
     alignItems: "center",

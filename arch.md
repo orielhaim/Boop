@@ -539,6 +539,18 @@ Avoid adding every Social destination to the global bottom dock.
 
 Use local navigation, headers, gestures, and contextual actions inside Social.
 
+Use the same Glass segmented control and interaction patterns as People's
+Contacts and Calls tabs for Following and Discover.
+Select Discover by default and prepare its cached feed first.
+Keep Social tabs in the Social screen and preserve each tab's scroll position
+and presentation state when switching.
+
+Open Bookmarks from the Social header. Keep private bookmarks and the feeds
+and lists directory accessible from that screen.
+Use themed illustrations and contextual copy when a Social destination is empty.
+
+Open public profiles through the shared person route in a read-only Social view.
+
 The global dock represents the application's main features, not every subsection of a feature.
 
 Preserve native screen transitions, back behavior, scroll position, and navigation history.
@@ -574,6 +586,17 @@ Support malformed, incomplete, unavailable, sensitive, expired, and withdrawn co
 ## 2.3 Feed windows
 
 Use `SocialWindow` as the authoritative feed presentation model.
+
+Use the existing route preloading to prepare the initial Social feed and a
+bounded number of adjacent feed windows before selection. Preloaded windows
+render the local cache and start suspended. Only the active, visible window
+requests live relay data. Opening Social and switching feeds must present the
+prepared content immediately while synchronization runs asynchronously, without
+blocking loading screens or indicators during normal navigation.
+
+Preloading requires the same enabled, foreground, unlocked and authorized account
+generation as interactive Social. Retire preloaded windows and discard their
+presentation state when that authorization ends.
 
 Implement:
 
@@ -664,6 +687,9 @@ Do not automatically follow users.
 - Following and Discover work with real SDK windows.
 - Posts render consistently across all reading destinations.
 - Scroll position survives live updates and navigation.
+- Social uses People's top tab control. The initial and adjacent feeds open from
+  prepared cached views, keep independent scroll positions, and suspend hidden
+  live demand.
 - Threads synchronize correctly when opened.
 - Search and profiles support partial and offline data.
 - The UI does not duplicate protocol logic.

@@ -90,6 +90,11 @@ public final class BoopMarmotModule: Module {
 
   private var uploads: [String: MediaFileTransferControlFfi] = [:]
 
+  private func retireSocialOwner(_ account: String) async throws {
+    try await existingSocialHost()?.retire(account: account)
+    await socialBridge.retire(account: account)
+  }
+
   public func definition() -> ModuleDefinition {
     Name("BoopMarmot")
     Events("windowChanged", "windowClosed", "attachmentProgress", "directorySearchResults", "relayLiveness", "blockedUsers", "backupRestore", "accountSecurityEvent")
@@ -107,6 +112,7 @@ public final class BoopMarmotModule: Module {
       try await socialProtocolCall {
         let session = try await self.socialBridge.session(generation)
         try await self.setSocialAuthorizationForNativeOwner(current: session, enabled: enabled, unlocked: unlocked)
+        if !enabled || !unlocked { await self.socialBridge.revokeMedia(generation) }
       }
     }
     AsyncFunction("socialConfigureRelays") { (generation: String, relays: [[String: Any]]) async throws in
@@ -130,65 +136,120 @@ public final class BoopMarmotModule: Module {
         try await self.existingSocialHost()?.retire(account: session.account())
       }
     }
-    AsyncFunction("socialOpenFeed") { (generation: String, size: Int, cancellationId: String) async throws -> Document in
+    AsyncFunction("socialOpenFeed") { (generation: String, sourceJson: String, size: Int, cancellationId: String) async throws -> Document in
       return try await socialProtocolCall {
-        guard (1...40).contains(size) else { throw problem("SocialInvalidArgument") }
-        let session = try await self.socialBridge.session(generation)
-        let token = try await self.socialBridge.begin(cancellationId)
-        defer { Task { await self.socialBridge.end(cancellationId) } }
-        let window = try await session.openFeed(source: .following, pageSize: UInt32(size), cancellation: token)
-        return try await self.socialBridge.opened(generation, window: window)
-      }
-    }
-    AsyncFunction("socialOpenThread") { (generation: String, eventId: String, size: Int, cancellationId: String) async throws -> Document in
-      return try await socialProtocolCall {
-        guard (1...80).contains(size), eventId.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+        guard (1...40).contains(size), sourceJson.utf8.count <= 32_768, sourceJson.first == "{" else {
           throw problem("SocialInvalidArgument")
         }
         let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
         let token = try await self.socialBridge.begin(cancellationId)
         defer { Task { await self.socialBridge.end(cancellationId) } }
-        let window = try await session.openThread(target: .event(id: eventId), limit: UInt32(size), cancellation: token)
-        return try await self.socialBridge.opened(generation, window: window)
+        let window = try await session.openBrowsingFeed(sourceJson: sourceJson, size: UInt32(size), cancellation: token)
+        return try await self.socialBridge.opened(
+          generation, window: window, epoch: accessEpoch, cancellationId: cancellationId, token: token
+        )
       }
     }
-    AsyncFunction("socialWindowSnapshot") { (generation: String, id: String) async throws -> Document in
+    AsyncFunction("socialOpenThread") { (generation: String, targetJson: String, size: Int, cancellationId: String) async throws -> Document in
       return try await socialProtocolCall {
-        let window = try await self.socialBridge.window(generation, id: id)
-        let snapshot = try window.snapshot()
-        _ = try await self.socialBridge.window(generation, id: id)
-        return socialSnapshot(snapshot)
-      }
-    }
-    AsyncFunction("socialWindowObserve") { (generation: String, id: String, revisionGeneration: String, sequence: String, cancellationId: String) async throws -> Document in
-      return try await socialProtocolCall {
-        let window = try await self.socialBridge.window(generation, id: id)
-        let revision = try socialRevision(revisionGeneration, sequence)
-        let token = try await self.socialBridge.begin(cancellationId)
-        defer { Task { await self.socialBridge.end(cancellationId) } }
-        let update = try await window.observe(after: revision, cancellation: token)
-        _ = try await self.socialBridge.window(generation, id: id)
-        switch update {
-        case .snapshot(let snapshot): return ["kind": "snapshot", "snapshot": socialSnapshot(snapshot)]
-        case .delta(let delta): return ["kind": "delta", "delta": socialDelta(delta)]
+        guard (1...80).contains(size), targetJson.utf8.count <= 32_768, targetJson.first == "{" else {
+          throw problem("SocialInvalidArgument")
         }
+        let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let window = try await session.openBrowsingThread(targetJson: targetJson, size: UInt32(size), cancellation: token)
+        return try await self.socialBridge.opened(
+          generation, window: window, epoch: accessEpoch, cancellationId: cancellationId, token: token
+        )
       }
     }
-    AsyncFunction("socialWindowCommand") { (generation: String, id: String, command: String, revisionGeneration: String, sequence: String) async throws -> Document in
+    AsyncFunction("socialWindowSnapshot") { (generation: String, id: String) async throws -> String in
       return try await socialProtocolCall {
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let window = try await self.socialBridge.window(generation, id: id)
+        let snapshot = try window.snapshotJson()
+        _ = try await self.socialBridge.window(generation, id: id)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch)
+        return snapshot
+      }
+    }
+    AsyncFunction("socialWindowObserve") { (generation: String, id: String, revisionGeneration: String, sequence: String, cancellationId: String) async throws -> String in
+      return try await socialProtocolCall {
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
         let window = try await self.socialBridge.window(generation, id: id)
         let revision = try socialRevision(revisionGeneration, sequence)
-        let next: WindowRevision
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let update = try await window.observeJson(after: revision, cancellation: token)
+        _ = try await self.socialBridge.window(generation, id: id)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        return update
+      }
+    }
+    AsyncFunction("socialWindowCommand") { (generation: String, id: String, command: String, revisionGeneration: String, sequence: String, target: String?) async throws -> Document in
+      return try await socialProtocolCall {
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let window = try await self.socialBridge.window(generation, id: id)
+        let revision = try socialRevision(revisionGeneration, sequence)
+        let result: Document
         switch command {
-        case "next": next = try await window.loadNext(revision: revision)
-        case "previous": next = try await window.loadPrevious(revision: revision)
-        case "refresh": next = try await window.refresh(revision: revision)
-        case "jump": next = try await window.jumpToStart(revision: revision).revision
+        case "next": result = ["revision": socialRevisionDocument(try await window.loadNext(revision: revision)), "target": NSNull()]
+        case "previous": result = ["revision": socialRevisionDocument(try await window.loadPrevious(revision: revision)), "target": NSNull()]
+        case "refresh": result = ["revision": socialRevisionDocument(try await window.refresh(revision: revision)), "target": NSNull()]
+        case "anchor":
+          guard let target else { throw problem("SocialInvalidArgument") }
+          result = ["revision": socialRevisionDocument(try await window.setAnchor(revision: revision, id: target)), "target": NSNull()]
+        case "reveal":
+          guard let target else { throw problem("SocialInvalidArgument") }
+          let navigation = try await window.revealReply(revision: revision, eventId: target)
+          result = ["revision": socialRevisionDocument(navigation.revision), "target": socialNullable(navigation.target)]
+        case "jump":
+          let navigation = try await window.jumpToStart(revision: revision)
+          result = ["revision": socialRevisionDocument(navigation.revision), "target": socialNullable(navigation.target)]
         default: throw problem("SocialInvalidArgument")
         }
         _ = try await self.socialBridge.window(generation, id: id)
-        return socialRevisionDocument(next)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch)
+        return result
       }
+    }
+    AsyncFunction("socialBrowse") { (generation: String, requestJson: String, cancellationId: String) async throws -> String in
+      return try await socialProtocolCall {
+        guard requestJson.utf8.count <= 65_536, requestJson.first == "{" else { throw problem("SocialInvalidArgument") }
+        let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let result = try await session.browseJson(requestJson: requestJson, cancellation: token)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        return result
+      }
+    }
+    AsyncFunction("socialOpenMedia") { (generation: String, attachmentJson: String, cancellationId: String) async throws -> Document in
+      return try await socialProtocolCall {
+        guard attachmentJson.utf8.count <= 32_768, attachmentJson.first == "{" else { throw problem("SocialInvalidArgument") }
+        let session = try await self.socialBridge.session(generation)
+        let mediaEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let download = try await session.downloadBrowsingMedia(attachmentJson: attachmentJson, cancellation: token)
+        do {
+          _ = try await self.socialBridge.session(generation)
+          return try await self.socialBridge.registerMedia(
+            generation, epoch: mediaEpoch, download: download,
+            cancellationId: cancellationId, token: token
+          )
+        } catch {
+          download.release()
+          throw error
+        }
+      }
+    }
+    AsyncFunction("socialCloseMedia") { (generation: String, id: String) async throws in
+      try await socialProtocolCall { try await self.socialBridge.closeMedia(generation, id: id) }
     }
     AsyncFunction("socialWindowActivity") { (generation: String, id: String, activity: String, visibleIds: [String]) async throws in
       try await socialProtocolCall {
@@ -220,7 +281,10 @@ public final class BoopMarmotModule: Module {
         self.foregroundGeneration &+= 1
         return (Array(self.attachmentAdmissions.values), self.foregroundGeneration)
       }
-      Task { try? await self.existingSocialHost()?.setForeground(false, generation: generation) }
+      Task {
+        try? await self.existingSocialHost()?.setForeground(false, generation: generation)
+        await self.socialBridge.revokeCurrentMedia()
+      }
       Task {
         await self.runtime.discardImport()
         for attempt in pending { await attempt.cancel() }
@@ -357,7 +421,7 @@ public final class BoopMarmotModule: Module {
           try await self.runtime.beginAccountTransition(key, operation: .remove)
           do {
             try self.markPendingSocialCleanup(key)
-            try await self.existingSocialHost()?.retire(account: key)
+            try await self.retireSocialOwner(key)
             try await self.runtime.remove(key)
             try await self.cleanupSocialAccount(key)
             await self.runtime.endAccountTransition(key)
@@ -387,7 +451,7 @@ public final class BoopMarmotModule: Module {
         try await protocolCall {
           try await self.runtime.beginAccountTransition(key, operation: .signOut)
           do {
-            try await self.existingSocialHost()?.retire(account: key)
+            try await self.retireSocialOwner(key)
             let outcome = try await self.runtime.signOut(key, deleteKeyPackages: deleteKeyPackages)
             await self.stopAccountSecurityEvents(for: key)
             await self.runtime.endAccountTransition(key)
@@ -405,7 +469,7 @@ public final class BoopMarmotModule: Module {
           try await self.runtime.beginAccountTransition(key, operation: .wipe)
           do {
             try self.markPendingSocialCleanup(key)
-            try await self.existingSocialHost()?.retire(account: key)
+            try await self.retireSocialOwner(key)
             let outcome = try await self.runtime.signOutAndWipe(key)
             let socialCleanup: Document
             if outcome.localCleanup.completed {
@@ -441,7 +505,7 @@ public final class BoopMarmotModule: Module {
         try await protocolCall {
           try await self.runtime.beginAccountTransition(key, operation: .release)
           do {
-            try await self.existingSocialHost()?.retire(account: key)
+            try await self.retireSocialOwner(key)
             try await self.runtime.releaseSigner(key)
             await self.runtime.endAccountTransition(key)
           } catch {
@@ -1903,7 +1967,7 @@ public final class BoopMarmotModule: Module {
             guard !Task.isCancelled, let module = self else { break }
             guard let (eventAccount, kind) = module.securityEvent(event), eventAccount == account else { continue }
             if kind == "deviceUnlinked" {
-              try? await module.existingSocialHost()?.retire(account: account)
+              try? await module.retireSocialOwner(account)
             }
             module.sendEvent("accountSecurityEvent", ["account": account, "subscriptionId": id, "kind": kind])
           }
@@ -1923,7 +1987,7 @@ public final class BoopMarmotModule: Module {
     // Subscription is established before the persisted-state read in Runtime;
     // queued events cover an unlink racing this initial snapshot.
     if unlinked {
-      try? await existingSocialHost()?.retire(account: account)
+      try? await retireSocialOwner(account)
       sendEvent("accountSecurityEvent", ["account": account, "subscriptionId": id, "kind": "deviceUnlinked"])
     }
   }

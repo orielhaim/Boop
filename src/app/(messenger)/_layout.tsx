@@ -17,7 +17,7 @@ import {
   marmotChatScene,
   profileMorphParam,
 } from "@/core/marmot/conversation-route";
-import { useChatsEnabled } from "@/services/local-context";
+import { useChatsEnabled, useFeatureEnabled } from "@/services/local-context";
 import { VideoFrame, videoNavigationScene } from "@/components/video/host";
 
 const audioPlayerOptions: BlankStackNavigationOptions = {
@@ -43,6 +43,7 @@ export const unstable_settings = { anchor: "(tabs)" };
 
 export default function MessengerLayout() {
   const chats = useChatsEnabled();
+  const social = useFeatureEnabled("social");
   const { reduceMotion } = useTheme();
   const { push, chat, detail, media, modal, profileMorph } =
     useNavigationMotion();
@@ -83,7 +84,13 @@ export default function MessengerLayout() {
             <BlankStack.Screen
               name="person/[key]"
               options={({ route }) =>
-                profileMorphParam(route.params) ? profileMorph : detail
+                route.params &&
+                "view" in route.params &&
+                route.params.view === "social"
+                  ? { ...detail, inactiveBehavior: "keep" }
+                  : profileMorphParam(route.params)
+                    ? profileMorph
+                    : detail
               }
             />
             <BlankStack.Screen
@@ -95,6 +102,12 @@ export default function MessengerLayout() {
               }}
             />
             <BlankStack.Screen name="add-contact" options={modal} />
+            <BlankStack.Protected guard={social}>
+              <BlankStack.Screen
+                name="social-browse/[view]"
+                options={{ ...push, inactiveBehavior: "keep" }}
+              />
+            </BlankStack.Protected>
             <BlankStack.Protected guard={chats}>
               <BlankStack.Screen name="connect" options={modal} />
               <BlankStack.Screen

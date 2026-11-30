@@ -427,6 +427,136 @@ pub struct SocialListInventory {
     pub scan_limited: bool,
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct BrowsingLists {
+    lists: Vec<BrowsingList>,
+    limited: bool,
+}
+
+#[derive(serde::Serialize)]
+struct BrowsingList {
+    id: String,
+    owner: String,
+    title: Option<String>,
+    identifier: String,
+    coordinate: String,
+    kind: &'static str,
+}
+
+impl SocialSession {
+    pub(crate) async fn browsing_lists(
+        self: Arc<Self>,
+        refresh: bool,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<BrowsingLists, SocialError> {
+        let owner = self.account();
+        let bookmarks = self
+            .clone()
+            .list_inventory(
+                owner.clone(),
+                ListKind::BookmarkSet,
+                32,
+                cancellation.clone(),
+            )
+            .await?;
+        let viewer = parse_account(&owner)?;
+        self.run(cancellation, move |session, op, network| async move {
+            session.ensure_blocks(&op).await?;
+            let follow_set = Filter::new().kind(ListKind::FollowSet.kind());
+            let mut limited = !refresh || bookmarks.scan_limited;
+            if refresh {
+                let targets = session
+                    .with_store(&op, |store| {
+                        let routing = crate::routing::Routing::load(store, &[])?;
+                        Ok(routing
+                            .configured()
+                            .iter()
+                            .filter(|relay| relay.read)
+                            .map(|relay| relay.url.clone())
+                            .collect::<Vec<_>>())
+                    })
+                    .await?;
+                let coverage = crate::sync::read_interactive(
+                    &session,
+                    &network,
+                    targets.iter().cloned(),
+                    &[follow_set.clone().limit(96)],
+                    &op,
+                )
+                .await;
+                limited |= coverage.is_empty()
+                    || coverage.len() != targets.len()
+                    || coverage
+                        .iter()
+                        .any(|scope| scope.state != crate::CoverageState::Complete);
+            }
+            session
+                .with_store(&op, |store| {
+                    if !store.moderation.ready() {
+                        return Err(SocialError::ModerationUnavailable);
+                    }
+                    let read = store.read_view()?;
+                    let (events, scan_limited) = read.read_related(&[follow_set], 256)?;
+                    let mut heads = BTreeMap::<Coordinate, Event>::new();
+                    for event in events {
+                        op.check()?;
+                        if store.moderation.author_muted(event.pubkey)
+                            || store
+                                .moderation
+                                .blocks
+                                .as_ref()
+                                .is_some_and(|keys| keys.contains(&event.pubkey))
+                        {
+                            continue;
+                        }
+                        if let Some(coordinate) = crate::protocol::coordinate(&event)
+                            && safe_text(&coordinate.identifier, 180)
+                            && heads
+                                .get(&coordinate)
+                                .is_none_or(|current| crate::protocol::wins(&event, current))
+                        {
+                            heads.insert(coordinate, event);
+                        }
+                    }
+                    let withdrawn = read.withdrawals(&heads.values().collect::<Vec<_>>())?;
+                    let mut public: Vec<_> = heads
+                        .into_iter()
+                        .filter(|(_, event)| !event.is_expired() && !withdrawn.contains(&event.id))
+                        .collect();
+                    public.sort_unstable_by_key(|(_, event)| {
+                        (std::cmp::Reverse(event.created_at), event.id)
+                    });
+                    limited |= scan_limited || public.len() > 48;
+                    let mut lists = Vec::new();
+                    for list in bookmarks.lists {
+                        let coordinate = list.address.coordinate(viewer)?;
+                        lists.push(BrowsingList {
+                            id: list.event_id,
+                            owner: owner.clone(),
+                            title: list.title,
+                            coordinate: coordinate.to_string(),
+                            identifier: coordinate.identifier,
+                            kind: "bookmark_set",
+                        });
+                    }
+                    lists.extend(public.into_iter().take(48).map(|(coordinate, event)| {
+                        BrowsingList {
+                            id: event.id.to_hex(),
+                            owner: event.pubkey.to_hex(),
+                            title: title(&event),
+                            coordinate: coordinate.to_string(),
+                            identifier: coordinate.identifier,
+                            kind: "follow_set",
+                        }
+                    }));
+                    Ok(BrowsingLists { lists, limited })
+                })
+                .await
+        })
+        .await
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ListCache(pub(crate) BTreeMap<Coordinate, (EventId, Vec<Tag>)>);
 

@@ -9,11 +9,52 @@ import { applySocialUpdate } from "@/core/social/projection";
 const post = (id: string, text: string): SocialPost => ({
   id: id.repeat(64),
   kind: "note",
-  createdAt: "1",
+  created_at: 1,
+  coordinate: null,
+  expires_at: null,
   title: null,
-  text,
-  contentWarning: null,
-  author: { publicKey: "a".repeat(64), name: "Alice", displayName: null },
+  content: {
+    format: "plain_text",
+    original: text,
+    nodes: [{ kind: "text", text }],
+  },
+  content_warning: null,
+  author: {
+    public_key: "a".repeat(64),
+    metadata_event_id: null,
+    name: "Alice",
+    display_name: null,
+    about: null,
+    picture: null,
+    banner: null,
+    website: null,
+    nip05: null,
+    media: [],
+  },
+  attachments: [],
+  mentions: [],
+  references: [],
+  reply_to: null,
+  thread_root: null,
+  quote: null,
+  repost: null,
+  engagement: {
+    known_replies: 0,
+    known_reposts: 0,
+    known_quotes: 0,
+    reactions: [],
+    your_reactions: [],
+    scan_limited: false,
+  },
+  poll: null,
+  relationship: {
+    is_self: false,
+    follows: null,
+    follows_you: null,
+    muted: false,
+    social_distance: null,
+  },
+  publication: null,
   visibility: "visible",
 });
 
@@ -21,15 +62,35 @@ const initial: SocialSnapshot = {
   revision: { generation: "2", sequence: "8" },
   info: {
     anchor: null,
-    previousCached: false,
-    nextCached: false,
+    previous_cached: false,
+    next_cached: false,
     sync: "local",
-    pending: { count: 0, more: false, eligibilityChanged: false },
+    thread: null,
+    pending: { count: 0, more: false, eligibility_changed: false },
   },
   posts: [post("1", "older"), post("2", "middle")],
 };
 
 describe("Social window updates", () => {
+  test("keeps the rendered rows when a live arrival only changes the pending count", () => {
+    const applied = applySocialUpdate(initial, {
+      kind: "delta",
+      delta: {
+        revision: { generation: "2", sequence: "9" },
+        previous_sequence: "8",
+        info: {
+          ...initial.info,
+          pending: { ...initial.info.pending, count: 2 },
+        },
+        upserted: [],
+        removed: [],
+        order: null,
+      },
+    });
+    expect(applied?.info.pending.count).toBe(2);
+    expect(applied?.posts).toBe(initial.posts);
+  });
+
   test("applies the SDK's order, removals and replacements", () => {
     const newest = post("3", "newest");
     const replacement = post("2", "edited");
@@ -37,7 +98,7 @@ describe("Social window updates", () => {
       kind: "delta",
       delta: {
         revision: { generation: "2", sequence: "9" },
-        previousSequence: "8",
+        previous_sequence: "8",
         info: { ...initial.info, sync: "current" },
         upserted: [newest, replacement],
         removed: [post("1", "older").id],
@@ -45,7 +106,10 @@ describe("Social window updates", () => {
       },
     };
     const applied = applySocialUpdate(initial, update);
-    expect(applied?.posts.map((row) => row.text)).toEqual(["newest", "edited"]);
+    expect(applied?.posts.map((row) => row.content?.original)).toEqual([
+      "newest",
+      "edited",
+    ]);
     expect(applied?.info.sync).toBe("current");
     expect(applied?.revision.sequence).toBe("9");
   });
@@ -55,7 +119,7 @@ describe("Social window updates", () => {
       kind: "delta",
       delta: {
         revision: { generation: "2", sequence: "10" },
-        previousSequence: "9",
+        previous_sequence: "9",
         info: null,
         upserted: [],
         removed: [],
@@ -73,7 +137,7 @@ describe("Social window updates", () => {
       kind: "delta",
       delta: {
         revision: { generation: "3", sequence: "9" },
-        previousSequence: "8",
+        previous_sequence: "8",
         info: null,
         upserted: [],
         removed: [],

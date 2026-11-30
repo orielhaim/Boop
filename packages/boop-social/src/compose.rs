@@ -75,7 +75,7 @@ pub enum SocialReaction {
     },
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug, uniffi::Record, serde::Serialize)]
 pub struct ProfileView {
     pub profile: ProfileSummary,
     pub relationship: GraphRelationship,

@@ -2,86 +2,47 @@ import { randomUUID } from "expo-crypto";
 import { requireNativeModule } from "expo-modules-core";
 import { z } from "zod";
 import { SocialBridgeError, socialCall } from "./errors";
+import {
+  browseResults,
+  commandSchema,
+  decimal,
+  encodeTarget,
+  feedSourceSchema,
+  hexId,
+  snapshotSchema,
+  updateSchema,
+  type BrowseKind,
+  type BrowseRequest,
+  type BrowseResult,
+  type SocialAttachment,
+  type SocialFeedSource,
+  type SocialRevision,
+  type SocialSnapshot,
+  type SocialTarget,
+} from "./wire";
+
 export {
   SocialBridgeError,
   socialBridgeError,
   type SocialErrorCode,
 } from "./errors";
-
-const revisionSchema = z.object({
-  generation: z.string().regex(/^\d+$/),
-  sequence: z.string().regex(/^\d+$/),
-});
-const postSchema = z.object({
-  id: z.string().regex(/^[0-9a-f]{64}$/),
-  kind: z.enum([
-    "note",
-    "picture",
-    "video",
-    "article",
-    "comment",
-    "repost",
-    "poll",
-  ]),
-  createdAt: z.string().regex(/^\d+$/),
-  title: z.string().nullable(),
-  text: z.string().nullable(),
-  contentWarning: z.string().nullable(),
-  author: z.object({
-    publicKey: z.string().regex(/^[0-9a-f]{64}$/),
-    name: z.string().nullable(),
-    displayName: z.string().nullable(),
-  }),
-  visibility: z.enum([
-    "visible",
-    "sensitive",
-    "expired",
-    "withdrawn",
-    "muted",
-    "superseded",
-    "blocked",
-    "hidden",
-    "filtered",
-    "distance_unavailable",
-    "moderation_unavailable",
-  ]),
-});
-const infoSchema = z.object({
-  anchor: z.string().nullable(),
-  previousCached: z.boolean(),
-  nextCached: z.boolean(),
-  sync: z.enum([
-    "local",
-    "syncing",
-    "current",
-    "partial",
-    "offline",
-    "suspended",
-  ]),
-  pending: z.object({
-    count: z.number().int().nonnegative(),
-    more: z.boolean(),
-    eligibilityChanged: z.boolean(),
-  }),
-});
-const snapshotSchema = z.object({
-  revision: revisionSchema,
-  info: infoSchema,
-  posts: z.array(postSchema),
-});
-const deltaSchema = z.object({
-  revision: revisionSchema,
-  previousSequence: z.string().regex(/^\d+$/),
-  info: infoSchema.nullable(),
-  upserted: z.array(postSchema),
-  removed: z.array(z.string()),
-  order: z.array(z.string()).nullable(),
-});
-const updateSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("snapshot"), snapshot: snapshotSchema }),
-  z.object({ kind: z.literal("delta"), delta: deltaSchema }),
-]);
-const openSchema = z.object({ id: z.uuid(), snapshot: snapshotSchema });
+export type {
+  SocialAttachment,
+  SocialContentReference,
+  SocialDiscoveryResult,
+  SocialDocument,
+  SocialFeedSource,
+  SocialListInventory,
+  SocialNotificationPage,
+  SocialPost,
+  SocialProfile,
+  SocialProfileView,
+  SocialRevision,
+  SocialSearchResult,
+  SocialSnapshot,
+  SocialTarget,
+  SocialUpdate,
+} from "./wire";
 
 export type SocialSessionHandle = Readonly<{
   account: string;
@@ -93,10 +54,10 @@ export type SocialRelayConfig = Readonly<{
   write: boolean;
   discovery: boolean;
 }>;
-export type SocialSnapshot = z.infer<typeof snapshotSchema>;
-export type SocialUpdate = z.infer<typeof updateSchema>;
-export type SocialPost = z.infer<typeof postSchema>;
-export type SocialRevision = z.infer<typeof revisionSchema>;
+
+export type SocialCommand =
+  | { kind: "next" | "previous" | "refresh" | "jump" }
+  | { kind: "anchor" | "reveal"; target: string };
 
 type Bridge = {
   socialActivate(account: string): Promise<string>;
@@ -112,29 +73,31 @@ type Bridge = {
   socialRetire(generation: string): Promise<void>;
   socialOpenFeed(
     generation: string,
+    source: string,
     size: number,
     cancellationId: string,
   ): Promise<unknown>;
   socialOpenThread(
     generation: string,
-    eventId: string,
+    target: string,
     size: number,
     cancellationId: string,
   ): Promise<unknown>;
-  socialWindowSnapshot(generation: string, id: string): Promise<unknown>;
+  socialWindowSnapshot(generation: string, id: string): Promise<string>;
   socialWindowObserve(
     generation: string,
     id: string,
     revisionGeneration: string,
     sequence: string,
     cancellationId: string,
-  ): Promise<unknown>;
+  ): Promise<string>;
   socialWindowCommand(
     generation: string,
     id: string,
     command: string,
     revisionGeneration: string,
     sequence: string,
+    target: string | null,
   ): Promise<unknown>;
   socialWindowActivity(
     generation: string,
@@ -143,21 +106,61 @@ type Bridge = {
     visibleIds: string[],
   ): Promise<void>;
   socialCloseWindow(generation: string, id: string): Promise<void>;
+  socialBrowse(
+    generation: string,
+    request: string,
+    cancellationId: string,
+  ): Promise<string>;
+  socialOpenMedia(
+    generation: string,
+    attachment: string,
+    cancellationId: string,
+  ): Promise<unknown>;
+  socialCloseMedia(generation: string, id: string): Promise<void>;
   socialCancel(cancellationId: string): Promise<void>;
 };
 
 const native = () => requireNativeModule<Bridge>("BoopMarmot");
+const openSchema = z.object({ id: z.uuid(), snapshot: z.string() });
+const mediaSchema = z.object({
+  id: z.uuid(),
+  path: z.string().min(1),
+  mime: z.string(),
+});
+const handleSchema = z.object({ id: z.uuid() });
+
+async function cancellable<T>(
+  signal: AbortSignal | undefined,
+  work: (id: string) => Promise<T>,
+) {
+  return socialCall(async () => {
+    checkCancellation(signal);
+    const id = randomUUID();
+    const cancel = () => {
+      void native()
+        .socialCancel(id)
+        .catch(() => {});
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      return await work(id);
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
+  });
+}
+
+function checkCancellation(signal?: AbortSignal) {
+  if (signal?.aborted) throw new SocialBridgeError("SocialCancelled");
+}
 
 export async function activateSocial(
   account: string,
 ): Promise<SocialSessionHandle> {
-  if (!/^[0-9a-f]{64}$/.test(account))
+  if (!hexId.safeParse(account).success)
     throw new SocialBridgeError("SocialInvalidArgument");
   const generation = await socialCall(async () =>
-    z
-      .string()
-      .regex(/^\d+$/)
-      .parse(await native().socialActivate(account)),
+    decimal.parse(await native().socialActivate(account)),
   );
   return { account, generation };
 }
@@ -185,60 +188,112 @@ export function retireSocial(handle: SocialSessionHandle) {
   return socialCall(() => native().socialRetire(handle.generation));
 }
 
-export async function openSocialFeed(
+export function openSocialFeed(
   handle: SocialSessionHandle,
+  source: SocialFeedSource,
   signal?: AbortSignal,
 ) {
-  return socialCall(() =>
-    openWindow(
-      handle,
-      (id) => native().socialOpenFeed(handle.generation, 30, id),
-      signal,
-    ),
+  return openWindow(
+    handle,
+    (id) =>
+      native().socialOpenFeed(
+        handle.generation,
+        JSON.stringify(feedSourceSchema.parse(source)),
+        30,
+        id,
+      ),
+    signal,
   );
 }
 
-export async function openSocialThread(
+export function openSocialThread(
   handle: SocialSessionHandle,
-  eventId: string,
+  target: SocialTarget,
   signal?: AbortSignal,
 ) {
-  if (!/^[0-9a-f]{64}$/.test(eventId))
-    throw new SocialBridgeError("SocialInvalidArgument");
-  return socialCall(() =>
-    openWindow(
-      handle,
-      (id) => native().socialOpenThread(handle.generation, eventId, 40, id),
-      signal,
-    ),
+  return openWindow(
+    handle,
+    (id) =>
+      native().socialOpenThread(
+        handle.generation,
+        JSON.stringify(encodeTarget(target)),
+        40,
+        id,
+      ),
+    signal,
   );
 }
 
-async function openWindow(
+function openWindow(
   handle: SocialSessionHandle,
   call: (id: string) => Promise<unknown>,
   signal?: AbortSignal,
 ) {
-  if (signal?.aborted) throw new SocialBridgeError("SocialCancelled");
-  const id = randomUUID();
-  const cancel = () => {
-    void native()
-      .socialCancel(id)
-      .catch(() => {});
-  };
-  signal?.addEventListener("abort", cancel, { once: true });
-  try {
-    const opened = openSchema.parse(await call(id));
-    if (signal?.aborted) {
+  return cancellable(signal, async (cancellationId) => {
+    const result = await call(cancellationId);
+    const { id } = handleSchema.parse(result);
+    try {
+      checkCancellation(signal);
+      const { snapshot } = openSchema.parse(result);
+      return new SocialWindow(
+        handle,
+        id,
+        snapshotSchema.parse(JSON.parse(snapshot)),
+      );
+    } catch (error) {
       await native()
-        .socialCloseWindow(handle.generation, opened.id)
+        .socialCloseWindow(handle.generation, id)
         .catch(() => {});
-      throw new SocialBridgeError("SocialCancelled");
+      throw error;
     }
-    return new SocialWindow(handle, opened.id, opened.snapshot);
-  } finally {
-    signal?.removeEventListener("abort", cancel);
-  }
+  });
+}
+
+export function browseSocial<Kind extends BrowseKind>(
+  handle: SocialSessionHandle,
+  request: BrowseRequest & { kind: Kind },
+  signal?: AbortSignal,
+): Promise<BrowseResult<Kind>>;
+export function browseSocial(
+  handle: SocialSessionHandle,
+  request: BrowseRequest,
+  signal?: AbortSignal,
+) {
+  const schema = browseResults[request.kind];
+  return cancellable(signal, async (id) => {
+    const result = await native().socialBrowse(
+      handle.generation,
+      JSON.stringify(request),
+      id,
+    );
+    checkCancellation(signal);
+    return schema.parse(JSON.parse(result));
+  });
+}
+
+export function openSocialMedia(
+  handle: SocialSessionHandle,
+  attachment: SocialAttachment,
+  signal?: AbortSignal,
+) {
+  return cancellable(signal, async (cancellationId) => {
+    const result = await native().socialOpenMedia(
+      handle.generation,
+      JSON.stringify(attachment),
+      cancellationId,
+    );
+    const { id } = handleSchema.parse(result);
+    const close = () =>
+      socialCall(() => native().socialCloseMedia(handle.generation, id));
+    try {
+      checkCancellation(signal);
+      const { path, mime } = mediaSchema.parse(result);
+      return { path, mime, close };
+    } catch (error) {
+      await close().catch(() => {});
+      throw error;
+    }
+  });
 }
 
 export class SocialWindow {
@@ -248,57 +303,40 @@ export class SocialWindow {
     readonly initial: SocialSnapshot,
   ) {}
 
-  async snapshot() {
+  snapshot() {
     return socialCall(async () =>
       snapshotSchema.parse(
-        await native().socialWindowSnapshot(this.session.generation, this.id),
+        JSON.parse(
+          await native().socialWindowSnapshot(this.session.generation, this.id),
+        ),
       ),
     );
   }
 
-  async observe(
-    revision: SocialRevision,
-    signal?: AbortSignal,
-  ): Promise<SocialUpdate> {
-    if (signal?.aborted) throw new SocialBridgeError("SocialCancelled");
-    const id = randomUUID();
-    const cancel = () => {
-      void native()
-        .socialCancel(id)
-        .catch(() => {});
-    };
-    signal?.addEventListener("abort", cancel, { once: true });
-    try {
-      const result = await socialCall(async () =>
-        updateSchema.parse(
-          await native().socialWindowObserve(
-            this.session.generation,
-            this.id,
-            revision.generation,
-            revision.sequence,
-            id,
-          ),
-        ),
+  observe(revision: SocialRevision, signal?: AbortSignal) {
+    return cancellable(signal, async (id) => {
+      const result = await native().socialWindowObserve(
+        this.session.generation,
+        this.id,
+        revision.generation,
+        revision.sequence,
+        id,
       );
-      if (signal?.aborted) throw new SocialBridgeError("SocialCancelled");
-      return result;
-    } finally {
-      signal?.removeEventListener("abort", cancel);
-    }
+      checkCancellation(signal);
+      return updateSchema.parse(JSON.parse(result));
+    });
   }
 
-  async command(
-    command: "next" | "previous" | "refresh" | "jump",
-    revision: SocialRevision,
-  ) {
+  command(command: SocialCommand, revision: SocialRevision) {
     return socialCall(async () =>
-      revisionSchema.parse(
+      commandSchema.parse(
         await native().socialWindowCommand(
           this.session.generation,
           this.id,
-          command,
+          command.kind,
           revision.generation,
           revision.sequence,
+          "target" in command ? command.target : null,
         ),
       ),
     );
@@ -324,5 +362,3 @@ export class SocialWindow {
     );
   }
 }
-
-export { applySocialUpdate } from "./projection";

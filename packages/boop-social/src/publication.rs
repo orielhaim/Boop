@@ -29,7 +29,8 @@ const MAX_RECEIPTS: u32 = 4096;
 const SIGNED_RETENTION: SignedDuration = SignedDuration::from_hours(24 * 30);
 const INITIAL_RETRY: SignedDuration = SignedDuration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PublicationState {
     Queued,
     Signing,

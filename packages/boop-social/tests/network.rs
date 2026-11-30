@@ -2750,6 +2750,142 @@ async fn identical_windows_share_live_demand_and_release_it_after_suspend(
 
 #[rstest]
 #[tokio::test]
+async fn browsing_window_warms_without_live_demand_and_reveals_on_command(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let cached = EventBuilder::new(Kind::TextNote, "Cache first #boop")
+        .custom_created_at(Timestamp::now() - 60)
+        .finalize(&author)
+        .unwrap();
+    let later = EventBuilder::new(Kind::TextNote, "Live second")
+        .finalize(&author)
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(cached.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let mut relay = TestRelay::run(History::Eose, Vec::new(), false).await;
+    session
+        .clone()
+        .configure_relays(vec![RelayConfig {
+            url: relay.url.clone(),
+            read: true,
+            write: false,
+            discovery: false,
+        }])
+        .await
+        .unwrap();
+
+    let window = session
+        .clone()
+        .open_browsing_feed(
+            serde_json::json!({ "kind": "profile", "public_key": author.public_key().to_hex() })
+                .to_string(),
+            30,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&window.snapshot_json().unwrap()).unwrap();
+    assert_eq!(snapshot["posts"][0]["id"], cached.id.to_hex());
+    assert_eq!(
+        snapshot["posts"][0]["content"]["nodes"][1],
+        serde_json::json!({
+            "kind": "hashtag", "name": "boop"
+        })
+    );
+    assert!(snapshot["revision"]["sequence"].is_string());
+    let matches: serde_json::Value = serde_json::from_str(
+        &session
+            .clone()
+            .browse_json(
+                serde_json::json!({
+                    "kind": "search", "text": "Cache first", "scope": "posts", "remote_relays": []
+                })
+                .to_string(),
+                SocialCancellation::new(),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(matches["hits"][0]["post"]["id"], cached.id.to_hex());
+    assert_eq!(matches["relay_coverage"], serde_json::json!([]));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), relay.live_requests.recv())
+            .await
+            .is_err()
+    );
+
+    window
+        .set_activity(
+            boop_social::WindowActivity::Focused,
+            vec![cached.id.to_hex()],
+        )
+        .unwrap();
+    let live = tokio::time::timeout(Duration::from_secs(5), relay.live_requests.recv())
+        .await
+        .expect("activated feed requests relay demand")
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(later.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let pending = wait_window(&window, |snapshot| snapshot.info.pending.count == 1).await;
+    assert_eq!(pending.posts.len(), 1);
+    assert_eq!(pending.posts[0].id, cached.id.to_hex());
+    let navigation = window
+        .clone()
+        .jump_to_start(pending.revision)
+        .await
+        .unwrap();
+    assert_eq!(navigation.target, Some(later.id.to_hex()));
+    assert_eq!(window.snapshot().unwrap().posts[0].id, later.id.to_hex());
+    window
+        .set_activity(boop_social::WindowActivity::Suspended, Vec::new())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(id) = relay.closes.recv().await {
+            if id == live {
+                return;
+            }
+        }
+        panic!("relay ended without closing the visible window subscription");
+    })
+    .await
+    .expect("hiding the feed closes its relay subscription");
+
+    let thread = session
+        .clone()
+        .open_browsing_thread(
+            serde_json::json!({"Event": {"id": cached.id.to_hex()}}).to_string(),
+            40,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&thread.snapshot_json().unwrap()).unwrap();
+    assert_eq!(snapshot["info"]["thread"]["focus_id"], cached.id.to_hex());
+    assert_eq!(
+        snapshot["info"]["thread"]["focus"]["Event"]["id"],
+        cached.id.to_hex()
+    );
+    thread.close_window();
+    window.close_window();
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
 async fn reactivating_policy_replaces_live_demand_while_old_discovery_is_pending(
     #[future(awt)] account: TestAccount,
 ) {

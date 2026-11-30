@@ -28,13 +28,16 @@ pub(crate) const PENDING_LIMIT: usize = 99;
 pub(crate) const INITIAL_HISTORY: SignedDuration = SignedDuration::from_hours(24);
 static NEXT_GENERATION: Mutex<u64> = Mutex::new(1);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct WindowRevision {
+    #[serde(serialize_with = "crate::browsing::decimal")]
     pub generation: u64,
+    #[serde(serialize_with = "crate::browsing::decimal")]
     pub sequence: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WindowSync {
     Local,
     Syncing,
@@ -51,7 +54,7 @@ pub enum WindowActivity {
     Focused,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct PendingContent {
     /// Eligible new rows observed, capped at 99.
     pub count: u32,
@@ -67,7 +70,7 @@ pub struct WindowNavigation {
     pub target: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct WindowInfo {
     pub anchor: Option<String>,
     /// More rows are cached before this slice in the window's display order.
@@ -79,16 +82,17 @@ pub struct WindowInfo {
     pub pending: PendingContent,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct WindowSnapshot {
     pub revision: WindowRevision,
     pub info: WindowInfo,
     pub posts: Vec<PostView>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct WindowDelta {
     pub revision: WindowRevision,
+    #[serde(serialize_with = "crate::browsing::decimal")]
     pub previous_sequence: u64,
     pub info: Option<WindowInfo>,
     pub upserted: Vec<PostView>,
@@ -96,7 +100,8 @@ pub struct WindowDelta {
     pub order: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WindowUpdate {
     Snapshot { snapshot: WindowSnapshot },
     Delta { delta: WindowDelta },
@@ -287,16 +292,8 @@ impl SocialSession {
         page_size: u32,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Arc<SocialWindow>, SocialError> {
-        let viewer = parse_account(&self.account)?;
-        let source = Source::parse(source, viewer, self.options.allow_loopback_relay)?;
-        SocialWindow::open(
-            self,
-            WindowSource::Feed(source),
-            viewer,
-            page_size,
-            cancellation,
-        )
-        .await
+        self.open_feed_with_activity(source, page_size, cancellation, WindowActivity::Visible)
+            .await
     }
 
     pub async fn open_thread(
@@ -305,6 +302,39 @@ impl SocialSession {
         limit: u32,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Arc<SocialWindow>, SocialError> {
+        self.open_thread_with_activity(target, limit, cancellation, WindowActivity::Focused)
+            .await
+    }
+}
+
+impl SocialSession {
+    pub(crate) async fn open_feed_with_activity(
+        self: Arc<Self>,
+        source: FeedSource,
+        page_size: u32,
+        cancellation: Arc<SocialCancellation>,
+        activity: WindowActivity,
+    ) -> Result<Arc<SocialWindow>, SocialError> {
+        let viewer = parse_account(&self.account)?;
+        let source = Source::parse(source, viewer, self.options.allow_loopback_relay)?;
+        SocialWindow::open(
+            self,
+            WindowSource::Feed(source),
+            viewer,
+            page_size,
+            cancellation,
+            activity,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_thread_with_activity(
+        self: Arc<Self>,
+        target: ContentTarget,
+        limit: u32,
+        cancellation: Arc<SocialCancellation>,
+        activity: WindowActivity,
+    ) -> Result<Arc<SocialWindow>, SocialError> {
         let viewer = parse_account(&self.account)?;
         SocialWindow::open(
             self,
@@ -312,6 +342,7 @@ impl SocialSession {
             viewer,
             limit,
             cancellation,
+            activity,
         )
         .await
     }
@@ -503,6 +534,7 @@ impl SocialWindow {
         viewer: PublicKey,
         page_size: u32,
         cancellation: Arc<SocialCancellation>,
+        activity: WindowActivity,
     ) -> Result<Arc<Self>, SocialError> {
         let max = if matches!(&source, WindowSource::Feed(_)) {
             40
@@ -535,10 +567,6 @@ impl SocialWindow {
                     let stop = policy.child_token();
                     let activity_operation = stop.child_token();
                     let mut state = State::new(page)?;
-                    let activity = match &source {
-                        WindowSource::Feed(_) => WindowActivity::Visible,
-                        WindowSource::Thread(_) => WindowActivity::Focused,
-                    };
                     let (changes, moderation_revision, private_list_revision) = session
                         .with_store(&operation, |store| {
                             Ok((

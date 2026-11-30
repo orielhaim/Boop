@@ -1,10 +1,12 @@
 import { speechHe } from "./speech-he";
 import { devicesHe } from "./devices-he";
 import { socialHe } from "./social-he";
+import { socialBrowseHe } from "./social-browse-he";
 
 export const he = {
   devices: devicesHe,
   social: socialHe,
+  socialBrowse: socialBrowseHe,
   speech: speechHe,
   translation: {
     excluded: "שפות שלא יתורגמו",

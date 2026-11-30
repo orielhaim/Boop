@@ -22,7 +22,7 @@ const MAX_DISCOVER: usize = 96;
 const MAX_REVERSE_EVENTS: usize = 256;
 const GRAPH_BATCH: usize = 12;
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct GraphRelationship {
     pub public_key: String,
     pub follows: Option<bool>,
@@ -41,6 +41,20 @@ pub struct DiscoveryCandidate {
     pub public_key: String,
     pub distance: u8,
     pub followed_by_connections: u32,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct BrowsingCandidate {
+    profile: crate::ProfileSummary,
+    distance: u8,
+    followed_by_connections: u32,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct BrowsingCandidates {
+    candidates: Vec<BrowsingCandidate>,
+    frontier_truncated: bool,
+    coverage_complete: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -602,6 +616,75 @@ impl SocialSession {
                         candidates: graph.candidates.clone(),
                         frontier_truncated: graph.frontier_truncated,
                         coverage_complete: graph.coverage_complete,
+                    })
+                })
+                .await
+        })
+        .await
+    }
+}
+
+impl SocialSession {
+    pub(crate) async fn browsing_candidates(
+        self: Arc<Self>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<BrowsingCandidates, SocialError> {
+        self.run(cancellation, |session, operation, _| async move {
+            session.ensure_blocks(&operation).await?;
+            let viewer = parse_account(&session.account)?;
+            session
+                .with_store(&operation, |store| {
+                    let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
+                    let revision = (store.cache_epoch(), public.graph_revision());
+                    let read = ReadView::new(
+                        &public.db,
+                        &store.private,
+                        viewer,
+                        session.options.allow_loopback_relay,
+                    )?
+                    .with_state(&store.moderation, &store.lists);
+                    let discover = store.graph.discover(
+                        &read,
+                        revision,
+                        viewer,
+                        &store.moderation,
+                        &operation,
+                    )?;
+                    let candidates = discover
+                        .candidates
+                        .iter()
+                        .take(24)
+                        .filter_map(|candidate| {
+                            PublicKey::from_hex(&candidate.public_key)
+                                .ok()
+                                .map(|key| (Coordinate::new(Kind::Metadata, key), candidate))
+                        })
+                        .collect::<Vec<_>>();
+                    let frontier_truncated = discover.frontier_truncated;
+                    let coverage_complete = discover.coverage_complete;
+                    let coordinates = candidates
+                        .iter()
+                        .map(|(coordinate, _)| coordinate.clone())
+                        .collect::<Vec<_>>();
+                    let profiles = active_lists(
+                        &read,
+                        &coordinates,
+                        crate::time::to_nostr(crate::time::now()),
+                    )?;
+                    Ok(BrowsingCandidates {
+                        candidates: candidates
+                            .into_iter()
+                            .map(|(coordinate, candidate)| BrowsingCandidate {
+                                profile: crate::presentation::profile(
+                                    coordinate.public_key,
+                                    profiles.get(&coordinate),
+                                ),
+                                distance: candidate.distance,
+                                followed_by_connections: candidate.followed_by_connections,
+                            })
+                            .collect(),
+                        frontier_truncated,
+                        coverage_complete,
                     })
                 })
                 .await

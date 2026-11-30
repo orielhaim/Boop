@@ -4,6 +4,7 @@ const codeSchema = z.enum([
   "SocialCancelled",
   "SocialSessionClosed",
   "SocialWindowClosed",
+  "SocialMediaClosed",
   "SocialCancellationInUse",
   "SocialInvalidArgument",
   "SocialNativeFailure",

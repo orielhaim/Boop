@@ -1,0 +1,1168 @@
+import { useIsFocused } from "expo-router";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { FlatList, Pressable, View, type FlatListProps } from "react-native";
+import { StyleSheet } from "react-native-unistyles";
+import { useTranslation } from "react-i18next";
+import { Avatar, Icon, Ink, Search } from "@/components/ui/kit";
+import { CompactAction, QuietState } from "@/components/ui/messenger-ui";
+import { PreferenceToggle } from "@/components/ui/list-group";
+import { SocialPostRow } from "@/components/social/post";
+import { SocialEmptyState } from "@/components/social/empty-state";
+import { useSocialNavigation } from "@/components/social/navigation";
+import {
+  browseSocial,
+  type SocialDiscoveryResult,
+  type SocialListInventory,
+  type SocialNotificationPage,
+  type SocialProfileView,
+  type SocialSearchResult,
+  type SocialSessionHandle,
+} from "@/core/social/native";
+import {
+  useSocialRelays,
+  useSocialSession,
+} from "@/components/social/use-window";
+
+type ProfileSummary = SocialProfileView["profile"];
+type NotificationRecord = SocialNotificationPage["notifications"][number];
+type SocialListSummary = SocialListInventory["lists"][number];
+type LibraryItem =
+  { kind: "list"; list: SocialListSummary } | { kind: "relay"; url: string };
+type SearchScreenState = {
+  generation: string | undefined;
+  query: string;
+  submitted: { text: string; token: number };
+  remoteConsent: boolean;
+  result: SocialSearchResult | null;
+  loading: boolean;
+  failed: boolean;
+};
+const searchViewabilityConfig = { itemVisiblePercentThreshold: 12 };
+const emptySubmitted = { text: "", token: 0 };
+
+function emptySearchState(generation: string | undefined): SearchScreenState {
+  return {
+    generation,
+    query: "",
+    submitted: { text: "", token: 0 },
+    remoteConsent: false,
+    result: null,
+    loading: false,
+    failed: false,
+  };
+}
+
+function stateForGeneration(
+  state: SearchScreenState,
+  generation: string | undefined,
+) {
+  return state.generation === generation ? state : emptySearchState(generation);
+}
+
+function displayName(profile: ProfileSummary) {
+  return (
+    profile.display_name ?? profile.name ?? profile.public_key.slice(0, 12)
+  );
+}
+
+function notificationLabelKey(kind: NotificationRecord["kind"]) {
+  switch (kind) {
+    case "mention":
+      return "notificationKind.mention";
+    case "reply":
+      return "notificationKind.reply";
+    case "reaction":
+      return "notificationKind.reaction";
+    case "repost":
+      return "notificationKind.repost";
+    case "quote":
+      return "notificationKind.quote";
+    case "follow":
+      return "notificationKind.follow";
+    case "poll_response":
+      return "notificationKind.poll_response";
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
+}
+
+function BrowseState({
+  loading,
+  failed,
+  scene,
+}: {
+  loading: boolean;
+  failed: boolean;
+  scene: "search" | "noResults" | "notifications";
+}) {
+  const { t } = useTranslation("socialBrowse");
+  return loading && !failed ? (
+    <QuietState icon="history" title={t("loading")} />
+  ) : (
+    <SocialEmptyState scene={failed ? "unavailable" : scene} />
+  );
+}
+
+export function SocialSearchScreen() {
+  const { session, status } = useSocialSession();
+  const relays = useSocialRelays();
+  const { t } = useTranslation("socialBrowse");
+  const navigation = useSocialNavigation();
+  const focused = useIsFocused();
+  const [state, setState] = useState<SearchScreenState>(() =>
+    emptySearchState(session?.generation),
+  );
+  const activeSearch = useRef<AbortController | undefined>(undefined);
+  const current =
+    session && status === "active" && state.generation === session.generation
+      ? state
+      : undefined;
+  const query = current?.query ?? "";
+  const submitted = current?.submitted ?? emptySubmitted;
+  const remoteConsent = current?.remoteConsent ?? false;
+  const result = current?.result ?? null;
+  const loading = current?.loading ?? false;
+  const failed = current?.failed ?? status === "failed";
+  const [visiblePostIds, setVisiblePostIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const onViewableItemsChanged = useCallback<
+    NonNullable<
+      FlatListProps<
+        SocialSearchResult["hits"][number]
+      >["onViewableItemsChanged"]
+    >
+  >(({ viewableItems }) => {
+    setVisiblePostIds(
+      new Set(
+        viewableItems.flatMap(({ item }) =>
+          item.kind === "post" ? [item.post.id] : [],
+        ),
+      ),
+    );
+  }, []);
+
+  useEffect(() => {
+    const text = submitted.text.trim();
+    if (
+      !session ||
+      status !== "active" ||
+      state.generation !== session.generation ||
+      !focused ||
+      !text ||
+      result
+    )
+      return;
+    const generation = session.generation;
+    const requestToken = submitted.token;
+    const controller = new AbortController();
+    activeSearch.current = controller;
+    const timer = setTimeout(() => {
+      setState((currentState) =>
+        currentState.generation === generation
+          ? { ...currentState, loading: true, failed: false }
+          : currentState,
+      );
+      void browseSocial(
+        session,
+        {
+          kind: "search",
+          text,
+          scope: "all",
+          remote_relays: remoteConsent
+            ? relays
+                .filter((relay) => relay.read)
+                .slice(0, 3)
+                .map((relay) => relay.url)
+            : [],
+        },
+        controller.signal,
+      )
+        .then((value) => {
+          if (!controller.signal.aborted)
+            setState((currentState) =>
+              currentState.generation === generation &&
+              currentState.submitted.token === requestToken
+                ? { ...currentState, result: value }
+                : currentState,
+            );
+        })
+        .catch(() => {
+          if (!controller.signal.aborted)
+            setState((currentState) =>
+              currentState.generation === generation &&
+              currentState.submitted.token === requestToken
+                ? { ...currentState, failed: true }
+                : currentState,
+            );
+        })
+        .finally(() => {
+          if (!controller.signal.aborted)
+            setState((currentState) =>
+              currentState.generation === generation &&
+              currentState.submitted.token === requestToken
+                ? { ...currentState, loading: false }
+                : currentState,
+            );
+        });
+    }, 180);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      if (activeSearch.current === controller) activeSearch.current = undefined;
+    };
+  }, [
+    focused,
+    relays,
+    remoteConsent,
+    result,
+    session,
+    state.generation,
+    status,
+    submitted,
+  ]);
+
+  const search = () => {
+    if (!session) return;
+    setState((previous) => {
+      const currentState = stateForGeneration(previous, session.generation);
+      return {
+        ...currentState,
+        submitted: { text: query, token: currentState.submitted.token + 1 },
+        result: null,
+        loading: false,
+        failed: false,
+      };
+    });
+  };
+  const changeQuery = (value: string) => {
+    if (value === query) return;
+    activeSearch.current?.abort();
+    setState((previous) => {
+      const currentState = stateForGeneration(previous, session?.generation);
+      return {
+        ...currentState,
+        query: value,
+        submitted: { text: "", token: currentState.submitted.token + 1 },
+        result: null,
+        loading: false,
+        failed: false,
+      };
+    });
+  };
+  const posts = useMemo(() => result?.hits ?? [], [result]);
+  const hasPartialCoverage =
+    result !== null &&
+    (Object.values(result.local_coverage).some(Boolean) ||
+      result.relay_coverage.some((relay) => relay.state !== "complete"));
+
+  return (
+    <FlatList
+      style={styles.flatList}
+      data={posts}
+      keyExtractor={(hit) =>
+        hit.kind === "post"
+          ? `post:${hit.post.id}`
+          : `profile:${hit.profile.public_key}`
+      }
+      renderItem={({ item: hit }) =>
+        hit.kind === "post" ? (
+          <SocialPostRow
+            post={hit.post}
+            visible={focused && visiblePostIds.has(hit.post.id)}
+            onTarget={navigation.onTarget}
+            onProfile={navigation.onProfile}
+            onHashtag={navigation.onHashtag}
+            openLink={navigation.openLink}
+          />
+        ) : (
+          <ProfileResult
+            profile={hit.profile}
+            onPress={() => navigation.onProfile(hit.profile.public_key)}
+          />
+        )
+      }
+      ListHeaderComponent={
+        <View style={styles.screen}>
+          <View style={styles.searchRow}>
+            <Search
+              label={t("searchLabel")}
+              autoCapitalize="none"
+              autoCorrect={false}
+              onChangeText={changeQuery}
+              onSubmitEditing={search}
+              placeholder={t("searchPlaceholder")}
+              returnKeyType="search"
+              style={styles.input}
+              value={query}
+            />
+            <CompactAction
+              icon="search"
+              label={t("searchAction")}
+              onPress={search}
+              iconOnly
+            />
+          </View>
+          <PreferenceToggle
+            title={t("searchConfiguredRelays")}
+            detail={t("searchRelayConsentDetail")}
+            value={remoteConsent}
+            onChange={(value) => {
+              setState((previous) => {
+                const currentState = stateForGeneration(
+                  previous,
+                  session?.generation,
+                );
+                return {
+                  ...currentState,
+                  remoteConsent: value,
+                  submitted: {
+                    ...currentState.submitted,
+                    token: currentState.submitted.token + 1,
+                  },
+                  result: null,
+                  loading: false,
+                  failed: false,
+                };
+              });
+            }}
+          />
+          {hasPartialCoverage ? <Ink muted>{t("partialSearch")}</Ink> : null}
+        </View>
+      }
+      ListEmptyComponent={
+        <BrowseState
+          loading={loading}
+          failed={failed || status === "failed"}
+          scene={submitted.text ? "noResults" : "search"}
+        />
+      }
+      keyboardShouldPersistTaps="handled"
+      viewabilityConfig={searchViewabilityConfig}
+      onViewableItemsChanged={onViewableItemsChanged}
+      maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+      contentContainerStyle={styles.listContent}
+    />
+  );
+}
+
+function ProfileResult({
+  profile,
+  onPress,
+}: {
+  profile: ProfileSummary;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={onPress}
+      style={styles.profileResult}
+    >
+      <Avatar
+        name={displayName(profile)}
+        publicKey={profile.public_key}
+        autoLoad={false}
+      />
+      <View style={styles.profileCopy}>
+        <Ink kind="label">{displayName(profile)}</Ink>
+        {profile.about ? (
+          <Ink muted numberOfLines={2}>
+            {profile.about}
+          </Ink>
+        ) : null}
+      </View>
+      <Icon name="next" />
+    </Pressable>
+  );
+}
+
+export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
+  const { session, status } = useSocialSession();
+  const { t } = useTranslation("socialBrowse");
+  const navigation = useSocialNavigation();
+  const focused = useIsFocused();
+  const [state, setState] = useState<{
+    generation: string;
+    publicKey: string;
+    view?: SocialProfileView;
+    refreshing: boolean;
+    failed: boolean;
+  }>();
+  const refreshedKey = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!session || status !== "active" || !focused) return;
+    const generation = session.generation;
+    const requestKey = `${generation}:${publicKey}`;
+    const current =
+      state?.generation === generation && state.publicKey === publicKey;
+    if (current && refreshedKey.current === requestKey) return;
+    const controller = new AbortController();
+    void (async () => {
+      let cached: SocialProfileView | undefined;
+      try {
+        cached = await browseSocial(
+          session,
+          { kind: "profile", public_key: publicKey, refresh: false },
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+        setState({
+          generation,
+          publicKey,
+          view: cached,
+          refreshing: true,
+          failed: false,
+        });
+      } catch {
+        if (controller.signal.aborted) return;
+        setState({ generation, publicKey, refreshing: true, failed: false });
+      }
+      if (refreshedKey.current === requestKey || controller.signal.aborted)
+        return;
+      refreshedKey.current = requestKey;
+      try {
+        const refreshed = await browseSocial(
+          session,
+          { kind: "profile", public_key: publicKey, refresh: true },
+          controller.signal,
+        );
+        if (!controller.signal.aborted)
+          setState({
+            generation,
+            publicKey,
+            view: refreshed,
+            refreshing: false,
+            failed: false,
+          });
+      } catch {
+        if (!controller.signal.aborted)
+          setState((currentState) =>
+            currentState?.generation === generation &&
+            currentState.publicKey === publicKey
+              ? { ...currentState, refreshing: false, failed: true }
+              : { generation, publicKey, refreshing: false, failed: true },
+          );
+      }
+    })();
+    return () => controller.abort();
+  }, [
+    focused,
+    publicKey,
+    session,
+    state?.generation,
+    state?.publicKey,
+    status,
+  ]);
+
+  const currentState =
+    session &&
+    status === "active" &&
+    state?.generation === session.generation &&
+    state.publicKey === publicKey
+      ? state
+      : undefined;
+  const currentProfile = currentState?.view?.profile;
+  const currentRelationship = currentState?.view?.relationship;
+  const name = currentProfile
+    ? displayName(currentProfile)
+    : publicKey.slice(0, 12);
+  return (
+    <View style={styles.profileHeader}>
+      <View style={styles.profileTop}>
+        <Avatar name={name} publicKey={publicKey} autoLoad={false} size="lg" />
+        <View style={styles.profileCopy}>
+          <Ink kind="heading">{name}</Ink>
+          {currentProfile?.nip05 ? (
+            <Ink muted>
+              {t("nip05Unverified", { claim: currentProfile.nip05 })}
+            </Ink>
+          ) : null}
+          {currentRelationship ? (
+            <Ink muted>
+              {t("connectionSummary", {
+                mutuals: currentRelationship.mutual_connections,
+              })}
+            </Ink>
+          ) : null}
+        </View>
+      </View>
+      {currentProfile?.about ? <Ink>{currentProfile.about}</Ink> : null}
+      {currentProfile?.website ? (
+        <Pressable
+          onPress={() => navigation.openLink(currentProfile.website ?? "")}
+        >
+          <Ink>{currentProfile.website}</Ink>
+        </Pressable>
+      ) : null}
+      {currentState?.failed ? (
+        <Ink muted>
+          {currentProfile ? t("profileRefreshFailed") : t("profileUnavailable")}
+        </Ink>
+      ) : null}
+      {currentState?.view &&
+      (currentState.view.relay_coverage.some(
+        (item) => item.state !== "complete",
+      ) ||
+        !currentRelationship?.distance_coverage_complete) ? (
+        <Ink muted>{t("partialProfile")}</Ink>
+      ) : null}
+      {currentState?.refreshing ? (
+        <Ink muted>{t(currentProfile ? "profileRefreshing" : "loading")}</Ink>
+      ) : null}
+      {!currentState && session && status === "active" && focused ? (
+        <Ink muted>{t("loading")}</Ink>
+      ) : null}
+      {status === "failed" && !currentProfile ? (
+        <Ink muted>{t("profileUnavailable")}</Ink>
+      ) : null}
+    </View>
+  );
+}
+
+export function SocialDiscoveryHeader({
+  active = false,
+}: {
+  active?: boolean;
+}) {
+  const { session, status } = useSocialSession();
+  const { t } = useTranslation("socialBrowse");
+  const navigation = useSocialNavigation();
+  const [discovery, setDiscovery] = useState<SocialDiscoveryResult | null>(
+    null,
+  );
+  const [discoveryGeneration, setDiscoveryGeneration] = useState<string>();
+  const [failedGeneration, setFailedGeneration] = useState<string>();
+  const loadedGeneration = useRef<string | undefined>(undefined);
+  const wasActive = useRef(active);
+
+  useEffect(() => {
+    const becameActive = active && !wasActive.current;
+    wasActive.current = active;
+    if (!session || status !== "active") {
+      loadedGeneration.current = undefined;
+      return;
+    }
+    const authorizationChanged =
+      loadedGeneration.current !== session.generation;
+    loadedGeneration.current = session.generation;
+    if (!authorizationChanged && discovery && !becameActive) return;
+    const controller = new AbortController();
+    void browseSocial(session, { kind: "discover" }, controller.signal)
+      .then((value) => {
+        if (!controller.signal.aborted) {
+          setDiscovery(value);
+          setDiscoveryGeneration(session.generation);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailedGeneration(session.generation);
+      });
+    return () => controller.abort();
+  }, [active, discovery, session, status]);
+
+  const currentDiscovery =
+    session && status === "active" && discoveryGeneration === session.generation
+      ? discovery
+      : null;
+  const failed =
+    status === "failed" ||
+    (session !== null && failedGeneration === session.generation);
+  const candidates = currentDiscovery?.candidates.slice(0, 5) ?? [];
+  if (!candidates.length && !failed) return null;
+  return (
+    <View style={styles.discovery}>
+      {candidates.length > 0 ? (
+        <Ink kind="section">{t("discoverPeople")}</Ink>
+      ) : null}
+      {failed ? <Ink muted>{t("unavailable")}</Ink> : null}
+      {currentDiscovery &&
+      (!currentDiscovery.coverage_complete ||
+        currentDiscovery.frontier_truncated) ? (
+        <Ink muted>{t("partialDiscovery")}</Ink>
+      ) : null}
+      {candidates.map(({ profile, distance, followed_by_connections }) => (
+        <Pressable
+          key={profile.public_key}
+          accessibilityRole="button"
+          onPress={() => navigation.onProfile(profile.public_key)}
+          style={styles.profileResult}
+        >
+          <Avatar
+            name={displayName(profile)}
+            publicKey={profile.public_key}
+            autoLoad={false}
+          />
+          <View style={styles.profileCopy}>
+            <Ink kind="label">{displayName(profile)}</Ink>
+            <Ink muted>
+              {t("discoveryConnections", {
+                count: followed_by_connections,
+                distance,
+              })}
+            </Ink>
+          </View>
+          <Icon name="next" />
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+export function SocialNotificationsScreen() {
+  const { session, status } = useSocialSession();
+  const { t, i18n } = useTranslation("socialBrowse");
+  const navigation = useSocialNavigation();
+  const focused = useIsFocused();
+  const dateFormatter = useMemo(
+    () => new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium" }),
+    [i18n.language],
+  );
+  const [page, setPage] = useState<SocialNotificationPage | null>(null);
+  const [failedGeneration, setFailedGeneration] = useState<string>();
+  const [loading, setLoading] = useState(false);
+  const pagination = useRef<AbortController | undefined>(undefined);
+  const [pageGeneration, setPageGeneration] = useState<string>();
+  const pageGenerationRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    pageGenerationRef.current = pageGeneration;
+  }, [pageGeneration]);
+
+  const load = useCallback(
+    async (
+      active: SocialSessionHandle,
+      cursor: string | null,
+      signal: AbortSignal,
+      preserve = false,
+    ): Promise<SocialNotificationPage | undefined> => {
+      setLoading(true);
+      try {
+        const value: SocialNotificationPage = await browseSocial(
+          active,
+          { kind: "notifications", cursor },
+          signal,
+        );
+        if (!signal.aborted) {
+          setFailedGeneration((generation) =>
+            generation === active.generation ? undefined : generation,
+          );
+          setPageGeneration(active.generation);
+          setPage((current) => {
+            if (!current) return value;
+            const unique = new Map<string, NotificationRecord>();
+            const candidates =
+              cursor || preserve
+                ? [...value.notifications, ...current.notifications]
+                : value.notifications;
+            for (const notification of candidates) {
+              const previous = unique.get(notification.id);
+              unique.set(
+                notification.id,
+                previous
+                  ? {
+                      ...notification,
+                      read: previous.read || notification.read,
+                    }
+                  : notification,
+              );
+            }
+            const notifications = [...unique.values()]
+              .sort(
+                (left, right) =>
+                  right.created_at - left.created_at ||
+                  right.id.localeCompare(left.id),
+              )
+              .slice(0, 256);
+            return {
+              ...value,
+              notifications,
+              next_cursor:
+                preserve && current.next_cursor
+                  ? current.next_cursor
+                  : value.next_cursor,
+            };
+          });
+        }
+        return value;
+      } catch {
+        if (!signal.aborted) setFailedGeneration(active.generation);
+        return undefined;
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!session || status !== "active" || !focused) {
+      if (!session || status !== "active") {
+        pagination.current?.abort();
+        pagination.current = undefined;
+      }
+      return;
+    }
+    const controller = new AbortController();
+    void (async () => {
+      const initial = await load(
+        session,
+        null,
+        controller.signal,
+        pageGenerationRef.current === session.generation,
+      );
+      let revision = initial?.revision;
+      while (!controller.signal.aborted && revision !== undefined) {
+        try {
+          revision = await browseSocial(
+            session,
+            { kind: "observe_notifications", revision },
+            controller.signal,
+          );
+          if (!controller.signal.aborted) {
+            const refreshed = await load(
+              session,
+              null,
+              controller.signal,
+              true,
+            );
+            if (refreshed) revision = refreshed.revision;
+          }
+        } catch {
+          if (controller.signal.aborted) break;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+      }
+    })();
+    return () => {
+      controller.abort();
+      pagination.current?.abort();
+      pagination.current = undefined;
+    };
+  }, [focused, load, session, status]);
+
+  const pageValue =
+    session && status === "active" && pageGeneration === session.generation
+      ? page
+      : null;
+  const failed =
+    status === "failed" ||
+    (session !== null && failedGeneration === session.generation);
+  const pageLoading = session !== null && status === "active" && loading;
+  const markReadAndOpen = (notification: NotificationRecord) => {
+    if (!notification.read && session) {
+      void browseSocial(
+        session,
+        { kind: "mark_read", ids: [notification.id] },
+        new AbortController().signal,
+      )
+        .then(() =>
+          setPage((current) =>
+            current
+              ? {
+                  ...current,
+                  notifications: current.notifications.map((item) =>
+                    item.id === notification.id
+                      ? { ...item, read: true }
+                      : item,
+                  ),
+                }
+              : current,
+          ),
+        )
+        .catch(() => {});
+    }
+    if (notification.target) navigation.onTarget(notification.target);
+    else navigation.onProfile(notification.author);
+  };
+
+  const loadMore = () => {
+    if (!session || !pageValue?.next_cursor || pageLoading) return;
+    pagination.current?.abort();
+    const controller = new AbortController();
+    pagination.current = controller;
+    void load(session, pageValue.next_cursor, controller.signal).finally(() => {
+      if (pagination.current === controller) pagination.current = undefined;
+    });
+  };
+
+  return (
+    <FlatList
+      style={styles.flatList}
+      data={pageValue?.notifications ?? []}
+      keyExtractor={(notification) => notification.id}
+      renderItem={({ item: notification }) => {
+        const createdAt = new Date(notification.created_at * 1000);
+        const date = Number.isFinite(createdAt.getTime())
+          ? dateFormatter.format(createdAt)
+          : t("unknownDate");
+        return (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => markReadAndOpen(notification)}
+            style={[styles.notification, !notification.read && styles.unread]}
+          >
+            <Avatar
+              name={notification.author.slice(0, 12)}
+              publicKey={notification.author}
+              autoLoad={false}
+              size="sm"
+            />
+            <View style={styles.profileCopy}>
+              <Ink kind="label">
+                {t(notificationLabelKey(notification.kind))}
+              </Ink>
+              <Ink muted>{t("notificationDate", { date })}</Ink>
+            </View>
+            {!notification.read ? <View style={styles.unreadDot} /> : null}
+          </Pressable>
+        );
+      }}
+      ListHeaderComponent={
+        <View style={styles.screen}>
+          {pageValue?.resolution_incomplete ? (
+            <Ink muted>{t("notificationResolutionIncomplete")}</Ink>
+          ) : null}
+          {pageValue?.retention_limited ? (
+            <Ink muted>{t("notificationRetentionLimited")}</Ink>
+          ) : null}
+          {pageValue?.coverage.some((item) => item.state !== "complete") ? (
+            <Ink muted>{t("partialNotifications")}</Ink>
+          ) : null}
+        </View>
+      }
+      ListEmptyComponent={
+        <BrowseState
+          loading={pageLoading}
+          failed={failed}
+          scene="notifications"
+        />
+      }
+      ListFooterComponent={
+        pageValue?.next_cursor ? (
+          <CompactAction
+            icon="next"
+            label={t("loadMore")}
+            onPress={loadMore}
+            disabled={pageLoading}
+          />
+        ) : undefined
+      }
+      maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+      contentContainerStyle={styles.listContent}
+    />
+  );
+}
+
+export function SocialLibraryScreen() {
+  const { session, status } = useSocialSession();
+  const relays = useSocialRelays();
+  const focused = useIsFocused();
+  const { t } = useTranslation("socialBrowse");
+  const navigation = useSocialNavigation();
+  const [lists, setLists] = useState<SocialListInventory | null>(null);
+  const [failedGeneration, setFailedGeneration] = useState<string>();
+  const [loading, setLoading] = useState(false);
+  const [listsGeneration, setListsGeneration] = useState<string>();
+  const refreshController = useRef<AbortController | undefined>(undefined);
+
+  const loadInventory = useCallback(
+    async (
+      active: SocialSessionHandle,
+      refresh: boolean,
+      signal: AbortSignal,
+    ) => {
+      setLoading(true);
+      try {
+        const value = await browseSocial(
+          active,
+          { kind: "lists", refresh },
+          signal,
+        );
+        if (!signal.aborted) {
+          setLists(value);
+          setListsGeneration(active.generation);
+          setFailedGeneration(undefined);
+        }
+      } catch {
+        if (!signal.aborted) setFailedGeneration(active.generation);
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!session || status !== "active" || !focused) return;
+    const controller = new AbortController();
+    refreshController.current = controller;
+    const start = setTimeout(() => {
+      void loadInventory(session, false, controller.signal).finally(() => {
+        if (refreshController.current === controller)
+          refreshController.current = undefined;
+      });
+    }, 0);
+    return () => {
+      clearTimeout(start);
+      refreshController.current?.abort();
+      refreshController.current = undefined;
+    };
+  }, [focused, loadInventory, session, status]);
+
+  const refresh = () => {
+    if (
+      !session ||
+      status !== "active" ||
+      !focused ||
+      loading ||
+      refreshController.current
+    )
+      return;
+    const controller = new AbortController();
+    refreshController.current = controller;
+    void loadInventory(session, true, controller.signal).finally(() => {
+      if (refreshController.current === controller)
+        refreshController.current = undefined;
+    });
+  };
+
+  const inventory =
+    session && status === "active" && listsGeneration === session.generation
+      ? lists
+      : null;
+  const failed =
+    status === "failed" ||
+    (session !== null && failedGeneration === session.generation);
+  const initialLoading =
+    loading ||
+    (status === "active" && Boolean(session) && !inventory && !failed);
+  const items = useMemo<LibraryItem[]>(
+    () => [
+      ...(inventory?.lists.map((list): LibraryItem => ({
+        kind: "list",
+        list,
+      })) ?? []),
+      ...relays
+        .filter((relay) => relay.read)
+        .map((relay): LibraryItem => ({ kind: "relay", url: relay.url })),
+    ],
+    [inventory, relays],
+  );
+  return (
+    <FlatList
+      style={styles.flatList}
+      data={items}
+      keyExtractor={(item) =>
+        item.kind === "list" ? item.list.id : `relay:${item.url}`
+      }
+      renderItem={({ item }) =>
+        item.kind === "relay" ? (
+          <LibraryRow
+            title={item.url}
+            detail={t("readRelaySource")}
+            onPress={() =>
+              navigation.openFeed({ kind: "relay", url: item.url }, item.url)
+            }
+          />
+        ) : (
+          <LibraryRow
+            title={
+              item.list.title ??
+              t(
+                item.list.kind === "follow_set"
+                  ? "untitledFollowSet"
+                  : "untitledBookmarkSet",
+              )
+            }
+            detail={
+              item.list.kind === "follow_set"
+                ? t("followSet")
+                : t("bookmarkSet")
+            }
+            trailing={
+              item.list.kind === "bookmark_set" ? (
+                <CompactAction
+                  icon="lock"
+                  iconOnly
+                  label={t("privateListEntries")}
+                  onPress={() =>
+                    navigation.openFeed(
+                      {
+                        kind: "private_bookmarks",
+                        identifier: item.list.identifier,
+                      },
+                      t("privateListTitle", {
+                        name: item.list.title ?? t("untitledBookmarkSet"),
+                      }),
+                    )
+                  }
+                />
+              ) : undefined
+            }
+            onPress={() =>
+              item.list.kind === "follow_set"
+                ? navigation.openFeed(
+                    { kind: "follow_set", coordinate: item.list.coordinate },
+                    item.list.title ?? t("followSet"),
+                  )
+                : navigation.openFeed(
+                    { kind: "bookmarks", identifier: item.list.identifier },
+                    item.list.title ?? t("bookmarkSet"),
+                  )
+            }
+          />
+        )
+      }
+      ListHeaderComponent={
+        <View style={styles.screen}>
+          <LibraryRow
+            title={t("bookmarks")}
+            detail={t("bookmarksDescription")}
+            onPress={() =>
+              navigation.openFeed(
+                { kind: "bookmarks", identifier: null },
+                t("bookmarks"),
+              )
+            }
+          />
+          <LibraryRow
+            title={t("privateBookmarks")}
+            detail={t("privateBookmarksDescription")}
+            onPress={() =>
+              navigation.openFeed(
+                { kind: "private_bookmarks", identifier: null },
+                t("privateBookmarks"),
+              )
+            }
+          />
+          <CompactAction
+            icon="refresh"
+            label={t("refreshLists")}
+            onPress={refresh}
+            disabled={initialLoading || status !== "active"}
+          />
+          {inventory?.limited ? <Ink muted>{t("limitedLists")}</Ink> : null}
+          {inventory?.lists.length === 0 && items.length > 0 ? (
+            <Ink muted>{t("noLists")}</Ink>
+          ) : null}
+          {failed ? <Ink muted>{t("unavailable")}</Ink> : null}
+          {initialLoading && !inventory ? (
+            <Ink muted>{t("loading")}</Ink>
+          ) : null}
+          {items.length > 0 ? (
+            <Ink kind="section" accessibilityRole="header">
+              {t("configuredSources")}
+            </Ink>
+          ) : null}
+        </View>
+      }
+      ListEmptyComponent={
+        failed ? (
+          <SocialEmptyState scene="unavailable" />
+        ) : inventory && items.length === 0 ? (
+          <SocialEmptyState scene="library" />
+        ) : undefined
+      }
+      contentContainerStyle={styles.listContent}
+    />
+  );
+}
+
+function LibraryRow({
+  title,
+  detail,
+  onPress,
+  trailing,
+}: {
+  title: string;
+  detail: string;
+  onPress: () => void;
+  trailing?: ReactNode;
+}) {
+  return (
+    <View style={styles.libraryRow}>
+      <Pressable
+        accessibilityRole="button"
+        onPress={onPress}
+        style={styles.libraryAction}
+      >
+        <View style={styles.profileCopy}>
+          <Ink kind="label">{title}</Ink>
+          <Ink muted>{detail}</Ink>
+        </View>
+        <Icon name="next" />
+      </Pressable>
+      {trailing}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create(({ colors, space }) => ({
+  flatList: { flex: 1 },
+  listContent: { flexGrow: 1, paddingBottom: space.xl, gap: space.sm },
+  screen: { paddingHorizontal: space.lg, paddingTop: space.md, gap: space.md },
+  searchRow: { flexDirection: "row", alignItems: "center", gap: space.sm },
+  input: { flex: 1, textAlign: "auto" },
+  profileResult: {
+    minHeight: 64,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.md,
+    paddingVertical: space.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+  },
+  profileCopy: { flex: 1, gap: space.xs },
+  libraryAction: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    minHeight: 44,
+  },
+  profileHeader: {
+    paddingHorizontal: space.lg,
+    paddingVertical: space.md,
+    gap: space.md,
+  },
+  profileTop: { flexDirection: "row", alignItems: "center", gap: space.md },
+  discovery: {
+    paddingHorizontal: space.lg,
+    paddingVertical: space.md,
+    gap: space.sm,
+  },
+  notification: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.md,
+    padding: space.md,
+    borderRadius: space.md,
+    backgroundColor: colors.raised,
+  },
+  unread: { backgroundColor: colors.selected },
+  unreadDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: colors.accent,
+  },
+  libraryRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.md,
+    paddingVertical: space.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+  },
+}));

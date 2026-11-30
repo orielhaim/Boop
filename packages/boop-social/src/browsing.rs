@@ -1,0 +1,174 @@
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::{
+    ContentTarget, FeedSource, MediaAttachment, ProfileLookup, PublicMediaDownload, SearchQuery,
+    SearchRequest, SearchScope, SocialCancellation, SocialError, SocialSession, SocialWindow,
+    WindowActivity, WindowRevision,
+};
+
+// Keep the typed projections identical across the two Expo adapters. Decimal revisions
+// cross the JavaScript boundary without truncating the native u64 counters.
+pub(crate) fn decimal<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&value.to_string())
+}
+
+fn read<T: for<'de> Deserialize<'de>>(value: &str) -> Result<T, SocialError> {
+    if value.len() > 24 * 1024 {
+        return Err(SocialError::InvalidConfiguration);
+    }
+    serde_json::from_str(value).map_err(|_| SocialError::InvalidConfiguration)
+}
+
+fn write(value: impl Serialize) -> Result<String, SocialError> {
+    serde_json::to_string(&value).map_err(|_| SocialError::Runtime)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BrowseRequest {
+    Search {
+        text: String,
+        scope: SearchScope,
+        remote_relays: Vec<String>,
+    },
+    Profile {
+        public_key: String,
+        refresh: bool,
+    },
+    Discover,
+    Lists {
+        refresh: bool,
+    },
+    Notifications {
+        cursor: Option<String>,
+    },
+    ObserveNotifications {
+        revision: String,
+    },
+    MarkRead {
+        ids: Vec<String>,
+    },
+}
+
+#[uniffi::export]
+impl SocialSession {
+    pub async fn open_browsing_feed(
+        self: Arc<Self>,
+        source_json: String,
+        size: u32,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Arc<SocialWindow>, SocialError> {
+        self.open_feed_with_activity(
+            read::<FeedSource>(&source_json)?,
+            size,
+            cancellation,
+            WindowActivity::Suspended,
+        )
+        .await
+    }
+
+    pub async fn open_browsing_thread(
+        self: Arc<Self>,
+        target_json: String,
+        size: u32,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Arc<SocialWindow>, SocialError> {
+        self.open_thread_with_activity(
+            read::<ContentTarget>(&target_json)?,
+            size,
+            cancellation,
+            WindowActivity::Suspended,
+        )
+        .await
+    }
+
+    pub async fn browse_json(
+        self: Arc<Self>,
+        request_json: String,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<String, SocialError> {
+        match read(&request_json)? {
+            BrowseRequest::Search {
+                text,
+                scope,
+                remote_relays,
+            } => write(
+                self.search(
+                    SearchRequest {
+                        query: SearchQuery::Text { text, scope },
+                        limit: 40,
+                        remote_relays,
+                    },
+                    cancellation,
+                )
+                .await?,
+            ),
+            BrowseRequest::Profile {
+                public_key,
+                refresh,
+            } => write(
+                self.profile(
+                    public_key,
+                    if refresh {
+                        ProfileLookup::Refresh
+                    } else {
+                        ProfileLookup::CacheOnly
+                    },
+                    cancellation,
+                )
+                .await?,
+            ),
+            BrowseRequest::Discover => write(self.browsing_candidates(cancellation).await?),
+            BrowseRequest::Lists { refresh } => {
+                write(self.browsing_lists(refresh, cancellation).await?)
+            }
+            BrowseRequest::Notifications { cursor } => {
+                write(self.notification_page(32, cursor, cancellation).await?)
+            }
+            BrowseRequest::ObserveNotifications { revision } => {
+                let revision = revision
+                    .parse()
+                    .map_err(|_| SocialError::InvalidConfiguration)?;
+                write(
+                    self.observe_notifications(revision, cancellation)
+                        .await?
+                        .to_string(),
+                )
+            }
+            BrowseRequest::MarkRead { ids } => {
+                self.mark_notifications_read(ids).await?;
+                write(())
+            }
+        }
+    }
+
+    pub async fn download_browsing_media(
+        self: Arc<Self>,
+        attachment_json: String,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Arc<PublicMediaDownload>, SocialError> {
+        self.download_public_media(
+            read::<MediaAttachment>(&attachment_json)?,
+            None,
+            cancellation,
+        )
+        .await
+    }
+}
+
+#[uniffi::export]
+impl SocialWindow {
+    pub fn snapshot_json(&self) -> Result<String, SocialError> {
+        write(self.snapshot()?)
+    }
+
+    pub async fn observe_json(
+        &self,
+        after: WindowRevision,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<String, SocialError> {
+        write(self.observe(after, cancellation).await?)
+    }
+}

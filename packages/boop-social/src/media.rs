@@ -39,7 +39,7 @@ const DOWNLOADS_DIRECTORY: &str = "public-media-staging";
 static MEDIA_TRANSFERS: Semaphore = Semaphore::const_new(2);
 static MEDIA_FILES: Semaphore = Semaphore::const_new(8);
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct MediaAttachment {
     pub url: String,
     pub mime_type: Option<String>,
