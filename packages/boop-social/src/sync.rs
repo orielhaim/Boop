@@ -1385,6 +1385,17 @@ pub(crate) async fn history(
     scope: &Scope,
     operation: &Operation,
 ) -> Result<(u64, Vec<Coverage>), SocialError> {
+    history_observed(session, peer, relay_url, scope, operation, |_| {}).await
+}
+
+pub(crate) async fn history_observed(
+    session: &SocialSession,
+    peer: &Peer,
+    relay_url: &str,
+    scope: &Scope,
+    operation: &Operation,
+    mut observe: impl FnMut(&Event),
+) -> Result<(u64, Vec<Coverage>), SocialError> {
     let key = scope.key();
     let (progress, cache_epoch, _checkpoint) = session
         .with_store(operation, |store| {
@@ -1481,6 +1492,7 @@ pub(crate) async fn history(
             used_negentropy: negotiated,
         };
         for event in response.events {
+            observe(&event);
             match session
                 .commit_history(
                     event,

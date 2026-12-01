@@ -13,7 +13,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Keyboard, Pressable, View } from "react-native";
+import { Keyboard, Pressable, useWindowDimensions, View } from "react-native";
 import {
   useAnimatedScrollHandler,
   useComposedEventHandler,
@@ -370,6 +370,8 @@ export function SocialFeed({
   const dockScroll = useMinimizeOnScroll();
   const dockClearance = useTabBarClearance();
   const list = useRef<LegendListRef>(null);
+  const { height: viewportHeight } = useWindowDimensions();
+  const drawDistance = Math.max(600, Math.min(1500, viewportHeight * 1.4));
   const [pendingButtonReady, setPendingButtonReady] = useState(false);
   const pendingTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const timingEnabled = useRef(false);
@@ -416,11 +418,6 @@ export function SocialFeed({
       }
     },
   });
-  const onScroll = useComposedEventHandler([
-    tab && !reduceMotion ? dockScroll : null,
-    onAnimatedScroll ?? null,
-    pendingScroll,
-  ]);
   const firstVisiblePost = useRef<string>(undefined);
   const onFirstVisibleItemChanged = useCallback(
     ({ item }: { item: FeedRow }) => {
@@ -435,7 +432,6 @@ export function SocialFeed({
   const handledScroll = useRef<ScrollRequest>(undefined);
   const initializedThread = useRef<string | null>(null);
   const revealedReply = useRef<string | undefined>(undefined);
-  const autoPage = useRef<string | undefined>(undefined);
   const info = snapshot?.info;
   const context = info?.thread;
   const focusId = context?.focus_id;
@@ -509,8 +505,8 @@ export function SocialFeed({
   }, [context, focusId, posts]);
 
   const execute = useCallback(
-    async (value: SocialCommand) => {
-      setCommandFailed(false);
+    async (value: SocialCommand, reportFailure = true) => {
+      if (reportFailure) setCommandFailed(false);
       try {
         const result = await command(
           value,
@@ -525,7 +521,7 @@ export function SocialFeed({
           });
         return result;
       } catch {
-        setCommandFailed(true);
+        if (reportFailure) setCommandFailed(true);
       }
     },
     [command],
@@ -614,13 +610,123 @@ export function SocialFeed({
     if (applied && feed) resetPendingButton();
     if (applied && feed?.kind === "discover") onDiscoverRefresh?.();
   }, [execute, feed, onDiscoverRefresh, resetPendingButton]);
-  const next = useCallback(() => {
-    if (!active || !info?.next_cached || !posts.length) return;
-    const tail = posts[posts.length - 1]?.id;
-    if (autoPage.current === tail) return;
-    autoPage.current = tail;
-    void execute({ kind: "next" });
-  }, [active, execute, info?.next_cached, posts]);
+  const attempted = useRef<{ next?: string; previous?: string }>({});
+  const pagingLatency = useSharedValue(550);
+  const lastDemand = useSharedValue(0);
+  const lastNativeScroll = useSharedValue({ offset: 0, at: 0 });
+  const generation = snapshot?.revision.generation;
+  const first = posts[0]?.id;
+  const tail = posts.at(-1)?.id;
+  const nextState = info?.next;
+  const previousReady = info?.previous_cached;
+  const lastPageStarted = useRef<{
+    generation?: string;
+    tail?: string;
+    at: number;
+  }>(undefined);
+  useLayoutEffect(() => {
+    const page = lastPageStarted.current;
+    if (!page) return;
+    if (page.generation !== generation || !active) {
+      lastPageStarted.current = undefined;
+    } else if (page.tail !== tail) {
+      const elapsed = Math.min(8000, performance.now() - page.at);
+      pagingLatency.set((previous) => previous * 0.75 + elapsed * 0.25);
+      lastPageStarted.current = undefined;
+    } else if (nextState === "unavailable" || nextState === "exhausted") {
+      lastPageStarted.current = undefined;
+    }
+  }, [active, generation, nextState, pagingLatency, tail]);
+  const demand = useCallback(
+    (direction: "next" | "previous") => {
+      const target = direction === "next" ? tail : first;
+      if (!active || !target) return;
+      if (
+        direction === "next"
+          ? nextState !== "ready" && nextState !== "searchable"
+          : !previousReady
+      )
+        return;
+      const key = [
+        generation,
+        target,
+        direction === "next" ? nextState : "",
+        firstVisiblePost.current,
+      ].join(":");
+      if (attempted.current[direction] === key) return;
+      // A batch can still be projecting while the list delivers another scroll event.
+      attempted.current[direction] = key;
+      if (direction === "next")
+        lastPageStarted.current ??= { generation, tail, at: performance.now() };
+      void execute({ kind: direction }, false).then((result) => {
+        if (result || attempted.current[direction] !== key) return;
+        attempted.current[direction] = undefined;
+        if (direction === "next") lastPageStarted.current = undefined;
+      });
+    },
+    [active, execute, first, generation, nextState, previousReady, tail],
+  );
+  useLayoutEffect(() => {
+    if (nextState === "unavailable") attempted.current.next = undefined;
+    if (!active) attempted.current = {};
+  }, [active, nextState]);
+  const nextRef = useRef(demand);
+  useLayoutEffect(() => {
+    nextRef.current = demand;
+  }, [demand]);
+  const requestPage = useCallback((direction: "next" | "previous") => {
+    nextRef.current(direction);
+  }, []);
+  const requestEdge = useCallback((direction: "next" | "previous") => {
+    // A new drag at an unchanged edge can renew demand after a sparse scan.
+    attempted.current[direction] = undefined;
+    nextRef.current(direction);
+  }, []);
+  const pagingScroll = useAnimatedScrollHandler({
+    onBeginDrag({ contentOffset, contentSize, layoutMeasurement }) {
+      lastNativeScroll.set({ offset: contentOffset.y, at: Date.now() });
+      if (!active) return;
+      const extent = contentSize.height - layoutMeasurement.height;
+      if (extent > 0 && contentOffset.y >= extent - space.sm)
+        scheduleOnRN(requestEdge, "next");
+      else if (contentOffset.y <= space.sm)
+        scheduleOnRN(requestEdge, "previous");
+    },
+    onScroll({ contentOffset, contentSize, layoutMeasurement }) {
+      if (!active) return;
+      const now = Date.now();
+      const previous = lastNativeScroll.get();
+      const offset = contentOffset.y;
+      const speed = (offset - previous.offset) / Math.max(8, now - previous.at);
+      lastNativeScroll.set({ offset, at: now });
+      if (Math.abs(speed) < 0.03 || now - lastDemand.get() < 160) return;
+      const towardEnd = speed > 0;
+      const viewport = layoutMeasurement.height;
+      const remaining = towardEnd
+        ? contentSize.height - viewport - offset
+        : offset;
+      const lead = Math.min(
+        viewport * 8,
+        Math.max(viewport * 1.5, Math.abs(speed) * (pagingLatency.get() + 250)),
+      );
+      if (remaining > lead) return;
+      lastDemand.set(now);
+      scheduleOnRN(requestPage, towardEnd ? "next" : "previous");
+    },
+  });
+  const onScroll = useComposedEventHandler([
+    tab && !reduceMotion ? dockScroll : null,
+    onAnimatedScroll ?? null,
+    delayedPending ? pendingScroll : null,
+    pagingScroll,
+  ]);
+  const next = useCallback(() => requestPage("next"), [requestPage]);
+  const previous = useCallback(() => requestPage("previous"), [requestPage]);
+  useEffect(() => {
+    if (!active || nextState !== "ready") return;
+    const metrics = list.current?.getState();
+    if (metrics && metrics.distanceFromEnd < metrics.scrollLength * 2) next();
+  }, [active, next, nextState, tail]);
   const postTarget = useCallback(
     (target: SocialTarget) => {
       if (focusId && target.kind === "event" && target.id === focusId) return;
@@ -717,18 +823,9 @@ export function SocialFeed({
     sync === "offline" && (!homeFeed || posts.length > 0)
       ? t("offline")
       : undefined;
-  const canLookOlder =
-    posts.length > 0 &&
-    (info?.next_cached ||
-      sync === "current" ||
-      sync === "partial" ||
-      sync === "syncing");
-
   const missingAncestry = Boolean(context?.incomplete && focusId);
-  const canLookEarlier = Boolean(info?.previous_cached);
   const headerContent = useMemo(() => {
-    if (!header && !statusText && !missingAncestry && !canLookEarlier)
-      return undefined;
+    if (!header && !statusText && !missingAncestry) return undefined;
     return (
       <>
         {header}
@@ -742,17 +839,9 @@ export function SocialFeed({
             {t("missingAncestry")}
           </Ink>
         ) : null}
-        {canLookEarlier ? (
-          <CompactAction
-            icon="collapse"
-            label={t(thread ? "previous" : "previousFeedPage")}
-            onPress={() => void execute({ kind: "previous" })}
-            style={styles.page}
-          />
-        ) : null}
       </>
     );
-  }, [canLookEarlier, execute, header, missingAncestry, statusText, t, thread]);
+  }, [header, missingAncestry, statusText, t]);
   const rows = useMemo(
     (): FeedRow[] =>
       !postRows.length
@@ -778,13 +867,15 @@ export function SocialFeed({
           data={rows}
           keyExtractor={rowKey}
           getItemType={rowType}
+          drawDistance={drawDistance}
           estimatedItemSize={260}
+          showImmediately={Boolean(feed && !profileFeed)}
           renderItem={renderFeedRow}
           itemsAreEqual={sameRow}
           recycleItems
           maintainVisibleContentPosition={anchorConfig}
           onFirstVisibleItemChanged={onFirstVisibleItemChanged}
-          onScroll={delayedPending || onAnimatedScroll ? onScroll : undefined}
+          onScroll={onScroll}
           scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
           viewabilityConfig={postViewability}
@@ -870,23 +961,14 @@ export function SocialFeed({
                   {t("commandUnavailable")}
                 </Ink>
               ) : null}
-              {canLookOlder ? (
-                <CompactAction
-                  icon="expand"
-                  label={t("loadMore")}
-                  disabled={sync === "syncing" && !info?.next_cached}
-                  onPress={() => {
-                    void execute({ kind: "next" });
-                  }}
-                  style={styles.page}
-                />
-              ) : null}
             </>
           }
           onRefresh={snapshot ? () => void refresh() : undefined}
           refreshing={refreshing}
           onEndReached={next}
-          onEndReachedThreshold={0.7}
+          onEndReachedThreshold={1.25}
+          onStartReached={previous}
+          onStartReachedThreshold={1.25}
         />
       </SocialListPostScope>
       {active && showPending && (!feed || pendingButtonReady) ? (
@@ -947,7 +1029,6 @@ const styles = StyleSheet.create(({ colors, space }) => ({
   replyPressed: { opacity: 0.7 },
   replyLabel: { flex: 1 },
   notice: { paddingHorizontal: space.lg, paddingVertical: space.sm },
-  page: { alignSelf: "center", marginVertical: space.sm },
   pending: {
     position: "absolute",
     top: space.sm,

@@ -12,7 +12,8 @@ use crate::SocialError;
 use crate::feed::Key;
 use crate::personalization::Personalization;
 use crate::presentation::{
-    ReadView, Target, reaction_label, reaction_target, reply_references, valid_reply,
+    ReadView, Target, quote_reference, reaction_label, reaction_target, reply_references,
+    repost_reference, valid_reply,
 };
 use crate::runtime::Operation;
 
@@ -20,15 +21,22 @@ const ROOT_KINDS: [u16; 9] = [1, 20, 21, 22, 1068, 1111, 30023, 34235, 34236];
 pub(crate) const SAMPLE_LIMIT: usize = 192;
 pub(crate) const SCAN_LIMIT: usize = 768;
 pub(crate) const ACTIVITY_TARGET_LIMIT: usize = 16;
-const MAX_PER_AUTHOR: usize = 2;
 const MAX_TOPICS_PER_POST: usize = 8;
+const AUTHOR_PENALTY: f64 = 0.9;
+const SIMILARITY_PENALTY: f64 = 0.48;
+pub(crate) type Fingerprint = [u8; 8];
 
 pub(crate) fn post_filter() -> Filter {
     Filter::new().kinds(ROOT_KINDS.map(Kind::from))
 }
 
 pub(crate) fn activity_filter() -> Filter {
-    Filter::new().kinds([Kind::Reaction, Kind::Comment])
+    Filter::new().kinds([
+        Kind::Reaction,
+        Kind::Comment,
+        Kind::Repost,
+        Kind::GenericRepost,
+    ])
 }
 
 pub(crate) fn activity_reference(event: &Event) -> Option<(Target, PublicKey, Timestamp)> {
@@ -36,9 +44,13 @@ pub(crate) fn activity_reference(event: &Event) -> Option<(Target, PublicKey, Ti
         Kind::Reaction if reaction_label(event).is_some_and(|label| label.text == "❤️") => {
             reaction_target(event)
         }
-        Kind::Comment => reply_references(event)
+        Kind::TextNote | Kind::Comment => reply_references(event)
             .parent
+            .or_else(|| event.tags.iter().take(24).find_map(quote_reference))
             .map(|reference| reference.target),
+        Kind::Repost | Kind::GenericRepost => {
+            repost_reference(event).map(|reference| reference.target)
+        }
         _ => None,
     }?;
     matches!(target, Target::Event(_) | Target::Address(_)).then_some((
@@ -257,10 +269,23 @@ fn fingerprint(event: &Event) -> String {
         .collect()
 }
 
+fn hash_fingerprint(normalized: &str) -> Option<Fingerprint> {
+    (normalized.len() >= 12).then(|| {
+        sha256::Hash::hash(normalized.as_bytes()).as_byte_array()[..8]
+            .try_into()
+            .expect("eight-byte fingerprint")
+    })
+}
+
+pub(crate) struct RankedPost {
+    pub(crate) row: (Key, Event),
+    pub(crate) fingerprint: Option<Fingerprint>,
+}
+
 struct Entry {
     index: usize,
     author: PublicKey,
-    fingerprint: String,
+    fingerprint: Option<Fingerprint>,
     topics: Vec<String>,
     score: f64,
     redundancy: f64,
@@ -294,6 +319,23 @@ pub(crate) fn rank(
     count: usize,
     operation: &Operation,
 ) -> Result<Vec<(Key, Event)>, SocialError> {
+    Ok(
+        rank_after(read, rows, interests, count, &[], HashSet::new(), operation)?
+            .into_iter()
+            .map(|post| post.row)
+            .collect(),
+    )
+}
+
+pub(crate) fn rank_after(
+    read: &ReadView<'_>,
+    rows: Vec<(Key, Event)>,
+    interests: &Personalization,
+    count: usize,
+    recent: &[(Key, Event)],
+    mut duplicates: HashSet<Fingerprint>,
+    operation: &Operation,
+) -> Result<Vec<RankedPost>, SocialError> {
     let now = crate::time::to_nostr(crate::time::now()).as_secs();
     let mut entries = Vec::new();
     for (index, (_, event)) in rows.iter().enumerate() {
@@ -305,93 +347,128 @@ pub(crate) fn rank(
         if !read.discover_eligible(event, observed) {
             continue;
         }
-        let topics = interest_features(event);
+        let mut topics = interest_features(event);
+        topics.sort_unstable();
         let age = now.saturating_sub(event.created_at.as_secs()) as f64 / 3600.0;
-        let freshness = 0.3 / (1.0 + age / 18.0).sqrt();
         let fingerprint = fingerprint(event);
-        let size = fingerprint.chars().count() as f64;
-        let quality = (size / 45.0).ln_1p().min(1.6);
-        let distance = interests
-            .enabled()
-            .then(|| read.social_distance(event.pubkey))
-            .flatten();
-        let graph = match distance {
-            Some(1) => 0.95,
-            Some(2) => 0.65,
-            _ => 0.0,
-        };
+        let distance = read.social_distance(event.pubkey);
+        let graph = read.relationship_strength(event.pubkey)
+            + match distance {
+                Some(0 | 1) => 2.4,
+                Some(2) => 0.55,
+                _ => 0.0,
+            };
         let affinity = interests.affinity(event, &topics, now).clamp(-3.0, 3.0);
+        let activity_age = now.saturating_sub(observed.latest) as f64 / 3600.0;
+        let strength = observed.score(interests.enabled());
+        let engagement = 3.6 * strength / (1.0 + strength);
+        let discussion = f64::from(observed.replies);
+        let active_discussion =
+            0.5 * discussion / (2.0 + discussion) / (1.0 + activity_age / 36.0).sqrt();
+        let freshness = if read.in_close_circle(event.pubkey) {
+            1.25
+        } else {
+            0.65
+        } / (1.0 + age / 16.0).sqrt();
+        let links = event
+            .content
+            .split_whitespace()
+            .take(96)
+            .filter(|word| word.starts_with("https://") || word.starts_with("http://"))
+            .count();
+        let quality = if fingerprint.chars().count() >= 20 {
+            0.28
+        } else {
+            0.12
+        } - 0.14 * links.saturating_sub(1) as f64
+            - 0.06 * topics.len().saturating_sub(10) as f64;
         entries.push(Entry {
             index,
             author: event.pubkey,
-            fingerprint,
+            fingerprint: hash_fingerprint(&fingerprint),
             topics,
-            score: quality
-                + observed.score(interests.enabled()).ln_1p() * 2.5
-                + f64::from(observed.likes + observed.replies).ln_1p() * 1.5
-                + graph
-                + affinity
-                + freshness,
+            score: graph + affinity + engagement + active_discussion + freshness + quality,
             redundancy: 0.0,
             unfamiliar: graph == 0.0 && affinity < 0.5,
             negative: affinity < -0.5,
         });
     }
 
-    // Greedy marginal relevance with an exploration slot every four positions.
-    // Only use that slot when the candidate did not receive negative feedback.
     let mut selected: Vec<Entry> = Vec::new();
     let mut authors = BTreeMap::new();
-    let mut duplicates = HashSet::new();
+    for (_, post) in recent {
+        *authors.entry(post.pubkey).or_insert(0) += 1;
+        let mut topics = interest_features(post);
+        topics.sort_unstable();
+        update_redundancy(&mut entries, &topics);
+    }
     while selected.len() < count {
-        let wants_exploration = selected.len() % 4 == 3;
-        let mut best = None;
-        let mut explore = None;
+        operation.check()?;
+        let mut best: Option<(usize, f64)> = None;
         for (index, candidate) in entries.iter().enumerate() {
             let repeats = authors.get(&candidate.author).copied().unwrap_or(0);
-            if repeats >= MAX_PER_AUTHOR
-                || (candidate.topics.len() >= 7 && candidate.redundancy >= 0.95)
-                || (candidate.fingerprint.len() >= 12
-                    && duplicates.contains(&candidate.fingerprint))
+            if candidate
+                .fingerprint
+                .is_some_and(|fingerprint| duplicates.contains(&fingerprint))
             {
                 continue;
             }
-            let score = candidate.score - 0.7 * candidate.redundancy - 0.85 * repeats as f64;
-            if best.is_none_or(|(_, prior)| score > prior) {
+            let exploration = if candidate.unfamiliar && !candidate.negative {
+                0.2 * (1.0 - candidate.redundancy)
+            } else {
+                0.0
+            };
+            let score = candidate.score + exploration
+                - SIMILARITY_PENALTY * candidate.redundancy
+                - AUTHOR_PENALTY * (repeats as f64).ln_1p();
+            if best.is_none_or(|(prior_index, prior)| {
+                score > prior
+                    || score == prior
+                        && rows[candidate.index].0 > rows[entries[prior_index].index].0
+            }) {
                 best = Some((index, score));
             }
-            if wants_exploration
-                && candidate.unfamiliar
-                && !candidate.negative
-                && explore.is_none_or(|(_, prior)| score > prior)
-            {
-                explore = Some((index, score));
-            }
         }
-        let Some((index, _)) = explore.or(best) else {
+        let Some((index, _)) = best else {
             break;
         };
         let entry = entries.remove(index);
         *authors.entry(entry.author).or_insert(0) += 1;
-        duplicates.insert(entry.fingerprint.clone());
-        for candidate in &mut entries {
-            let common = entry
-                .topics
-                .iter()
-                .filter(|topic| candidate.topics.contains(topic))
-                .count();
-            let total = entry.topics.len() + candidate.topics.len() - common;
-            candidate.redundancy = candidate
-                .redundancy
-                .max(common as f64 / total.max(1) as f64);
-        }
+        duplicates.extend(entry.fingerprint);
+        update_redundancy(&mut entries, &entry.topics);
         selected.push(entry);
     }
     let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
     Ok(selected
         .into_iter()
-        .filter_map(|entry| rows[entry.index].take())
+        .filter_map(|entry| {
+            Some(RankedPost {
+                row: rows[entry.index].take()?,
+                fingerprint: entry.fingerprint,
+            })
+        })
         .collect())
+}
+
+fn update_redundancy(entries: &mut [Entry], topics: &[String]) {
+    for candidate in entries {
+        let (mut left, mut right, mut common) = (0, 0, 0);
+        while left < topics.len() && right < candidate.topics.len() {
+            match topics[left].cmp(&candidate.topics[right]) {
+                std::cmp::Ordering::Less => left += 1,
+                std::cmp::Ordering::Greater => right += 1,
+                std::cmp::Ordering::Equal => {
+                    common += 1;
+                    left += 1;
+                    right += 1;
+                }
+            }
+        }
+        let total = topics.len() + candidate.topics.len() - common;
+        candidate.redundancy = candidate
+            .redundancy
+            .max(common as f64 / total.max(1) as f64);
+    }
 }
 
 #[derive(Serialize)]

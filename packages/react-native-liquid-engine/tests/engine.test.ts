@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { absorptionGeometry } from "../src/absorption";
 import {
   MAX_GLASS_SHAPES,
   packScene,
@@ -38,6 +39,21 @@ test("scene holds bounded shape and light slots in renderer-local units", () => 
   expect(
     packScene({ shapes: Array.from({ length: 20 }, () => shape) }),
   ).toHaveLength(7 + 10 * MAX_GLASS_SHAPES);
+});
+
+test("the canvas maps the avatar and an offset cutout into the same coordinates", () => {
+  const frame = absorptionGeometry(
+    { x: 145, y: 135, width: 104, height: 104 },
+    { x: 24, y: 4, width: 32, height: 24 },
+  );
+  expect(frame).toEqual({
+    left: -54,
+    top: -74,
+    width: 381,
+    height: 391,
+    source: [251, 261, 52, 52],
+    sink: [94, 90, 16, 12],
+  });
 });
 
 test("velocity stretches the shape in local axes while preserving its center", () => {

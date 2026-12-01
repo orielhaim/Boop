@@ -113,6 +113,7 @@ pub(crate) struct RecommendationEngagement {
     personalized_score: f64,
     pub(crate) likes: u32,
     pub(crate) replies: u32,
+    pub(crate) latest: u64,
     next_expiration: Option<jiff::Timestamp>,
 }
 
@@ -576,6 +577,7 @@ pub(crate) struct ReadView<'a> {
     moderation: Option<&'a crate::moderation::Moderation>,
     lists: Option<&'a crate::lists::ListCache>,
     distances: Option<&'a BTreeMap<PublicKey, u8>>,
+    relationship_strength: Option<&'a BTreeMap<PublicKey, f64>>,
     arrivals: Option<(&'a crate::storage::WindowArrivals, u64, u64, bool)>,
     discover_engagement: DiscoverEngagement,
     recommendation_evidence: RefCell<HashMap<EventId, RecommendationEngagement>>,
@@ -607,6 +609,7 @@ impl<'a> ReadView<'a> {
             moderation: None,
             lists: None,
             distances: None,
+            relationship_strength: None,
             arrivals: None,
             discover_engagement: DiscoverEngagement::default(),
             recommendation_evidence: RefCell::default(),
@@ -616,6 +619,10 @@ impl<'a> ReadView<'a> {
     pub(crate) fn with_discover_engagement(mut self, level: DiscoverEngagement) -> Self {
         self.discover_engagement = level;
         self
+    }
+
+    pub(crate) fn discover_engagement(&self) -> DiscoverEngagement {
+        self.discover_engagement
     }
 
     pub(crate) fn discover_eligible(
@@ -735,6 +742,21 @@ impl<'a> ReadView<'a> {
         self.distances
             .and_then(|distances| distances.get(&author))
             .copied()
+    }
+
+    pub(crate) fn with_relationship_strength(
+        mut self,
+        strength: &'a BTreeMap<PublicKey, f64>,
+    ) -> Self {
+        self.relationship_strength = Some(strength);
+        self
+    }
+
+    pub(crate) fn relationship_strength(&self, author: PublicKey) -> f64 {
+        self.relationship_strength
+            .and_then(|strength| strength.get(&author))
+            .copied()
+            .unwrap_or_default()
     }
 
     pub(crate) fn in_close_circle(&self, author: PublicKey) -> bool {
@@ -1465,6 +1487,7 @@ impl<'a> ReadView<'a> {
             .collect::<Vec<_>>();
         let removed = self.withdrawals(&valid)?;
         let mut engaged = BTreeMap::<PublicKey, RecommendationEngagement>::new();
+        let mut reply_bodies = HashSet::new();
         for event in valid
             .into_iter()
             .filter(|event| !removed.contains(&event.id))
@@ -1474,6 +1497,7 @@ impl<'a> ReadView<'a> {
                 actor.score = actor.score.max(weight);
                 actor.likes |= u32::from(like);
                 actor.replies |= u32::from(reply);
+                actor.latest = actor.latest.max(event.created_at.as_secs());
                 if let Some(at) = crate::time::expiration_cutoff(event.tags.expiration(), now) {
                     actor.next_expiration =
                         Some(actor.next_expiration.map_or(at, |old| old.min(at)));
@@ -1496,10 +1520,20 @@ impl<'a> ReadView<'a> {
                         credit(0.9, false, false);
                     }
                 }
-                Kind::TextNote | Kind::Comment => {
-                    if valid_reply(event, target) {
-                        credit(1.0, false, true);
-                    }
+                Kind::TextNote | Kind::Comment if valid_reply(event, target) => {
+                    let body: String = event
+                        .content
+                        .chars()
+                        .take(192)
+                        .filter(|character| character.is_alphanumeric())
+                        .flat_map(char::to_lowercase)
+                        .collect();
+                    let weight = if body.len() >= 16 && reply_bodies.insert(body) {
+                        1.0
+                    } else {
+                        0.45
+                    };
+                    credit(weight, false, true);
                 }
                 _ => {}
             }
@@ -1521,6 +1555,7 @@ impl<'a> ReadView<'a> {
                 (summary.personalized_score + actor.score * trust).min(4.0);
             summary.likes += actor.likes;
             summary.replies += actor.replies;
+            summary.latest = summary.latest.max(actor.latest);
             summary.next_expiration = summary
                 .next_expiration
                 .into_iter()

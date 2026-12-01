@@ -611,10 +611,8 @@ async fn probe_relay_health(
             .secret_key()
             .to_secret_bytes(),
     );
-    let subscription = nostr::prelude::SubscriptionId::new(format!(
-        "boop-health-{}",
-        &event_id.to_hex()[..24]
-    ));
+    let subscription =
+        nostr::prelude::SubscriptionId::new(format!("boop-health-{}", &event_id.to_hex()[..24]));
     let request = serde_json::json!([
         "REQ",
         subscription,

@@ -13,7 +13,6 @@ import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Avatar, Icon, Ink, Search } from "@/components/ui/kit";
 import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
-import { LoadingStatus } from "@/components/ui/loading-status";
 import { CompactAction, QuietState } from "@/components/ui/messenger-ui";
 import { useSocialRelaySearch } from "@/components/settings/social-settings-state";
 import {
@@ -695,7 +694,7 @@ export function SocialConnectionsScreen({
   const controller = useRef<AbortController | null>(null);
   const owner = `${session?.generation ?? "inactive"}:${publicKey}:${direction}`;
   const failed = failedOwner === owner;
-  const visiblePage = !failed && page?.owner === owner ? page : undefined;
+  const visiblePage = page?.owner === owner ? page : undefined;
   const loading = loadingOwner === owner;
   const pending =
     active && session && status === "active" && !visiblePage && !failed;
@@ -729,6 +728,7 @@ export function SocialConnectionsScreen({
           if (!request.signal.aborted) setFailedOwner(owner);
         })
         .finally(() => {
+          if (controller.current === request) controller.current = null;
           if (!request.signal.aborted)
             setLoadingOwner((current) =>
               current === owner ? undefined : current,
@@ -745,6 +745,13 @@ export function SocialConnectionsScreen({
     void load(null, false);
     return () => controller.current?.abort();
   }, [active, load, session, status]);
+  const connectionCursor = visiblePage?.next_cursor;
+  const nextConnectionPage = useCallback(() => {
+    if (!active || loading || failed || !connectionCursor || controller.current)
+      return;
+    setLoadingOwner(owner);
+    void load(connectionCursor, true);
+  }, [active, connectionCursor, failed, load, loading, owner]);
 
   const renderConnection = useCallback(
     ({ item }: { item: string }) => (
@@ -764,6 +771,8 @@ export function SocialConnectionsScreen({
       keyExtractor={(key) => key}
       renderItem={renderConnection}
       showsVerticalScrollIndicator={false}
+      onEndReached={nextConnectionPage}
+      onEndReachedThreshold={1}
       maintainVisibleContentPosition={{ data: true }}
       ListHeaderComponent={
         <Ink kind="caption" muted>
@@ -784,26 +793,15 @@ export function SocialConnectionsScreen({
             label={t("retry")}
             onPress={() => {
               setLoadingOwner(owner);
-              void load(null, false);
+              void load(connectionCursor ?? null, Boolean(connectionCursor));
             }}
             disabled={loading}
           />
         ) : loading || pending || (!session && status !== "failed") ? (
-          visiblePage ? (
-            <LoadingStatus label={t("loading")} />
-          ) : (
+          visiblePage ? null : (
             <LoadingSkeleton layout="posts" showStatus label={t("loading")} />
           )
-        ) : visiblePage?.next_cursor ? (
-          <CompactAction
-            icon="expand"
-            label={t("loadMore")}
-            onPress={() => {
-              setLoadingOwner(owner);
-              void load(visiblePage.next_cursor, true);
-            }}
-          />
-        ) : visiblePage?.limited ? (
+        ) : visiblePage?.limited && !connectionCursor ? (
           <Ink kind="caption" muted>
             {t("limitedConnections")}
           </Ink>
@@ -1088,7 +1086,6 @@ export function SocialNotificationsScreen() {
         return value;
       } catch {
         if (!signal.aborted) {
-          setPage(null);
           setFailedGeneration(active.generation);
         }
         return undefined;
@@ -1125,7 +1122,6 @@ export function SocialNotificationsScreen() {
           }
         } catch {
           if (!controller.signal.aborted) {
-            setPage(null);
             setFailedGeneration(session.generation);
           }
           break;
@@ -1167,14 +1163,14 @@ export function SocialNotificationsScreen() {
 
   const nextCursor = pageValue?.next_cursor;
   const loadMore = useCallback(() => {
-    if (!session || !nextCursor || pageLoading) return;
-    pagination.current?.abort();
+    if (!session || !nextCursor || pageLoading || pagination.current || failed)
+      return;
     const controller = new AbortController();
     pagination.current = controller;
     void load(session, nextCursor, controller.signal).finally(() => {
       if (pagination.current === controller) pagination.current = undefined;
     });
-  }, [load, nextCursor, pageLoading, session]);
+  }, [failed, load, nextCursor, pageLoading, session]);
 
   const renderNotification = useCallback(
     ({ item }: { item: NotificationRecord }) => (
@@ -1225,15 +1221,10 @@ export function SocialNotificationsScreen() {
             label={t("retry")}
             onPress={() => setAttempt((value) => value + 1)}
           />
-        ) : pageValue?.next_cursor ? (
-          <CompactAction
-            icon="next"
-            label={t("loadMore")}
-            onPress={loadMore}
-            disabled={pageLoading}
-          />
         ) : undefined
       }
+      onEndReached={loadMore}
+      onEndReachedThreshold={1}
       maintainVisibleContentPosition={{ data: true }}
       contentContainerStyle={styles.listContent}
     />

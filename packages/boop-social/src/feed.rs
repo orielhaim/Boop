@@ -395,11 +395,14 @@ pub(crate) struct PendingPage {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum PageSelection {
+pub(crate) enum PageSelection<'a> {
     Before(Option<Key>),
     After(Key, bool),
     DiscoverSample,
     DiscoverActivity,
+    DiscoverCircle,
+    DiscoverAge { since: Timestamp, until: Timestamp },
+    DiscoverLocal(&'a [Filter]),
 }
 
 impl Key {
@@ -567,7 +570,7 @@ impl FeedQuery {
         &self,
         read: &ReadView<'_>,
         operation: &Operation,
-        selection: PageSelection,
+        selection: PageSelection<'_>,
         count: usize,
     ) -> Result<Vec<(Key, Event)>, SocialError> {
         self.page_excluding(read, operation, selection, count, &BTreeSet::new())
@@ -577,9 +580,21 @@ impl FeedQuery {
         &self,
         read: &ReadView<'_>,
         operation: &Operation,
-        selection: PageSelection,
+        selection: PageSelection<'_>,
         count: usize,
         excluded: &BTreeSet<EventId>,
+    ) -> Result<Vec<(Key, Event)>, SocialError> {
+        self.scan_page(read, operation, selection, count, excluded, &mut None)
+    }
+
+    pub(crate) fn scan_page(
+        &self,
+        read: &ReadView<'_>,
+        operation: &Operation,
+        selection: PageSelection<'_>,
+        count: usize,
+        excluded: &BTreeSet<EventId>,
+        continuation: &mut Option<Key>,
     ) -> Result<Vec<(Key, Event)>, SocialError> {
         if count == 0 {
             return Ok(Vec::new());
@@ -587,14 +602,22 @@ impl FeedQuery {
         let (upper, lower, nearest_lower) = match selection {
             PageSelection::Before(upper) => (upper, None, false),
             PageSelection::After(lower, nearest) => (None, Some(lower), nearest),
-            PageSelection::DiscoverSample | PageSelection::DiscoverActivity => (None, None, false),
+            PageSelection::DiscoverSample
+            | PageSelection::DiscoverActivity
+            | PageSelection::DiscoverCircle
+            | PageSelection::DiscoverAge { .. }
+            | PageSelection::DiscoverLocal(_) => (None, None, false),
         };
         let sample = matches!(
             selection,
-            PageSelection::DiscoverSample | PageSelection::DiscoverActivity
+            PageSelection::DiscoverSample
+                | PageSelection::DiscoverActivity
+                | PageSelection::DiscoverCircle
+                | PageSelection::DiscoverAge { .. }
+                | PageSelection::DiscoverLocal(_)
         );
         let activity_filters;
-        let filters = if matches!(selection, PageSelection::DiscoverActivity) {
+        let filters: &[Filter] = if matches!(selection, PageSelection::DiscoverActivity) {
             let activity = recommend::activity_filter();
             let yesterday = crate::time::to_nostr(crate::time::shift(
                 crate::time::now(),
@@ -610,6 +633,10 @@ impl FeedQuery {
             );
             activity_filters = resolution_filters(&targets);
             &activity_filters
+        } else if matches!(selection, PageSelection::DiscoverCircle) {
+            &self.network_filters
+        } else if let PageSelection::DiscoverLocal(filters) = selection {
+            filters
         } else {
             &self.filters
         };
@@ -617,8 +644,20 @@ impl FeedQuery {
         let mut chosen: BTreeMap<Key, Event> = BTreeMap::new();
         let mut heads = BTreeMap::new();
         let mut scanned = 0usize;
+        let mut last_scanned = None;
+        let scan_limit = if matches!(
+            selection,
+            PageSelection::DiscoverAge { .. } | PageSelection::DiscoverLocal(_)
+        ) {
+            128
+        } else {
+            crate::recommend::SCAN_LIMIT
+        };
         for filter in filters {
             let mut filter = filter.clone();
+            if let PageSelection::DiscoverAge { since, until } = selection {
+                filter = filter.since(since).until(until);
+            }
             if let Some(upper) = upper {
                 filter = filter.until(Timestamp::from_secs(upper.time));
             }
@@ -636,20 +675,22 @@ impl FeedQuery {
             };
             read.db
                 .try_fold(&read.transaction, &[native], Ok(()), |_, note| {
+                    let key = Key::from_note(&note);
+                    if upper.is_some_and(|upper| key >= upper) {
+                        return ControlFlow::Continue(Ok(()));
+                    }
                     scanned += 1;
-                    if self.network == FeedNetwork::Discovery
-                        && scanned > crate::recommend::SCAN_LIMIT
-                    {
+                    if self.network == FeedNetwork::Discovery && scanned > scan_limit {
+                        *continuation = last_scanned;
                         return ControlFlow::Break(Ok(()));
                     }
+                    last_scanned = Some(key);
                     if scanned.is_multiple_of(64)
                         && let Err(error) = operation.check()
                     {
                         return ControlFlow::Break(Err(error));
                     }
-                    let key = Key::from_note(&note);
                     if !read.allows_history(&note)
-                        || upper.is_some_and(|upper| key >= upper)
                         || lower.is_some_and(|lower| key <= lower)
                         || excluded.contains(&key.id)
                         || chosen.contains_key(&key)
@@ -727,6 +768,9 @@ impl FeedQuery {
                 .map_err(public_error)??;
         }
         let mut chosen: Vec<_> = chosen.into_iter().rev().collect();
+        if chosen.len() == count && matches!(selection, PageSelection::Before(_)) {
+            *continuation = chosen.last().map(|(key, _)| *key);
+        }
         if self.network == FeedNetwork::Discovery {
             let withdrawn =
                 read.withdrawals(&chosen.iter().map(|(_, event)| event).collect::<Vec<_>>())?;

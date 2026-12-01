@@ -92,6 +92,7 @@ pub(crate) struct Discover {
     candidates: Vec<DiscoveryCandidate>,
     pub(crate) authors: Vec<PublicKey>,
     pub(crate) distances: BTreeMap<PublicKey, u8>,
+    pub(crate) relationship_strength: BTreeMap<PublicKey, f64>,
     pub(crate) inputs: Vec<Filter>,
     pub(crate) next_expiration: Option<jiff::Timestamp>,
     frontier_truncated: bool,
@@ -226,6 +227,7 @@ impl GraphCache {
                 candidates: Vec::new(),
                 authors: Vec::new(),
                 distances: BTreeMap::new(),
+                relationship_strength: BTreeMap::new(),
                 inputs: Vec::new(),
                 next_expiration: None,
                 frontier_truncated: false,
@@ -379,6 +381,21 @@ impl GraphCache {
                     .authors(keys.iter().copied())
             }));
         self.discover.candidates = self.rank_discover(moderation);
+        let followers: BTreeSet<_> = self
+            .graph
+            .get_followers_by_user(&viewer.to_hex())
+            .into_iter()
+            .collect();
+        self.discover.relationship_strength = following
+            .iter()
+            .filter(|author| followers.contains(&author.to_hex()))
+            .map(|author| (*author, 0.55))
+            .chain(self.discover.candidates.iter().filter_map(|candidate| {
+                let author = PublicKey::from_hex(&candidate.public_key).ok()?;
+                let paths = f64::from(candidate.followed_by_connections.saturating_sub(1));
+                Some((author, 0.55 * paths / (2.0 + paths)))
+            }))
+            .collect();
         let mut authors: BTreeSet<_> = frontier
             .iter()
             .copied()
@@ -771,6 +788,7 @@ impl SocialSession {
                     )?;
                     let read = read
                         .with_distances(Some(&discover.distances))
+                        .with_relationship_strength(&discover.relationship_strength)
                         .with_discover_engagement(store.discover_engagement.borrow().level);
                     let query =
                         crate::feed::Source::Discover.query(&read, viewer, Some(discover))?;

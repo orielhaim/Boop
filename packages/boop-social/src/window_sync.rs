@@ -65,6 +65,7 @@ struct HistorySync<'a> {
     history: History,
     lane: sync::WindowHistoryLane,
     page: Option<PageAdmission>,
+    hydrate_discover: bool,
 }
 
 #[derive(Default)]
@@ -537,6 +538,8 @@ async fn update(
         history: range,
         lane,
         page: (lane == sync::WindowHistoryLane::Older).then(|| demand.page.clone()),
+        hydrate_discover: lane == sync::WindowHistoryLane::Older
+            && plan.network == FeedNetwork::Discovery,
     };
     let discovery_routes_present = !routes.discovery.is_empty();
     let (page, catch_up, related, _, references_pending, polls, discovery, _) = tokio::join!(
@@ -1166,6 +1169,7 @@ async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> ReadPro
         history,
         lane,
         page,
+        hydrate_discover,
     } = work;
     let mut scopes: Vec<_> = routes
         .iter()
@@ -1187,9 +1191,16 @@ async fn sync_history(work: HistorySync<'_>, attempts: &mut Attempts) -> ReadPro
                 let mut scope = Scope::new(filter, history).stable_window(lane);
                 scope.relay_specific = selected || page.is_some();
                 scope.page = page;
-                let result = read_history(session, network, &key.0, &scope, operation)
-                    .await
-                    .unwrap_or_default();
+                let result = read_history(
+                    session,
+                    network,
+                    &key.0,
+                    &scope,
+                    operation,
+                    hydrate_discover,
+                )
+                .await
+                .unwrap_or_default();
                 Some((key, started, result))
             }
         })
@@ -1243,7 +1254,7 @@ async fn sync_related(
             let url = key.0.as_str();
             let result = if let Some(mut scope) = Scope::related(filter, until) {
                 scope.relay_specific = selected;
-                read_history(session, network, url, &scope, operation)
+                read_history(session, network, url, &scope, operation, false)
                     .await
                     .unwrap_or_default()
             } else {
@@ -1547,6 +1558,9 @@ async fn sync_discovery_activity(
                     let mut pages = stream::iter(0..DISCOVERY_ACTIVITY_DAYS)
                         .map(|day| async move {
                             let filter = recommend::activity_filter()
+                                .since(NostrTimestamp::from(
+                                    sample_until.saturating_sub((day + 1) * 86_400),
+                                ))
                                 .until(NostrTimestamp::from(
                                     sample_until.saturating_sub(day * 86_400),
                                 ))
@@ -1854,6 +1868,7 @@ async fn read_history(
     url: &str,
     scope: &Scope,
     operation: &Operation,
+    hydrate_discover: bool,
 ) -> Result<ReadProgress, SocialError> {
     let gate = session.history_gate(scope.dedup_key(url));
     let _gate = operation
@@ -1873,7 +1888,47 @@ async fn read_history(
     }
     with_peer(network, url, operation, |peer| {
         Box::pin(async move {
-            let (_, reports) = sync::history(session, &peer, url, scope, operation).await?;
+            let mut candidates = BTreeMap::new();
+            let (_, reports) =
+                sync::history_observed(session, &peer, url, scope, operation, |event| {
+                    // A deterministic reservoir of public response IDs spreads the lookup
+                    // budget over a page without using local behavioral preferences.
+                    if hydrate_discover
+                        && (candidates.len() < 24
+                            || candidates
+                                .last_key_value()
+                                .is_some_and(|(id, _)| event.id < *id))
+                        && crate::recommend::candidate(event)
+                    {
+                        candidates.insert(event.id, Target::aliases(event).collect::<Vec<_>>());
+                        if candidates.len() > 24 {
+                            candidates.pop_last();
+                        }
+                    }
+                })
+                .await?;
+            if !candidates.is_empty() {
+                let hydration = operation.limited_to(Duration::from_secs(4));
+                let hydration = &hydration;
+                let peer = &peer;
+                let filters = crate::presentation::reference_filters(
+                    candidates.values().flatten(),
+                    &[
+                        ('e', &[1, 7, 1111, 6, 16]),
+                        ('a', &[7, 1111, 16]),
+                        ('q', &[1, 1111]),
+                    ],
+                );
+                stream::iter(filters)
+                    .map(|filter| async move {
+                        let _ =
+                            sync::read_matching(session, peer, url, &[filter.limit(96)], hydration)
+                                .await;
+                    })
+                    .buffer_unordered(2)
+                    .collect::<Vec<_>>()
+                    .await;
+            }
             let until = time::to_nostr(scope.range.until).as_secs();
             Ok(reports
                 .last()

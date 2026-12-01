@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
-use nostr::prelude::{Event, EventId};
+use nostr::prelude::{Event, EventId, Filter, PublicKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
@@ -12,10 +12,12 @@ use crate::{
 const MAX_AFFINITIES: i64 = 1024;
 const MAX_HIDDEN: i64 = 512;
 const HALF_LIFE_SECONDS: f64 = 30.0 * 24.0 * 60.0 * 60.0;
+const RECENT_HALF_LIFE_SECONDS: f64 = 3.0 * 24.0 * 60.0 * 60.0;
 
 #[derive(Clone, Debug)]
 struct Weight {
     value: f64,
+    recent: f64,
     updated_at: i64,
 }
 
@@ -149,8 +151,16 @@ impl SocialSession {
                     if !session.reserve_personalization_dwell(&dedupe_key) {
                         return Ok(());
                     }
-                    let result =
-                        record_event(&store.private, &event, 1.0, crate::time::now().as_second());
+                    let words = event.content.split_whitespace().take(160).count() as f64;
+                    let deliberate = ((f64::from(foreground_seconds) - 6.0)
+                        / (12.0 + words * 0.25))
+                        .clamp(0.15, 1.0);
+                    let result = record_event(
+                        &store.private,
+                        &event,
+                        0.75 * deliberate,
+                        crate::time::now().as_second(),
+                    );
                     match &result {
                         Ok(true) => changed(store),
                         Ok(false) | Err(_) => session.forget_personalization_dwell(&dedupe_key),
@@ -371,7 +381,7 @@ impl Personalization {
         let mut authors = HashMap::new();
         let mut topics = HashMap::new();
         let mut statement = db
-            .prepare("SELECT dimension, feature, score, updated_at FROM personalization_affinity")
+            .prepare("SELECT dimension, feature, score, updated_at, recent FROM personalization_affinity")
             .map_err(private_error)?;
         let rows = statement
             .query_map([], |row| {
@@ -380,12 +390,17 @@ impl Personalization {
                     row.get::<_, String>(1)?,
                     row.get::<_, f64>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, f64>(4)?,
                 ))
             })
             .map_err(private_error)?;
         for row in rows {
-            let (dimension, feature, value, updated_at) = row.map_err(private_error)?;
-            let weight = Weight { value, updated_at };
+            let (dimension, feature, value, updated_at, recent) = row.map_err(private_error)?;
+            let weight = Weight {
+                value,
+                recent,
+                updated_at,
+            };
             match dimension {
                 0 => authors.insert(feature, weight),
                 1 => topics.insert(feature, weight),
@@ -416,6 +431,49 @@ impl Personalization {
 
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub(crate) fn discovery_filters(&self, now: i64) -> Vec<Filter> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let mut authors = self
+            .authors
+            .iter()
+            .filter_map(|(feature, weight)| {
+                let score = decayed(weight, now);
+                (score >= 0.5)
+                    .then(|| PublicKey::from_hex(feature).ok().map(|key| (key, score)))
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        authors
+            .sort_unstable_by(|(left, a), (right, b)| b.total_cmp(a).then_with(|| left.cmp(right)));
+        let mut topics = self
+            .topics
+            .iter()
+            .filter(|(topic, _)| !topic.contains(':'))
+            .filter_map(|(topic, weight)| {
+                let score = decayed(weight, now);
+                (score >= 0.5).then_some((topic, score))
+            })
+            .collect::<Vec<_>>();
+        topics
+            .sort_unstable_by(|(left, a), (right, b)| b.total_cmp(a).then_with(|| left.cmp(right)));
+        let mut filters = Vec::new();
+        if !authors.is_empty() {
+            filters.push(
+                crate::recommend::post_filter()
+                    .authors(authors.into_iter().take(12).map(|(key, _)| key)),
+            );
+        }
+        filters.extend(
+            topics
+                .into_iter()
+                .take(6)
+                .map(|(topic, _)| crate::recommend::post_filter().hashtag(topic.clone())),
+        );
+        filters
     }
 
     pub(crate) fn hidden_ids(&self) -> &BTreeSet<EventId> {
@@ -463,7 +521,8 @@ fn strongest_three_mean(values: &mut [f64]) -> f64 {
 
 fn decayed(weight: &Weight, now: i64) -> f64 {
     let age = now.saturating_sub(weight.updated_at).max(0) as f64;
-    weight.value * 2.0_f64.powf(-age / HALF_LIFE_SECONDS)
+    0.8 * weight.value * 2.0_f64.powf(-age / HALF_LIFE_SECONDS)
+        + 0.2 * weight.recent * 2.0_f64.powf(-age / RECENT_HALF_LIFE_SECONDS)
 }
 
 pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
@@ -501,6 +560,14 @@ pub(crate) fn enabled(db: &Connection) -> Result<bool, SocialError> {
     .optional()
     .map_err(private_error)
     .map(|value| value.unwrap_or(1) != 0)
+}
+
+pub(crate) fn migrate_recent_affinity(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "ALTER TABLE personalization_affinity ADD COLUMN recent REAL NOT NULL DEFAULT 0;
+         UPDATE personalization_affinity SET recent = score;",
+    )
+    .map_err(private_error)
 }
 
 pub(crate) fn set_enabled(db: &Connection, enabled: bool) -> Result<bool, SocialError> {
@@ -727,16 +794,25 @@ fn upsert(
     }
     let previous = tx
         .query_row(
-            "SELECT score,updated_at FROM personalization_affinity
+            "SELECT score,updated_at,recent FROM personalization_affinity
              WHERE dimension=?1 AND feature=?2",
             params![dimension, feature],
-            |row| Ok((row.get::<_, f64>(0)?, row.get::<_, i64>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, f64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            },
         )
         .optional()
         .map_err(private_error)?;
-    let prior = previous.map_or(0.0, |(value, updated_at)| {
+    let (prior, recent) = previous.map_or((0.0, 0.0), |(value, updated_at, recent)| {
         let age = now.saturating_sub(updated_at).max(0) as f64;
-        value * 2.0_f64.powf(-age / HALF_LIFE_SECONDS)
+        (
+            value * 2.0_f64.powf(-age / HALF_LIFE_SECONDS),
+            recent * 2.0_f64.powf(-age / RECENT_HALF_LIFE_SECONDS),
+        )
     });
     let limit = if feature.starts_with("word:") {
         3.0
@@ -745,11 +821,17 @@ fn upsert(
     };
     let score = (prior + delta).clamp(-limit, limit);
     tx.execute(
-        "INSERT INTO personalization_affinity(dimension,feature,score,updated_at)
-         VALUES(?1,?2,?3,?4)
+        "INSERT INTO personalization_affinity(dimension,feature,score,updated_at,recent)
+         VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(dimension,feature) DO UPDATE SET
-           score=excluded.score, updated_at=excluded.updated_at",
-        params![dimension, feature, score, now],
+           score=excluded.score, updated_at=excluded.updated_at, recent=excluded.recent",
+        params![
+            dimension,
+            feature,
+            score,
+            now,
+            (recent + delta).clamp(-limit, limit)
+        ],
     )
     .map_err(private_error)?;
     Ok(())
@@ -794,6 +876,7 @@ mod tests {
     fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
+        migrate_recent_affinity(&db).unwrap();
         db
     }
 

@@ -1,12 +1,15 @@
 package dev.liquidglass.engine
 
 import android.graphics.Color
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.HardwareRenderer
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RenderEffect
 import android.graphics.RenderNode
 import android.graphics.RuntimeShader
+import android.graphics.Shader
 import android.media.ImageReader
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -46,6 +49,48 @@ class GlassShaderTest {
     assertTrue("Separated gap should be transparent", split[0][3] < 8)
     assertTrue("Smooth union should close the gap", merged[0][3] > 200)
     assertNotEquals("Refraction should shift sampling at the edge", merged[1][0], refracted[1][0])
+  }
+
+  @Test
+  fun absorptionDrawsTheSameRestingDropletAfterACompleteReversal() {
+    val context = InstrumentationRegistry.getInstrumentation().targetContext
+    val shader = absorptionShader(context)
+    val bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+    bitmap.eraseColor(Color.BLUE)
+    shader.setInputShader("image", BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
+    shader.setFloatUniform("textureSize", 1f, 1f)
+    shader.setFloatUniform("source", 52f, 70f, 18f, 18f)
+    shader.setFloatUniform("sink", 39f, 12f, 9f, 8f)
+    shader.setFloatUniform("antialias", 0.65f)
+    val paint = Paint().apply { this.shader = shader }
+    fun render(progress: Float, x: Int, y: Int): Int {
+      val renderer = HardwareRenderer()
+      val layer = RenderNode("Liquid absorption")
+      try {
+        ImageReader.newInstance(96, 96, PixelFormat.RGBA_8888, 2).use { reader ->
+          layer.setPosition(0, 0, 96, 96)
+          renderer.isOpaque = false
+          renderer.setSurface(reader.surface)
+          renderer.setContentRoot(layer)
+          shader.setFloatUniform("progress", progress)
+          layer.beginRecording().drawRect(0f, 0f, 96f, 96f, paint)
+          layer.endRecording()
+          renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
+          return checkNotNull(reader.acquireNextImage()).use { image ->
+            val plane = image.planes.first()
+            plane.buffer.get(y * plane.rowStride + x * plane.pixelStride + 3).toInt() and 0xff
+          }
+        }
+      } finally {
+        renderer.destroy()
+        layer.discardDisplayList()
+      }
+    }
+    assertEquals(255, render(0f, 52, 70))
+    assertEquals(0, render(0f, 39, 12))
+    assertEquals(255, render(0.55f, 44, 36))
+    assertEquals(0, render(1f, 39, 12))
+    assertEquals(255, render(0f, 52, 70))
   }
 
   @Test

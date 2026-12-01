@@ -1,10 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use nostr::prelude::{Event, EventId, Filter, Kind, MatchEventOptions, PublicKey, SingleLetterTag};
+use nostr::prelude::{
+    Event, EventId, Filter, Kind, MatchEventOptions, PublicKey, SingleLetterTag,
+    Timestamp as NostrTimestamp,
+};
 use tokio::sync::{Notify, OwnedSemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -22,6 +25,9 @@ use crate::{
 };
 
 const MAX_WINDOW: usize = 120;
+const WINDOW_BACKTRACK_ROWS: usize = 8;
+const WINDOW_VIEWPORT_ROWS: usize = 20;
+const DISCOVER_ORDER_LIMIT: usize = 8192;
 const MAX_THREAD: usize = 80;
 const COALESCE: Duration = Duration::from_millis(40);
 pub(crate) const PENDING_LIMIT: usize = 99;
@@ -55,6 +61,38 @@ pub enum WindowActivity {
     Preparing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowContinuation {
+    Ready,
+    Searchable,
+    Preparing,
+    Unavailable,
+    Exhausted,
+}
+
+impl WindowContinuation {
+    fn next(state: &State, cached: bool, network: &FeedNetwork) -> Self {
+        if cached {
+            Self::Ready
+        } else if state.discover.local_more {
+            Self::Searchable
+        } else if *network == FeedNetwork::Local
+            || (state.history_complete && state.history.since == Timestamp::UNIX_EPOCH)
+        {
+            Self::Exhausted
+        } else if state.sync == WindowSync::Offline
+            || (state.seek_older && state.sync == WindowSync::Partial)
+        {
+            Self::Unavailable
+        } else if state.seek_older {
+            Self::Preparing
+        } else {
+            Self::Searchable
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct PendingContent {
     /// Eligible new rows observed, capped at 99.
@@ -78,6 +116,7 @@ pub struct WindowInfo {
     pub previous_cached: bool,
     /// More rows are cached after this slice in the window's display order.
     pub next_cached: bool,
+    pub next: WindowContinuation,
     pub sync: WindowSync,
     pub thread: Option<ThreadContext>,
     pub pending: PendingContent,
@@ -231,7 +270,7 @@ struct State {
     accepted_batch: u64,
     accepted_filters: Arc<Vec<Filter>>,
     accepted_moderation: u64,
-    discover_head: Arc<Vec<Key>>,
+    discover: DiscoverOrder,
     accepted_interests: u64,
     accepted_discover_engagement: u64,
     keys: Vec<Key>,
@@ -244,10 +283,24 @@ struct State {
     history_lane: WindowHistoryLane,
     history_complete: bool,
     seek_older: bool,
+    older_budget: u8,
     sync: WindowSync,
     reset_epoch: u64,
     visibility: VisibilityRevision,
     view_revision: ViewRevision,
+}
+
+#[derive(Clone, Default)]
+struct DiscoverOrder {
+    keys: Arc<Vec<Key>>,
+    start: usize,
+    end: usize,
+    cursor: Option<Key>,
+    ready: Arc<Vec<(Key, Option<crate::recommend::Fingerprint>)>>,
+    seen_text: Arc<VecDeque<crate::recommend::Fingerprint>>,
+    ready_revision: Option<(u64, crate::DiscoverEngagement)>,
+    evidence_pending: bool,
+    local_more: bool,
 }
 
 struct FeedSlice {
@@ -256,6 +309,11 @@ struct FeedSlice {
     next_cached: bool,
     anchor: Option<String>,
     pending: PendingContent,
+}
+
+fn anchor_row(rows: &[(Key, Event)], anchor: Option<&str>) -> Option<usize> {
+    let anchor = EventId::from_hex(anchor?).ok()?;
+    rows.iter().position(|(key, _)| key.id == anchor)
 }
 
 #[derive(Clone, Default)]
@@ -779,6 +837,9 @@ impl SocialWindow {
                 (&self.source, &command),
                 (WindowSource::Thread(_), Some(Command::Previous))
             );
+        if paging {
+            state.older_budget = 2;
+        }
         let (mut history, mut request) = (state.history, state.request);
         let mut sync = state.sync;
         let mut history_lane = state.history_lane;
@@ -801,8 +862,9 @@ impl SocialWindow {
                 state.accepted = None;
                 state.accepted_batch += 1;
                 state.keys.clear();
-                state.discover_head = Arc::default();
+                state.discover = DiscoverOrder::default();
                 state.seek_older = false;
+                state.older_budget = 0;
                 history = latest_history();
                 history_lane = WindowHistoryLane::Latest;
                 history_complete = false;
@@ -848,6 +910,7 @@ impl SocialWindow {
                 )?;
                 (
                     read.with_distances(Some(&graph.distances))
+                        .with_relationship_strength(&graph.relationship_strength)
                         .with_discover_engagement(settings.level),
                     Some(graph),
                 )
@@ -918,6 +981,7 @@ impl SocialWindow {
                             anchor: state.thread_layout.anchor(),
                             previous_cached: projection.previous_cached,
                             next_cached: projection.next_cached,
+                            next: WindowContinuation::Searchable,
                             sync,
                             thread: Some(projection.view.context),
                             pending: if reveal {
@@ -1039,6 +1103,7 @@ impl SocialWindow {
                             anchor,
                             previous_cached,
                             next_cached,
+                            next: WindowContinuation::Searchable,
                             sync,
                             thread: None,
                             pending,
@@ -1085,13 +1150,15 @@ impl SocialWindow {
                 info.sync = WindowSync::Syncing;
             }
         }
-        if (paging || history_complete && matches!(history_lane, WindowHistoryLane::Latest))
+        if (paging || history_complete)
             && state.seek_older
+            && state.older_budget > 0
             && plan.network != FeedNetwork::Local
             && history.since != Timestamp::UNIX_EPOCH
             && (history_complete || info.sync != WindowSync::Syncing)
         {
             if history_complete {
+                state.older_budget -= 1;
                 let until = history.since;
                 history = History {
                     since: time::shift(until, -HISTORY_STEP),
@@ -1102,12 +1169,15 @@ impl SocialWindow {
             request += 1;
             history_complete = false;
             info.sync = WindowSync::Syncing;
+        } else if state.seek_older && history_complete && state.older_budget == 0 {
+            state.seek_older = false;
         }
         state.keys = keys;
         state.history = history;
         state.history_lane = history_lane;
         state.history_complete = history_complete;
         state.sync = info.sync;
+        info.next = WindowContinuation::next(state, info.next_cached, &plan.network);
         state.reset_epoch = store.reset_epoch;
         state.visibility.moderation = moderation;
         state.visibility.private_list = store.private_list_revision.load(Ordering::Acquire);
@@ -1120,9 +1190,7 @@ impl SocialWindow {
             .is_some_and(|previous| Some(previous) != discover_revision);
         state.visibility.discover_engagement = discover_revision;
         state.request = request;
-        if plan.network != FeedNetwork::Discovery {
-            plan.engagement = engagement_demands(&posts, plan.thread_live.is_empty());
-        }
+        plan.engagement = engagement_demands(&posts, plan.thread_live.is_empty());
         if *state.plan != plan {
             state.plan = Arc::new(plan);
         }
@@ -1190,14 +1258,27 @@ impl SocialWindow {
                 state.seek_older = false;
                 if let Some((first, _)) = rows.first() {
                     let mut newer = page(PageSelection::After(*first, true), state.page)?;
+                    if let Some(index) = anchor_row(&rows, anchor.as_deref()) {
+                        let retained = (index + WINDOW_VIEWPORT_ROWS).min(rows.len());
+                        let discard = newer
+                            .len()
+                            .saturating_sub(MAX_WINDOW.saturating_sub(retained));
+                        newer.drain(..discard);
+                    }
                     newer.append(&mut rows);
                     rows = newer;
                     rows.truncate(MAX_WINDOW);
                 }
             } else if matches!(command, Some(Command::Next)) || state.seek_older {
                 let tail = rows.last().map(|(key, _)| *key);
-                let older = page(PageSelection::Before(tail), state.page)?;
-                state.seek_older = older.is_empty();
+                let count = anchor_row(&rows, anchor.as_deref()).map_or(state.page, |index| {
+                    let trim = index.saturating_sub(WINDOW_BACKTRACK_ROWS);
+                    state
+                        .page
+                        .min(MAX_WINDOW.saturating_add(trim).saturating_sub(rows.len()))
+                });
+                let older = page(PageSelection::Before(tail), count)?;
+                state.seek_older = count > 0 && older.is_empty();
                 rows.extend(older);
                 rows.drain(..rows.len().saturating_sub(MAX_WINDOW));
             }
@@ -1249,7 +1330,11 @@ impl SocialWindow {
     ) -> Result<FeedSlice, SocialError> {
         let hidden = interests.hidden_ids();
         let reveal = matches!(command, Some(Command::Reveal(_)));
-        let mut pending = PendingContent::default();
+        let opening = state.accepted.is_none() || reveal;
+        if reveal {
+            state.discover = DiscoverOrder::default();
+        }
+        let order = &mut state.discover;
         let mut anchor = state.snapshot.info.anchor.clone();
         let load = |key: Key| {
             read.event(key.id).map(|event| {
@@ -1260,47 +1345,116 @@ impl SocialWindow {
                     .map(|event| (key, event))
             })
         };
-        let mut candidates = query.page_excluding(
-            read,
-            operation,
-            PageSelection::DiscoverSample,
-            crate::recommend::SAMPLE_LIMIT,
-            hidden,
-        )?;
-        let excluded = hidden
-            .iter()
-            .copied()
-            .chain(candidates.iter().map(|(key, _)| key.id))
-            .collect();
-        candidates.extend(query.page_excluding(
-            read,
-            operation,
-            PageSelection::DiscoverActivity,
-            crate::recommend::ACTIVITY_TARGET_LIMIT,
-            &excluded,
-        )?);
-        let ranked = crate::recommend::rank(read, candidates, interests, state.page, operation)?;
-        let mut rows = Vec::new();
-        if reveal || state.accepted.is_none() {
-            rows = ranked;
-            if !rows.is_empty() || reveal {
+        let older = matches!(command, Some(Command::Next)) || state.seek_older;
+        let ready_revision = (interests.revision, read.discover_engagement());
+        let consume_ready = opening || older && order.end == order.keys.len();
+        if consume_ready && (order.ready.is_empty() || order.ready_revision != Some(ready_revision))
+        {
+            let mut excluded = hidden.clone();
+            excluded.extend(order.keys.iter().map(|key| key.id));
+            let mut candidates = order
+                .ready
+                .iter()
+                .filter_map(|(key, _)| load(*key).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            if order.ready.is_empty() {
+                // Private selectors only run against the verified local cache.
+                let local = interests.discovery_filters(time::now().as_second());
+                for (source, budget) in [
+                    (
+                        PageSelection::DiscoverActivity,
+                        crate::recommend::ACTIVITY_TARGET_LIMIT,
+                    ),
+                    (PageSelection::DiscoverCircle, 48),
+                    (PageSelection::DiscoverLocal(&local), 24),
+                ] {
+                    let page = query.page_excluding(read, operation, source, budget, &excluded)?;
+                    excluded.extend(page.iter().map(|(key, _)| key.id));
+                    candidates.extend(page);
+                }
+            }
+            if opening {
+                let now = time::to_nostr(time::now()).as_secs();
+                for (start, end) in [(0, 2), (2, 8), (8, 24), (24, 72), (72, 168)] {
+                    let page = query.page_excluding(
+                        read,
+                        operation,
+                        PageSelection::DiscoverAge {
+                            since: NostrTimestamp::from_secs(now.saturating_sub(end * 3600) + 1),
+                            until: NostrTimestamp::from_secs(now.saturating_sub(start * 3600)),
+                        },
+                        16,
+                        &excluded,
+                    )?;
+                    excluded.extend(page.iter().map(|(key, _)| key.id));
+                    candidates.extend(page);
+                }
+            }
+            if order.ready.is_empty() {
+                let mut next_cursor = None;
+                candidates.extend(query.scan_page(
+                    read,
+                    operation,
+                    PageSelection::Before(order.cursor),
+                    crate::recommend::SAMPLE_LIMIT,
+                    &excluded,
+                    &mut next_cursor,
+                )?);
+                if next_cursor.is_some() {
+                    order.cursor = next_cursor;
+                }
+                order.local_more = next_cursor.is_some();
+            }
+            let recent = order
+                .keys
+                .iter()
+                .rev()
+                .take(18)
+                .filter_map(|key| load(*key).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            let count = candidates.len();
+            let ranked = crate::recommend::rank_after(
+                read,
+                candidates,
+                interests,
+                count,
+                &recent,
+                order.seen_text.iter().copied().collect(),
+                operation,
+            )?;
+            order.ready = Arc::new(
+                ranked
+                    .into_iter()
+                    .map(|post| (post.row.0, post.fingerprint))
+                    .collect(),
+            );
+            order.ready_revision = Some(ready_revision);
+        }
+        if consume_ready && !order.ready.is_empty() {
+            let take = state.page.min(order.ready.len());
+            let keys = Arc::make_mut(&mut order.keys);
+            let fingerprints = Arc::make_mut(&mut order.seen_text);
+            for (key, fingerprint) in Arc::make_mut(&mut order.ready).drain(..take) {
+                keys.push(key);
+                fingerprints.extend(fingerprint);
+            }
+            fingerprints.drain(..fingerprints.len().saturating_sub(DISCOVER_ORDER_LIMIT));
+        }
+        let previous = matches!(command, Some(Command::Previous));
+        let mut pending = PendingContent::default();
+        if opening {
+            order.end = order.keys.len().min(state.page);
+            if order.end > 0 || reveal {
                 state.accepted = Some(last_key);
                 state.accepted_interests = interests.revision;
                 state.accepted_filters = Arc::new(query.network_filters.clone());
-                state.discover_head = Arc::new(rows.iter().map(|(key, _)| *key).collect());
             }
             if reveal {
                 state.seek_older = false;
-                state.navigation_target = rows.first().map(|(key, _)| key.id.to_hex());
+                state.navigation_target = order.keys.first().map(|key| key.id.to_hex());
                 anchor.clone_from(&state.navigation_target);
             }
         } else {
-            for key in &state.keys {
-                if let Some(row) = load(*key)? {
-                    rows.push(row);
-                }
-            }
-            crate::recommend::retain_eligible(read, &mut rows, operation)?;
             let unaccepted =
                 query.pending_excluding(read, operation, PENDING_LIMIT, false, hidden)?;
             pending = PendingContent {
@@ -1308,101 +1462,49 @@ impl SocialWindow {
                 more: unaccepted.more,
                 eligibility_changed: state.accepted_interests != interests.revision
                     || *state.accepted_filters != query.network_filters
-                    || ranked
-                        .iter()
-                        .any(|(key, _)| !state.discover_head.contains(key)),
+                    || order.evidence_pending,
             };
+            let anchor_index = anchor
+                .as_deref()
+                .and_then(|id| EventId::from_hex(id).ok())
+                .and_then(|id| (order.start..order.end).find(|&index| order.keys[index].id == id));
+            if previous {
+                state.seek_older = false;
+                let start = order.start.saturating_sub(state.page);
+                let end = (start + MAX_WINDOW).max(
+                    anchor_index.map_or(0, |index| (index + WINDOW_VIEWPORT_ROWS).min(order.end)),
+                );
+                order.start = start.max(order.end.min(end).saturating_sub(MAX_WINDOW));
+                order.end = order.end.min(end);
+            } else if older {
+                let end = (order.end + state.page).min(order.keys.len());
+                state.seek_older = end == order.end && !order.local_more;
+                let start = end.saturating_sub(MAX_WINDOW);
+                order.start =
+                    order.start.max(start.min(
+                        anchor_index.map_or(start, |i| i.saturating_sub(WINDOW_BACKTRACK_ROWS)),
+                    ));
+                order.end = end.min(order.start + MAX_WINDOW);
+            }
         }
-        let excluded = hidden
+        if order.keys.len() > DISCOVER_ORDER_LIMIT {
+            let remove = (order.keys.len() - DISCOVER_ORDER_LIMIT).min(order.start);
+            Arc::make_mut(&mut order.keys).drain(..remove);
+            order.start -= remove;
+            order.end -= remove;
+        }
+        let mut rows = order.keys[order.start..order.end]
             .iter()
-            .copied()
-            .chain(state.discover_head.iter().map(|key| key.id))
-            .collect();
-        let historical = |selection, count| {
-            let mut page = query.page_excluding(
-                read,
-                operation,
-                selection,
-                crate::recommend::SAMPLE_LIMIT,
-                &excluded,
-            )?;
-            crate::recommend::retain_eligible(read, &mut page, operation)?;
-            if matches!(selection, PageSelection::After(_, true)) {
-                page.drain(..page.len().saturating_sub(count));
-            } else {
-                page.truncate(count);
-            }
-            Ok::<_, SocialError>(page)
-        };
-        let mut at_head = rows.first().and_then(|(key, _)| {
-            state
-                .discover_head
-                .iter()
-                .position(|candidate| key == candidate)
-        });
-        if matches!(command, Some(Command::Previous)) {
-            state.seek_older = false;
-            let mut newer = if let Some((first, _)) = rows.first()
-                && at_head.is_none()
-            {
-                historical(PageSelection::After(*first, true), state.page)?
-            } else {
-                Vec::new()
-            };
-            let first = at_head.unwrap_or(state.discover_head.len());
-            let slots = state.page.saturating_sub(newer.len());
-            let mut ranked = Vec::new();
-            for key in &state.discover_head[first.saturating_sub(slots)..first] {
-                if let Some(row) = load(*key)? {
-                    ranked.push(row);
-                }
-            }
-            crate::recommend::retain_eligible(read, &mut ranked, operation)?;
-            if let Some((key, _)) = ranked.first() {
-                at_head = state
-                    .discover_head
-                    .iter()
-                    .position(|candidate| candidate == key);
-            }
-            ranked.append(&mut newer);
-            ranked.append(&mut rows);
-            rows = ranked;
-            rows.truncate(MAX_WINDOW);
-        } else if matches!(command, Some(Command::Next)) || state.seek_older {
-            let tail = rows
-                .iter()
-                .rev()
-                .find(|(key, _)| !state.discover_head.contains(key))
-                .map(|(key, _)| *key);
-            let older = historical(PageSelection::Before(tail), state.page)?;
-            state.seek_older = older.is_empty();
-            rows.extend(older);
-            rows.drain(..rows.len().saturating_sub(MAX_WINDOW));
-            at_head = rows.first().and_then(|(key, _)| {
-                state
-                    .discover_head
-                    .iter()
-                    .position(|candidate| key == candidate)
-            });
+            .filter_map(|key| load(*key).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
+        crate::recommend::retain_eligible(read, &mut rows, operation)?;
+        if rows.len() < order.end - order.start {
+            Arc::make_mut(&mut order.keys)
+                .splice(order.start..order.end, rows.iter().map(|(key, _)| *key));
+            order.end = order.start + rows.len();
         }
-        let previous_cached = match (rows.first(), at_head) {
-            (Some(_), Some(index)) => index > 0,
-            (Some(_), None) if !state.discover_head.is_empty() => true,
-            (Some((first, _)), None) => {
-                !historical(PageSelection::After(*first, true), 1)?.is_empty()
-            }
-            (None, _) => false,
-        };
-        let next_cached = if rows.is_empty() {
-            false
-        } else {
-            let tail = rows
-                .iter()
-                .rev()
-                .find(|(key, _)| !state.discover_head.contains(key))
-                .map(|(key, _)| *key);
-            !historical(PageSelection::Before(tail), 1)?.is_empty()
-        };
+        let previous_cached = order.start > 0;
+        let next_cached = order.end < order.keys.len() || !order.ready.is_empty();
         if anchor
             .as_ref()
             .is_some_and(|id| !rows.iter().any(|(key, _)| key.id.to_hex() == *id))
@@ -1554,6 +1656,12 @@ impl SocialWindow {
             .read_view()?
             .with_state(&store.moderation, &store.lists)
             .with_distances(store.graph.distances());
+        let discover = state.plan.network == FeedNetwork::Discovery;
+        let read = if discover {
+            read.with_discover_engagement(store.discover_engagement.borrow().level)
+        } else {
+            read
+        };
         let mut targets = Vec::new();
         for (id, filters) in &state.plan.engagement {
             if events.iter().any(|event| {
@@ -1569,7 +1677,15 @@ impl SocialWindow {
         if targets.is_empty() {
             return Ok(());
         }
-        let updated = read.posts(&targets)?;
+        let updated = if discover {
+            let projection = read.discover_posts(&targets)?;
+            if projection.posts.len() != targets.len() {
+                return Err(SocialError::InvalidConfiguration);
+            }
+            projection
+        } else {
+            read.posts(&targets)?
+        };
         let mut posts = state.snapshot.posts.clone();
         for post in updated.posts {
             if let Some(presented) = posts.iter_mut().find(|presented| presented.id == post.id) {
@@ -1641,9 +1757,11 @@ impl SocialWindow {
                             state.thread_layout.finish_page_request();
                             state.seek_older = false;
                         }
-                    } else if state.snapshot.info.sync != sync {
+                    } else {
                         let mut info = state.snapshot.info.clone();
                         info.sync = sync;
+                        info.next =
+                            WindowContinuation::next(&state, info.next_cached, &plan.network);
                         Self::publish_info(&mut state, info);
                     }
                     self.install_state(state)?;
@@ -1733,6 +1851,7 @@ impl State {
                     anchor: None,
                     previous_cached: false,
                     next_cached: false,
+                    next: WindowContinuation::Searchable,
                     sync: WindowSync::Syncing,
                     thread: None,
                     pending: PendingContent::default(),
@@ -1745,7 +1864,7 @@ impl State {
             accepted_batch: 0,
             accepted_filters: Arc::default(),
             accepted_moderation: 0,
-            discover_head: Arc::default(),
+            discover: DiscoverOrder::default(),
             accepted_interests: 0,
             accepted_discover_engagement: 0,
             keys: Vec::new(),
@@ -1758,6 +1877,7 @@ impl State {
             history_lane: WindowHistoryLane::Latest,
             history_complete: false,
             seek_older: false,
+            older_budget: 0,
             sync: WindowSync::Syncing,
             reset_epoch: 0,
             visibility: VisibilityRevision::default(),
@@ -1848,7 +1968,55 @@ async fn observe_store(
                             ViewChanges::Invalidated => return Ok(true),
                             ViewChanges::Events(events) => {
                                 if state.plan.network == FeedNetwork::Discovery {
-                                    return Ok(true);
+                                    let mut qualified = false;
+                                    if state.accepted.is_some() {
+                                        let read = store
+                                            .read_view()?
+                                            .with_state(&store.moderation, &store.lists)
+                                            .with_distances(store.graph.distances())
+                                            .with_discover_engagement(
+                                                store.discover_engagement.borrow().level,
+                                            );
+                                        let targets: BTreeSet<_> = events
+                                            .iter()
+                                            .filter_map(crate::recommend::activity_reference)
+                                            .map(|(target, _, _)| target)
+                                            .take(32)
+                                            .collect();
+                                        for target in targets {
+                                            operation.check()?;
+                                            if let Some(post) = read.resolve(&target)?
+                                                && !state
+                                                    .discover
+                                                    .keys
+                                                    .iter()
+                                                    .chain(
+                                                        state
+                                                            .discover
+                                                            .ready
+                                                            .iter()
+                                                            .map(|(key, _)| key),
+                                                    )
+                                                    .any(|key| key.id == post.id)
+                                                && crate::recommend::candidate(&post)
+                                                && read.permits_post(&post)
+                                                && !post.is_expired()
+                                                && read.discover_eligible(
+                                                    &post,
+                                                    read.recommendation_engagement(&post)?,
+                                                )
+                                                && !read.withdrawals(&[&post])?.contains(&post.id)
+                                            {
+                                                state.discover.evidence_pending = true;
+                                                qualified = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if state.seek_older || state.accepted.is_none() || qualified {
+                                        window.install_state(state)?;
+                                        return Ok(true);
+                                    }
                                 }
                                 if window.update_reactions(&mut state, store, &events).is_err() {
                                     return Ok(true);

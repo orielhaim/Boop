@@ -22,6 +22,7 @@ import {
 } from "@/core/social/native";
 import { applySocialUpdate } from "@/core/social/projection";
 import { socialRelayConfiguration } from "@/core/social/runtime";
+import { createWindowCommands } from "@/core/social/window-commands";
 import { useLocal } from "@/services/local-context";
 
 export function useSocialSession() {
@@ -95,6 +96,12 @@ type Lease = {
   window?: SocialWindow;
   leave: () => Promise<void>;
   priority: number;
+  commands?: ReturnType<
+    typeof createWindowCommands<
+      SocialCommand,
+      Awaited<ReturnType<SocialWindow["command"]>> | undefined
+    >
+  >;
 };
 type SettledSync = Exclude<
   SocialSnapshot["info"]["sync"],
@@ -146,7 +153,6 @@ export function useSocialWindow(
   const recovered = useRef<SocialSessionHandle | undefined>(undefined);
   const latest = useRef<View>(undefined);
   const activityQueue = useRef(Promise.resolve());
-  const commandWork = useRef<Promise<unknown> | undefined>(undefined);
   const visible = useRef<string[]>([]);
   const visibleRows = useRef(new Set<string>());
   const visibilityReport = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -156,6 +162,7 @@ export function useSocialWindow(
     activeRef.current = active;
     if (mounted.current)
       mounted.current.priority = active ? 2 : keepWarm ? 1 : 0;
+    if (!active) mounted.current?.commands?.suspend();
     return () => {
       activeRef.current = false;
     };
@@ -174,6 +181,7 @@ export function useSocialWindow(
       async leave() {
         if (abort.signal.aborted) return;
         abort.abort();
+        lease.commands?.close();
         retained.delete(lease);
         if (mounted.current === lease) {
           mounted.current = undefined;
@@ -204,6 +212,43 @@ export function useSocialWindow(
           return;
         }
         const next = settleView(lease, window.initial);
+        let commandRevision = next.snapshot.revision;
+        const admitted = () =>
+          !abort.signal.aborted &&
+          activeRef.current &&
+          mounted.current === lease &&
+          social.getState().session === session;
+        lease.commands = createWindowCommands(async (intent, anchor) => {
+          const entry = latest.current;
+          if (!admitted() || entry?.lease !== lease) return;
+          let { revision } = entry.snapshot;
+          if (BigInt(commandRevision.sequence) > BigInt(revision.sequence))
+            revision = commandRevision;
+          if (
+            anchor &&
+            anchor !== entry.snapshot.info.anchor &&
+            entry.snapshot.posts.some(({ id }) => id === anchor)
+          ) {
+            try {
+              revision = (
+                await window.command(
+                  { kind: "anchor", target: anchor },
+                  revision,
+                )
+              ).revision;
+            } catch (error) {
+              if (!(
+                error instanceof SocialBridgeError &&
+                error.code === "SocialInvalidConfiguration"
+              ))
+                throw error;
+            }
+          }
+          if (!admitted()) return;
+          const result = await window.command(intent, revision);
+          commandRevision = result.revision;
+          return admitted() ? result : undefined;
+        });
         latest.current = next;
         setView(next);
       } catch {
@@ -213,7 +258,7 @@ export function useSocialWindow(
         }
       }
     })();
-  }, [active, attempt, keepWarm, session, shouldOpen, source]);
+  }, [active, attempt, keepWarm, session, shouldOpen, social, source]);
 
   useEffect(
     () => () => {
@@ -349,44 +394,9 @@ export function useSocialWindow(
   useEffect(() => () => clearTimeout(visibilityReport.current), []);
 
   const command = useCallback(
-    async (command: SocialCommand, anchor?: string) => {
-      const entry = latest.current;
-      const window = entry?.lease.window;
-      if (!entry || !window || !activeRef.current || commandWork.current)
-        return;
-      const abort = entry.lease.abort;
-      const run = (async () => {
-        let { revision } = entry.snapshot;
-        if (
-          anchor &&
-          anchor !== entry.snapshot.info.anchor &&
-          entry.snapshot.posts.some(({ id }) => id === anchor)
-        ) {
-          try {
-            const result = await window.command(
-              { kind: "anchor", target: anchor },
-              revision,
-            );
-            revision = result.revision;
-          } catch (error) {
-            if (!(
-              error instanceof SocialBridgeError &&
-              error.code === "SocialInvalidConfiguration"
-            ))
-              throw error;
-          }
-        }
-        if (!abort.signal.aborted && activeRef.current) {
-          return window.command(command, revision);
-        }
-      })();
-      commandWork.current = run;
-      try {
-        const result = await run;
-        return abort.signal.aborted ? undefined : result;
-      } finally {
-        if (commandWork.current === run) commandWork.current = undefined;
-      }
+    async (intent: SocialCommand, anchor?: string) => {
+      if (!activeRef.current) return;
+      return mounted.current?.commands?.enqueue(intent, anchor);
     },
     [],
   );

@@ -22,6 +22,7 @@ import { ActivityIndicator, AppState, Modal, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
+import { ReservedRegionsProvider } from "react-native-reserved-regions";
 import { CallIndicator } from "@/components/calls/call-indicator";
 import { DeviceBadge } from "@/components/devices/presentation";
 import { DeviceSecurityBanner } from "@/components/devices/security-banner";
@@ -524,7 +525,7 @@ function ProtectedApplication({ data }: { data: LocalServices }) {
             key={data.identity.publicKey}
             obscured={obscured}
           >
-            <View
+            <ReservedRegionsProvider
               style={[styles.root, { direction }, obscured && styles.obscured]}
               pointerEvents={obscured ? "none" : "auto"}
               accessibilityElementsHidden={obscured}
@@ -563,7 +564,7 @@ function ProtectedApplication({ data }: { data: LocalServices }) {
                 />
               </Stack>
               {!obscured && callsEnabled && <CallIndicator />}
-            </View>
+            </ReservedRegionsProvider>
           </IdentitySheetProvider>
         </LocaleProvider>
       </MarmotChatLists>

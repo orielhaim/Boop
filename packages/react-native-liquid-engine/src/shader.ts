@@ -1,3 +1,21 @@
+export const liquidContours = `
+float ellipseDistance(float2 q, float2 axes) {
+  float2 v = q / axes;
+  float ellipse = length(v);
+  return (ellipse - 1.0) * ellipse / max(length(v / axes), 0.0001)
+         - (1.0 - step(0.0001, ellipse)) * min(axes.x, axes.y);
+}
+
+float unionWeight(float a, float b, float radius) {
+  if (radius <= 0.0) return a < b ? 1.0 : 0.0;
+  return clamp(0.5 + (b - a) * 0.5 / radius, 0.0, 1.0);
+}
+
+float smoothUnion(float a, float b, float radius, float weight) {
+  return mix(b, a, weight) - radius * weight * (1.0 - weight);
+}
+`;
+
 export const glassShader = `
 uniform shader backdrop;
 uniform float4 shapeRect[8];
@@ -18,16 +36,14 @@ uniform float3 lightB;
 uniform int usesShapeMaterials;
 uniform float4 shapeMaterials[48];
 
+${liquidContours}
+
 float contour(float2 p, float4 rect, float4 radii, float4 transform) {
   float2 delta = p - rect.xy;
   float2 q = float2(delta.x * transform.x + delta.y * transform.y,
                     delta.y * transform.x - delta.x * transform.y);
   if (transform.z == 1.0) {
-    float2 axes = max(rect.zw, float2(0.01));
-    float2 v = q / axes;
-    float ellipse = length(v);
-    return (ellipse - 1.0) * ellipse / max(length(v / axes), 0.0001)
-           - (1.0 - step(0.0001, ellipse)) * min(axes.x, axes.y);
+    return ellipseDistance(q, max(rect.zw, float2(0.01)));
   }
   float2 d = abs(q);
   float radius = q.x < 0.0 ? (q.y < 0.0 ? radii.x : radii.w)
@@ -54,8 +70,8 @@ float3 field(float2 p) {
         center = shapeRect[i].xy;
       }
     } else {
-      float mixRatio = clamp(0.5 + (next - d) * 0.5 / mergeRadius, 0.0, 1.0);
-      d = mix(next, d, mixRatio) - mergeRadius * mixRatio * (1.0 - mixRatio);
+      float mixRatio = unionWeight(d, next, mergeRadius);
+      d = smoothUnion(d, next, mergeRadius, mixRatio);
       center = mix(shapeRect[i].xy, center, mixRatio);
     }
   }
@@ -81,8 +97,8 @@ Material materialAt(float2 p) {
     float next = contour(p, shapeRect[i], shapeRadii[i], shapeTransform[i]);
     float weight = next < sd ? 1.0 : 0.0;
     if (mergeRadius > 0.0) {
-      weight = clamp(0.5 + (sd - next) * 0.5 / mergeRadius, 0.0, 1.0);
-      sd = mix(sd, next, weight) - mergeRadius * weight * (1.0 - weight);
+      weight = unionWeight(next, sd, mergeRadius);
+      sd = smoothUnion(next, sd, mergeRadius, weight);
     } else {
       sd = min(sd, next);
     }

@@ -2574,11 +2574,12 @@ async fn discover_limits_author_dominance_and_pages_without_reordering_the_ranke
     assert_eq!(&paged.posts[..8], head.posts.as_slice());
     let ids: std::collections::BTreeSet<_> = paged.posts.iter().map(|post| &post.id).collect();
     assert_eq!(ids.len(), paged.posts.len());
-    assert!(
-        paged.posts[8..]
-            .windows(2)
-            .all(|pair| pair[0].created_at >= pair[1].created_at)
-    );
+    assert_eq!(paged.posts.len(), 16);
+    let older_distinct = paged.posts[8..]
+        .iter()
+        .filter(|post| post.author.public_key != prolific.public_key().to_hex())
+        .count();
+    assert!(older_distinct >= 3);
 
     let live = note(
         &Keys::generate(),
@@ -2634,6 +2635,79 @@ async fn discover_limits_author_dominance_and_pages_without_reordering_the_ranke
         community_post.id.to_hex()
     );
     community_feed.close_window();
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn discover_restores_ranked_pages_across_materialized_window_boundaries(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let now = Timestamp::now().as_secs();
+    let repeated = note(
+        &signer.0,
+        now - 10 * 86_400,
+        "Notebook entry 0 about a glass exhibit",
+    );
+    session
+        .clone()
+        .ingest_event(repeated.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    for index in 0..240 {
+        let post = note(
+            &signer.0,
+            now - index * 120,
+            &format!("Notebook entry {index} about a glass exhibit"),
+        );
+        session
+            .clone()
+            .ingest_event(post.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let window = session
+        .open_feed(FeedSource::Discover, 20, SocialCancellation::new())
+        .await
+        .unwrap();
+    let head = window.snapshot().unwrap();
+    let ids = |snapshot: &boop_social::WindowSnapshot| {
+        snapshot
+            .posts
+            .iter()
+            .map(|post| post.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let original = ids(&head);
+    let mut snapshot = head;
+    let mut visited: BTreeSet<_> = original.iter().cloned().collect();
+    for _ in 0..14 {
+        window.clone().load_next(snapshot.revision).await.unwrap();
+        snapshot = window.snapshot().unwrap();
+        let keys = ids(&snapshot);
+        assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), keys.len());
+        assert!(keys.len() <= 120);
+        assert!(!keys.contains(&repeated.id.to_hex()));
+        visited.extend(keys);
+    }
+    assert_eq!(visited.len(), 240);
+    assert!(snapshot.info.previous_cached);
+    while snapshot.info.previous_cached {
+        window
+            .clone()
+            .load_previous(snapshot.revision)
+            .await
+            .unwrap();
+        snapshot = window.snapshot().unwrap();
+    }
+    assert_eq!(&ids(&snapshot)[..original.len()], original.as_slice());
+    window.close_window();
     engine.shutdown().await.unwrap();
 }
 
@@ -7752,5 +7826,90 @@ async fn thread_window_pages_past_equal_time_siblings_and_legacy_depth(
     assert!(replies(&moderated).contains(&hidden));
     deep_window.close_window();
     assert!(matches!(deep_window.snapshot(), Err(SocialError::Closed)));
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+#[ignore = "local performance replay"]
+async fn phase5_cached_rank_replay(#[future(awt)] account: TestAccount) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let now = Timestamp::now().as_secs();
+    let authors: Vec<_> = (10_000..10_080)
+        .map(|i| Keys::parse(&format!("{i:064x}")).unwrap())
+        .collect();
+    let follow = EventBuilder::new(Kind::ContactList, "")
+        .tags(
+            authors[..40]
+                .iter()
+                .map(|author| Tag::public_key(author.public_key())),
+        )
+        .finalize(&signer.0)
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(follow.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    for i in 0..1200 {
+        let post = note(
+            &authors[i % 80],
+            now - ((i * 1667) % 735_727) as u64,
+            &format!("Field journal {i} from the woodworking and astronomy club"),
+        );
+        session
+            .clone()
+            .ingest_event(post.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+        if i % 8 == 0 {
+            for reaction in discover_likes(&post) {
+                session
+                    .clone()
+                    .ingest_event(reaction.as_json(), SocialCancellation::new())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let mut opens = Vec::new();
+    let mut pages = Vec::new();
+    for _ in 0..12 {
+        let before = std::time::Instant::now();
+        let window = session
+            .clone()
+            .open_feed(FeedSource::Discover, 30, SocialCancellation::new())
+            .await
+            .unwrap();
+        let mut snapshot = window.snapshot().unwrap();
+        opens.push(before.elapsed().as_micros());
+        assert_eq!(snapshot.posts.len(), 30);
+        for _ in 0..8 {
+            let before = std::time::Instant::now();
+            window.clone().load_next(snapshot.revision).await.unwrap();
+            snapshot = window.snapshot().unwrap();
+            pages.push(before.elapsed().as_micros());
+            assert!(!snapshot.posts.is_empty());
+        }
+        window.close_window();
+    }
+    opens.sort_unstable();
+    pages.sort_unstable();
+    let report = |label: &str, values: &[u128]| {
+        println!(
+            "REPLAY {label} n={} p50_us={} p95_us={} max_us={}",
+            values.len(),
+            values[(values.len() - 1) * 50 / 100],
+            values[(values.len() * 95).div_ceil(100) - 1],
+            values[values.len() - 1]
+        );
+    };
+    report("open", &opens);
+    report("next", &pages);
     engine.shutdown().await.unwrap();
 }

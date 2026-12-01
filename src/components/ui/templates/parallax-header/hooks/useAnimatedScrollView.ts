@@ -9,12 +9,16 @@ import {
   withSpring,
 } from "react-native-reanimated";
 
-export function useAnimateScrollView(imageHeight: number) {
+export function useAnimateScrollView(
+  imageHeight: number,
+  artworkOnly: boolean,
+) {
   const reduceMotion = useReducedMotion();
   const android = Platform.OS === "android";
   const scrollY = useSharedValue(0);
   const drag = useSharedValue(0);
   const startedAtTop = useSharedValue(false);
+  const pullOrigin = useSharedValue<number | null>(null);
 
   const onScroll = useAnimatedScrollHandler((event) => {
     scrollY.value = event.contentOffset.y;
@@ -26,11 +30,15 @@ export function useAnimateScrollView(imageHeight: number) {
     .failOffsetX([-18, 18])
     .onBegin(() => {
       startedAtTop.value = scrollY.value <= 0;
+      pullOrigin.value = startedAtTop.value ? 0 : null;
     })
     .onUpdate(({ translationY }) => {
-      if (startedAtTop.value && scrollY.value <= 0) {
-        drag.value = clamp(translationY * 0.45, 0, imageHeight);
+      if ((artworkOnly || startedAtTop.value) && scrollY.value <= 0) {
+        const origin = artworkOnly ? (pullOrigin.value ?? translationY) : 0;
+        if (artworkOnly) pullOrigin.value = Math.min(origin, translationY);
+        drag.value = clamp((translationY - origin) * 0.45, 0, imageHeight);
       } else {
+        pullOrigin.value = null;
         drag.value = 0;
       }
     })
@@ -41,11 +49,11 @@ export function useAnimateScrollView(imageHeight: number) {
         overshootClamping: true,
       });
     });
-  const androidGesture = Gesture.Simultaneous(Gesture.Native(), pan);
+  const pullGesture = Gesture.Simultaneous(Gesture.Native(), pan);
 
   const artwork = useAnimatedStyle(() => {
     const nativePull = reduceMotion ? 0 : Math.max(0, -scrollY.value);
-    const stretch = android ? drag.value : nativePull;
+    const stretch = android || artworkOnly ? drag.value : nativePull;
     const parallax = reduceMotion
       ? 0
       : clamp(scrollY.value, 0, imageHeight) * 0.5;
@@ -58,8 +66,8 @@ export function useAnimateScrollView(imageHeight: number) {
   });
 
   const body = useAnimatedStyle(() => ({
-    transform: [{ translateY: android ? drag.value : 0 }],
+    transform: [{ translateY: android && !artworkOnly ? drag.value : 0 }],
   }));
 
-  return { onScroll, artwork, body, androidGesture, android, reduceMotion };
+  return { onScroll, artwork, body, pullGesture, android, reduceMotion };
 }

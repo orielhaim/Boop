@@ -232,6 +232,13 @@ const info = z.object({
   anchor: hexId.nullable(),
   previous_cached: z.boolean(),
   next_cached: z.boolean(),
+  next: z.enum([
+    "ready",
+    "searchable",
+    "preparing",
+    "unavailable",
+    "exhausted",
+  ]),
   sync: z.enum([
     "local",
     "syncing",

@@ -1,5 +1,10 @@
-import type { ReactNode } from "react";
-import { View, type StyleProp, type ViewStyle } from "react-native";
+import type { ComponentRef, ReactNode, Ref } from "react";
+import {
+  View,
+  type ScrollView,
+  type StyleProp,
+  type ViewStyle,
+} from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { GestureDetector } from "react-native-gesture-handler";
 import Animated, {
@@ -20,6 +25,9 @@ export function ParallaxScrollView({
   headerOverlap,
   backgroundColor,
   onScroll,
+  scrollRef,
+  scrollEventThrottle = 16,
+  overscroll = "content",
 }: {
   children: ReactNode;
   bodyStyle: StyleProp<ViewStyle>;
@@ -30,21 +38,27 @@ export function ParallaxScrollView({
   headerOverlap: number;
   backgroundColor: string;
   onScroll?: ScrollHandlerProcessed;
+  scrollRef?: Ref<ComponentRef<typeof ScrollView>>;
+  scrollEventThrottle?: number;
+  overscroll?: "content" | "artwork";
 }) {
-  const motion = useAnimateScrollView(headerMaxHeight);
+  const artworkOnly = overscroll === "artwork";
+  const motion = useAnimateScrollView(headerMaxHeight, artworkOnly);
+  const canBounce = !artworkOnly && !motion.reduceMotion;
   const scrollHandler = useComposedEventHandler([
     motion.onScroll,
     onScroll ?? null,
   ]);
   const scrollView = (
     <Animated.ScrollView
-      alwaysBounceVertical={!motion.reduceMotion}
-      bounces={!motion.reduceMotion}
-      overScrollMode={motion.reduceMotion ? "auto" : "never"}
+      ref={scrollRef}
+      alwaysBounceVertical={canBounce}
+      bounces={canBounce}
+      overScrollMode={!artworkOnly && motion.reduceMotion ? "auto" : "never"}
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="on-drag"
       onScroll={scrollHandler}
-      scrollEventThrottle={16}
+      scrollEventThrottle={scrollEventThrottle}
       stickyHeaderIndices={stickyTabs ? [1] : undefined}
     >
       <View
@@ -73,10 +87,8 @@ export function ParallaxScrollView({
     </Animated.ScrollView>
   );
 
-  return motion.android && !motion.reduceMotion ? (
-    <GestureDetector gesture={motion.androidGesture}>
-      {scrollView}
-    </GestureDetector>
+  return !motion.reduceMotion && (motion.android || artworkOnly) ? (
+    <GestureDetector gesture={motion.pullGesture}>{scrollView}</GestureDetector>
   ) : (
     scrollView
   );

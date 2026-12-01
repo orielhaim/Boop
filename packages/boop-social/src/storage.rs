@@ -671,7 +671,7 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        const SCHEMA_VERSION: u32 = 14;
+        const SCHEMA_VERSION: u32 = 15;
         if !matches!(version, 0 | 9..=SCHEMA_VERSION) {
             return Err(SocialError::UnsupportedSchema);
         }
@@ -704,7 +704,10 @@ impl AccountStore {
             if version < 13 {
                 crate::notifications::migrate_delivery(&schema)?;
             }
-            crate::settings::migrate(&schema)?;
+            if version < 14 {
+                crate::settings::migrate(&schema)?;
+            }
+            crate::personalization::migrate_recent_affinity(&schema)?;
             schema
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(private_error)?;
@@ -1339,7 +1342,7 @@ mod tests {
 
     #[test]
     fn migrations_preserve_existing_encrypted_account_state() {
-        for version in [9, 10, 11, 12, 13] {
+        for version in [9, 10, 11, 12, 13, 14] {
             let dir = tempfile::tempdir().unwrap();
             let keys = Keys::generate();
             let account = keys.public_key().to_hex();
@@ -1355,10 +1358,12 @@ mod tests {
                     rusqlite::params![draft_id, draft],
                 )
                 .unwrap();
-            store
-                .private
-                .execute_batch("DROP TABLE discover_engagement;")
-                .unwrap();
+            if version < 14 {
+                store
+                    .private
+                    .execute_batch("DROP TABLE discover_engagement;")
+                    .unwrap();
+            }
             if version < 13 {
                 store
                     .private
@@ -1381,6 +1386,14 @@ mod tests {
                  DROP TABLE personalization_mutations;",
                     )
                     .unwrap();
+            } else {
+                store
+                    .private
+                    .execute_batch(
+                        "INSERT INTO personalization_affinity VALUES(1,'ceramics',2.5,100,1.0);
+                         ALTER TABLE personalization_affinity DROP COLUMN recent;",
+                    )
+                    .unwrap();
             }
             if version == 9 {
                 store
@@ -1398,6 +1411,17 @@ mod tests {
             drop(store);
 
             let upgraded = open().unwrap();
+            if version >= 11 {
+                let weights: (f64, f64) = upgraded
+                    .private
+                    .query_row(
+                        "SELECT score,recent FROM personalization_affinity WHERE feature='ceramics'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(weights, (2.5, 2.5));
+            }
             let retained: String = upgraded
                 .private
                 .query_row(

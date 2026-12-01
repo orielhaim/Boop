@@ -69,6 +69,7 @@ const initial: SocialSnapshot = {
     anchor: null,
     previous_cached: false,
     next_cached: false,
+    next: "exhausted",
     sync: "local",
     thread: null,
     pending: { count: 0, more: false, eligibility_changed: false },

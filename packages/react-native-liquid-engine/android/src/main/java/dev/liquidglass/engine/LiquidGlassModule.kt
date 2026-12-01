@@ -10,6 +10,15 @@ class LiquidGlassModule : Module() {
     Name("LiquidGlassEngine")
 
     Constant("supportsRecordedBackdrop") { Build.VERSION.SDK_INT >= 33 }
+    Constant("supportsDirectAbsorption") { Build.VERSION.SDK_INT >= 33 }
+
+    View(LiquidAbsorptionView::class) {
+      Name("LiquidAbsorptionView")
+      Prop("scrollTag") { view: LiquidAbsorptionView, tag: Int -> view.setScrollSource(tag) }
+      Prop("geometry") { view: LiquidAbsorptionView, values: List<Double> -> view.setGeometry(values) }
+      Prop("texture") { view: LiquidAbsorptionView, texture: String? -> view.setTexture(texture) }
+      Prop("drawEnabled", false) { view: LiquidAbsorptionView, value: Boolean -> view.setDrawEnabled(value) }
+    }
 
     View(GlassBackdropView::class) {
       Name("GlassBackdropView")

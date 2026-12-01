@@ -88,8 +88,8 @@ pub use settings::{DiscoverEngagement, DiscoverEngagementStatus};
 pub use sync::{Coverage, CoverageState, RelayReadCoverage, SyncQuery};
 pub use thread::{ThreadContext, ThreadReply, ThreadView};
 pub use window::{
-    PendingContent, SocialWindow, WindowActivity, WindowDelta, WindowInfo, WindowNavigation,
-    WindowRevision, WindowSnapshot, WindowSync, WindowUpdate,
+    PendingContent, SocialWindow, WindowActivity, WindowContinuation, WindowDelta, WindowInfo,
+    WindowNavigation, WindowRevision, WindowSnapshot, WindowSync, WindowUpdate,
 };
 
 uniffi::setup_scaffolding!();

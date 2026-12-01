@@ -816,8 +816,9 @@ export const DockTabButton = forwardRef<
     const layout = socialLayout?.get();
     const progress = layout?.progress ?? 0;
     const sectionWidth = layout?.width ?? EXPANDED_HEIGHT;
-    const compactLeft = (EXPANDED_HEIGHT - TAB_ICON_SIZE) / 2;
-    const scale = 1 + 0.18 * progress;
+    const compactScale = 1.1;
+    const compactLeft = (EXPANDED_HEIGHT - TAB_ICON_SIZE * compactScale) / 2;
+    const scale = compactScale + (1.18 - compactScale) * progress;
     const iconWidth = TAB_ICON_SIZE * scale;
     const expandedLeft = Math.max(
       8,

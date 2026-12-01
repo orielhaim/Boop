@@ -27,7 +27,11 @@ Use the account's `action_json` bridge to read, disable or reset personalization
 
 Damus documents separate personal and configured-relay feeds. Primal offers server-side discovery and caching. Boop draws its candidates directly from configured read relays and ranks them locally. [Damus](https://github.com/damus-io/damus#-global-feed-magnifying-glass-icon-in-bottom-navigation) · [Primal Server](https://github.com/PrimalHQ/primal-server)
 
-The ranker uses bounded retrieval, time-decayed local features, capped engagement per post and greedy diversity reranking based on maximal marginal relevance. The SDK reuses NostrDB, the installed Nostr graph library, Unicode segmentation and encrypted account storage. [Candidate retrieval and ranking](https://research.google/pubs/deep-neural-networks-for-youtube-recommendations/) · [Maximal marginal relevance](https://aclanthology.org/X98-1025/)
+The ranker uses separate local samples of graph authors, active discussions and strong inferred interests when replenishing the ranked buffer. The initial sample also includes public posts across several age bands. The global continuation scans at most 768 cached notes per pass and collects at most 192 candidates. Older relay reads use public time ranges and only hydrate a bounded sample from the relay response. Current contact lists, moderation, withdrawals and the selected engagement threshold still govern eligibility.
+
+The Phase 5 ranker scores eligible events using explicit relationships, decayed local affinity, diminishing returns on unique-actor activity, separate post and discussion ages, and basic quality signals. It discounts repeated and very short discussion text in scoring. Local affinity has three-day and thirty-day components and uses a bounded, encrypted table. Selection suppresses identical post text and applies soft penalties for repeated authors and similar topics. The SDK reuses NostrDB, the Nostr graph library and Unicode segmentation. [X candidate sources and author diversity](https://github.com/xai-org/x-algorithm) · [Maximal marginal relevance](https://aclanthology.org/X98-1025/)
+
+The ranked sequence retains up to 8,192 event keys per Discover window. Up to 120 projected posts are materialized around the current browsing position. Recently visited pages are reconstructed from their keys and rechecked against current eligibility. Prepared unseen keys and the cache scan cursor are separate from the sequence. The cursor tracks the source scan rather than the time of the last displayed post. Window snapshots distinguish ready pages, searchable history, active preparation, unavailable coverage, and exhaustion. React Native uses scroll velocity and observed command latency to request pages before the edge and queues the latest page demand behind user actions.
 
 ## Protect account state
 
@@ -43,6 +47,15 @@ Use Rust 1.89 or newer and run these commands from the SDK directory.
 cargo fmt --check
 cargo clippy --locked --all-targets --features bindgen -- -D warnings
 cargo test --locked
+```
+
+Run the cached Discover replay to compare implementations on the same host and
+build profile. It reports window-open and page-command distributions using
+1,200 candidate posts from 80 authors, 40 explicit follows, and verified
+engagement fixtures.
+
+```sh
+cargo test --locked --test network phase5_cached_rank_replay -- --ignored --nocapture
 ```
 
 Use Bun and an installed Android NDK. Set `ANDROID_NDK_HOME` to the NDK, or set `ANDROID_HOME` to an SDK containing it. On Windows, install native Perl for host OpenSSL and MSYS2 make, Perl, pkgconf, and diffutils for Android builds. Set `BOOP_MSYS2_BIN` to the MSYS2 `usr/bin` directory if needed.
