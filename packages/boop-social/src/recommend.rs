@@ -1,5 +1,6 @@
 //! Local Discover ranking over verified, policy-filtered public candidates.
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 
 use bitcoin_hashes::sha256;
 use nostr::prelude::{Coordinate, Event, Filter, Kind, PublicKey, Timestamp};
@@ -289,9 +290,57 @@ struct Entry {
     topics: Vec<String>,
     score: f64,
     redundancy: f64,
+    selection_count: usize,
     unfamiliar: bool,
     negative: bool,
 }
+
+impl Entry {
+    fn adjusted_score(&self, repeats: usize) -> f64 {
+        let exploration = if self.unfamiliar && !self.negative {
+            0.2 * (1.0 - self.redundancy)
+        } else {
+            0.0
+        };
+        self.score + exploration
+            - SIMILARITY_PENALTY * self.redundancy
+            - AUTHOR_PENALTY * (repeats as f64).ln_1p()
+    }
+}
+
+struct RankBound {
+    index: usize,
+    key: Key,
+    score: f64,
+}
+
+impl Ord for RankBound {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let score_order = if self.score == other.score {
+            Ordering::Equal
+        } else {
+            self.score.total_cmp(&other.score)
+        };
+        // Preserve the original first-candidate tie break for equal keys.
+        score_order
+            .then_with(|| self.key.cmp(&other.key))
+            .then_with(|| other.index.cmp(&self.index))
+    }
+}
+
+impl PartialOrd for RankBound {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankBound {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for RankBound {}
 
 pub(crate) fn retain_eligible(
     read: &ReadView<'_>,
@@ -333,7 +382,7 @@ pub(crate) fn rank_after(
     interests: &Personalization,
     count: usize,
     recent: &[(Key, Event)],
-    mut duplicates: HashSet<Fingerprint>,
+    duplicates: HashSet<Fingerprint>,
     operation: &Operation,
 ) -> Result<Vec<RankedPost>, SocialError> {
     let now = crate::time::to_nostr(crate::time::now()).as_secs();
@@ -389,59 +438,88 @@ pub(crate) fn rank_after(
             topics,
             score: graph + affinity + engagement + active_discussion + freshness + quality,
             redundancy: 0.0,
+            selection_count: 0,
             unfamiliar: graph == 0.0 && affinity < 0.5,
             negative: affinity < -0.5,
         });
     }
 
-    let mut selected: Vec<Entry> = Vec::new();
+    rank_entries(entries, rows, count, recent, duplicates, operation)
+}
+
+fn rank_entries(
+    mut entries: Vec<Entry>,
+    rows: Vec<(Key, Event)>,
+    count: usize,
+    recent: &[(Key, Event)],
+    mut duplicates: HashSet<Fingerprint>,
+    operation: &Operation,
+) -> Result<Vec<RankedPost>, SocialError> {
+    let mut selected: Vec<usize> = Vec::with_capacity(count.min(entries.len()));
     let mut authors = BTreeMap::new();
     for (_, post) in recent {
         *authors.entry(post.pubkey).or_insert(0) += 1;
         let mut topics = interest_features(post);
         topics.sort_unstable();
-        update_redundancy(&mut entries, &topics);
+        for entry in &mut entries {
+            entry.redundancy = entry
+                .redundancy
+                .max(topic_similarity(&entry.topics, &topics));
+        }
     }
+    let mut pending = BinaryHeap::from(
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| RankBound {
+                index,
+                key: rows[entry.index].0,
+                score: entry.adjusted_score(authors.get(&entry.author).copied().unwrap_or(0)),
+            })
+            .collect::<Vec<_>>(),
+    );
     while selected.len() < count {
         operation.check()?;
-        let mut best: Option<(usize, f64)> = None;
-        for (index, candidate) in entries.iter().enumerate() {
-            let repeats = authors.get(&candidate.author).copied().unwrap_or(0);
-            if candidate
-                .fingerprint
-                .is_some_and(|fingerprint| duplicates.contains(&fingerprint))
-            {
-                continue;
-            }
-            let exploration = if candidate.unfamiliar && !candidate.negative {
-                0.2 * (1.0 - candidate.redundancy)
-            } else {
-                0.0
-            };
-            let score = candidate.score + exploration
-                - SIMILARITY_PENALTY * candidate.redundancy
-                - AUTHOR_PENALTY * (repeats as f64).ln_1p();
-            if best.is_none_or(|(prior_index, prior)| {
-                score > prior
-                    || score == prior
-                        && rows[candidate.index].0 > rows[entries[prior_index].index].0
-            }) {
-                best = Some((index, score));
-            }
-        }
-        let Some((index, _)) = best else {
+        let Some(mut bound) = pending.pop() else {
             break;
         };
-        let entry = entries.remove(index);
+        let entry = &entries[bound.index];
+        if entry
+            .fingerprint
+            .is_some_and(|fingerprint| duplicates.contains(&fingerprint))
+        {
+            continue;
+        }
+        // Every new selection can only lower unselected scores. Refresh just
+        // the leading bound and accept it when no bound can outrank it.
+        if entry.selection_count < selected.len() {
+            let mut redundancy = entry.redundancy;
+            for &prior in &selected[entry.selection_count..] {
+                if redundancy == 1.0 {
+                    break;
+                }
+                redundancy =
+                    redundancy.max(topic_similarity(&entry.topics, &entries[prior].topics));
+            }
+            let entry = &mut entries[bound.index];
+            entry.redundancy = redundancy;
+            entry.selection_count = selected.len();
+            bound.score = entry.adjusted_score(authors.get(&entry.author).copied().unwrap_or(0));
+            if pending.peek().is_some_and(|next| next > &bound) {
+                pending.push(bound);
+                continue;
+            }
+        }
+        let entry = &entries[bound.index];
         *authors.entry(entry.author).or_insert(0) += 1;
         duplicates.extend(entry.fingerprint);
-        update_redundancy(&mut entries, &entry.topics);
-        selected.push(entry);
+        selected.push(bound.index);
     }
     let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
     Ok(selected
         .into_iter()
-        .filter_map(|entry| {
+        .filter_map(|index| {
+            let entry = &entries[index];
             Some(RankedPost {
                 row: rows[entry.index].take()?,
                 fingerprint: entry.fingerprint,
@@ -450,24 +528,128 @@ pub(crate) fn rank_after(
         .collect())
 }
 
-fn update_redundancy(entries: &mut [Entry], topics: &[String]) {
-    for candidate in entries {
-        let (mut left, mut right, mut common) = (0, 0, 0);
-        while left < topics.len() && right < candidate.topics.len() {
-            match topics[left].cmp(&candidate.topics[right]) {
-                std::cmp::Ordering::Less => left += 1,
-                std::cmp::Ordering::Greater => right += 1,
-                std::cmp::Ordering::Equal => {
-                    common += 1;
-                    left += 1;
-                    right += 1;
-                }
+fn topic_similarity(topics: &[String], other: &[String]) -> f64 {
+    let (mut left, mut right, mut common) = (0, 0, 0);
+    while left < topics.len() && right < other.len() {
+        match topics[left].cmp(&other[right]) {
+            Ordering::Less => left += 1,
+            Ordering::Greater => right += 1,
+            Ordering::Equal => {
+                common += 1;
+                left += 1;
+                right += 1;
             }
         }
-        let total = topics.len() + candidate.topics.len() - common;
-        candidate.redundancy = candidate
-            .redundancy
-            .max(common as f64 / total.max(1) as f64);
+    }
+    common as f64 / (topics.len() + other.len() - common).max(1) as f64
+}
+
+#[cfg(test)]
+mod ranking_tests {
+    use super::*;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys};
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn lazy_bounds_preserve_the_greedy_ranking() {
+        let stop = CancellationToken::new();
+        let operation = Operation::background(&stop, None);
+        let authors: Vec<_> = (1..=11)
+            .map(|index| Keys::parse(&format!("{index:064x}")).unwrap())
+            .collect();
+        let rows: Vec<_> = (0..192)
+            .map(|index| {
+                let event = EventBuilder::new(Kind::TextNote, format!("Post {index}"))
+                    .custom_created_at(Timestamp::from_secs(100 + (index % 5) as u64))
+                    .finalize(&authors[index % authors.len()])
+                    .unwrap();
+                (
+                    Key {
+                        time: event.created_at.as_secs(),
+                        id: event.id,
+                    },
+                    event,
+                )
+            })
+            .collect();
+        let entries = || {
+            rows.iter()
+                .enumerate()
+                .map(|(index, (_, event))| Entry {
+                    index,
+                    author: event.pubkey,
+                    fingerprint: (index % 5 != 0).then(|| ((index % 87) as u64).to_le_bytes()),
+                    topics: ["art", "astronomy", "news", "sport", "woodwork"]
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(bit, _)| index & (1 << bit) != 0)
+                        .map(|(_, topic)| topic.to_owned())
+                        .collect(),
+                    score: (index % 13) as f64 / 10.0,
+                    redundancy: 0.0,
+                    selection_count: 0,
+                    unfamiliar: index % 3 == 0,
+                    negative: index % 7 == 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        let duplicates = HashSet::from([2_u64.to_le_bytes(), 44_u64.to_le_bytes()]);
+        let recent = &rows[1..5];
+        let mut remaining = entries();
+        let mut used_authors = BTreeMap::new();
+        for (_, event) in recent {
+            *used_authors.entry(event.pubkey).or_insert(0) += 1;
+            let mut topics = interest_features(event);
+            topics.sort_unstable();
+            for entry in &mut remaining {
+                entry.redundancy = entry
+                    .redundancy
+                    .max(topic_similarity(&entry.topics, &topics));
+            }
+        }
+        let mut seen = duplicates.clone();
+        let mut expected = Vec::new();
+        loop {
+            let mut best = None;
+            for (index, entry) in remaining.iter().enumerate() {
+                if entry.fingerprint.is_some_and(|hash| seen.contains(&hash)) {
+                    continue;
+                }
+                let score = entry.adjusted_score(*used_authors.get(&entry.author).unwrap_or(&0));
+                if best.is_none_or(|(prior_index, prior_score): (usize, f64)| {
+                    score > prior_score
+                        || score == prior_score
+                            && rows[entry.index].0 > rows[remaining[prior_index].index].0
+                }) {
+                    best = Some((index, score));
+                }
+            }
+            let Some((index, _)) = best else { break };
+            let entry = remaining.remove(index);
+            *used_authors.entry(entry.author).or_insert(0) += 1;
+            seen.extend(entry.fingerprint);
+            for candidate in &mut remaining {
+                candidate.redundancy = candidate
+                    .redundancy
+                    .max(topic_similarity(&candidate.topics, &entry.topics));
+            }
+            expected.push(rows[entry.index].0);
+        }
+        for limit in [1, 30, rows.len()] {
+            let actual = rank_entries(
+                entries(),
+                rows.clone(),
+                limit,
+                recent,
+                duplicates.clone(),
+                &operation,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|post| post.row.0)
+            .collect::<Vec<_>>();
+            assert_eq!(actual, expected[..limit.min(expected.len())]);
+        }
     }
 }
 

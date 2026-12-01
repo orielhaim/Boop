@@ -7,7 +7,6 @@ import {
   type ReactNode,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -225,6 +224,24 @@ type PostInteractionsProps = {
 
 type PostTray = "repost_menu" | "likes" | "reposts_and_quotes";
 
+type CountFormats = { full: Intl.NumberFormat; compact: Intl.NumberFormat };
+const countFormatsByLocale = new Map<string | undefined, CountFormats>();
+
+function formatsForLocale(locale: string | undefined) {
+  let formats = countFormatsByLocale.get(locale);
+  if (!formats) {
+    formats = {
+      full: new Intl.NumberFormat(locale),
+      compact: new Intl.NumberFormat(locale, {
+        notation: "compact",
+        maximumFractionDigits: 1,
+      }),
+    };
+    countFormatsByLocale.set(locale, formats);
+  }
+  return formats;
+}
+
 export function SocialPostInteractions(props: PostInteractionsProps) {
   return (
     <PostInteractions
@@ -248,16 +265,7 @@ function PostInteractions({
   const { t, i18n } = useTranslation("social");
   const { colors } = useTheme();
   const locale = i18n.resolvedLanguage;
-  const countFormats = useMemo(
-    () => ({
-      full: new Intl.NumberFormat(locale),
-      compact: new Intl.NumberFormat(locale, {
-        notation: "compact",
-        maximumFractionDigits: 1,
-      }),
-    }),
-    [locale],
-  );
+  const countFormats = formatsForLocale(locale);
   const dialog = useDialog();
   const chatsEnabled = useChatsEnabled();
   const navigation = useSocialNavigation();
@@ -1397,7 +1405,7 @@ function CountedPostAction({
   label: string;
   count: number;
   initialCount?: number;
-  formats: { full: Intl.NumberFormat; compact: Intl.NumberFormat };
+  formats: CountFormats;
   active?: boolean;
   disabled: boolean;
   onPress: () => void;

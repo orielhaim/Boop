@@ -6,6 +6,7 @@ import android.graphics.BitmapShader
 import android.graphics.HardwareRenderer
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RenderEffect
 import android.graphics.RenderNode
 import android.graphics.RuntimeShader
@@ -123,17 +124,27 @@ class GlassShaderTest {
     })
   }
 
+  @Test
+  fun boundedBlurOutputPreservesRefractionAndShadows() {
+    val reference = render(0f, 2f, blurRadius = 8f)
+    val bounded = render(0f, 2f, blurRadius = 8f, outputClip = Rect(0, 12, 96, 84))
+    assertEquals(reference, bounded)
+  }
+
   private fun render(
     merge: Float,
     strength: Float,
     varied: Boolean = false,
     content: Boolean = false,
     magnification: Float = 0f,
+    blurRadius: Float = 0f,
+    outputClip: Rect? = null,
   ): List<List<Int>> {
     val size = 96
     val renderer = HardwareRenderer()
     val source = RenderNode("Test stripes")
     val output = RenderNode("Test optical layer")
+    val root = RenderNode("Test destination clip")
     try {
       ImageReader.newInstance(size, size, PixelFormat.RGBA_8888, 2).use { reader ->
         source.setPosition(0, 0, size, size)
@@ -172,7 +183,8 @@ class GlassShaderTest {
         shader.setFloatUniform("optics", 0f, strength, 12f, 6f)
         shader.setFloatUniform("colorControls", 1f, 1f, 1f, 0f)
         shader.setFloatUniform("lighting", 0f, 0f, 0f, 0f)
-        shader.setFloatUniform("finish", 0f, 0f, 0f, if (content) 0.45f else 0f)
+        shader.setFloatUniform("finish", 0f, if (blurRadius > 0f) 0.4f else 0f, 0f,
+          if (content || blurRadius > 0f) 0.45f else 0f)
         shader.setFloatUniform("extras", magnification, 0.75f, 14f, 1f)
         shader.setFloatUniform("tint", 0f, 0f, 0f, 0f)
         val matte = if (content) 1f else 0f
@@ -196,16 +208,26 @@ class GlassShaderTest {
         output.setPosition(0, 0, size, size)
         output.beginRecording().drawRenderNode(source)
         output.endRecording()
-        output.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "backdrop"))
+        val optics = RenderEffect.createRuntimeShaderEffect(shader, "backdrop")
+        val effect = if (blurRadius > 0f)
+          RenderEffect.createChainEffect(optics, RenderEffect.createBlurEffect(blurRadius, blurRadius, Shader.TileMode.CLAMP))
+        else optics
+        output.setRenderEffect(effect)
+        root.setPosition(0, 0, size, size)
+        val destination = root.beginRecording()
+        if (outputClip != null) destination.clipRect(outputClip)
+        destination.drawRenderNode(output)
+        root.endRecording()
         renderer.isOpaque = false
         renderer.setSurface(reader.surface)
-        renderer.setContentRoot(output)
+        renderer.setContentRoot(root)
         renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
         val image = checkNotNull(reader.acquireNextImage())
         image.use {
           val plane = image.planes.first()
           val points = when {
             magnification > 0f -> (46..49).map { 27 to it }
+            blurRadius > 0f -> (0 until size).flatMap { y -> (0 until size).map { x -> x to y } }
             content -> (0 until size).map { it to 48 }
             else -> listOf(48 to 48, 16 to 48)
           }
@@ -217,6 +239,7 @@ class GlassShaderTest {
       }
     } finally {
       renderer.destroy()
+      root.discardDisplayList()
       output.discardDisplayList()
       source.discardDisplayList()
     }

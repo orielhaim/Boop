@@ -1,5 +1,4 @@
-import { View } from "react-native";
-import { StyleSheet } from "react-native-unistyles";
+import Svg, { Path } from "react-native-svg";
 import {
   GlassAvatar,
   type GlassAvatarSize,
@@ -9,6 +8,20 @@ export function identiconCell(publicKey: string, index: number) {
   const column = index % 5;
   const bit = Math.floor(index / 5) * 3 + Math.min(column, 4 - column);
   return Number.parseInt(publicKey[bit], 16) % 2 === 1;
+}
+
+function Identicon({ publicKey, size }: { publicKey: string; size: number }) {
+  let path = "";
+  for (let index = 0; index < 25; index++) {
+    if (identiconCell(publicKey, index)) {
+      path += `M${index % 5} ${Math.floor(index / 5)}h1v1h-1Z`;
+    }
+  }
+  return (
+    <Svg width={size} height={size} viewBox="0 0 5 5">
+      <Path d={path} fill="#fff" />
+    </Svg>
+  );
 }
 
 export function PersonAvatar({
@@ -26,24 +39,11 @@ export function PersonAvatar({
   animateArrival?: boolean;
   size?: GlassAvatarSize;
 }) {
-  const cell = size === "xl" || size === "xxl" ? 6 : 3;
   const pattern = hasName ? undefined : (
-    <View style={[styles.pattern, { width: cell * 5 }]}>
-      {Array.from({ length: 25 }, (_, index) => {
-        return (
-          <View
-            key={index}
-            style={{
-              width: cell,
-              height: cell,
-              backgroundColor: identiconCell(publicKey, index)
-                ? "#fff"
-                : undefined,
-            }}
-          />
-        );
-      })}
-    </View>
+    <Identicon
+      publicKey={publicKey}
+      size={size === "xl" || size === "xxl" ? 30 : 15}
+    />
   );
   return (
     <GlassAvatar
@@ -56,7 +56,3 @@ export function PersonAvatar({
     />
   );
 }
-
-const styles = StyleSheet.create({
-  pattern: { flexDirection: "row", flexWrap: "wrap", direction: "ltr" },
-});

@@ -13,6 +13,7 @@ import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.os.Build
+import android.os.Trace
 import android.util.Log
 import android.view.ViewTreeObserver
 import expo.modules.kotlin.AppContext
@@ -58,6 +59,7 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   private val cornerRadii = FloatArray(8)
   private val shapeRect = RectF()
   private val sampleBounds = Rect()
+  private val outputBounds = Rect()
   private val previousBounds = Rect()
   private val sourceToRenderer = Matrix()
   private val nextTransform = Matrix()
@@ -72,6 +74,7 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
 
   private var source: GlassBackdropView? = null
   private var effectDirty = true
+  private var boundsDirty = true
   private var lastFallback = 0
   private var previousWindowMode = false
   private var useWindow = false
@@ -89,6 +92,7 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
         (value.size - SceneHeader) % ShapeStride != 0) return
     scene = FloatArray(value.size) { value[it].finiteFloat(0f) }
     effectDirty = true
+    boundsDirty = true
     invalidate()
   }
 
@@ -97,6 +101,7 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
         value.size % MaterialStride != 0) return
     material = FloatArray(value.size) { value[it].finiteFloat(0f) }
     effectDirty = true
+    boundsDirty = true
     invalidate()
   }
 
@@ -104,9 +109,15 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     val pixels = radius.finiteFloat(0f).coerceIn(0f, 36f) * density
     if (pixels == backdropBlurRadius) return
     backdropBlurRadius = pixels
+    boundsDirty = true
     backdropBlur = if (pixels > 0f) {
       RenderEffect.createBlurEffect(pixels, pixels, Shader.TileMode.CLAMP)
     } else null
+  }
+
+  override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+    super.onSizeChanged(w, h, oldw, oldh)
+    boundsDirty = true
   }
 
   private val preDraw = ViewTreeObserver.OnPreDrawListener {
@@ -239,9 +250,63 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     val backdrop = source?.recording
     val ready = backdrop?.hasDisplayList() == true
     if (node != null && canvas.isHardwareAccelerated && !failed && captureEnabled &&
-        allowsGlass(modules) && (ready || useWindow) && drawOptics(canvas, node, backdrop, count)) return
+        allowsGlass(modules) && (ready || useWindow)) {
+      Trace.beginSection(if (useWindow) "Boop/Glass/windowOptics" else "Boop/Glass/sourceOptics")
+      try {
+        if (drawOptics(canvas, node, backdrop, count)) return
+      } finally {
+        Trace.endSection()
+      }
+    }
 
     drawFallback(canvas, count)
+  }
+
+  private fun updateSampleBounds(count: Int) {
+    if (!boundsDirty) return
+    boundsDirty = false
+    var sampleRadius = 18f
+    for (i in material.indices step MaterialStride) {
+      val radius = material[i].coerceIn(0f, 36f) + abs(material[i + 1]).coerceAtMost(2f) *
+        material[i + 3].coerceIn(0f, 36f) * (1 + material[i + 4].coerceIn(0f, 0.6f)) +
+        abs(material[i + 5]).coerceAtMost(1f) * material[i + 2].coerceIn(0f, 80f)
+      sampleRadius = max(sampleRadius, radius)
+    }
+    val merge = scene[0].coerceIn(0f, 80f)
+    val padding = density * (sampleRadius + merge * 0.25f) + 3f * backdropBlurRadius
+    // HWUI uses the canvas clip to size the filter output. For settled rounded
+    // boxes, this margin contains the shader's shadow and every shifted sample,
+    // including antialiasing and interpolation. Blur still has the padded input.
+    val outputPadding = density * sampleRadius + 2f
+    var cropOutput = merge == 0f && outputPadding < padding
+    sampleBounds.setEmpty()
+    outputBounds.setEmpty()
+    for (index in 0 until count) {
+      val n = SceneHeader + index * ShapeStride
+      val halfWidth = scene[n + 2].coerceAtLeast(0f) * density / 2
+      val halfHeight = scene[n + 3].coerceAtLeast(0f) * density / 2
+      val angle = scene[n + 8]
+      val centerX = scene[n] * density + halfWidth
+      val centerY = scene[n + 1] * density + halfHeight
+      val c = cos(angle)
+      val s = sin(angle)
+      val boundX = abs(c) * halfWidth + abs(s) * halfHeight + padding
+      val boundY = abs(s) * halfWidth + abs(c) * halfHeight + padding
+      sampleBounds.union(floor(centerX - boundX).toInt(), floor(centerY - boundY).toInt(),
+        ceil(centerX + boundX).toInt(), ceil(centerY + boundY).toInt())
+      cropOutput = cropOutput && angle == 0f && scene[n + 9] != 1f
+      if (cropOutput) {
+        outputBounds.union(
+          floor(centerX - halfWidth - outputPadding).toInt(),
+          floor(centerY - halfHeight - outputPadding).toInt(),
+          ceil(centerX + halfWidth + outputPadding).toInt(),
+          ceil(centerY + halfHeight + outputPadding).toInt(),
+        )
+      }
+    }
+    if (!sampleBounds.intersect(-padding.toInt(), -padding.toInt(),
+        width + padding.toInt(), height + padding.toInt())) sampleBounds.setEmpty()
+    if (!cropOutput || !outputBounds.intersect(sampleBounds)) outputBounds.setEmpty()
   }
 
   private fun drawOptics(canvas: Canvas, node: RenderNode, backdrop: RenderNode?, count: Int): Boolean {
@@ -252,32 +317,8 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
       return false
     }
     try {
-      var sampleRadius = 18f
-      for (i in material.indices step MaterialStride) {
-        val radius = material[i].coerceIn(0f, 36f) + abs(material[i + 1]).coerceAtMost(2f) *
-          material[i + 3].coerceIn(0f, 36f) * (1 + material[i + 4].coerceIn(0f, 0.6f)) +
-          abs(material[i + 5]).coerceAtMost(1f) * material[i + 2].coerceIn(0f, 80f)
-        sampleRadius = max(sampleRadius, radius)
-      }
-      val padding = density * (sampleRadius + scene[0].coerceIn(0f, 80f) * 0.25f) +
-        3f * backdropBlurRadius
-      sampleBounds.setEmpty()
-      for (index in 0 until count) {
-        val n = SceneHeader + index * ShapeStride
-        val halfWidth = scene[n + 2].coerceAtLeast(0f) * density / 2
-        val halfHeight = scene[n + 3].coerceAtLeast(0f) * density / 2
-        val angle = scene[n + 8]
-        val centerX = scene[n] * density + halfWidth
-        val centerY = scene[n + 1] * density + halfHeight
-        val c = cos(angle)
-        val s = sin(angle)
-        val boundX = abs(c) * halfWidth + abs(s) * halfHeight + padding
-        val boundY = abs(s) * halfWidth + abs(c) * halfHeight + padding
-        sampleBounds.union(floor(centerX - boundX).toInt(), floor(centerY - boundY).toInt(),
-          ceil(centerX + boundX).toInt(), ceil(centerY + boundY).toInt())
-      }
-      if (!sampleBounds.intersect(-padding.toInt(), -padding.toInt(),
-          width + padding.toInt(), height + padding.toInt())) return true
+      updateSampleBounds(count)
+      if (sampleBounds.isEmpty) return true
 
       if (sampleBounds != previousBounds || !node.hasDisplayList() || lastFallback != fallbackColor) {
         node.setPosition(sampleBounds.left, sampleBounds.top, sampleBounds.right, sampleBounds.bottom)
@@ -311,7 +352,14 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
         }
         effectDirty = false
       }
-      canvas.drawRenderNode(node)
+      if (!useWindow && !outputBounds.isEmpty && outputBounds != sampleBounds) {
+        val save = canvas.save()
+        canvas.clipRect(outputBounds)
+        canvas.drawRenderNode(node)
+        canvas.restoreToCount(save)
+      } else {
+        canvas.drawRenderNode(node)
+      }
       return true
     } catch (error: Exception) {
       Log.w(EngineTag, "Unable to render glass", error)

@@ -2,9 +2,9 @@ import { useRecyclingState } from "@legendapp/list/react-native";
 import {
   memo,
   useCallback,
-  useEffect,
   useMemo,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { Pressable, Text, View, type TextStyle } from "react-native";
@@ -31,6 +31,11 @@ import {
   SocialFollowButton,
   SocialPostInteractions,
 } from "./interactions";
+import {
+  formatPostDate,
+  relativePostTime,
+  subscribePostTime,
+} from "./post-time";
 
 type CustomEmoji = { label: string; url: string };
 
@@ -632,41 +637,23 @@ function profileLabel(profile: SocialProfile, fallback: string) {
   return profile.display_name?.trim() || profile.name?.trim() || fallback;
 }
 
-const MINUTE = 60;
-const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
-const WEEK = 7 * DAY;
-
 function PostTime({ seconds, visible }: { seconds: number; visible: boolean }) {
   const { t, i18n } = useTranslation("social");
   const locale = i18n.resolvedLanguage;
-  const [now, setNow] = useState(Date.now);
-  const age = Math.max(0, now / 1000 - seconds);
-  const recent = age < WEEK;
-  useEffect(() => {
-    if (!visible || !recent) return;
-    const refresh = () => setNow(Date.now());
-    const initial = setTimeout(refresh, 0);
-    const interval = setInterval(refresh, MINUTE * 1000);
-    return () => {
-      clearTimeout(initial);
-      clearInterval(interval);
-    };
-  }, [visible, recent]);
-  const label = useMemo(() => {
-    const date = new Date(seconds * 1000);
-    if (!Number.isFinite(date.getTime())) return "";
-    if (age >= WEEK)
-      return new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(
-        date,
-      );
-    if (age >= DAY) return t("post.daysAgo", { count: Math.floor(age / DAY) });
-    if (age >= HOUR)
-      return t("post.hoursAgo", { count: Math.floor(age / HOUR) });
-    if (age >= MINUTE)
-      return t("post.minutesAgo", { count: Math.floor(age / MINUTE) });
-    return t("post.justNow");
-  }, [age, locale, seconds, t]);
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      visible ? subscribePostTime(seconds, listener) : () => {},
+    [visible, seconds],
+  );
+  const getLabel = useCallback(() => {
+    const relative = relativePostTime(seconds, Date.now());
+    if (!relative) return formatPostDate(seconds, locale);
+    const { unit, count } = relative;
+    if (unit === "day") return t("post.daysAgo", { count });
+    if (unit === "hour") return t("post.hoursAgo", { count });
+    return count ? t("post.minutesAgo", { count }) : t("post.justNow");
+  }, [locale, seconds, t]);
+  const label = useSyncExternalStore(subscribe, getLabel, getLabel);
   return (
     <Ink kind="caption" muted numberOfLines={1}>
       {label}
@@ -677,14 +664,10 @@ function PostTime({ seconds, visible }: { seconds: number; visible: boolean }) {
 function PostDate({ seconds }: { seconds: number }) {
   const { i18n } = useTranslation("social");
   const locale = i18n.resolvedLanguage;
-  const label = useMemo(() => {
-    const date = new Date(seconds * 1000);
-    if (!Number.isFinite(date.getTime())) return "";
-    return new Intl.DateTimeFormat(locale, {
-      dateStyle: "medium",
-      timeStyle: "short",
-    }).format(date);
-  }, [locale, seconds]);
+  const label = useMemo(
+    () => formatPostDate(seconds, locale, true),
+    [locale, seconds],
+  );
   return label ? (
     <Ink kind="caption" muted>
       {label}
