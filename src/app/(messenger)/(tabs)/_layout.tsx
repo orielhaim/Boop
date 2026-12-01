@@ -39,6 +39,7 @@ import { CountBadge } from "@/components/kinetik/count-badge";
 import { MorphFab } from "@/components/ui/molecules/morph-fab";
 import { ScreenInsets } from "@/components/ui/screen-insets";
 import { useIdentitySheet } from "@/components/people/identity-sheet";
+import { useSocialTermsAccepted } from "@/components/social/terms";
 import { PersonAvatar } from "@/components/people/person-avatar";
 import { usePerson } from "@/components/people/use-person";
 import {
@@ -346,12 +347,13 @@ function DockNavigator() {
       "section" in params &&
       params.section === "calls");
   const socialActive = active === "social" && layout.social === "social";
+  const socialTermsAccepted = useSocialTermsAccepted();
   const fabTabs = useMemo(
     () => [
       ...layout.primary.filter((name) => name !== "chats" || chatsCanShowFab),
-      ...(layout.social ? [layout.social] : []),
+      ...(layout.social && socialTermsAccepted ? [layout.social] : []),
     ],
-    [chatsCanShowFab, layout.primary, layout.social],
+    [chatsCanShowFab, layout.primary, layout.social, socialTermsAccepted],
   );
   const hideFabForKeyboard = focused && keyboardVisible;
   const fabInteractive =

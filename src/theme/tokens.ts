@@ -40,6 +40,7 @@ const lightColors = {
   heroStart: "#E2E9F5",
   heroEnd: "#F3F5F8",
   danger: "#B52B47",
+  liked: "#B52B47",
   onDanger: "#FFFFFF",
   outgoing: "#3556B9",
   outgoingInk: "#FFFFFF",
@@ -64,6 +65,7 @@ const darkColors: typeof lightColors = {
   heroStart: "#26334E",
   heroEnd: "#171D29",
   danger: "#FF9AAF",
+  liked: "#FF626C",
   onDanger: "#340C17",
   outgoing: "#3B56AD",
   outgoingInk: "#FFFFFF",
@@ -146,6 +148,7 @@ export const callMaterial = {
 export const mediaMaterial = {
   canvas: "#07080C",
   ink: "#F8FAFF",
+  liked: "#FF626C",
   secondary: "#CBD4E6",
   accent: "#CAE0FF",
   opaque: "#1B2130",

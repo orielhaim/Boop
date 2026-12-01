@@ -28,7 +28,10 @@ export {
 } from "./errors";
 export type {
   SocialAttachment,
+  SocialConnectionDirection,
+  SocialConnections,
   SocialContentReference,
+  SocialCachedReference,
   SocialDiscoveryResult,
   SocialDocument,
   SocialFeedSource,
@@ -60,6 +63,7 @@ export type SocialCommand =
   | { kind: "anchor" | "reveal"; target: string };
 
 type Bridge = {
+  socialRequestNotificationPermission(generation: string): Promise<boolean>;
   socialActivate(account: string): Promise<string>;
   socialSetAuthorization(
     generation: string,
@@ -133,6 +137,14 @@ type Bridge = {
 };
 
 const native = () => requireNativeModule<Bridge>("BoopMarmot");
+
+export function requestSocialNotificationPermission(
+  handle: SocialSessionHandle,
+) {
+  return socialCall(() =>
+    native().socialRequestNotificationPermission(handle.generation),
+  );
+}
 const openSchema = z.object({ id: z.uuid(), snapshot: z.string() });
 const mediaSchema = z.object({
   id: z.uuid(),
@@ -256,6 +268,7 @@ export function openSocialThread(
   handle: SocialSessionHandle,
   target: SocialTarget,
   signal?: AbortSignal,
+  size = 40,
 ) {
   return openWindow(
     handle,
@@ -263,9 +276,21 @@ export function openSocialThread(
       native().socialOpenThread(
         handle.generation,
         JSON.stringify(encodeTarget(target)),
-        40,
+        size,
         id,
       ),
+    signal,
+  );
+}
+
+export function cachedSocialReference(
+  handle: SocialSessionHandle,
+  target: SocialTarget,
+  signal?: AbortSignal,
+) {
+  return browseSocial(
+    handle,
+    { kind: "reference", target: encodeTarget(target) },
     signal,
   );
 }

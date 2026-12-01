@@ -104,6 +104,8 @@ import {
   createSocialRuntime,
   socialRelayConfiguration,
 } from "@/core/social/runtime";
+import { socialAction } from "@/core/social/mutations";
+import { createPostLikeQueue } from "@/core/social/post-likes";
 import {
   createMarmotCatchUp,
   createMarmotSession,
@@ -247,6 +249,18 @@ async function start() {
     let stopObserving: (() => void) | undefined;
     const isCurrent = () => current && !retirement.signal.aborted;
     const features = createFeaturePreferences(db);
+    const socialTermsVersion = "1";
+    const socialTermsKey = "social.terms-version";
+    const socialTerms = createStore<boolean>(
+      () => preference(db, socialTermsKey) === socialTermsVersion,
+    );
+    function acceptSocialTerms() {
+      if (!active() || !featureEnabled("social"))
+        throw new Error("AccountClosed");
+      setPreference(db, socialTermsKey, socialTermsVersion);
+      socialTerms.setState(true);
+      void social.sync();
+    }
     const featureEnabled = (id: FeatureId) =>
       features.getSnapshot().enabled[id];
     const socialEnabled = () =>
@@ -254,7 +268,8 @@ async function start() {
       stopObserving !== undefined &&
       featureEnabled("social") &&
       deviceController.getState().connection !== "unlinked";
-    const socialAuthorized = () => socialEnabled() && active();
+    const socialAuthorized = () =>
+      socialEnabled() && socialTerms.getState() && active();
     const social = createSocialRuntime({
       account: account.key,
       enabled: socialEnabled,
@@ -267,6 +282,29 @@ async function start() {
         retire: retireSocial,
       },
     });
+    const postLikes = createPostLikeQueue({
+      token: randomUUID,
+      submit: (session, request) =>
+        socialAction(session, { kind: "set_like", ...request }),
+      cancel: (session, token) =>
+        socialAction(session, { kind: "cancel_publication", token }),
+      status: (session, token) =>
+        socialAction(session, { kind: "publication", token }),
+    });
+    const unsubscribePostLikes = social.subscribe(() =>
+      postLikes.setSession(
+        social.getState().session,
+        JSON.stringify(socialRelayConfiguration(relays.configuration())),
+      ),
+    );
+    retirement.signal.addEventListener(
+      "abort",
+      () => {
+        unsubscribePostLikes();
+        postLikes.stop();
+      },
+      { once: true },
+    );
     const active = () =>
       isCurrent() &&
       AppState.currentState === "active" &&
@@ -1778,6 +1816,9 @@ async function start() {
       chatPreferences,
       features,
       social,
+      postLikes,
+      socialTerms,
+      acceptSocialTerms,
       marmotSession,
       conversations,
       groupCallWindows,

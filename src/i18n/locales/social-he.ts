@@ -1,6 +1,36 @@
 import { socialPostHe } from "./social-post-he";
 
 export const socialHe = {
+  moderation: {
+    title: "פיקוח ב‑Social",
+    help: "המסננים האלה חלים על תוכן Social בחשבון הזה. השתקות Social נפרדות מחסימות בהודעות.",
+    loading: "הגדרות הפיקוח נטענות…",
+    unavailable:
+      "הגדרות הפיקוח אינן זמינות. כדאי לנסות שוב כש‑Social יהיה מוכן.",
+    saveFailed: "לא ניתן לשמור את הגדרות הפיקוח.",
+    add: "הוספה",
+    remove: "הסרה",
+    removeItem: "הסרת {{value}}",
+    mutedAuthors: "כותבים מושתקים",
+    mutedWords: "מילים מושתקות",
+    mutedHashtags: "תגיות מושתקות",
+    hiddenEvents: "פוסטים מוסתרים",
+    authorPlaceholder: "מפתח ציבורי או npub",
+    wordPlaceholder: "מילה או ביטוי",
+    hashtagPlaceholder: "תגית",
+    eventPlaceholder: "מזהה אירוע ציבורי",
+    sensitiveMedia: "תוכן רגיש",
+    sensitive_show: "הצגה",
+    sensitive_warn: "בקשת אישור לפני הצגה",
+    sensitive_hide: "הסתרה",
+    filterSpam: "סינון ספאם אפשרי",
+    socialDistance: "מרחק חברתי",
+    distance_all: "כל מרחק",
+    distance_1: "אנשים שאני עוקב אחריהם",
+    distance_2: "עד שני קשרים",
+  },
+  profilePosts: "פוסטים",
+  loadingProfilePosts: "הפוסטים נטענים",
   listEditor: {
     title: "ניהול רשימות",
     create: "יצירת רשימה",
@@ -126,6 +156,28 @@ export const socialHe = {
   bookmarks: "סימניות",
   search: "חיפוש",
   notifications: "התראות",
+  alerts: {
+    settings: "התראות חברתיות",
+    device: "התראות במכשיר",
+    permission: "מתן הרשאה להתראות",
+    permissionDetail:
+      "כדי לקבל התראות חברתיות, יש לאפשר התראות של Boop בהגדרות המכשיר.",
+    system: "הגדרות ההתראות במכשיר",
+    systemFailed: "לא ניתן היה לפתוח את הגדרות המכשיר.",
+    detail:
+      "תיבת ההתראות בודקת פעילות חדשה כשהתכונה החברתית פעילה ו־Boop פתוחה ולא נעולה. ההתראות במכשיר מציגות הודעה כללית.",
+  },
+  terms: {
+    title: "כללי הקהילה החברתית",
+    detail:
+      "התכונה החברתית משתמשת בממסרי Nostr ציבוריים. יש לקרוא ולאשר את הכללים כדי להמשיך.",
+    read: "קריאת המדיניות החברתית",
+    accept: "אישור והמשך",
+    openFailed: "לא ניתן היה לפתוח את המדיניות החברתית.",
+    saveFailed: "לא ניתן היה לשמור את האישור.",
+    summary:
+      "יש לכבד אחרים. ב־Boop אסורים הטרדה, איומים והסתה, שנאה, תוכן מיני, התעללות מינית וניצול מיני של ילדים, חומר אינטימי ללא הסכמה, חשיפת מידע פרטי ללא הסכמה, התחזות, הונאה, ספאם, תוכנות זדוניות ותוכן אסור או מפר זכויות. אפשר לדווח על הפרות מתפריט הפרסום או הפרופיל. ממסרים ויישומים עצמאיים עשויים לשמור עותקים של הפרסומים.",
+  },
   library: "פידים ורשימות",
   profile: "פרופיל",
   myProfile: "הפרופיל הציבורי שלך",

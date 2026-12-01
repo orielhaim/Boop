@@ -146,6 +146,25 @@ const engagement = z.object({
   scan_limited: z.boolean(),
   relay_coverage: z.array(relayCoverage),
 });
+const moderationSettings = z.object({
+  muted_authors: z.array(text),
+  muted_words: z.array(text),
+  muted_hashtags: z.array(text),
+  hidden_events: z.array(text),
+  excluded_kinds: z.array(z.number().int().nonnegative()),
+  sensitive_media: z.enum(["Show", "Warn", "Hide"]),
+  filter_spam: z.boolean(),
+  max_social_distance: z.union([z.literal(1), z.literal(2)]).nullable(),
+});
+export const socialReportReasonSchema = z.enum([
+  "nudity",
+  "malware",
+  "profanity",
+  "illegal",
+  "spam",
+  "impersonation",
+  "other",
+]);
 
 export type SocialDraft = z.infer<typeof draft>;
 export type SocialDraftContent = SocialDraft["content"];
@@ -170,8 +189,27 @@ export type SocialListChange =
       privacy: "public" | "private";
       present: boolean;
     };
+export type SocialModerationSettings = z.infer<typeof moderationSettings>;
+export type SocialReportReason = z.infer<typeof socialReportReasonSchema>;
+export type SocialModerationUpdate =
+  | {
+      kind: "list_entry";
+      list:
+        "muted_authors" | "muted_words" | "muted_hashtags" | "hidden_events";
+      value: string;
+      present: boolean;
+    }
+  | {
+      kind: "sensitive_media";
+      policy: SocialModerationSettings["sensitive_media"];
+    }
+  | { kind: "filter_spam"; enabled: boolean }
+  | { kind: "social_distance"; maximum: 1 | 2 | null };
 
 const results = {
+  notification_device_alerts: z.boolean(),
+  set_notification_device_alerts: z.boolean(),
+  retry_notification_delivery: z.null(),
   drafts: z.array(draft),
   read_draft: draft.nullable(),
   create_draft: draft,
@@ -191,17 +229,24 @@ const results = {
   personalization_profile_dwell: z.object({}),
   personalization_topic_dwell: z.object({}),
   react: publication,
+  set_like: publication.nullable(),
   repost: publication,
   vote: publication,
   engagement,
   read_list: list.nullable(),
   edit_list: publication.nullable(),
+  moderation_settings: moderationSettings,
+  set_moderation_settings: z.object({}),
+  moderation_update: z.object({}),
+  report: publication,
 };
 
 type DraftRevision = Pick<SocialDraft, "id" | "revision">;
 type Token = { token: string };
 type Target = { target: SocialTarget };
 type Request =
+  | { kind: "notification_device_alerts" | "retry_notification_delivery" }
+  | { kind: "set_notification_device_alerts"; enabled: boolean }
   | { kind: "drafts" | "publications" }
   | ({ kind: "read_draft" } & Pick<SocialDraft, "id">)
   | { kind: "create_draft"; content: SocialDraftContent }
@@ -231,6 +276,8 @@ type Request =
       foreground_seconds: number;
     }
   | ({ kind: "react"; reaction: SocialReaction } & Target & Token)
+  | ({ kind: "set_like"; liked: boolean; previous: string | null } & Target &
+      Token)
   | ({ kind: "repost" } & Target & Token)
   | ({ kind: "vote"; choices: string[] } & Target & Token)
   | ({
@@ -243,6 +290,17 @@ type Request =
       address: SocialListAddress;
       base: string | null;
       change: SocialListChange;
+    } & Token)
+  | { kind: "moderation_settings" }
+  | { kind: "set_moderation_settings"; settings: SocialModerationSettings }
+  | { kind: "moderation_update"; change: SocialModerationUpdate }
+  | ({
+      kind: "report";
+      author: string;
+      event_id: string | null;
+      reason: SocialReportReason;
+      details: string;
+      confirmed: boolean;
     } & Token);
 
 function encodeContent(value: SocialDraftContent) {

@@ -396,6 +396,20 @@ pub(crate) fn status_for_request(
     }
 }
 
+pub(crate) fn signed_for_token(db: &Connection, token: &str) -> Result<Option<Event>, SocialError> {
+    validate_token(token)?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT s.event FROM publications p JOIN signed_events s ON s.id=p.event_id
+             WHERE p.token=?1",
+            [token],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(private_error)?;
+    raw.map(|raw| protocol::admit(&raw)).transpose()
+}
+
 pub(crate) fn check_identity_publication(
     db: &Connection,
     coordinate: &str,
@@ -1320,7 +1334,7 @@ impl SocialSession {
                 }
             })
             .await?
-            .ok_or(SocialError::InvalidConfiguration)?;
+            .ok_or(SocialError::NoWriteRelays)?;
         self.persist_publication(operation, token, request, unsigned, &urls)
             .await
     }

@@ -15,6 +15,11 @@ import { Avatar, Icon, Ink, Search } from "@/components/ui/kit";
 import { CompactAction, QuietState } from "@/components/ui/messenger-ui";
 import { PreferenceToggle } from "@/components/ui/list-group";
 import { useDialog } from "@/components/ui/dialog";
+import { usePersonIdentity } from "@/components/people/use-person";
+import { PersonAvatar } from "@/components/people/person-avatar";
+import { useAvatar } from "@/core/avatars/use-avatar";
+import { useLocal } from "@/services/local-context";
+import { radius } from "@/theme";
 import {
   postItemType,
   postViewability,
@@ -26,6 +31,8 @@ import { useSocialNavigation } from "@/components/social/navigation";
 import {
   browseSocial,
   type SocialDiscoveryResult,
+  type SocialConnectionDirection,
+  type SocialConnections,
   type SocialListInventory,
   type SocialNotificationPage,
   type SocialProfileView,
@@ -404,14 +411,22 @@ function ProfileResult({
   );
 }
 
-export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
+export function SocialProfileHeader({
+  publicKey,
+  refreshPublicProfile,
+  trackInterest,
+}: {
+  publicKey: string;
+  refreshPublicProfile: boolean;
+  trackInterest: boolean;
+}) {
   const { session, status } = useSocialSession();
   const { t } = useTranslation("socialBrowse");
   const navigation = useSocialNavigation();
   const focused = useIsFocused();
   useSocialPersonalizationDwell(
     { kind: "profile", publicKey },
-    focused && session?.account !== publicKey,
+    focused && trackInterest && session?.account !== publicKey,
   );
   const [state, setState] = useState<{
     generation: string;
@@ -425,10 +440,9 @@ export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
   useEffect(() => {
     if (!session || status !== "active" || !focused) return;
     const generation = session.generation;
-    const requestKey = `${generation}:${publicKey}`;
-    const current =
-      state?.generation === generation && state.publicKey === publicKey;
-    if (current && refreshedKey.current === requestKey) return;
+    const requestKey = `${session.account}:${generation}:${publicKey}`;
+    const refreshing =
+      refreshPublicProfile && refreshedKey.current !== requestKey;
     const controller = new AbortController();
     void (async () => {
       let cached: SocialProfileView | undefined;
@@ -443,23 +457,22 @@ export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
           generation,
           publicKey,
           view: cached,
-          refreshing: true,
+          refreshing,
           failed: false,
         });
       } catch {
         if (controller.signal.aborted) return;
-        setState({ generation, publicKey, refreshing: true, failed: false });
+        setState({ generation, publicKey, refreshing, failed: !refreshing });
       }
-      if (refreshedKey.current === requestKey || controller.signal.aborted)
-        return;
-      refreshedKey.current = requestKey;
+      if (!refreshing || controller.signal.aborted) return;
       try {
         const refreshed = await browseSocial(
           session,
           { kind: "profile", public_key: publicKey, refresh: true },
           controller.signal,
         );
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
+          refreshedKey.current = requestKey;
           setState({
             generation,
             publicKey,
@@ -467,6 +480,7 @@ export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
             refreshing: false,
             failed: false,
           });
+        }
       } catch {
         if (!controller.signal.aborted)
           setState((currentState) =>
@@ -478,14 +492,7 @@ export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
       }
     })();
     return () => controller.abort();
-  }, [
-    focused,
-    publicKey,
-    session,
-    state?.generation,
-    state?.publicKey,
-    status,
-  ]);
+  }, [focused, publicKey, refreshPublicProfile, session, status]);
 
   const currentState =
     session &&
@@ -496,44 +503,46 @@ export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
       : undefined;
   const currentProfile = currentState?.view?.profile;
   const currentRelationship = currentState?.view?.relationship;
-  const name = currentProfile
-    ? displayName(currentProfile)
-    : publicKey.slice(0, 12);
+  const loading =
+    focused &&
+    !currentRelationship &&
+    (status === "starting" ||
+      (status === "active" && (!currentState || currentState.refreshing)));
   return (
     <View style={styles.profileHeader}>
-      <View style={styles.profileTop}>
-        <Avatar name={name} publicKey={publicKey} autoLoad={false} size="lg" />
-        <View style={styles.profileCopy}>
-          <Ink kind="heading">{name}</Ink>
-          {currentProfile?.nip05 ? (
-            <Ink muted>
-              {t("nip05Unverified", { claim: currentProfile.nip05 })}
-            </Ink>
-          ) : null}
-          {currentRelationship ? (
-            <Ink muted>
-              {t("connectionSummary", {
-                mutuals: currentRelationship.mutual_connections,
-              })}
-            </Ink>
-          ) : null}
-        </View>
-      </View>
-      {currentProfile?.about ? <Ink>{currentProfile.about}</Ink> : null}
-      {currentProfile?.website ? (
-        <Pressable
-          onPress={() => navigation.openLink(currentProfile.website ?? "")}
-        >
-          <Ink>{currentProfile.website}</Ink>
-        </Pressable>
-      ) : null}
       {currentRelationship &&
       currentRelationship.public_key !== session?.account ? (
-        <SocialFollowButton
-          publicKey={publicKey}
-          following={currentRelationship.follows}
-          active={focused}
-        />
+        <>
+          <SocialFollowButton
+            publicKey={publicKey}
+            following={currentRelationship.follows}
+            active={focused}
+          />
+        </>
+      ) : null}
+      {currentRelationship ? (
+        <View style={styles.connectionActions}>
+          {(["following", "followers", "shared"] as const).map((direction) => (
+            <Pressable
+              key={direction}
+              accessibilityRole="button"
+              onPress={() => navigation.connections(publicKey, direction)}
+            >
+              <Ink kind="caption" muted>
+                {direction === "shared"
+                  ? t("sharedConnections", {
+                      mutuals: currentRelationship.mutual_connections,
+                    })
+                  : t(`${direction}Count`, {
+                      count:
+                        direction === "following"
+                          ? currentRelationship.following_count
+                          : currentRelationship.followers_count,
+                    })}
+              </Ink>
+            </Pressable>
+          ))}
+        </View>
       ) : null}
       {currentState?.failed ? (
         <Ink muted>
@@ -547,16 +556,189 @@ export function SocialProfileHeader({ publicKey }: { publicKey: string }) {
         !currentRelationship?.distance_coverage_complete) ? (
         <Ink muted>{t("partialProfile")}</Ink>
       ) : null}
-      {currentState?.refreshing ? (
-        <Ink muted>{t(currentProfile ? "profileRefreshing" : "loading")}</Ink>
-      ) : null}
-      {!currentState && session && status === "active" && focused ? (
-        <Ink muted>{t("loading")}</Ink>
+      {loading ? (
+        <View
+          accessible
+          accessibilityLabel={t("loading")}
+          accessibilityState={{ busy: true }}
+          style={styles.profilePlaceholder}
+        >
+          {session?.account !== publicKey ? (
+            <View style={styles.followPlaceholder} />
+          ) : null}
+          <View style={styles.connectionActions}>
+            <View style={styles.connectionPlaceholder} />
+            <View style={styles.connectionPlaceholder} />
+            <View style={styles.connectionPlaceholder} />
+          </View>
+        </View>
       ) : null}
       {status === "failed" && !currentProfile ? (
         <Ink muted>{t("profileUnavailable")}</Ink>
       ) : null}
     </View>
+  );
+}
+
+export function SocialConnectionsScreen({
+  publicKey,
+  direction,
+  active,
+}: {
+  publicKey: string;
+  direction: SocialConnectionDirection;
+  active: boolean;
+}) {
+  const { session, status } = useSocialSession();
+  const { t } = useTranslation("socialBrowse");
+  const navigation = useSocialNavigation();
+  const [page, setPage] = useState<
+    (SocialConnections & { owner: string }) | undefined
+  >();
+  const [failedOwner, setFailedOwner] = useState<string>();
+  const [loadingOwner, setLoadingOwner] = useState<string>();
+  const controller = useRef<AbortController | null>(null);
+  const owner = `${session?.generation ?? "inactive"}:${publicKey}:${direction}`;
+  const failed = failedOwner === owner;
+  const visiblePage = !failed && page?.owner === owner ? page : undefined;
+  const loading = loadingOwner === owner;
+  const pending =
+    active && session && status === "active" && !visiblePage && !failed;
+  const load = useCallback(
+    (after: string | null, append: boolean) => {
+      if (!session || status !== "active") return;
+      controller.current?.abort();
+      const request = new AbortController();
+      controller.current = request;
+      void browseSocial(
+        session,
+        { kind: "connections", public_key: publicKey, direction, after },
+        request.signal,
+      )
+        .then((next) => {
+          if (request.signal.aborted) return;
+          setFailedOwner(undefined);
+          setPage((current) => {
+            const previous =
+              current?.owner === owner ? current.public_keys : [];
+            return {
+              ...next,
+              owner,
+              public_keys: append
+                ? [...new Set([...previous, ...next.public_keys])]
+                : next.public_keys,
+            };
+          });
+        })
+        .catch(() => {
+          if (!request.signal.aborted) setFailedOwner(owner);
+        })
+        .finally(() => {
+          if (!request.signal.aborted)
+            setLoadingOwner((current) =>
+              current === owner ? undefined : current,
+            );
+        });
+    },
+    [direction, owner, publicKey, session, status],
+  );
+  useEffect(() => {
+    if (!active || !session || status !== "active") {
+      controller.current?.abort();
+      return;
+    }
+    void load(null, false);
+    return () => controller.current?.abort();
+  }, [active, load, session, status]);
+
+  const renderConnection = useCallback(
+    ({ item }: { item: string }) => (
+      <SocialConnectionRow
+        publicKey={item}
+        onPress={() => navigation.onProfile(item)}
+      />
+    ),
+    [navigation],
+  );
+  return (
+    <LegendList
+      style={styles.flatList}
+      contentContainerStyle={styles.connectionList}
+      data={visiblePage?.public_keys ?? []}
+      dataKey={owner}
+      keyExtractor={(key) => key}
+      renderItem={renderConnection}
+      showsVerticalScrollIndicator={false}
+      maintainVisibleContentPosition={{ data: true }}
+      ListHeaderComponent={
+        <Ink kind="caption" muted>
+          {t("connectionsLocalOnly")}
+        </Ink>
+      }
+      ListEmptyComponent={
+        visiblePage && !loading ? (
+          <QuietState icon="people" title={t("noConnections")} />
+        ) : status === "failed" ? (
+          <QuietState icon="warning" title={t("profileUnavailable")} />
+        ) : null
+      }
+      ListFooterComponent={
+        failed ? (
+          <CompactAction
+            icon="refresh"
+            label={t("retry")}
+            onPress={() => {
+              setLoadingOwner(owner);
+              void load(null, false);
+            }}
+            disabled={loading}
+          />
+        ) : loading || pending || (!session && status !== "failed") ? (
+          <Ink muted>{t("loading")}</Ink>
+        ) : visiblePage?.next_cursor ? (
+          <CompactAction
+            icon="expand"
+            label={t("loadMore")}
+            onPress={() => {
+              setLoadingOwner(owner);
+              void load(visiblePage.next_cursor, true);
+            }}
+          />
+        ) : visiblePage?.limited ? (
+          <Ink kind="caption" muted>
+            {t("limitedConnections")}
+          </Ink>
+        ) : null
+      }
+    />
+  );
+}
+
+function SocialConnectionRow({
+  publicKey,
+  onPress,
+}: {
+  publicKey: string;
+  onPress: () => void;
+}) {
+  const { name } = usePersonIdentity(publicKey);
+  const photo = useAvatar(publicKey, false);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={name}
+      onPress={onPress}
+      style={styles.connectionRow}
+    >
+      <PersonAvatar
+        publicKey={publicKey}
+        name={name}
+        photo={photo}
+        hasName={Boolean(name)}
+        size="md"
+      />
+      <Ink numberOfLines={1}>{name}</Ink>
+    </Pressable>
   );
 }
 
@@ -865,8 +1047,46 @@ export function SocialDiscoveryHeader({
   );
 }
 
+function SocialNotificationRow({
+  notification,
+  dateFormatter,
+  onPress,
+}: {
+  notification: NotificationRecord;
+  dateFormatter: Intl.DateTimeFormat;
+  onPress: (notification: NotificationRecord) => void;
+}) {
+  const { t } = useTranslation("socialBrowse");
+  const { name } = usePersonIdentity(notification.author);
+  const createdAt = new Date(notification.created_at * 1000);
+  const date = Number.isFinite(createdAt.getTime())
+    ? dateFormatter.format(createdAt)
+    : t("unknownDate");
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => onPress(notification)}
+      style={[styles.notification, !notification.read && styles.unread]}
+    >
+      <Avatar
+        name={name}
+        publicKey={notification.author}
+        autoLoad={false}
+        size="sm"
+      />
+      <View style={styles.profileCopy}>
+        <Ink kind="label">{name}</Ink>
+        <Ink>{t(notificationLabelKey(notification.kind))}</Ink>
+        <Ink muted>{t("notificationDate", { date })}</Ink>
+      </View>
+      {!notification.read ? <View style={styles.unreadDot} /> : null}
+    </Pressable>
+  );
+}
+
 export function SocialNotificationsScreen() {
   const { session, status } = useSocialSession();
+  const { social } = useLocal();
   const { t, i18n } = useTranslation("socialBrowse");
   const navigation = useSocialNavigation();
   const focused = useIsFocused();
@@ -879,24 +1099,35 @@ export function SocialNotificationsScreen() {
   const [loading, setLoading] = useState(false);
   const pagination = useRef<AbortController | undefined>(undefined);
   const [pageGeneration, setPageGeneration] = useState<string>();
-  const pageGenerationRef = useRef<string | undefined>(undefined);
+  const loaded = useRef({ generation: "", count: 32 });
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    pageGenerationRef.current = pageGeneration;
-  }, [pageGeneration]);
+    if (pageGeneration && page)
+      loaded.current = {
+        generation: pageGeneration,
+        count: Math.max(32, page.notifications.length),
+      };
+  }, [page, pageGeneration]);
 
   const load = useCallback(
     async (
       active: SocialSessionHandle,
       cursor: string | null,
       signal: AbortSignal,
-      preserve = false,
     ): Promise<SocialNotificationPage | undefined> => {
       setLoading(true);
       try {
         const value: SocialNotificationPage = await browseSocial(
           active,
-          { kind: "notifications", cursor },
+          {
+            kind: "notifications",
+            cursor,
+            limit:
+              cursor || loaded.current.generation !== active.generation
+                ? 32
+                : loaded.current.count,
+          },
           signal,
         );
         if (!signal.aborted) {
@@ -905,44 +1136,31 @@ export function SocialNotificationsScreen() {
           );
           setPageGeneration(active.generation);
           setPage((current) => {
-            if (!current) return value;
-            const unique = new Map<string, NotificationRecord>();
-            const candidates =
-              cursor || preserve
-                ? [...value.notifications, ...current.notifications]
-                : value.notifications;
-            for (const notification of candidates) {
-              const previous = unique.get(notification.id);
-              unique.set(
-                notification.id,
-                previous
-                  ? {
-                      ...notification,
-                      read: previous.read || notification.read,
-                    }
-                  : notification,
-              );
-            }
-            const notifications = [...unique.values()]
-              .sort(
-                (left, right) =>
-                  right.created_at - left.created_at ||
-                  right.id.localeCompare(left.id),
-              )
-              .slice(0, 256);
+            if (!cursor) return value;
+            if (
+              current?.revision !== value.revision ||
+              current.next_cursor !== cursor
+            )
+              return current;
+            const seen = new Set(current.notifications.map((item) => item.id));
+            const notifications = [
+              ...current.notifications,
+              ...value.notifications.filter((item) => !seen.has(item.id)),
+            ].slice(0, 256);
             return {
               ...value,
               notifications,
               next_cursor:
-                preserve && current.next_cursor
-                  ? current.next_cursor
-                  : value.next_cursor,
+                notifications.length === 256 ? null : value.next_cursor,
             };
           });
         }
         return value;
       } catch {
-        if (!signal.aborted) setFailedGeneration(active.generation);
+        if (!signal.aborted) {
+          setPage(null);
+          setFailedGeneration(active.generation);
+        }
         return undefined;
       } finally {
         if (!signal.aborted) setLoading(false);
@@ -961,12 +1179,7 @@ export function SocialNotificationsScreen() {
     }
     const controller = new AbortController();
     void (async () => {
-      const initial = await load(
-        session,
-        null,
-        controller.signal,
-        pageGenerationRef.current === session.generation,
-      );
+      const initial = await load(session, null, controller.signal);
       let revision = initial?.revision;
       while (!controller.signal.aborted && revision !== undefined) {
         try {
@@ -976,17 +1189,16 @@ export function SocialNotificationsScreen() {
             controller.signal,
           );
           if (!controller.signal.aborted) {
-            const refreshed = await load(
-              session,
-              null,
-              controller.signal,
-              true,
-            );
-            if (refreshed) revision = refreshed.revision;
+            pagination.current?.abort();
+            pagination.current = undefined;
+            revision = (await load(session, null, controller.signal))?.revision;
           }
         } catch {
-          if (controller.signal.aborted) break;
-          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (!controller.signal.aborted) {
+            setPage(null);
+            setFailedGeneration(session.generation);
+          }
+          break;
         }
       }
     })();
@@ -995,10 +1207,13 @@ export function SocialNotificationsScreen() {
       pagination.current?.abort();
       pagination.current = undefined;
     };
-  }, [focused, load, session, status]);
+  }, [attempt, focused, load, session, status]);
 
   const pageValue =
-    session && status === "active" && pageGeneration === session.generation
+    focused &&
+    session &&
+    status === "active" &&
+    pageGeneration === session.generation
       ? page
       : null;
   const failed =
@@ -1007,32 +1222,17 @@ export function SocialNotificationsScreen() {
   const pageLoading = session !== null && status === "active" && loading;
   const markReadAndOpen = useCallback(
     (notification: NotificationRecord) => {
-      if (!notification.read && session) {
-        void browseSocial(
-          session,
-          { kind: "mark_read", ids: [notification.id] },
-          new AbortController().signal,
-        )
-          .then(() =>
-            setPage((current) =>
-              current
-                ? {
-                    ...current,
-                    notifications: current.notifications.map((item) =>
-                      item.id === notification.id
-                        ? { ...item, read: true }
-                        : item,
-                    ),
-                  }
-                : current,
-            ),
-          )
-          .catch(() => {});
+      if (!focused || !session || social.getState().session !== session) return;
+      if (!notification.read) {
+        void browseSocial(session, {
+          kind: "mark_read",
+          ids: [notification.id],
+        }).catch(() => {});
       }
       if (notification.target) navigation.onTarget(notification.target);
       else navigation.onProfile(notification.author);
     },
-    [navigation, session],
+    [focused, navigation, session, social],
   );
 
   const nextCursor = pageValue?.next_cursor;
@@ -1047,32 +1247,14 @@ export function SocialNotificationsScreen() {
   }, [load, nextCursor, pageLoading, session]);
 
   const renderNotification = useCallback(
-    ({ item: notification }: { item: NotificationRecord }) => {
-      const createdAt = new Date(notification.created_at * 1000);
-      const date = Number.isFinite(createdAt.getTime())
-        ? dateFormatter.format(createdAt)
-        : t("unknownDate");
-      return (
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => markReadAndOpen(notification)}
-          style={[styles.notification, !notification.read && styles.unread]}
-        >
-          <Avatar
-            name={notification.author.slice(0, 12)}
-            publicKey={notification.author}
-            autoLoad={false}
-            size="sm"
-          />
-          <View style={styles.profileCopy}>
-            <Ink kind="label">{t(notificationLabelKey(notification.kind))}</Ink>
-            <Ink muted>{t("notificationDate", { date })}</Ink>
-          </View>
-          {!notification.read ? <View style={styles.unreadDot} /> : null}
-        </Pressable>
-      );
-    },
-    [dateFormatter, markReadAndOpen, t],
+    ({ item }: { item: NotificationRecord }) => (
+      <SocialNotificationRow
+        notification={item}
+        dateFormatter={dateFormatter}
+        onPress={markReadAndOpen}
+      />
+    ),
+    [dateFormatter, markReadAndOpen],
   );
 
   return (
@@ -1083,6 +1265,7 @@ export function SocialNotificationsScreen() {
       keyExtractor={notificationKey}
       getItemType={notificationItemType}
       recycleItems
+      showsVerticalScrollIndicator={false}
       renderItem={renderNotification}
       extraData={renderNotification}
       ListHeaderComponent={
@@ -1106,7 +1289,13 @@ export function SocialNotificationsScreen() {
         />
       }
       ListFooterComponent={
-        pageValue?.next_cursor ? (
+        failed && session ? (
+          <CompactAction
+            icon="refresh"
+            label={t("retry")}
+            onPress={() => setAttempt((value) => value + 1)}
+          />
+        ) : pageValue?.next_cursor ? (
           <CompactAction
             icon="next"
             label={t("loadMore")}
@@ -1396,7 +1585,38 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     paddingVertical: space.md,
     gap: space.md,
   },
+  profilePlaceholder: { gap: space.md, alignItems: "flex-start" },
+  followPlaceholder: {
+    width: 100,
+    height: 40,
+    borderRadius: radius.round,
+    backgroundColor: colors.line,
+  },
+  connectionPlaceholder: {
+    width: 69,
+    height: 14,
+    borderRadius: radius.round,
+    backgroundColor: colors.line,
+  },
   profileTop: { flexDirection: "row", alignItems: "center", gap: space.md },
+  connectionActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: space.md,
+  },
+  connectionList: {
+    flexGrow: 1,
+    paddingHorizontal: space.lg,
+    paddingVertical: space.md,
+    gap: space.xs,
+  },
+  connectionRow: {
+    minHeight: 56,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.md,
+    paddingHorizontal: space.sm,
+  },
   discovery: {
     paddingHorizontal: space.lg,
     paddingTop: space.xs,

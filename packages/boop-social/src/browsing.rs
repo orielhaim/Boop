@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::presentation::{CachedReference, Target};
 use crate::{
-    ContentTarget, FeedSource, MediaAttachment, ProfileLookup, PublicMediaDownload, SearchQuery,
-    SearchRequest, SearchScope, SocialCancellation, SocialError, SocialSession, SocialWindow,
-    WindowActivity, WindowRevision,
+    ContentTarget, FeedSource, GraphDirection, MediaAttachment, ProfileLookup, PublicMediaDownload,
+    SearchQuery, SearchRequest, SearchScope, SocialCancellation, SocialError, SocialSession,
+    SocialWindow, WindowActivity, WindowRevision,
 };
 
 // Keep the typed projections identical across the two Expo adapters. Decimal revisions
@@ -44,12 +45,21 @@ enum BrowseRequest {
         public_key: String,
         refresh: bool,
     },
+    Reference {
+        target: ContentTarget,
+    },
+    Connections {
+        public_key: String,
+        direction: String,
+        after: Option<String>,
+    },
     Discover,
     Lists {
         refresh: bool,
     },
     Notifications {
         cursor: Option<String>,
+        limit: Option<u32>,
     },
     ObserveNotifications {
         revision: String,
@@ -119,7 +129,7 @@ impl SocialSession {
                 self.profile(
                     public_key,
                     if refresh {
-                        ProfileLookup::Refresh
+                        ProfileLookup::RefreshWithFollowers
                     } else {
                         ProfileLookup::CacheOnly
                     },
@@ -127,13 +137,33 @@ impl SocialSession {
                 )
                 .await?,
             ),
+            BrowseRequest::Reference { target } => {
+                write(self.cached_reference(target, cancellation).await?)
+            }
+            BrowseRequest::Connections {
+                public_key,
+                direction,
+                after,
+            } => {
+                let direction = match direction.as_str() {
+                    "following" => GraphDirection::Following,
+                    "followers" => GraphDirection::Followers,
+                    "shared" => GraphDirection::Shared,
+                    _ => return Err(SocialError::InvalidConfiguration),
+                };
+                write(
+                    self.browse_connections(public_key, direction, after, cancellation)
+                        .await?,
+                )
+            }
             BrowseRequest::Discover => write(self.browsing_candidates(cancellation).await?),
             BrowseRequest::Lists { refresh } => {
                 write(self.browsing_lists(refresh, cancellation).await?)
             }
-            BrowseRequest::Notifications { cursor } => {
-                write(self.notification_page(32, cursor, cancellation).await?)
-            }
+            BrowseRequest::Notifications { cursor, limit } => write(
+                self.notification_page(limit.unwrap_or(32), cursor, cancellation)
+                    .await?,
+            ),
             BrowseRequest::ObserveNotifications { revision } => {
                 let revision = revision
                     .parse()
@@ -180,6 +210,34 @@ impl SocialSession {
         };
         self.open_public_media(attachment, None, post, cancellation)
             .await
+    }
+}
+
+impl SocialSession {
+    async fn cached_reference(
+        self: Arc<Self>,
+        target: ContentTarget,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<CachedReference, SocialError> {
+        let parsed = Target::parse(&target)?;
+        self.run(cancellation, move |session, operation, _| async move {
+            session.ensure_blocks(&operation).await?;
+            let viewer = session.account_signer()?.account;
+            session
+                .with_store(&operation, |store| {
+                    if !store.moderation.ready() {
+                        return Err(SocialError::ModerationUnavailable);
+                    }
+                    crate::moderation::refresh_distance(store, viewer, &operation)?;
+                    store
+                        .read_view()?
+                        .with_state(&store.moderation, &store.lists)
+                        .with_distances(store.graph.distances())
+                        .cached_reference(&parsed.view())
+                })
+                .await
+        })
+        .await
     }
 }
 

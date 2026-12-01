@@ -15,12 +15,14 @@ export function LoadingSkeleton({
   layout = "settings",
 }: {
   label: string;
-  layout?: "chats" | "person" | "settings" | "storage";
+  layout?: "chats" | "person" | "posts" | "settings" | "storage";
 }) {
   const { i18n } = useTranslation();
   const focused = useIsFocused();
   const { colors, reduceMotion, theme } = useTheme();
   const active = focused && !reduceMotion;
+  const hasAvatar =
+    layout === "chats" || layout === "person" || layout === "posts";
   const progress = useShimmerProgress(active);
   const direction = directionFor(resolveLanguage(i18n.resolvedLanguage));
   const shape = {
@@ -31,7 +33,12 @@ export function LoadingSkeleton({
   };
 
   return (
-    <View style={[styles.container, { direction }]}>
+    <View
+      style={[styles.container, { direction }]}
+      accessible={layout === "posts"}
+      accessibilityLabel={layout === "posts" ? label : undefined}
+      accessibilityState={layout === "posts" ? { busy: true } : undefined}
+    >
       <View
         accessibilityElementsHidden
         importantForAccessibility="no-hide-descendants"
@@ -43,22 +50,14 @@ export function LoadingSkeleton({
           </View>
         )}
         {(layout === "person" ? [0] : [0, 1, 2]).map((index) => (
-          <View
-            key={index}
-            style={[
-              styles.row,
-              (layout === "chats" || layout === "person") && styles.personRow,
-            ]}
-          >
-            {(layout === "chats" || layout === "person") && (
-              <Shimmer {...shape} style={styles.avatar} />
-            )}
+          <View key={index} style={[styles.row, hasAvatar && styles.personRow]}>
+            {hasAvatar && <Shimmer {...shape} style={styles.avatar} />}
             <View style={styles.lines}>
               <Shimmer
                 {...shape}
                 style={index === 1 ? styles.title : styles.line}
               />
-              {layout === "chats" && (
+              {(layout === "chats" || layout === "posts") && (
                 <Shimmer {...shape} style={styles.preview} />
               )}
             </View>
@@ -68,7 +67,7 @@ export function LoadingSkeleton({
           </View>
         ))}
       </View>
-      <LoadingStatus label={label} />
+      {layout !== "posts" && <LoadingStatus label={label} />}
     </View>
   );
 }

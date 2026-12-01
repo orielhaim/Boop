@@ -28,6 +28,7 @@ import {
 } from "@/components/glassyui/glass-segmented-control";
 import { useMinimizeOnScroll } from "@/components/navigation/dock-motion";
 import { Avatar, Icon, Ink, Screen, tapFeedback } from "@/components/ui/kit";
+import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
 import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { CompactAction, CompactHeader } from "@/components/ui/messenger-ui";
 import { useLocal } from "@/services/local-context";
@@ -647,6 +648,16 @@ export function SocialFeed({
   );
 
   const sync = info?.sync;
+  const profileFeed = feed?.kind === "profile";
+  const sessionKey = session?.generation ?? "inactive";
+  const profileLoading =
+    profileFeed &&
+    active &&
+    (status === "starting" ||
+      (status === "active" &&
+        (!snapshot || sync === "syncing" || sync === "suspended")));
+  const profileCoverageIncomplete =
+    profileFeed && (sync === "partial" || sync === "offline");
   const showPending = Boolean(
     info &&
     (info.pending.count ||
@@ -711,10 +722,10 @@ export function SocialFeed({
     (): FeedRow[] =>
       !postRows.length
         ? noRows
-        : headerContent
+        : !profileFeed && headerContent
           ? [{ kind: "header", content: headerContent }, ...postRows]
           : postRows,
-    [headerContent, postRows],
+    [headerContent, postRows, profileFeed],
   );
 
   return (
@@ -722,7 +733,8 @@ export function SocialFeed({
       <SocialListPostScope value={postScope}>
         <AnimatedLegendList
           ref={list}
-          key={session?.generation ?? "inactive"}
+          key={profileFeed ? undefined : sessionKey}
+          dataKey={profileFeed ? sessionKey : undefined}
           data={rows}
           keyExtractor={rowKey}
           getItemType={rowType}
@@ -740,16 +752,25 @@ export function SocialFeed({
             styles.list,
             { paddingBottom: space.xl + (tab ? dockClearance : 0) },
           ]}
-          ListHeaderComponent={posts.length ? undefined : headerContent}
+          ListHeaderComponent={
+            profileFeed || !posts.length ? headerContent : undefined
+          }
           ListEmptyComponent={
-            failed || status === "failed" ? (
+            failed || status === "failed" || profileCoverageIncomplete ? (
               <SocialEmptyState scene="unavailable">
                 <CompactAction
                   icon="refresh"
                   label={t("retry")}
-                  onPress={retry}
+                  onPress={
+                    profileCoverageIncomplete ? () => void refresh() : retry
+                  }
                 />
               </SocialEmptyState>
+            ) : profileLoading ? (
+              <LoadingSkeleton
+                layout="posts"
+                label={t("loadingProfilePosts")}
+              />
             ) : snapshot && (sync === "current" || sync === "local") ? (
               <SocialEmptyState scene={emptyScene}>
                 {onDiscover ? (

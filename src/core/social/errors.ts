@@ -26,6 +26,7 @@ const codeSchema = z.enum([
   "SocialIdentityMutationUncertain",
   "SocialUnsafeRelay",
   "SocialRelay",
+  "SocialNoWriteRelays",
   "SocialInvalidMedia",
   "SocialUnsafeMedia",
   "SocialMediaTransfer",

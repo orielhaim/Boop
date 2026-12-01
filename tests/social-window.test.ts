@@ -8,7 +8,7 @@ import {
   applySocialUpdate,
   threadDisplayOrder,
 } from "@/core/social/projection";
-import { browseResults } from "@/core/social/wire";
+import { browseResults, snapshotSchema } from "@/core/social/wire";
 
 const post = (id: string, text: string): SocialPost => ({
   id: id.repeat(64),
@@ -77,6 +77,32 @@ const initial: SocialSnapshot = {
 };
 
 describe("Social window updates", () => {
+  test("ordinary quote previews decode without a chat media descriptor", () => {
+    const original = post("3", "The quoted post");
+    const quote = {
+      target: { Event: { id: original.id } },
+      preview: {
+        id: original.id,
+        kind: original.kind,
+        author: original.author,
+        created_at: original.created_at,
+        expires_at: original.expires_at,
+        title: original.title,
+        excerpt: "The quoted post",
+        visibility: original.visibility,
+      },
+    };
+    const parsed = snapshotSchema.parse({
+      ...initial,
+      posts: [{ ...post("4", "A quote"), quote }],
+    });
+    expect(parsed.posts[0]?.quote?.preview?.excerpt).toBe("The quoted post");
+    expect(
+      browseResults.reference.parse({ ...quote, preview_attachment: null })
+        .preview?.id,
+    ).toBe(original.id);
+  });
+
   test("shows known ancestors, the selected post, and replies in conversation order", () => {
     const root = post("1", "Root");
     const missing = post("2", "Missing ancestor");

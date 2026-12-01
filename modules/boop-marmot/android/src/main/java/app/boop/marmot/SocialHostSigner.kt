@@ -81,6 +81,7 @@ internal class SocialHostSigner(
       SigningPurpose.PUBLIC_MEDIA_UPLOAD -> kind == 24242 && permitsPublicMediaUpload(event)
       SigningPurpose.PUBLIC_LIST -> kind in setOf(10001, 10003, 10015, 30000, 30003, 30004, 30005, 30006, 30007, 30015, 39089, 39092)
       SigningPurpose.PUBLIC_REPORT -> kind == 1984
+      SigningPurpose.PUBLIC_LIKE_WITHDRAWAL -> kind == 5 && permitsLikeWithdrawal(event)
     }
     if (!permitted || event.optString("pubkey") != account || event.optJSONArray("tags") == null ||
       event.opt("id") !is String || event.opt("created_at") !is Number || event.opt("content") !is String) {
@@ -159,6 +160,20 @@ internal class SocialHostSigner(
     }
     authorize(request.account, request.generation)
     check()
+  }
+
+  private fun permitsLikeWithdrawal(event: JSONObject): Boolean {
+    if (event.opt("content") != "") return false
+    val tags = event.optJSONArray("tags") ?: return false
+    if (tags.length() !in 2..66) return false
+    val kind = tags.optJSONArray(tags.length() - 1) ?: return false
+    if (kind.length() != 2 || kind.opt(0) != "k" || kind.opt(1) != "7") return false
+    val eventId = Regex("[0-9a-f]{64}")
+    return (0 until tags.length() - 1).all { index ->
+      val tag = tags.optJSONArray(index) ?: return@all false
+      val id = tag.opt(1) as? String ?: return@all false
+      tag.length() == 2 && tag.opt(0) == "e" && id.matches(eventId)
+    }
   }
 
   private fun permitsPublicMediaUpload(event: JSONObject): Boolean {

@@ -38,7 +38,15 @@ export function useSocialNavigation() {
       onProfile: (key: string) =>
         router.push({
           pathname: "/person/[key]",
-          params: { key, view: "social" },
+          params: { key, profileOrigin: "social" },
+        }),
+      connections: (
+        key: string,
+        direction: "following" | "followers" | "shared",
+      ) =>
+        router.push({
+          pathname,
+          params: { view: "connections", key, direction },
         }),
       onHashtag: (hashtag: string) =>
         openFeed({ kind: "hashtag", hashtag }, "#" + hashtag),

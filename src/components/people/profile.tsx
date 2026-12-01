@@ -9,6 +9,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -71,13 +72,20 @@ import { PersonCallHistory, PersonGroups } from "./person-context";
 import { PersonAvatar } from "./person-avatar";
 import { ProfileBannerArtwork } from "./profile-banner-artwork";
 import { usePersonIdentity, useVerifiedIdentifier } from "./use-person";
+import { SocialProfileHeader } from "@/components/social/browse-screens";
+import { SocialFeed } from "@/components/social/following";
+import { useSocialAuthorModerationMenu } from "@/components/social/interactions";
 
 export function PersonProfile({
   publicKey,
+  self = false,
+  socialOrigin = false,
   hint,
   morph,
 }: {
   publicKey: string | null;
+  self?: boolean;
+  socialOrigin?: boolean;
   hint?: string;
   morph?: string;
 }) {
@@ -86,6 +94,8 @@ export function PersonProfile({
     <ProfileContent
       key={publicKey}
       publicKey={publicKey}
+      self={self}
+      socialOrigin={socialOrigin}
       hint={hint}
       morph={morph}
     />
@@ -104,10 +114,14 @@ export function PersonProfile({
 
 function ProfileContent({
   publicKey,
+  self,
+  socialOrigin,
   hint,
   morph,
 }: {
   publicKey: string;
+  self: boolean;
+  socialOrigin: boolean;
   hint?: string;
   morph?: string;
 }) {
@@ -139,6 +153,7 @@ function ProfileContent({
   const canViewPhoto = Boolean(photo);
   const banner = useAvatar(publicKey, true, true, true);
   const block = useBlockAction(publicKey);
+  const socialModeration = useSocialAuthorModerationMenu(publicKey);
   const restricted = privacy.isBlocked(publicKey);
   const verified = useVerifiedIdentifier(
     focused && !restricted ? profile?.nip05 : undefined,
@@ -146,6 +161,7 @@ function ProfileContent({
   );
   const chatsEnabled = useChatsEnabled();
   const callsEnabled = useFeatureEnabled("calls");
+  const socialEnabled = useFeatureEnabled("social");
   const sessionStatus = useSyncExternalStore(
     marmotSession.subscribe,
     marmotSession.status,
@@ -198,7 +214,10 @@ function ProfileContent({
     privacyRevision: number;
     id: string | null;
   }>();
-  const [tabChoice, setSelectedTab] = useState<"media" | "groups">("media");
+  const [explicitTab, setSelectedTab] = useState<
+    "media" | "groups" | "posts"
+  >();
+  const tabChoice = explicitTab ?? (morph ? "media" : "posts");
   const mediaScrollPosition = useRef(0);
   const mediaConversation =
     conversationRecord?.peer === publicKey &&
@@ -211,10 +230,29 @@ function ProfileContent({
     lockState.active && !lockState.locked && sessionStatus === "ready"
       ? mediaConversation
       : undefined;
-  const hasMediaTab = chatsEnabled && !restricted;
-  const selectedTab = hasMediaTab ? tabChoice : "groups";
+  const hasMediaTab = chatsEnabled && !restricted && !self;
+  const hasSocialTab = socialEnabled && !restricted;
+  const selectedTab =
+    tabChoice === "media"
+      ? hasMediaTab
+        ? "media"
+        : hasSocialTab
+          ? "posts"
+          : "groups"
+      : tabChoice === "posts"
+        ? hasSocialTab
+          ? "posts"
+          : hasMediaTab
+            ? "media"
+            : "groups"
+        : "groups";
   const showingMedia = selectedTab === "media";
   const showingGroups = selectedTab === "groups";
+  const showingPosts = selectedTab === "posts";
+  const socialFeed = useMemo(
+    () => ({ kind: "profile" as const, public_key: publicKey }),
+    [publicKey],
+  );
 
   useEffect(() => {
     let current = true;
@@ -434,7 +472,7 @@ function ProfileContent({
     run: () => void;
   })[] = [];
   if (canManageProfile) {
-    if (canRequestImages) {
+    if (!self && canRequestImages) {
       menu.push({
         id: "loadImages",
         icon: "download",
@@ -443,7 +481,7 @@ function ProfileContent({
         run: () => avatars.requestProfileImages(publicKey),
       });
     }
-    if (contact) {
+    if (contact && !self) {
       if (!restricted) {
         menu.push({
           id: "nickname",
@@ -486,7 +524,7 @@ function ProfileContent({
         }
       }
     }
-    if (!block.disabled) {
+    if (!self && !block.disabled) {
       menu.push({
         id: "block",
         icon: block.blocked ? "check" : "warning",
@@ -496,7 +534,16 @@ function ProfileContent({
         run: block.onPress,
       });
     }
-    if (contact) {
+    if (!self)
+      for (const action of socialModeration.actions) {
+        if (!action.id) continue;
+        menu.push({
+          ...action,
+          id: action.id,
+          run: () => socialModeration.onSelect(action.id),
+        });
+      }
+    if (contact && !self) {
       menu.push({
         id: "removeContact",
         icon: "trash",
@@ -519,7 +566,9 @@ function ProfileContent({
       });
     }
   }
-  const tabs: ProfileTab<"media" | "groups">[] = [];
+  const tabs: ProfileTab<"media" | "groups" | "posts">[] = [];
+  if (hasSocialTab)
+    tabs.push({ key: "posts", label: t("social:profilePosts") });
   if (hasMediaTab)
     tabs.push({ key: "media", label: t("messages:marmot.shortcutMedia") });
   tabs.push({ key: "groups", label: t("contacts:groupsTab") });
@@ -611,7 +660,7 @@ function ProfileContent({
         label={t("security:showIdentityQr")}
         onPress={() => setAddressOpen(true)}
       />
-      {chatsEnabled && (
+      {chatsEnabled && !self && (
         <CompactAction
           prominent
           style={styles.primary}
@@ -626,7 +675,7 @@ function ProfileContent({
           }
         />
       )}
-      {callsEnabled && (
+      {callsEnabled && !self && (
         <CompactAction
           iconOnly
           icon="phone"
@@ -639,6 +688,23 @@ function ProfileContent({
             })
           }
         />
+      )}
+      {self && (
+        <>
+          <CompactAction
+            prominent
+            style={styles.primary}
+            icon="edit"
+            label={t("settings:editProfile")}
+            onPress={() => router.push("/settings/edit-profile")}
+          />
+          <CompactAction
+            icon="settings"
+            iconOnly
+            label={t("navigation:settings")}
+            onPress={() => router.push("/settings")}
+          />
+        </>
       )}
     </View>
   );
@@ -729,10 +795,19 @@ function ProfileContent({
               )}
             </View>
           )}
-          {callsEnabled && active && !restricted && (
+          {callsEnabled && active && !restricted && !self && (
             <PersonCallHistory publicKey={publicKey} />
           )}
-          {!contact && !restricted && canManageProfile && (
+          {socialEnabled && active && !restricted && (
+            <SocialProfileHeader
+              publicKey={publicKey}
+              refreshPublicProfile={showingPosts}
+              trackInterest={
+                showingPosts && (socialOrigin || explicitTab === "posts")
+              }
+            />
+          )}
+          {!self && !contact && !restricted && canManageProfile && (
             <Action
               onPress={confirmAddContact}
               variant="soft"
@@ -775,17 +850,32 @@ function ProfileContent({
       </Animated.View>
     </Animated.ScrollView>
   );
+  const postsPage = (
+    <SocialFeed
+      feed={socialFeed}
+      active={showingPosts && focused && !restricted}
+      header={
+        <>
+          {renderOverview(profileMotion, showingPosts)}
+          {profileTabs}
+        </>
+      }
+    />
+  );
 
   return (
     <Screen scroll={false} topInset>
       <View style={styles.pages}>
         <View
-          pointerEvents={showingMedia ? "none" : "auto"}
-          accessibilityElementsHidden={showingMedia}
+          pointerEvents={showingMedia || showingPosts ? "none" : "auto"}
+          accessibilityElementsHidden={showingMedia || showingPosts}
           importantForAccessibility={
-            showingMedia ? "no-hide-descendants" : "auto"
+            showingMedia || showingPosts ? "no-hide-descendants" : "auto"
           }
-          style={[styles.profileLayer, showingMedia && styles.hiddenLayer]}
+          style={[
+            styles.profileLayer,
+            (showingMedia || showingPosts) && styles.hiddenLayer,
+          ]}
         >
           {profileMotion.android && !profileMotion.reduceMotion ? (
             <GestureDetector gesture={profileMotion.androidGesture}>
@@ -814,6 +904,18 @@ function ProfileContent({
               active={showingMedia && focused}
               showLoadingPlaceholder={false}
             />
+          </View>
+        )}
+        {hasSocialTab && (
+          <View
+            pointerEvents={showingPosts ? "auto" : "none"}
+            accessibilityElementsHidden={!showingPosts}
+            importantForAccessibility={
+              showingPosts ? "auto" : "no-hide-descendants"
+            }
+            style={[styles.profileLayer, !showingPosts && styles.hiddenLayer]}
+          >
+            {postsPage}
           </View>
         )}
       </View>

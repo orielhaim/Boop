@@ -155,6 +155,25 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
     .map_err(private_error)
 }
 
+pub(crate) fn migrate_delivery(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "CREATE TABLE social_notification_preferences (
+            id INTEGER PRIMARY KEY CHECK(id=1), device_alerts INTEGER NOT NULL CHECK(device_alerts IN (0,1))
+         );
+         INSERT INTO social_notification_preferences VALUES(1,0);",
+    )
+    .map_err(private_error)
+}
+
+pub(crate) fn delivery_enabled(db: &Connection) -> Result<bool, SocialError> {
+    db.query_row(
+        "SELECT device_alerts FROM social_notification_preferences WHERE id=1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(private_error)
+}
+
 fn kind(
     event: &Event,
     viewer: PublicKey,
@@ -1155,7 +1174,7 @@ pub(crate) async fn observe_inbox(
             }
             Ok(false) => match session
                 .with_store(&op, |store| {
-                    if store.moderation.ready() {
+                    if store.moderation.ready() && *store.notification_delivery.borrow() {
                         delivery_retry(&store.private, crate::time::now())
                     } else {
                         Ok(None)
@@ -1312,7 +1331,7 @@ async fn deliver_one(
     let now = crate::time::now();
     let (pending, progress) = session
         .with_store(op, |store| {
-            if !store.moderation.ready() {
+            if !store.moderation.ready() || !*store.notification_delivery.borrow() {
                 return Ok((None, false));
             }
             crate::moderation::refresh_distance(store, signer.account, op)?;
@@ -1365,7 +1384,7 @@ async fn deliver_one(
     op.wait(signer.authorize()).await?;
     let eligible = session
         .with_store(op, |store| {
-            if !store.moderation.ready() {
+            if !store.moderation.ready() || !*store.notification_delivery.borrow() {
                 return Ok(None);
             }
             let moderation = store.moderation_revision.clone();
@@ -1415,11 +1434,13 @@ async fn deliver_one(
                     graph,
                     graph_revision,
                     store.changes.subscribe(),
+                    store.notification_delivery.subscribe(),
                 )
             }))
         })
         .await?;
-    let Some((moderation, moderation_revision, graph, graph_revision, mut changes)) = eligible
+    let Some((moderation, moderation_revision, graph, graph_revision, mut changes, mut preference)) =
+        eligible
     else {
         return Ok(false);
     };
@@ -1438,6 +1459,7 @@ async fn deliver_one(
     });
     let delivered = tokio::select! {
         biased;
+        _ = preference.changed() => return Ok(false),
         _ = changes.wait_for(|_| {
             moderation.load(Ordering::Acquire) != moderation_revision
                 || graph.load(Ordering::Acquire) != graph_revision
@@ -1684,6 +1706,40 @@ fn coverage(db: &Connection) -> Result<Vec<NotificationCoverage>, SocialError> {
 
 #[uniffi::export]
 impl SocialSession {
+    pub(crate) async fn notification_device_alerts(
+        self: Arc<Self>,
+        enabled: Option<bool>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<bool, SocialError> {
+        self.run(cancellation, move |session, op, _| async move {
+            session
+                .with_store(&op, |store| {
+                    let previous = *store.notification_delivery.borrow();
+                    let Some(enabled) = enabled.filter(|enabled| *enabled != previous) else {
+                        return Ok(previous);
+                    };
+                    let tx = store.private.transaction().map_err(private_error)?;
+                    tx.execute(
+                        "UPDATE social_notification_preferences SET device_alerts=?1 WHERE id=1",
+                        [enabled],
+                    )
+                    .map_err(private_error)?;
+                    if enabled {
+                        tx.execute(
+                        "UPDATE social_notifications SET delivered=3 WHERE delivered IN (0,2,4)",
+                        [],
+                    ).map_err(private_error)?;
+                    }
+                    tx.commit().map_err(private_error)?;
+                    store.notification_delivery.send_replace(enabled);
+                    store.notify_notifications();
+                    Ok(enabled)
+                })
+                .await
+        })
+        .await
+    }
+
     pub async fn configure_notification_relays(
         self: Arc<Self>,
         relays: Vec<String>,
@@ -1746,7 +1802,7 @@ impl SocialSession {
         cursor: Option<String>,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<NotificationPage, SocialError> {
-        if !(1..=100).contains(&limit) {
+        if !(1..=256).contains(&limit) {
             return Err(SocialError::InvalidConfiguration);
         }
         self.run(cancellation, move |session, op, _| async move {

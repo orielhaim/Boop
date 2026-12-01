@@ -1,0 +1,15 @@
+---
+import { getEntry, render } from 'astro:content';
+import Layout from '@/layouts/Layout.astro';
+
+const policy = await getEntry('docs', 'social-policy.mdx');
+if (!policy) throw new Error('Missing Boop Social policy');
+const { Content } = await render(policy);
+---
+
+<Layout title={`${policy.data.title} | Boop`} description={policy.data.description}>
+  <article class="policy">
+    <h1>{policy.data.title}</h1>
+    <Content />
+  </article>
+</Layout>

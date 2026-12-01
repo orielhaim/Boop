@@ -13,6 +13,11 @@ private final class SocialNotificationPresenter: NSObject, UNUserNotificationCen
 }
 
 @MainActor
+func requestSocialNotificationAuthorization() async throws -> Bool {
+  try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+}
+
+@MainActor
 func postSocialNotification(_ request: HostNotification, check: SocialDispatchCheck) async throws {
   guard !request.id.isEmpty, request.id.utf8.count <= 128 else {
     throw HostError.NotificationDeliveryFailed

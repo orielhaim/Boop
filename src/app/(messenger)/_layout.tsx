@@ -19,6 +19,7 @@ import {
 } from "@/core/marmot/conversation-route";
 import { useChatsEnabled, useFeatureEnabled } from "@/services/local-context";
 import { VideoFrame, videoNavigationScene } from "@/components/video/host";
+import { useSocialTermsAccepted } from "@/components/social/terms";
 
 const audioPlayerOptions: BlankStackNavigationOptions = {
   gestureEnabled: false,
@@ -44,6 +45,7 @@ export const unstable_settings = { anchor: "(tabs)" };
 export default function MessengerLayout() {
   const chats = useChatsEnabled();
   const social = useFeatureEnabled("social");
+  const socialTermsAccepted = useSocialTermsAccepted();
   const { reduceMotion } = useTheme();
   const { push, chat, detail, media, modal, profileMorph } =
     useNavigationMotion();
@@ -84,13 +86,7 @@ export default function MessengerLayout() {
             <BlankStack.Screen
               name="person/[key]"
               options={({ route }) =>
-                route.params &&
-                "view" in route.params &&
-                route.params.view === "social"
-                  ? { ...detail, inactiveBehavior: "keep" }
-                  : profileMorphParam(route.params)
-                    ? profileMorph
-                    : detail
+                profileMorphParam(route.params) ? profileMorph : detail
               }
             />
             <BlankStack.Screen
@@ -107,6 +103,8 @@ export default function MessengerLayout() {
                 name="social-browse/[view]"
                 options={{ ...push, inactiveBehavior: "keep" }}
               />
+            </BlankStack.Protected>
+            <BlankStack.Protected guard={social && socialTermsAccepted}>
               <BlankStack.Screen
                 name="social-compose"
                 options={{ ...modal, gestureEnabled: false }}

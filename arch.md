@@ -549,7 +549,7 @@ Open Bookmarks from the Social header. Keep private bookmarks and the feeds
 and lists directory accessible from that screen.
 Use themed illustrations and contextual copy when a Social destination is empty.
 
-Open public profiles through the shared person route in a read-only Social view.
+Open public profiles through the shared person route. That route also owns contact, chat, and call actions.
 
 The global dock represents the application's main features, not every subsection of a feature.
 
@@ -868,6 +868,13 @@ Keep local contact overrides separate from public identity metadata.
 
 Do not present unverified NIP-05 claims as independently verified identities.
 
+Show Posts by default when Social is enabled. The chat shortcut opens Media.
+When Social is disabled, preserve the existing profile presentation.
+The Media and Groups tabs read Social relationship details from the local cache.
+Posts can refresh public profile and follower data. A private profile visit does
+not count as an interest signal. Public profile dwell requires an explicit
+Social entry or selection of Posts.
+
 ## 4.2 Communication between features
 
 Support natural transitions between public and private communication.
@@ -889,6 +896,11 @@ Never convert private contacts, MLS membership, conversations, or call history i
 
 Never follow an identity merely because the user contacted it.
 
+Send a standard Nostr reference through Marmot for each selected conversation.
+Never put recipient or conversation data in a public event. Resolve automatic
+chat previews from the moderated local cache. Opening a post is an explicit
+public lookup. Keep public attachment handles separate from private media.
+
 ## 4.3 Moderation
 
 Use the SDK moderation model.
@@ -904,6 +916,10 @@ Provide appropriate controls for:
 - Social-distance filtering.
 - User blocking.
 - Reporting.
+
+Post and profile reports use only standard [NIP-56](https://github.com/nostr-protocol/nips/blob/master/56.md) public events (kind 1984). Before submission, tell the user that the report will expose their Nostr identity, the target, and the selected reason. Require explicit confirmation. The protected account signer signs the event, and the existing public publication pipeline sends it to the account's write relays.
+
+Boop's moderation controls operate locally. Independent relays and clients decide how to handle the public reports they observe.
 
 Keep Social mute semantics separate from messaging block semantics.
 
@@ -941,6 +957,10 @@ The existing Social session requires enabled, foreground, and unlocked state. Pr
 
 Reconcile missed events upon authorized foreground resumption.
 
+The app configures up to two public read relays for the Social inbox. It keeps
+the inbox enabled during authorized Social sessions independently of the
+account's opt-in device alerts. Device alerts carry generic text.
+
 Do not promise continuous background notification delivery without a working implementation.
 
 ## 4.5 Decentralized product guarantees
@@ -959,13 +979,11 @@ Boop must remain honest about Nostr's capabilities.
 
 Review the public Social experience against current Google Play user-generated content requirements before release.
 
-Implement the required reporting and blocking experiences, appropriate content policies, and applicable moderation processes.
-
-Publishing a Nostr report event alone must not be assumed to satisfy distribution requirements.
-
-Do not introduce a mandatory centralized backend without an explicit architectural decision.
+Evaluate public NIP-56 reporting, local moderation, and application-wide blocking against the applicable distribution requirements. Public rollout requires a separate compliance review.
 
 Review the Social SDK's dependency licensing obligations before distributing native artifacts.
+
+Social requires account-local acceptance of the versioned [community rules](website/content/docs/social-policy.mdx) before enabling its native session. Use the [distribution procedure](DEVELOPMENT.md#social-moderation-and-distribution) for public reporting verification and native artifact licensing.
 
 ## Phase 4 completion criteria
 

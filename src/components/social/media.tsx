@@ -53,6 +53,7 @@ export const SocialMedia = memo(function SocialMedia({
   const session = owner?.session;
   const active = Boolean(owner?.visible && session);
   const ownership = JSON.stringify([
+    session?.account,
     session?.generation,
     owner?.id,
     attachment.url,

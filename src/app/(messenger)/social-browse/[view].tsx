@@ -7,6 +7,7 @@ import { z } from "zod";
 import { FeatureScreen } from "@/components/navigation/feature-screen";
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import {
+  SocialConnectionsScreen,
   SocialLibraryScreen,
   SocialNotificationsScreen,
   SocialSearchScreen,
@@ -14,6 +15,8 @@ import {
 import { SocialFeed } from "@/components/social/following";
 import { SocialListEditor } from "@/components/social/list-editor";
 import { SocialEmptyState } from "@/components/social/empty-state";
+import { SocialNotificationSettings } from "@/components/social/notification-settings";
+import { SocialTermsGate } from "@/components/social/terms";
 import { useSocialNavigation } from "@/components/social/navigation";
 import { Screen } from "@/components/ui/kit";
 import { CompactAction } from "@/components/ui/messenger-ui";
@@ -47,13 +50,16 @@ function routeValue<T extends z.ZodType>(
 export default function SocialBrowseRoute() {
   return (
     <FeatureScreen feature="social">
-      <SocialBrowse />
+      <SocialTermsGate>
+        <SocialBrowse />
+      </SocialTermsGate>
     </FeatureScreen>
   );
 }
 
 function SocialBrowse() {
-  const { view, source, target, reply, title } = useLocalSearchParams();
+  const { view, source, target, reply, title, key, direction } =
+    useLocalSearchParams();
   const focused = useIsFocused();
   const { t } = useTranslation("social");
   const { t: browse } = useTranslation("socialBrowse");
@@ -61,6 +67,43 @@ function SocialBrowse() {
   const feed = useMemo(() => routeValue(source, feedSourceSchema), [source]);
   const thread = useMemo(() => routeValue(target, targetSchema), [target]);
   const replyId = hexId.safeParse(reply);
+  const connectionKey = hexId.safeParse(key);
+  const connectionDirection = z
+    .enum(["following", "followers", "shared"])
+    .safeParse(direction);
+  if (
+    view === "connections" &&
+    connectionKey.success &&
+    connectionDirection.success
+  ) {
+    return (
+      <Screen
+        scroll={false}
+        navigationHeader={
+          <ScreenHeader
+            title={
+              connectionDirection.data === "shared"
+                ? browse("sharedConnectionsTitle")
+                : browse(connectionDirection.data)
+            }
+          />
+        }
+      >
+        <SocialConnectionsScreen
+          publicKey={connectionKey.data}
+          direction={connectionDirection.data}
+          active={focused}
+        />
+      </Screen>
+    );
+  }
+  if (view === "notification-settings") {
+    return (
+      <Screen navigationHeader={<ScreenHeader title={t("alerts.settings")} />}>
+        <SocialNotificationSettings />
+      </Screen>
+    );
+  }
   if (view === "manage-lists") {
     return (
       <Screen
@@ -88,6 +131,18 @@ function SocialBrowse() {
                     router.push({
                       pathname: "/social-browse/[view]",
                       params: { view: "manage-lists" },
+                    })
+                  }
+                />
+              ) : view === "notifications" ? (
+                <CompactAction
+                  icon="settings"
+                  iconOnly
+                  label={t("alerts.settings")}
+                  onPress={() =>
+                    router.push({
+                      pathname: "/social-browse/[view]",
+                      params: { view: "notification-settings" },
                     })
                   }
                 />

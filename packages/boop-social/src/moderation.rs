@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -18,8 +18,8 @@ use crate::{Publication, SocialCancellation, SocialError, SocialSession};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum SensitiveMediaPolicy {
     Show,
-    #[default]
     Warn,
+    #[default]
     Hide,
 }
 
@@ -44,11 +44,39 @@ impl Default for ModerationSettings {
             muted_hashtags: Vec::new(),
             hidden_events: Vec::new(),
             excluded_kinds: Vec::new(),
-            sensitive_media: SensitiveMediaPolicy::Warn,
+            sensitive_media: SensitiveMediaPolicy::Hide,
             filter_spam: true,
             max_social_distance: None,
         }
     }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ModerationChange {
+    ListEntry {
+        list: ModerationList,
+        value: String,
+        present: bool,
+    },
+    SensitiveMedia {
+        policy: SensitiveMediaPolicy,
+    },
+    FilterSpam {
+        enabled: bool,
+    },
+    SocialDistance {
+        maximum: Option<u8>,
+    },
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ModerationList {
+    MutedAuthors,
+    MutedWords,
+    MutedHashtags,
+    HiddenEvents,
 }
 
 #[derive(Default)]
@@ -203,18 +231,26 @@ impl Moderation {
         {
             return Err(SocialError::InvalidConfiguration);
         }
-        settings.muted_authors.sort();
-        settings.muted_authors.dedup();
         let authors = settings
             .muted_authors
-            .iter()
-            .map(|key| crate::host::parse_account(key))
-            .collect::<Result<_, _>>()?;
+            .iter_mut()
+            .map(|key| {
+                let author = crate::host::parse_account(key)?;
+                *key = author.to_hex();
+                Ok(author)
+            })
+            .collect::<Result<HashSet<_>, SocialError>>()?;
+        settings.muted_authors.sort();
+        settings.muted_authors.dedup();
         let events = settings
             .hidden_events
-            .iter()
-            .map(|id| EventId::from_hex(id).map_err(|_| SocialError::InvalidEvent))
-            .collect::<Result<_, _>>()?;
+            .iter_mut()
+            .map(|id| {
+                let event = EventId::from_hex(id).map_err(|_| SocialError::InvalidEvent)?;
+                *id = event.to_hex();
+                Ok(event)
+            })
+            .collect::<Result<HashSet<_>, SocialError>>()?;
         for value in &mut settings.muted_words {
             *value = crate::lists::normalize_mute_word(value)
                 .ok_or(SocialError::InvalidConfiguration)?;
@@ -233,6 +269,43 @@ impl Moderation {
         self.local.refresh_word_matcher();
         self.settings = settings;
         Ok(())
+    }
+
+    fn apply_change(&mut self, change: ModerationChange) -> Result<(), SocialError> {
+        let mut settings = self.settings.clone();
+        match change {
+            ModerationChange::ListEntry {
+                list,
+                value,
+                present,
+            } => {
+                let values = match list {
+                    ModerationList::MutedAuthors => &mut settings.muted_authors,
+                    ModerationList::MutedWords => &mut settings.muted_words,
+                    ModerationList::MutedHashtags => &mut settings.muted_hashtags,
+                    ModerationList::HiddenEvents => &mut settings.hidden_events,
+                };
+                let value = match list {
+                    ModerationList::MutedAuthors => crate::host::parse_account(&value)?.to_hex(),
+                    ModerationList::HiddenEvents => EventId::from_hex(&value)
+                        .map_err(|_| SocialError::InvalidEvent)?
+                        .to_hex(),
+                    ModerationList::MutedHashtags => crate::content::normalize_hashtag(&value)
+                        .ok_or(SocialError::InvalidConfiguration)?,
+                    ModerationList::MutedWords => crate::lists::normalize_mute_word(&value)
+                        .ok_or(SocialError::InvalidConfiguration)?,
+                };
+                if present {
+                    values.push(value);
+                } else {
+                    values.retain(|entry| entry != &value);
+                }
+            }
+            ModerationChange::SensitiveMedia { policy } => settings.sensitive_media = policy,
+            ModerationChange::FilterSpam { enabled } => settings.filter_spam = enabled,
+            ModerationChange::SocialDistance { maximum } => settings.max_social_distance = maximum,
+        }
+        self.apply(settings)
     }
 
     pub(crate) fn set_mutes(&mut self, event: Option<&Event>, private: &[Tag], ready: bool) {
@@ -374,6 +447,13 @@ impl Moderation {
         self.local.authors.contains(&author) || self.published.authors.contains(&author)
     }
 
+    pub(crate) fn hidden_authors(&self) -> Option<BTreeSet<String>> {
+        let mut hidden = self.blocks.clone()?;
+        hidden.extend(self.local.authors.iter().copied());
+        hidden.extend(self.published.authors.iter().copied());
+        Some(hidden.into_iter().map(|key| key.to_hex()).collect())
+    }
+
     /// Discovery is public and independent of feed policy, so suppress explicit blocks and
     /// author mutes before ranking candidates into the bounded result window.
     pub(crate) fn discovery_allowed(&self, author: PublicKey) -> bool {
@@ -441,6 +521,39 @@ impl SocialSession {
             .await?;
         }
         refresh_mutes(self, op).await
+    }
+
+    pub(crate) async fn update_moderation(
+        self: Arc<Self>,
+        change: ModerationChange,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<(), SocialError> {
+        self.run(cancellation, move |session, operation, _| async move {
+            session
+                .with_store(&operation, |store| {
+                    let mut next = Moderation {
+                        settings: store.moderation.settings.clone(),
+                        ..Default::default()
+                    };
+                    next.apply_change(change)?;
+                    let document = serde_json::to_string(&next.settings)
+                        .map_err(|_| SocialError::PrivateStorage)?;
+                    store
+                        .private
+                        .execute(
+                            "INSERT INTO moderation_settings VALUES(0,?1)
+                    ON CONFLICT(id) DO UPDATE SET document=excluded.document",
+                            [document],
+                        )
+                        .map_err(|_| SocialError::PrivateStorage)?;
+                    store.moderation.settings = next.settings;
+                    store.moderation.local = next.local;
+                    store.notify_moderation();
+                    Ok(())
+                })
+                .await
+        })
+        .await
     }
 }
 
@@ -622,6 +735,69 @@ mod tests {
     fn fold_uses_full_unicode_case_folding() {
         assert_eq!(crate::content::unicode_fold("Straße"), "strasse");
         assert_eq!(crate::content::unicode_fold("Σς"), "σσ");
+    }
+
+    #[test]
+    fn sensitive_posts_are_hidden_by_default_and_warn_requires_an_opt_in() {
+        let author = Keys::generate();
+        let event = EventBuilder::new(Kind::TextNote, "sensitive")
+            .tag(Tag::parse(["content-warning", "sensitive"]).unwrap())
+            .finalize(&author)
+            .unwrap();
+        let mut moderation = Moderation {
+            blocks: Some(HashSet::new()),
+            mutes_ready: true,
+            ..Moderation::default()
+        };
+        assert_eq!(
+            moderation.settings.sensitive_media,
+            SensitiveMediaPolicy::Hide
+        );
+        assert_eq!(moderation.decision(&event, None), PostVisibility::Hidden);
+
+        moderation
+            .apply(ModerationSettings {
+                sensitive_media: SensitiveMediaPolicy::Warn,
+                ..ModerationSettings::default()
+            })
+            .unwrap();
+        assert_eq!(moderation.decision(&event, None), PostVisibility::Sensitive);
+    }
+
+    #[test]
+    fn atomic_mute_updates_preserve_other_settings_and_canonicalize_keys() {
+        let muted = Keys::generate();
+        let public_key = muted.public_key().to_hex();
+        let mut moderation = Moderation::default();
+        moderation
+            .apply(ModerationSettings {
+                max_social_distance: Some(2),
+                ..ModerationSettings::default()
+            })
+            .unwrap();
+        moderation
+            .apply_change(ModerationChange::ListEntry {
+                list: ModerationList::MutedAuthors,
+                value: public_key.clone(),
+                present: true,
+            })
+            .unwrap();
+
+        assert_eq!(
+            moderation.settings.muted_authors,
+            std::slice::from_ref(&public_key)
+        );
+        assert_eq!(moderation.settings.max_social_distance, Some(2));
+
+        moderation
+            .apply_change(ModerationChange::ListEntry {
+                list: ModerationList::MutedAuthors,
+                value: public_key,
+                present: false,
+            })
+            .unwrap();
+        assert!(moderation.settings.muted_authors.is_empty());
+        assert_eq!(moderation.settings.max_social_distance, Some(2));
     }
 
     #[test]
@@ -906,7 +1082,8 @@ mod tests {
     }
 }
 
-#[derive(Clone, Copy, uniffi::Enum)]
+#[derive(Clone, Copy, Deserialize, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
 pub enum ReportReason {
     Nudity,
     Malware,

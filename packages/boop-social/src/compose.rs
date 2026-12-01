@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use nostr::nips::nip10::TextNoteReplyBuilder;
 use nostr::nips::nip18::{Nip18Tag, RepostBuilder};
@@ -12,7 +12,10 @@ use nostr::prelude::{
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::presentation::{ReadView, Target, post_kind, reply_references};
+use crate::presentation::{
+    ReadView, Target, post_kind, reaction_label, reaction_target, reference_filters,
+    reply_references,
+};
 use crate::runtime::Operation;
 use crate::storage::{AccountStore, private_error};
 use crate::{
@@ -101,6 +104,7 @@ pub struct ProfileView {
 pub enum ProfileLookup {
     CacheOnly,
     Refresh,
+    RefreshWithFollowers,
 }
 
 enum Action {
@@ -395,6 +399,131 @@ pub(crate) fn interaction_view<'a>(
 }
 
 impl SocialSession {
+    pub(crate) async fn set_like(
+        self: Arc<Self>,
+        token: String,
+        target: ContentTarget,
+        liked: bool,
+        previous: Option<String>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Option<Publication>, SocialError> {
+        let request = serde_json::to_string(&("set_like", &target, liked, &previous))
+            .map_err(|_| SocialError::InvalidEvent)?;
+        self.run(
+            cancellation,
+            move |session, operation, network| async move {
+                if let Some(receipt) = session
+                    .with_store(&operation, |store| {
+                        publication::status_for_request(&store.private, &token, &request)
+                    })
+                    .await?
+                {
+                    return Ok(Some(receipt));
+                }
+                session.ensure_blocks(&operation).await?;
+                let account = session.account_signer()?.account;
+                let parsed = Target::parse(&target)?;
+                let prepared = session
+                    .with_store(&operation, |store| {
+                        let prior = match previous.as_deref() {
+                            Some(token) => publication::signed_for_token(&store.private, token)?
+                                .filter(|event| event.pubkey == account),
+                            None => None,
+                        };
+                        let mut destinations = BTreeSet::new();
+                        if let Some(token) = previous.as_deref()
+                            && prior
+                                .as_ref()
+                                .is_some_and(|event| event.kind == Kind::Reaction)
+                            && !liked
+                            && let Some(receipt) = publication::status(&store.private, token)?
+                        {
+                            destinations.extend(receipt.relays.into_iter().map(|relay| relay.url));
+                        }
+                        let read = interaction_view(store, account, &operation)?;
+                        let post = read_target(&read, &parsed)?;
+
+                        let aliases = Target::aliases(&post).collect::<Vec<_>>();
+                        let filters =
+                            reference_filters(aliases.iter(), &[('e', &[7]), ('a', &[7])])
+                                .into_iter()
+                                .map(|filter| filter.author(account))
+                                .collect::<Vec<_>>();
+                        let (mut events, _) = read.read_related(&filters, 64)?;
+                        let is_like = |event: &Event| {
+                            event.kind == Kind::Reaction
+                                && event.pubkey == account
+                                && reaction_target(event)
+                                    .is_some_and(|reference| reference.matches(&post))
+                                && reaction_label(event).is_some_and(|label| label.text == "❤️")
+                        };
+                        events.retain(is_like);
+                        let deletion = prior
+                            .as_ref()
+                            .filter(|event| event.kind == Kind::EventDeletion);
+                        if liked {
+                            let withdrawn = read.withdrawals(&events.iter().collect::<Vec<_>>())?;
+                            if deletion.is_none()
+                                && events.iter().any(|event| !withdrawn.contains(&event.id))
+                            {
+                                return Ok(None);
+                            }
+                            // Reusing a timestamp can recreate an already withdrawn reaction ID.
+                            let created = events
+                                .iter()
+                                .chain(deletion)
+                                .map(|event| event.created_at.as_secs().saturating_add(1))
+                                .fold(Timestamp::now().as_secs(), u64::max);
+                            let builder = ReactionBuilder::new(&post, "+")
+                                .into_event_builder()
+                                .custom_created_at(Timestamp::from_secs(created));
+                            return Ok(Some((builder.finalize_unsigned(account), BTreeSet::new())));
+                        }
+                        if let Some(event) = prior.filter(is_like) {
+                            events.push(event);
+                        } else {
+                            destinations.clear();
+                        }
+                        let withdrawn = read.withdrawals(&events.iter().collect::<Vec<_>>())?;
+                        let created = events
+                            .iter()
+                            .map(|event| event.created_at.as_secs())
+                            .fold(Timestamp::now().as_secs(), u64::max);
+                        let ids = events
+                            .into_iter()
+                            .map(|event| event.id)
+                            .filter(|id| !withdrawn.contains(id))
+                            .collect::<BTreeSet<_>>();
+                        if ids.is_empty() {
+                            return Ok(None);
+                        }
+                        let tags = ids.into_iter().map(Tag::event);
+                        let builder = EventBuilder::new(Kind::EventDeletion, "")
+                            .tags(tags)
+                            .custom_created_at(Timestamp::from_secs(created))
+                            .tag(Tag::parse(["k", "7"]).map_err(|_| SocialError::InvalidEvent)?);
+                        Ok(Some((builder.finalize_unsigned(account), destinations)))
+                    })
+                    .await?;
+                let Some((unsigned, destinations)) = prepared else {
+                    return Ok(None);
+                };
+                crate::protocol::validate_unsigned(&unsigned)?;
+                let receipt = if destinations.is_empty() {
+                    session
+                        .enqueue_with_discovery(&network, &operation, &token, &request, &unsigned)
+                        .await?
+                } else {
+                    session
+                        .enqueue_to(&operation, &token, &request, &unsigned, destinations)
+                        .await?
+                };
+                Ok(Some(receipt))
+            },
+        )
+        .await
+    }
+
     async fn publish_action(
         self: Arc<Self>,
         token: String,
@@ -495,7 +624,7 @@ impl SocialSession {
                     .with_store(&operation, |store| check_visibility(store))
                     .await?;
                 let mut relay_coverage = Vec::new();
-                if matches!(lookup, ProfileLookup::Refresh) {
+                if !matches!(lookup, ProfileLookup::CacheOnly) {
                     let routes = session
                         .with_store(&operation, |store| {
                             crate::routing::Routing::load(store, &[author])
@@ -511,18 +640,41 @@ impl SocialSession {
                     let filter = Filter::new()
                         .author(author)
                         .kinds([Kind::Metadata, Kind::ContactList]);
-                    relay_coverage = crate::sync::read_interactive(
+                    let profile = crate::sync::read_interactive(
                         &session,
                         &network,
                         targets.into_keys(),
-                        &[filter],
+                        std::slice::from_ref(&filter),
                         &operation,
-                    )
-                    .await;
+                    );
+                    if matches!(lookup, ProfileLookup::RefreshWithFollowers) {
+                        let followers = Filter::new()
+                            .kind(Kind::ContactList)
+                            .pubkey(author)
+                            .limit(128);
+                        let (profile_coverage, follower_coverage) = tokio::join!(
+                            profile,
+                            crate::sync::read_interactive(
+                                &session,
+                                &network,
+                                routes.public_sample_relays().map(str::to_owned),
+                                std::slice::from_ref(&followers),
+                                &operation
+                            )
+                        );
+                        relay_coverage = profile_coverage;
+                        relay_coverage.extend(follower_coverage);
+                    } else {
+                        relay_coverage = profile.await;
+                    }
                 }
                 session
                     .with_store(&operation, |store| {
                         check_visibility(store)?;
+                        let hidden_authors = store
+                            .moderation
+                            .hidden_authors()
+                            .ok_or(SocialError::ModerationUnavailable)?;
                         let (read, graph) = graph::read_graph(
                             store,
                             account,
@@ -538,7 +690,13 @@ impl SocialSession {
                         };
                         Ok(ProfileView {
                             profile: crate::presentation::profile(author, metadata.as_ref()),
-                            relationship: graph.relationship(&read, author, account)?,
+                            relationship: graph.relationship(
+                                &read,
+                                author,
+                                account,
+                                Some(&hidden_authors),
+                                &operation,
+                            )?,
                             relay_coverage,
                         })
                     })

@@ -119,6 +119,134 @@ struct TestAccount {
     _root: TempDir,
 }
 
+#[rstest]
+#[tokio::test]
+async fn profile_refresh_discovers_observed_followers_from_configured_read_relays(
+    #[future(awt)] account: TestAccount,
+) {
+    let target = Keys::generate().public_key();
+    let follower = Keys::generate();
+    let followed = EventBuilder::new(Kind::ContactList, "")
+        .tag(Tag::public_key(target))
+        .finalize(&follower)
+        .unwrap();
+    let relay = TestRelay::run(History::Eose, vec![followed], false).await;
+    let session = account.session;
+    session
+        .clone()
+        .configure_relays(vec![RelayConfig {
+            url: relay.url.clone(),
+            read: true,
+            write: false,
+            discovery: false,
+        }])
+        .await
+        .unwrap();
+
+    let request = |kind| {
+        serde_json::json!({
+            "kind": kind,
+            "public_key": target.to_hex(),
+            "direction": "followers",
+            "refresh": true,
+        })
+        .to_string()
+    };
+    let followers = || async {
+        let json = session
+            .clone()
+            .browse_json(request("connections"), SocialCancellation::new())
+            .await
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["public_keys"].clone()
+    };
+    assert_eq!(followers().await, serde_json::json!([]));
+    session
+        .clone()
+        .browse_json(request("profile"), SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        followers().await,
+        serde_json::json!([follower.public_key().to_hex()])
+    );
+    account.engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn embedded_reference_is_cache_only_and_retires_muted_content(
+    #[future(awt)] account: TestAccount,
+) {
+    let writer = Keys::generate();
+    let event = EventBuilder::new(
+        Kind::TextNote,
+        "A shared public post https://blossom.example/photo.jpg",
+    )
+    .tag(
+        Tag::parse([
+            "imeta",
+            "url https://blossom.example/photo.jpg",
+            "m image/jpeg",
+            "x 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "size 120",
+        ])
+        .unwrap(),
+    )
+    .finalize(&writer)
+    .unwrap();
+    let mut relay = TestRelay::run(History::Eose, vec![event.clone()], false).await;
+    let session = account.session;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let target = serde_json::json!({ "Event": { "id": event.id.to_hex() } });
+    let read = || async {
+        let request = serde_json::json!({ "kind": "reference", "target": target });
+        let json = session
+            .clone()
+            .browse_json(request.to_string(), SocialCancellation::new())
+            .await
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()
+    };
+    let window = session
+        .clone()
+        .open_browsing_thread(target.to_string(), 1, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert!(read().await["preview"].is_null());
+    session
+        .clone()
+        .ingest_event(event.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let published = read().await;
+    assert_eq!(published["preview"]["visibility"], "visible");
+    assert_eq!(published["preview_attachment"]["mime_type"], "image/jpeg");
+    session
+        .clone()
+        .set_moderation_settings(boop_social::ModerationSettings {
+            muted_authors: vec![writer.public_key().to_hex()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let muted = read().await;
+    assert_eq!(muted["preview"]["visibility"], "muted");
+    assert!(muted["preview"]["excerpt"].is_null());
+    assert!(muted["preview_attachment"].is_null());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), relay.requests.recv())
+            .await
+            .is_err()
+    );
+    window.close_window();
+    account.engine.shutdown().await.unwrap();
+}
+
 #[fixture]
 async fn account(#[default(2500)] timeout_ms: u32, root: TempDir) -> TestAccount {
     let signer = Arc::new(TestSigner(Keys::generate()));
@@ -2472,12 +2600,146 @@ async fn editor_publishes_a_restored_poll_and_article_using_draft_revisions(
 
 #[rstest]
 #[tokio::test]
+async fn unlike_withdraws_only_ones_own_like_and_a_relike_survives(
+    #[future(awt)] account: TestAccount,
+) {
+    let TestAccount {
+        session, signer, ..
+    } = account;
+    let author = Keys::generate();
+    let event = note(&author, Timestamp::now().as_secs(), "like target");
+    let other_like = discover_reaction(&author, &event, "+");
+    let own_emoji = discover_reaction(&signer.0, &event, "🔥");
+    for item in [&event, &other_like, &own_emoji] {
+        session
+            .clone()
+            .ingest_event(item.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    let relay = TestRelay::run(History::Eose, Vec::new(), false).await;
+    let mut read_only = write_relay(relay.url.clone());
+    read_only.write = false;
+    session
+        .clone()
+        .configure_relays(vec![read_only])
+        .await
+        .unwrap();
+    let request = serde_json::json!({
+        "kind": "set_like",
+        "target": { "Event": { "id": event.id.to_hex() } },
+        "token": "like",
+        "liked": true,
+        "previous": null,
+    });
+    let unavailable = session
+        .clone()
+        .action_json(request.to_string(), SocialCancellation::new())
+        .await;
+    assert!(
+        matches!(unavailable, Err(SocialError::NoWriteRelays)),
+        "{unavailable:?}"
+    );
+    session
+        .clone()
+        .configure_relays(vec![write_relay(relay.url.clone())])
+        .await
+        .unwrap();
+
+    let set_like = |token: &'static str, liked, previous: Option<&'static str>| {
+        let session = Arc::clone(&session);
+        let id = event.id.to_hex();
+        async move {
+            session
+                .clone()
+                .action_json(
+                    serde_json::json!({
+                        "kind": "set_like",
+                        "target": { "Event": { "id": id } },
+                        "token": token,
+                        "liked": liked,
+                        "previous": previous,
+                    })
+                    .to_string(),
+                    SocialCancellation::new(),
+                )
+                .await
+                .unwrap();
+            let receipt = await_publication(&session, token, Duration::from_secs(8), |receipt| {
+                receipt.state == PublicationState::Acknowledged && !receipt.local_cache_pending
+            })
+            .await;
+            Event::from_json(
+                session
+                    .cached_event_json(receipt.event_id.unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    let like = set_like("like", true, None).await;
+    assert_eq!(like.kind, Kind::Reaction);
+    assert_eq!(like.content, "+");
+    let deletion = set_like("unlike", false, Some("like")).await;
+    assert_eq!(deletion.kind, Kind::EventDeletion);
+    assert_eq!(deletion.pubkey, signer.0.public_key());
+    assert_eq!(deletion.tags.event_ids().collect::<Vec<_>>(), [like.id]);
+    deletion.verify().unwrap();
+
+    let read_likes = || {
+        session.clone().engagement_details(
+            boop_social::ContentTarget::Event {
+                id: event.id.to_hex(),
+            },
+            boop_social::EngagementDetailKind::Likes,
+            10,
+            false,
+            SocialCancellation::new(),
+        )
+    };
+    let after_removal = read_likes().await.unwrap();
+    assert_eq!(after_removal.entries.len(), 1);
+    assert_eq!(after_removal.entries[0].event_id, other_like.id.to_hex());
+
+    let relike = set_like("relike", true, Some("unlike")).await;
+    assert_ne!(like.id, relike.id);
+    let after_relike = read_likes().await.unwrap();
+    assert_eq!(after_relike.entries.len(), 2);
+    assert!(
+        after_relike
+            .entries
+            .iter()
+            .any(|entry| entry.event_id == relike.id.to_hex())
+    );
+    let other_device = discover_reaction(&signer.0, &event, "");
+    session
+        .clone()
+        .ingest_event(other_device.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let deletion = set_like("unlike-existing", false, None).await;
+    assert_eq!(
+        deletion.tags.event_ids().collect::<BTreeSet<_>>(),
+        BTreeSet::from([relike.id, other_device.id])
+    );
+    let remaining = read_likes().await.unwrap();
+    assert_eq!(remaining.entries.len(), 1);
+    assert_eq!(remaining.entries[0].event_id, other_like.id.to_hex());
+}
+
+#[rstest]
+#[tokio::test]
 async fn report_is_confirmed_bound_to_author_and_idempotent_after_cache_reset(
     #[future(awt)] account: TestAccount,
 ) {
     use boop_social::{ReportReason, ReportRequest};
     let TestAccount {
-        engine, session, ..
+        engine,
+        session,
+        signer,
+        ..
     } = account;
     let author = Keys::generate();
     let event = note(&author, Timestamp::now().as_secs(), "reported event");
@@ -2538,11 +2800,59 @@ async fn report_is_confirmed_bound_to_author_and_idempotent_after_cache_reset(
         .unwrap();
     let report = Event::from_json(json).unwrap();
     assert_eq!(report.kind.as_u16(), 1984);
+    assert_eq!(report.pubkey, signer.0.public_key());
+    report.verify().unwrap();
     assert_eq!(
         report.tags[0].as_slice(),
         ["p", &author.public_key().to_hex()]
     );
     assert_eq!(report.tags[1].as_slice(), ["e", &event.id.to_hex(), "spam"]);
+
+    session
+        .clone()
+        .action_json(
+            serde_json::json!({
+                "kind": "report",
+                "token": "profile-report",
+                "author": author.public_key().to_hex(),
+                "event_id": null,
+                "reason": "impersonation",
+                "details": "",
+                "confirmed": true,
+            })
+            .to_string(),
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let profile_receipt = await_publication(
+        &session,
+        "profile-report",
+        Duration::from_secs(8),
+        |publication| {
+            publication.state == PublicationState::Acknowledged && !publication.local_cache_pending
+        },
+    )
+    .await;
+    let profile_report = Event::from_json(
+        session
+            .clone()
+            .cached_event_json(profile_receipt.event_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(profile_report.kind.as_u16(), 1984);
+    assert_eq!(profile_report.pubkey, signer.0.public_key());
+    profile_report.verify().unwrap();
+    assert_eq!(profile_report.tags.len(), 1);
+    assert_eq!(
+        profile_report.tags[0].as_slice(),
+        ["p", &author.public_key().to_hex(), "impersonation"]
+    );
+    assert!(profile_report.content.is_empty());
+
     session.clone().reset_cache().await.unwrap();
     let repeat = session
         .submit_report(
@@ -2782,6 +3092,35 @@ async fn follow_list_edges_beyond_128_are_used_and_budget_is_reported(
             .await
             .unwrap();
     }
+    let mut expected_shared = vec![
+        follows.first().unwrap().public_key().to_hex(),
+        follows.last().unwrap().public_key().to_hex(),
+    ];
+    expected_shared.sort_unstable();
+    let shared = session
+        .clone()
+        .graph_connections(
+            second_degree.to_hex(),
+            boop_social::GraphDirection::Shared,
+            10,
+            None,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shared.public_keys, expected_shared);
+    assert_eq!(shared.observed_total, 2);
+    let profile = session
+        .clone()
+        .profile(
+            follows.last().unwrap().public_key().to_hex(),
+            boop_social::ProfileLookup::CacheOnly,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(profile.relationship.following_count, 1);
+    assert_eq!(profile.relationship.followers_count, 1);
     let discovery = session
         .clone()
         .discover_candidates(SocialCancellation::new())

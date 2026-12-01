@@ -1,12 +1,13 @@
 import { BlankStack } from "react-native-screen-transitions/expo-router";
 import { useNavigationMotion } from "@/components/navigation/motion";
 import { navigationScene } from "@/components/navigation/scene";
-import { useChatsEnabled } from "@/services/local-context";
+import { useChatsEnabled, useFeatureEnabled } from "@/services/local-context";
 
 export const unstable_settings = { anchor: "index" };
 
 export default function SettingsLayout() {
   const chatsEnabled = useChatsEnabled();
+  const socialEnabled = useFeatureEnabled("social");
   const { push } = useNavigationMotion();
 
   return (
@@ -17,6 +18,9 @@ export default function SettingsLayout() {
         name="identity-keys"
         options={{ gestureEnabled: false }}
       />
+      <BlankStack.Protected guard={socialEnabled}>
+        <BlankStack.Screen name="privacy/social-moderation" />
+      </BlankStack.Protected>
       <BlankStack.Protected guard={chatsEnabled}>
         <BlankStack.Screen name="identity/backup" />
         <BlankStack.Screen name="language/translation/index" />

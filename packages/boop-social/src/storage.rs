@@ -371,6 +371,7 @@ pub(crate) struct AccountStore {
     pub(crate) lists: crate::lists::ListCache,
     pub(crate) private_list_revision: Arc<AtomicU64>,
     pub(crate) notification_revision: watch::Sender<u64>,
+    pub(crate) notification_delivery: watch::Sender<bool>,
     pub(crate) personalization_revision: Arc<AtomicU64>,
     pub(crate) personalization_changes: watch::Sender<u64>,
 }
@@ -667,8 +668,8 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        const SCHEMA_VERSION: u32 = 12;
-        if !matches!(version, 0 | 9 | 10 | 11 | SCHEMA_VERSION) {
+        const SCHEMA_VERSION: u32 = 13;
+        if !matches!(version, 0 | 9 | 10 | 11 | 12 | SCHEMA_VERSION) {
             return Err(SocialError::UnsupportedSchema);
         }
         private
@@ -694,7 +695,10 @@ impl AccountStore {
             if version < 11 {
                 crate::personalization::migrate(&schema)?;
             }
-            crate::media_cache::migrate(&schema)?;
+            if version < 12 {
+                crate::media_cache::migrate(&schema)?;
+            }
+            crate::notifications::migrate_delivery(&schema)?;
             schema
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(private_error)?;
@@ -720,6 +724,8 @@ impl AccountStore {
         }
         let changes = watch::channel(0).0;
         let notification_revision = watch::channel(0).0;
+        let notification_delivery =
+            watch::channel(crate::notifications::delivery_enabled(&private)?).0;
         let personalization_changes = watch::channel(0).0;
         let signals = StoreSignals {
             changes: changes.clone(),
@@ -765,6 +771,7 @@ impl AccountStore {
             lists: Default::default(),
             private_list_revision: Arc::default(),
             notification_revision,
+            notification_delivery,
             personalization_revision: Arc::default(),
             personalization_changes,
         })
@@ -1260,8 +1267,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn personalization_migration_preserves_existing_encrypted_account_state() {
-        for version in [9, 10, 11] {
+    fn migrations_preserve_existing_encrypted_account_state() {
+        for version in [9, 10, 11, 12] {
             let dir = tempfile::tempdir().unwrap();
             let keys = Keys::generate();
             let account = keys.public_key().to_hex();
@@ -1279,8 +1286,14 @@ mod tests {
                 .unwrap();
             store
                 .private
-                .execute_batch("DROP TABLE public_media_cache;")
+                .execute_batch("DROP TABLE social_notification_preferences;")
                 .unwrap();
+            if version < 12 {
+                store
+                    .private
+                    .execute_batch("DROP TABLE public_media_cache;")
+                    .unwrap();
+            }
             if version < 11 {
                 store
                     .private
@@ -1317,6 +1330,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(retained, draft);
+            assert!(!*upgraded.notification_delivery.borrow());
             assert!(
                 upgraded
                     .private

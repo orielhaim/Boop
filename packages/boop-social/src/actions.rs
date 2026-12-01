@@ -2,15 +2,21 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::moderation::ModerationChange;
 use crate::{
     ContentTarget, DraftContent, EngagementDetailKind, IdentityBase, IdentityMutationOutcome,
-    ListAddress, ListChange, PublicMediaLimits, PublicMediaSource, Publication, SocialCancellation,
-    SocialError, SocialReaction, SocialSession,
+    ListAddress, ListChange, ModerationSettings, PublicMediaLimits, PublicMediaSource, Publication,
+    ReportReason, ReportRequest, SocialCancellation, SocialError, SocialReaction, SocialSession,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Request {
+    NotificationDeviceAlerts,
+    SetNotificationDeviceAlerts {
+        enabled: bool,
+    },
+    RetryNotificationDelivery,
     Drafts,
     ReadDraft {
         id: String,
@@ -50,6 +56,12 @@ enum Request {
         target: ContentTarget,
         reaction: SocialReaction,
         token: String,
+    },
+    SetLike {
+        target: ContentTarget,
+        liked: bool,
+        token: String,
+        previous: Option<String>,
     },
     Repost {
         target: ContentTarget,
@@ -93,6 +105,21 @@ enum Request {
         change: ListChange,
         token: String,
     },
+    ModerationSettings,
+    SetModerationSettings {
+        settings: ModerationSettings,
+    },
+    ModerationUpdate {
+        change: ModerationChange,
+    },
+    Report {
+        token: String,
+        author: String,
+        event_id: Option<String>,
+        reason: ReportReason,
+        details: String,
+        confirmed: bool,
+    },
 }
 
 fn revision(value: &str) -> Result<u64, SocialError> {
@@ -121,6 +148,17 @@ impl SocialSession {
     ) -> Result<String, SocialError> {
         use crate::browsing::{read_limited, write};
         match read_limited(&request_json, 48 * 1024)? {
+            Request::NotificationDeviceAlerts => {
+                write(self.notification_device_alerts(None, cancellation).await?)
+            }
+            Request::SetNotificationDeviceAlerts { enabled } => write(
+                self.notification_device_alerts(Some(enabled), cancellation)
+                    .await?,
+            ),
+            Request::RetryNotificationDelivery => {
+                self.retry_notification_delivery().await?;
+                write(())
+            }
             Request::Drafts => write(self.editor_drafts().await?),
             Request::ReadDraft { id } => write(self.read_draft(id).await?),
             Request::CreateDraft { content } => write(self.create_draft(content).await?),
@@ -224,6 +262,34 @@ impl SocialSession {
                     .record_personalization_target_for_mutation(token, target, delta, cancellation)
                     .await;
                 write(publication)
+            }
+            Request::SetLike {
+                target,
+                liked,
+                token,
+                previous,
+            } => {
+                let receipt = self
+                    .clone()
+                    .set_like(
+                        token.clone(),
+                        target.clone(),
+                        liked,
+                        previous,
+                        cancellation.clone(),
+                    )
+                    .await?;
+                if liked && receipt.is_some() {
+                    self.clone()
+                        .record_personalization_target_for_mutation(
+                            token,
+                            target,
+                            2.0,
+                            cancellation,
+                        )
+                        .await;
+                }
+                write(receipt)
             }
             Request::Repost { target, token } => {
                 let publication = self
@@ -350,6 +416,36 @@ impl SocialSession {
                 }
                 write(receipt(outcome))
             }
+            Request::ModerationSettings => write(self.clone().moderation_settings().await?),
+            Request::SetModerationSettings { settings } => {
+                self.clone().set_moderation_settings(settings).await?;
+                write(serde_json::json!({}))
+            }
+            Request::ModerationUpdate { change } => {
+                self.clone().update_moderation(change, cancellation).await?;
+                write(serde_json::json!({}))
+            }
+            Request::Report {
+                token,
+                author,
+                event_id,
+                reason,
+                details,
+                confirmed,
+            } => write(
+                self.submit_report(
+                    token,
+                    ReportRequest {
+                        author,
+                        event_id,
+                        reason,
+                        details,
+                        confirmed,
+                    },
+                    cancellation,
+                )
+                .await?,
+            ),
         }
     }
 

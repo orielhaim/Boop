@@ -1,6 +1,14 @@
 import { randomUUID } from "expo-crypto";
-import { neventEncode } from "nostr-tools/nip19";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { TFunction } from "i18next";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -16,6 +24,7 @@ import {
   GlassSheetTitle,
 } from "@/components/glassyui/glass-sheet";
 import { ActionMenu, type ActionMenuProps } from "@/components/ui/action-menu";
+import { NumberFlow } from "@/components/ui/molecules/number-flow";
 import { usePersonIdentity } from "@/components/people/use-person";
 import { ListRow } from "@/components/ui/list-group";
 import type { IconName } from "@/components/ui/icon";
@@ -27,12 +36,14 @@ import {
   tapFeedback,
 } from "@/components/ui/kit";
 import { useTheme } from "@/theme";
+import { mediaMaterial } from "@/theme/tokens";
 import { useDialog, type DialogAction } from "@/components/ui/dialog";
 import {
   socialAction,
   type SocialEngagementDetails,
   type SocialListAddress,
   type SocialPublication,
+  type SocialReportReason,
 } from "@/core/social/mutations";
 import { SocialBridgeError } from "@/core/social/errors";
 import { browseSocial } from "@/core/social/native";
@@ -43,6 +54,8 @@ import type {
 } from "@/core/social/native";
 import { useSocialNavigation } from "./navigation";
 import { useSocialSession } from "./use-window";
+import { postReference, ShareToChat } from "./share-to-chat";
+import { useChatsEnabled, useLocal } from "@/services/local-context";
 
 export function targetForPost(post: SocialPost): SocialTarget {
   return post.coordinate
@@ -108,12 +121,87 @@ function definitiveFailure(error: unknown) {
     [
       "SocialInvalidArgument",
       "SocialInvalidConfiguration",
+      "SocialNoWriteRelays",
       "SocialInvalidEvent",
       "SocialInvalidSignature",
       "SocialPublicationConflict",
       "SocialIdentityConflict",
     ].includes(error.code)
   );
+}
+
+type ReportTarget = { author: string; eventId?: string };
+type ReportChoice = SocialReportReason | "csae";
+type SocialAuthorMenuAction = ActionMenuProps["actions"][number] & {
+  id: string;
+};
+
+function reportOnNostr(
+  dialog: ReturnType<typeof useDialog>,
+  t: TFunction<"social">,
+  session: SocialSessionHandle,
+  target: ReportTarget,
+) {
+  const reasons: ReportChoice[] = [
+    "nudity",
+    "malware",
+    "profanity",
+    "illegal",
+    "spam",
+    "impersonation",
+    "csae",
+    "other",
+  ];
+  void dialog.show({
+    title: t("post.reportReasonTitle"),
+    actions: [
+      { label: t("cancel"), tone: "cancel" },
+      ...reasons.map((reason) => ({
+        label: t(`post.reportReason.${reason}`),
+        onSelect: () => confirmPublicReport(dialog, t, session, target, reason),
+      })),
+    ],
+  });
+}
+
+function confirmPublicReport(
+  dialog: ReturnType<typeof useDialog>,
+  t: TFunction<"social">,
+  session: SocialSessionHandle,
+  target: ReportTarget,
+  reason: ReportChoice,
+) {
+  void dialog.show({
+    title: t("post.publicReportTitle"),
+    message: t("post.publicReportHelp"),
+    dismissible: false,
+    actions: [
+      { label: t("cancel"), tone: "cancel" },
+      {
+        label: t("post.reportOnNostr"),
+        tone: "danger",
+        onSelect: async () => {
+          try {
+            await socialAction(session, {
+              kind: "report",
+              token: randomUUID(),
+              author: target.author,
+              event_id: target.eventId ?? null,
+              reason: reason === "csae" ? "illegal" : reason,
+              details: "",
+              confirmed: true,
+            });
+            await dialog.show({
+              title: t("post.reportSubmitted"),
+              tone: "info",
+            });
+          } catch {
+            await dialog.show({ title: t("post.reportFailed"), tone: "error" });
+          }
+        },
+      },
+    ],
+  });
 }
 
 export const POST_MENU_SIZE = 44;
@@ -166,6 +254,7 @@ function PostInteractions({
     [locale],
   );
   const dialog = useDialog();
+  const chatsEnabled = useChatsEnabled();
   const navigation = useSocialNavigation();
   const [busy, setBusy] = useState(false);
   const [details, setDetails] = useState<SocialEngagementDetails>();
@@ -173,6 +262,8 @@ function PostInteractions({
   const [tray, setTray] = useState<PostTray>();
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareMounted, setShareMounted] = useState(false);
   const [lockedActions, setLockedActions] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -199,9 +290,25 @@ function PostInteractions({
     poll?.choices.some(({ selected: voted }) => voted) ||
     optimisticActions.has("vote"),
   );
-  const observedLike =
-    post.engagement.your_reactions.some(({ text }) => text === "❤️") ||
-    optimisticActions.has("like");
+  const observedLike = post.engagement.your_reactions.some(
+    ({ text }) => text === "❤️",
+  );
+  const { postLikes } = useLocal();
+  const likeKey = post.coordinate ?? post.id;
+  const queuedLike = useSyncExternalStore(
+    useCallback(
+      (listener) => postLikes.subscribe(likeKey, listener),
+      [postLikes, likeKey],
+    ),
+    useCallback(() => postLikes.get(likeKey), [postLikes, likeKey]),
+  );
+  const optimisticLike =
+    typeof queuedLike === "boolean" ? queuedLike : undefined;
+  const likeUnavailable = queuedLike === "unavailable";
+  const liked = session ? (optimisticLike ?? observedLike) : observedLike;
+  useEffect(() => {
+    if (session && active && visible) postLikes.observe(likeKey, observedLike);
+  }, [postLikes, likeKey, session, active, visible, observedLike]);
 
   useEffect(() => {
     if (pollDeadline === null || !visible) return;
@@ -409,22 +516,6 @@ function PostInteractions({
     }
   }
 
-  function like() {
-    if (!session || observedLike || lockedActions.has("like")) return;
-    void act(
-      () =>
-        submitAction("like", (token) =>
-          socialAction(session, {
-            kind: "react",
-            target,
-            reaction: { kind: "like" },
-            token,
-          }),
-        ),
-      "like",
-    );
-  }
-
   function publishRepost(signal?: AbortSignal) {
     if (
       !session ||
@@ -610,7 +701,7 @@ function PostInteractions({
     post.engagement.your_repost || optimisticActions.has("repost");
   const canRepost =
     canMutate && !busy && !reposted && !lockedActions.has("repost");
-  const likeCount =
+  const knownLikes =
     post.engagement.reactions.find(({ reaction }) => reaction.text === "❤️")
       ?.known_count ?? 0;
   const otherReactions =
@@ -622,25 +713,39 @@ function PostInteractions({
   const canHide = canInteract && !busy && !recommendationHidden;
   return (
     <>
-      {!media && session && allowHideRecommendation ? (
+      {session ? (
         <ActionMenu
           label={t("post.moreActions")}
           style={menuStyle}
           actions={[
-            {
-              id: "hide",
-              title: t("post.notInterested"),
-              icon: "subtract",
-              attributes: { disabled: !canHide },
-            },
+            ...(allowHideRecommendation
+              ? [
+                  {
+                    id: "hide",
+                    title: t("post.notInterested"),
+                    icon: "subtract" as const,
+                    attributes: { disabled: !canHide },
+                  },
+                ]
+              : []),
+            { id: "report", title: t("post.reportOnNostr"), icon: "report" },
           ]}
           mountOnOpen
           onSelect={(id) => {
             if (id === "hide" && canHide) void hideRecommendation();
+            else if (id === "report" && active)
+              reportOnNostr(dialog, t, session, {
+                author: post.author.public_key,
+                eventId: post.id,
+              });
           }}
         >
           <View style={styles.overflowButton}>
-            <Icon name="moreVertical" size={20} />
+            <Icon
+              name="moreVertical"
+              size={20}
+              color={media ? "#B0C3FF" : colors.muted}
+            />
           </View>
         </ActionMenu>
       ) : null}
@@ -741,15 +846,25 @@ function PostInteractions({
         />
         <CountedPostAction
           icon="heart"
-          label={t("post.like")}
-          count={likeCount}
+          label={t(
+            likeUnavailable
+              ? "post.likeUnavailable"
+              : liked
+                ? "post.unlike"
+                : "post.like",
+          )}
+          count={Math.max(0, knownLikes + Number(liked) - Number(observedLike))}
+          initialCount={optimisticLike !== undefined ? knownLikes : undefined}
           formats={countFormats}
-          active={observedLike}
-          disabled={
-            !canMutate || busy || observedLike || lockedActions.has("like")
+          active={liked}
+          disabled={!canInteract || likeUnavailable}
+          onPress={() => {
+            if (session && routeActive.current)
+              postLikes.toggle(likeKey, target, observedLike);
+          }}
+          longPressLabel={
+            canInteract && !likeUnavailable ? t("post.viewLikes") : undefined
           }
-          onPress={like}
-          longPressLabel={canInteract ? t("post.viewLikes") : undefined}
           onLongPress={() => void openTray("likes")}
           media={Boolean(media)}
         />
@@ -790,27 +905,34 @@ function PostInteractions({
             iconColor={media ? colors.onMedia : undefined}
           />
         </View>
-        {media || detail ? (
-          <View style={media ? styles.mediaIconSlot : styles.iconSlot}>
-            <IconButton
-              icon="share"
-              label={t("media.sharePost")}
-              disabled={detail && !canInteract}
-              tone="plain"
-              iconSize={20}
-              iconColor={media ? colors.onMedia : undefined}
-              onPress={
-                media?.share ??
-                (() => {
-                  void Share.share({
-                    message: "nostr:" + neventEncode({ id: post.id }),
-                  }).catch(() => {});
-                })
-              }
-            />
-          </View>
-        ) : null}
+        <View style={media ? styles.mediaIconSlot : styles.iconSlot}>
+          <IconButton
+            icon="share"
+            label={t("media.sharePost")}
+            disabled={detail && !canInteract}
+            tone="plain"
+            iconSize={20}
+            iconColor={media ? colors.onMedia : undefined}
+            onPress={() => {
+              if (chatsEnabled) {
+                setShareMounted(true);
+                setShareOpen(true);
+              } else
+                void Share.share({ message: postReference(post) }).catch(
+                  () => {},
+                );
+            }}
+          />
+        </View>
       </View>
+      {shareMounted ? (
+        <ShareToChat
+          post={post}
+          open={shareOpen}
+          onOpenChange={setShareOpen}
+          onDismiss={() => setShareMounted(false)}
+        />
+      ) : null}
       {pendingAction ? (
         <Pressable
           accessibilityRole="button"
@@ -1011,6 +1133,89 @@ export function SocialFollowButton(props: FollowProps) {
       session={session}
     />
   );
+}
+
+export function useSocialAuthorModerationMenu(publicKey: string) {
+  const { t } = useTranslation("social");
+  const dialog = useDialog();
+  const { session } = useSocialSession();
+  const identity = `${session?.generation ?? "inactive"}:${publicKey}`;
+  const [muteState, setMuteState] = useState<
+    { identity: string; muted: boolean } | undefined
+  >();
+  const [busyIdentity, setBusyIdentity] = useState<string>();
+  const muted = muteState?.identity === identity ? muteState.muted : undefined;
+  const busy = busyIdentity === identity;
+
+  useEffect(() => {
+    if (!session) return;
+    let current = true;
+    void socialAction(session, { kind: "moderation_settings" })
+      .then((settings) => {
+        if (current)
+          setMuteState({
+            identity,
+            muted: settings.muted_authors.includes(publicKey),
+          });
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [identity, publicKey, session]);
+
+  async function toggleMute() {
+    if (!session || muted === undefined || busy) return;
+    setBusyIdentity(identity);
+    try {
+      await socialAction(session, {
+        kind: "moderation_update",
+        change: {
+          kind: "list_entry",
+          list: "muted_authors",
+          value: publicKey,
+          present: !muted,
+        },
+      });
+      setMuteState({ identity, muted: !muted });
+    } catch {
+      await dialog.show({
+        title: t("post.moderationSaveFailed"),
+        tone: "error",
+      });
+    } finally {
+      setBusyIdentity((current) =>
+        current === identity ? undefined : current,
+      );
+    }
+  }
+
+  const actions: SocialAuthorMenuAction[] = session
+    ? [
+        {
+          id: "mute",
+          title:
+            muted === undefined
+              ? t("post.moderationSettingsUnavailable")
+              : muted
+                ? t("post.unmuteAuthor")
+                : t("post.muteAuthor"),
+          icon: "speakerOff",
+          attributes: { disabled: muted === undefined || busy },
+        },
+        { id: "report", title: t("post.reportOnNostr"), icon: "report" },
+      ]
+    : [];
+  return {
+    actions,
+    label: t("post.moreActions"),
+    onSelect(id: string) {
+      if (id === "mute") void toggleMute();
+      else if (id === "report" && session)
+        reportOnNostr(dialog, t, session, { author: publicKey });
+    },
+    session,
+  };
 }
 
 function FollowButton({
@@ -1233,6 +1438,7 @@ function CountedPostAction({
   icon,
   label,
   count,
+  initialCount,
   formats,
   active = false,
   disabled,
@@ -1244,6 +1450,7 @@ function CountedPostAction({
   icon: IconName;
   label: string;
   count: number;
+  initialCount?: number;
   formats: { full: Intl.NumberFormat; compact: Intl.NumberFormat };
   active?: boolean;
   disabled: boolean;
@@ -1263,6 +1470,7 @@ function CountedPostAction({
         }
       : undefined;
   const unavailable = disabled && !openDetails;
+  const liked = icon === "heart" && active;
   const color = active
     ? media
       ? "#B0C3FF"
@@ -1270,6 +1478,15 @@ function CountedPostAction({
     : media
       ? colors.onMedia
       : colors.muted;
+  const iconColor = liked
+    ? media
+      ? mediaMaterial.liked
+      : colors.liked
+    : color;
+  const actionColor =
+    icon === "heart" && unavailable ? colors.muted : iconColor;
+  const countColor =
+    liked && media && !unavailable ? colors.onMedia : actionColor;
   return (
     <Pressable
       accessibilityRole="button"
@@ -1299,15 +1516,31 @@ function CountedPostAction({
       style={({ pressed }) => [
         styles.countedAction,
         media && styles.mediaCountedAction,
+        icon === "heart" && unavailable && styles.unavailableAction,
         pressed && styles.actionPressed,
       ]}
     >
-      <Icon name={icon} size={20} color={color} />
-      {count > 0 ? (
+      <Icon
+        name={icon}
+        size={20}
+        color={actionColor}
+        weight={liked ? "fill" : undefined}
+      />
+      {initialCount !== undefined ? (
+        <NumberFlow
+          value={count}
+          initialValue={initialCount}
+          format={formats.compact}
+          fontSize={13}
+          fontWeight="400"
+          color={countColor}
+          style={styles.actionCount}
+        />
+      ) : count > 0 ? (
         <Ink
           kind="caption"
           numberOfLines={1}
-          style={[styles.actionCount, { color }]}
+          style={[styles.actionCount, { color: countColor }]}
         >
           {displayCount}
         </Ink>
@@ -1351,6 +1584,7 @@ const styles = StyleSheet.create(({ colors, space }) => ({
   iconSlot: { flex: 1, minWidth: 46, alignItems: "center" },
   actionCount: { flexShrink: 1 },
   actionPressed: { opacity: 0.6 },
+  unavailableAction: { opacity: 0.45 },
   overflowButton: {
     width: POST_MENU_SIZE,
     height: POST_MENU_SIZE,

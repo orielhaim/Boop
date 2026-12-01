@@ -136,6 +136,13 @@ pub struct ContentReference {
     pub preview: Option<PostPreview>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CachedReference {
+    pub target: ContentTarget,
+    pub preview: Option<PostPreview>,
+    pub preview_attachment: Option<MediaAttachment>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostKind {
@@ -716,6 +723,43 @@ impl<'a> ReadView<'a> {
             Target::Address(address) => self.latest(address),
             Target::External(_) => Ok(None),
         }
+    }
+
+    pub(crate) fn cached_reference(
+        &self,
+        value: &ContentTarget,
+    ) -> Result<CachedReference, SocialError> {
+        let target = Target::parse(value)?;
+        let Some(event) = self
+            .resolve(&target)?
+            .filter(|event| post_kind(event.kind) && target.matches(event))
+        else {
+            return Ok(CachedReference {
+                target: target.view(),
+                preview: None,
+                preview_attachment: None,
+            });
+        };
+        let post = self
+            .posts(std::slice::from_ref(&event))?
+            .posts
+            .into_iter()
+            .next();
+        let (preview, preview_attachment) = match post {
+            Some(post) => {
+                let preview = make_preview(&event, post.author, post.visibility);
+                let attachment = (post.visibility == PostVisibility::Visible)
+                    .then(|| post.attachments.into_iter().next())
+                    .flatten();
+                (Some(preview), attachment)
+            }
+            None => (None, None),
+        };
+        Ok(CachedReference {
+            target: target.view(),
+            preview,
+            preview_attachment,
+        })
     }
 
     fn scan_unindexed(&self, filter: &Filter, limit: usize) -> Result<Vec<Event>, SocialError> {

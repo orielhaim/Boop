@@ -1,6 +1,36 @@
 import { socialPostEn } from "./social-post-en";
 
 export const socialEn = {
+  moderation: {
+    title: "Social moderation",
+    help: "These filters apply to Social content on this account. Social mutes stay separate from messaging blocks.",
+    loading: "Loading moderation settings…",
+    unavailable:
+      "Moderation settings are unavailable. Try again when Social is ready.",
+    saveFailed: "Moderation settings could not be saved.",
+    add: "Add",
+    remove: "Remove",
+    removeItem: "Remove {{value}}",
+    mutedAuthors: "Muted authors",
+    mutedWords: "Muted words",
+    mutedHashtags: "Muted hashtags",
+    hiddenEvents: "Hidden posts",
+    authorPlaceholder: "Public key or npub",
+    wordPlaceholder: "Word or phrase",
+    hashtagPlaceholder: "Hashtag",
+    eventPlaceholder: "Public event ID",
+    sensitiveMedia: "Sensitive content",
+    sensitive_show: "Show",
+    sensitive_warn: "Ask before showing",
+    sensitive_hide: "Hide",
+    filterSpam: "Filter likely spam",
+    socialDistance: "Social distance",
+    distance_all: "Any distance",
+    distance_1: "People I follow",
+    distance_2: "Up to two connections",
+  },
+  profilePosts: "Posts",
+  loadingProfilePosts: "Loading posts",
   listEditor: {
     title: "Manage lists",
     create: "Create list",
@@ -129,6 +159,28 @@ export const socialEn = {
   bookmarks: "Bookmarks",
   search: "Search",
   notifications: "Notifications",
+  alerts: {
+    settings: "Social notifications",
+    device: "Device alerts",
+    permission: "Allow device alerts",
+    permissionDetail:
+      "Allow Boop notifications in your device settings to receive Social alerts.",
+    system: "Device notification settings",
+    systemFailed: "Couldn't open device settings.",
+    detail:
+      "The inbox checks for new activity while Social is enabled and Boop is open and unlocked. Device alerts show generic text.",
+  },
+  terms: {
+    title: "Social community rules",
+    detail:
+      "Social uses public Nostr relays. Review and accept the rules to use Social.",
+    read: "Read the Social policy",
+    accept: "Accept and continue",
+    openFailed: "Couldn't open the Social policy.",
+    saveFailed: "Couldn't save your acceptance.",
+    summary:
+      "Respect others. Boop prohibits harassment, threats and incitement, hate, sexual content, child sexual abuse and exploitation, non-consensual intimate material, sharing private information without consent, impersonation, scams, spam, malware, and other illegal or infringing content. Report violations from a post or profile menu. Independent relays and clients may keep copies of what you publish.",
+  },
   library: "Feeds and lists",
   profile: "Profile",
   myProfile: "Your public profile",

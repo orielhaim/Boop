@@ -12,6 +12,8 @@ export type SocialTarget =
   | { kind: "address"; coordinate: string }
   | { kind: "external"; identifier: string };
 
+export type SocialConnectionDirection = "following" | "followers" | "shared";
+
 export const targetSchema = z
   .union([
     z.object({ Event: z.object({ id: hexId }) }),
@@ -140,6 +142,9 @@ const preview = z.object({
   visibility,
 });
 const reference = z.object({ target, preview: preview.nullable() });
+const cachedReference = reference.extend({
+  preview_attachment: attachment.nullable(),
+});
 export const reactionLabelSchema = z.object({ text, emoji_url: optionalText });
 const reaction = reactionLabelSchema;
 const engagement = z.object({
@@ -287,6 +292,7 @@ export type SocialProfile = z.infer<typeof profile>;
 export type SocialAttachment = z.infer<typeof attachment>;
 export type SocialDocument = z.infer<typeof document>;
 export type SocialContentReference = z.infer<typeof reference>;
+export type SocialCachedReference = z.infer<typeof cachedReference>;
 export type SocialSnapshot = z.infer<typeof snapshotSchema>;
 export type SocialUpdate = z.infer<typeof updateSchema>;
 export type SocialRevision = z.infer<typeof revisionSchema>;
@@ -336,10 +342,19 @@ export const browseResults = {
       publicly_muted: z.boolean().nullable(),
       distance: count.nullable(),
       mutual_connections: count,
+      following_count: count,
+      followers_count: count,
       frontier_truncated: z.boolean(),
       distance_coverage_complete: z.boolean(),
     }),
     relay_coverage: z.array(relayCoverage),
+  }),
+  reference: cachedReference,
+  connections: z.object({
+    public_keys: z.array(hexId),
+    observed_total: count,
+    limited: z.boolean(),
+    next_cursor: optionalText,
   }),
   discover: z.object({
     candidates: z.array(
@@ -414,9 +429,15 @@ type BrowseInputs = {
     remote_relays: string[];
   };
   profile: { public_key: string; refresh: boolean };
+  reference: { target: z.input<typeof target> };
+  connections: {
+    public_key: string;
+    direction: SocialConnectionDirection;
+    after: string | null;
+  };
   discover: Record<never, never>;
   lists: { refresh: boolean };
-  notifications: { cursor: string | null };
+  notifications: { cursor: string | null; limit?: number };
   observe_notifications: { revision: string };
   mark_read: { ids: string[] };
 };
@@ -429,6 +450,7 @@ export type BrowseResult<Kind extends BrowseKind> = z.output<
 >;
 export type SocialSearchResult = BrowseResult<"search">;
 export type SocialProfileView = BrowseResult<"profile">;
+export type SocialConnections = BrowseResult<"connections">;
 export type SocialDiscoveryResult = BrowseResult<"discover">;
 export type SocialListInventory = BrowseResult<"lists">;
 export type SocialNotificationPage = BrowseResult<"notifications">;

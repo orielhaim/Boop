@@ -159,14 +159,17 @@ class BoopMarmotModule : Module() {
     }
     AsyncFunction("socialConfigureRelays") Coroutine { generation: String, relays: List<Map<String, Any>> ->
       socialProtocol {
-        socialSession(generation).configureRelays(relays.map { relay ->
+        val active = socialSession(generation)
+        val config = relays.map { relay ->
           RelayConfig(
             url = relay["url"] as? String ?: throw problem("SocialInvalidArgument"),
             read = relay["read"] as? Boolean ?: throw problem("SocialInvalidArgument"),
             write = relay["write"] as? Boolean ?: throw problem("SocialInvalidArgument"),
             discovery = relay["discovery"] as? Boolean ?: throw problem("SocialInvalidArgument"),
           )
-        })
+        }
+        active.configureRelays(config)
+        active.configureNotificationRelays(config.asSequence().filter { it.read }.map { it.url }.take(2).toList())
       }
     }
     AsyncFunction("socialRetire") Coroutine { generation: String ->

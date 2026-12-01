@@ -116,6 +116,16 @@ public final class BoopMarmotModule: Module {
         if !enabled || !unlocked { await self.socialBridge.revokeMedia(generation) }
       }
     }
+    AsyncFunction("socialRequestNotificationPermission") { (generation: String) async throws -> Bool in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        _ = try await session.actionJson(
+          requestJson: "{\"kind\":\"notification_device_alerts\"}",
+          cancellation: SocialCancellation()
+        )
+        return try await requestSocialNotificationAuthorization()
+      }
+    }
     AsyncFunction("socialConfigureRelays") { (generation: String, relays: [[String: Any]]) async throws in
       try await socialProtocolCall {
         let session = try await self.socialBridge.session(generation)
@@ -127,6 +137,7 @@ public final class BoopMarmotModule: Module {
           return RelayConfig(url: url, read: read, write: write, discovery: discovery)
         }
         try await session.configureRelays(relays: config)
+        try await session.configureNotificationRelays(relays: Array(config.lazy.filter(\.read).map(\.url).prefix(2)))
       }
     }
     AsyncFunction("socialRetire") { (generation: String) async throws in

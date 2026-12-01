@@ -15,6 +15,7 @@ pub enum SigningPurpose {
     PublicMediaUpload,
     PublicList,
     PublicReport,
+    PublicLikeWithdrawal,
 }
 
 #[derive(uniffi::Record)]
@@ -234,6 +235,9 @@ impl AsyncSignEvent for AccountSigner {
             let purpose = match unsigned.kind {
                 kind if crate::protocol::publishable_post(kind) => SigningPurpose::PublicEvent,
                 kind if kind.as_u16() == 1984 => SigningPurpose::PublicReport,
+                Kind::EventDeletion if permits_like_withdrawal(&unsigned) => {
+                    SigningPurpose::PublicLikeWithdrawal
+                }
                 kind if crate::lists::is_list(kind) => {
                     if kind == Kind::MuteList
                         && self.identity_state(IdentityKind::Mutes).await?.owned
@@ -257,4 +261,19 @@ impl AsyncSignEvent for AccountSigner {
             self.sign_for(unsigned, purpose).await
         })
     }
+}
+
+fn permits_like_withdrawal(event: &UnsignedEvent) -> bool {
+    if !event.content.is_empty() || !(2..=66).contains(&event.tags.len()) {
+        return false;
+    }
+    let tags = event.tags.as_slice();
+    let Some((kind, targets)) = tags.split_last() else {
+        return false;
+    };
+    kind.as_slice() == ["k", "7"]
+        && targets.iter().all(|tag| {
+            matches!(tag.as_slice(), [name, id] if name == "e" && id.len() == 64
+                && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        })
 }

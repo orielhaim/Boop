@@ -117,15 +117,7 @@ export const SocialPostRow = memo(function SocialPostRow({
           onPress={openThread}
           style={styles.content}
         >
-          <View
-            style={[
-              styles.header,
-              session &&
-                contentRevealed &&
-                allowHideRecommendation &&
-                styles.headerWithMenu,
-            ]}
-          >
+          <View style={[styles.header, session && styles.headerWithMenu]}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("post.openProfile", { name: authorLabel })}

@@ -166,6 +166,7 @@ test("Expo Router discovers the feature tabs and the separate launch route", () 
     "privacy/incoming-calls",
     "privacy/permissions",
     "privacy/profile-photos",
+    "privacy/social-moderation",
     "storage",
   ]);
 });

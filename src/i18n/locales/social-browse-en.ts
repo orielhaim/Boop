@@ -11,11 +11,20 @@ export const socialBrowseEn = {
   partialSearch:
     "Search coverage is incomplete. Some relays or local results may be missing.",
   profileUnavailable: "Profile details are unavailable right now.",
-  profileRefreshing: "Refreshing profile…",
   profileRefreshFailed: "Couldn't refresh. Showing the saved profile.",
   nip05Unverified: "NIP-05 claim (unverified): {{claim}}",
   partialProfile: "Connection details are based on an incomplete local graph.",
   connectionSummary: "{{mutuals}} mutual connections",
+  following: "Following",
+  followers: "Followers",
+  followingCount: "Following · {{count}} observed",
+  followersCount: "Followers · {{count}} observed",
+  sharedConnections: "{{mutuals}} shared connections observed",
+  sharedConnectionsTitle: "Shared connections",
+  noConnections: "No locally observed connections to show yet.",
+  connectionsLocalOnly:
+    "Connections come from this device's saved public graph and may be incomplete.",
+  limitedConnections: "The locally observed connection list is incomplete.",
   discoverSuggestions: "Discover",
   suggestionKind: {
     profile: "Person",

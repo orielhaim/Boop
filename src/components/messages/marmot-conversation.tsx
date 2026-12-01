@@ -4,6 +4,7 @@ import {
 } from "@/core/marmot/message-projection";
 import { quoteText } from "@/core/marmot/message-content";
 import { PreparedMessageText } from "./prepared-message-text";
+import { SocialReferencePreview } from "./social-reference-preview";
 import {
   AttachmentTray,
   AttachmentTrayBoundary,
@@ -2448,6 +2449,7 @@ function MarmotConversationContent({
                 const row = currentMessage.row;
                 const pluginEmbeds =
                   row?.sourceId &&
+                  row.text.toLowerCase().includes("nostr:") &&
                   !currentMessage.isViewOnce &&
                   !row.deleted &&
                   !row.invalidationStatus &&
@@ -2470,6 +2472,26 @@ function MarmotConversationContent({
                       eligible={focused && foreground && visible.has(row.id)}
                     />
                   ) : null;
+                const socialReference =
+                  row?.sourceId &&
+                  !currentMessage.isViewOnce &&
+                  !row.deleted &&
+                  !row.invalidationStatus &&
+                  (row.eventKind === 9 || row.eventKind === 1111) &&
+                  !locked &&
+                  !blocked &&
+                  !snapshot?.invited &&
+                  !privacy.isBlocked(row.sender) &&
+                  (row.expiresAt == null ||
+                    row.expiresAt * 1000 > Date.now()) &&
+                  focused &&
+                  foreground &&
+                  visible.has(row.id) ? (
+                    <SocialReferencePreview
+                      key={`${row.id}:${row.sourceId}:social-reference`}
+                      text={row.text}
+                    />
+                  ) : null;
                 return (
                   <>
                     <PreparedMessageText
@@ -2482,6 +2504,7 @@ function MarmotConversationContent({
                       }
                     />
                     {pluginEmbeds}
+                    {socialReference}
                   </>
                 );
               }}
