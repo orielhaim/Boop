@@ -13,11 +13,9 @@ type DockMotion = {
   minimized: SharedValue<number>;
   target: SharedValue<number>;
   profileOpen: SharedValue<boolean>;
-  profileProgress: SharedValue<number>;
   selectedIndex: SharedValue<number>;
   selectedName: SharedValue<string | undefined>;
   socialSelected: SharedValue<number>;
-  socialProgress: SharedValue<number>;
   committedRoute: SharedValue<string | undefined>;
   pageIntent: SharedValue<string | undefined>;
   slideTarget: SharedValue<number>;
@@ -32,11 +30,9 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
   const minimized = useSharedValue(0);
   const target = useSharedValue(0);
   const profileOpen = useSharedValue(false);
-  const profileProgress = useSharedValue(0);
   const selectedIndex = useSharedValue(0);
   const selectedName = useSharedValue<string | undefined>(undefined);
   const socialSelected = useSharedValue(0);
-  const socialProgress = useSharedValue(0);
   const committedRoute = useSharedValue<string | undefined>(undefined);
   const pageIntent = useSharedValue<string | undefined>(undefined);
   const slideTarget = useSharedValue(0);
@@ -48,11 +44,9 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
       minimized,
       target,
       profileOpen,
-      profileProgress,
       selectedIndex,
       selectedName,
       socialSelected,
-      socialProgress,
       committedRoute,
       pageIntent,
       slideTarget,
@@ -67,11 +61,9 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
       minimized,
       pageIntent,
       profileOpen,
-      profileProgress,
       selectedIndex,
       selectedName,
       socialSelected,
-      socialProgress,
       slideIndex,
       slideTarget,
       target,
@@ -111,20 +103,6 @@ export function animateDockSelection(
           overshootClamping: true,
           velocity,
         }),
-  );
-}
-
-export function setDockProfile(
-  motion: Pick<DockMotion, "profileOpen" | "profileProgress">,
-  open: boolean,
-  reduceMotion: boolean,
-) {
-  "worklet";
-  if (motion.profileOpen.get() === open) return;
-  motion.profileOpen.set(open);
-  const target = Number(open);
-  motion.profileProgress.set(
-    reduceMotion ? target : withSpring(target, MORPH_SPRING),
   );
 }
 

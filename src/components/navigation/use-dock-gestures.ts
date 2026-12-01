@@ -14,7 +14,6 @@ import { dockDestinationAt, type DockDestination } from "./dock-input";
 import {
   animateDockSelection,
   LENS_SPRING,
-  setDockProfile,
   setMinimized,
   type useDockMotion,
 } from "./dock-motion";
@@ -50,7 +49,7 @@ export function useDockGestures({
       "worklet";
       const index = primary.indexOf(name);
       if (index < 0 && !(socialEnabled && name === "social")) return;
-      setDockProfile(motion, false, reduceMotion);
+      motion.profileOpen.set(false);
       setMinimized(motion, 0, reduceMotion);
       if (index >= 0)
         animateDockSelection(motion, index, reduceMotion, velocity);

@@ -24,6 +24,7 @@ class LiquidGlassModule : Module() {
       Prop("captureEnabled", true) { view: GlassOpticsView, enabled: Boolean -> view.captureEnabled = enabled }
       Prop("sampleWindow", false) { view: GlassOpticsView, sample: Boolean -> view.sampleWindow = sample }
       Prop("refractContent", false) { view: GlassOpticsView, refract: Boolean -> view.refractContent = refract }
+      Prop("backdropBlurRadius", 0.0) { view: GlassOpticsView, radius: Double -> view.setBackdropBlur(radius) }
       Prop("geometry") { view: GlassOpticsView, values: List<Double> -> view.setGeometry(values) }
       Prop("optics") { view: GlassOpticsView, values: List<Double> -> view.setOptics(values) }
       Prop("opaqueColor") { view: GlassOpticsView, color: Int? -> view.fallbackColor = color ?: Color.DKGRAY }

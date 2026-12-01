@@ -28,12 +28,13 @@ import Animated, {
   withSpring,
   type SharedValue,
 } from "react-native-reanimated";
+import type { GlassScene } from "react-native-liquid-engine";
 import {
   useSafeAreaFrame,
   useSafeAreaInsets,
 } from "react-native-safe-area-context";
 import { StyleSheet } from "react-native-unistyles";
-import { scheduleOnUI } from "react-native-worklets";
+import { scheduleOnRN, scheduleOnUI } from "react-native-worklets";
 import {
   DockContentLens,
   GlassRenderer,
@@ -46,9 +47,15 @@ import {
   AVATAR_SIZE,
   EXPANDED_HEIGHT,
   MORPH_SPRING,
+  type DockExpansion,
+  type DockSection,
   type DockSectionPlacement,
   STRIP_INSET,
+  dockExpansion,
   dockLensIntensity,
+  dockOutgoingSection,
+  dockSectionsCanMerge,
+  interpolateDockExpansion,
   resolveDockFrame,
   resolveDockStripFrame,
   resolveDockThumbFrame,
@@ -58,7 +65,6 @@ import {
 import {
   animateDockSelection,
   LENS_SPRING,
-  setDockProfile,
   setMinimized,
   useDockMotion,
 } from "./dock-motion";
@@ -94,6 +100,7 @@ type DockProps = Omit<TabListProps, "asChild" | "children"> & {
   bottomOffset: number;
   hidden: boolean;
   interactive: boolean;
+  settingsCovered: Readonly<Pick<SharedValue<boolean>, "get">>;
   accountAvatar: ReactNode;
   accountLabel: string;
   accountName: string;
@@ -117,6 +124,7 @@ export function ExpandableDock({
   bottomOffset,
   hidden,
   interactive,
+  settingsCovered,
   accountAvatar,
   accountLabel,
   accountName,
@@ -148,7 +156,7 @@ export function ExpandableDock({
   const rtl = direction === "rtl";
   const closedFrame = resolveDockFrame(
     width,
-    0,
+    dockExpansion("primary"),
     0,
     rtl,
     socialEnabled,
@@ -156,12 +164,11 @@ export function ExpandableDock({
   );
   const openAccount = resolveDockFrame(
     width,
-    1,
+    dockExpansion("profile"),
     0,
     rtl,
     socialEnabled,
     socialPlacement,
-    0,
   ).profile;
   const collapsedNav = closedFrame.nav;
   const closedAvatarX = closedFrame.profile.x + AVATAR_INSET;
@@ -171,15 +178,26 @@ export function ExpandableDock({
   const stripWidth = Math.max(0, collapsedNav.width - STRIP_INSET * 2);
   const itemCount = Math.max(items.length, 1);
   const itemWidth = stripWidth / itemCount;
+  const transition = useSharedValue<{
+    from: DockExpansion;
+    to: DockSection;
+  }>({
+    from: dockExpansion(socialIsActive ? "social" : "primary"),
+    to: socialIsActive ? "social" : "primary",
+  });
+  const transitionProgress = useSharedValue(1);
+  const expansion = useDerivedValue(() => {
+    const { from, to } = transition.get();
+    return interpolateDockExpansion(from, to, transitionProgress.get());
+  });
   const frame = useDerivedValue(() =>
     resolveDockFrame(
       width,
-      motion.profileProgress.get(),
+      expansion.get(),
       motion.minimized.get(),
       rtl,
       socialEnabled,
       socialPlacement,
-      motion.socialProgress.get(),
     ),
   );
   const socialLayout = useDerivedValue(() => {
@@ -204,8 +222,43 @@ export function ExpandableDock({
       motion.socialSelected.set(
         reduceMotion ? target : withSpring(target, LENS_SPRING),
       );
-      motion.socialProgress.set(
-        reduceMotion ? target : withSpring(target, MORPH_SPRING),
+    },
+  );
+  useAnimatedReaction(
+    (): { to: DockSection; covered: boolean } => {
+      const covered = settingsCovered.get();
+      if (!covered && motion.profileOpen.get())
+        return { to: "profile", covered };
+      const route = motion.pageIntent.get() ?? motion.committedRoute.get();
+      const to =
+        socialEnabled && (route ? route === "social" : socialIsActive)
+          ? "social"
+          : "primary";
+      return { to, covered };
+    },
+    ({ to, covered }) => {
+      if (covered && motion.profileOpen.get()) {
+        motion.profileOpen.set(false);
+        scheduleOnRN(setProfileOpen, false);
+      }
+      const current = transition.get();
+      if (covered) {
+        transition.set({ from: dockExpansion(to), to });
+        transitionProgress.set(1);
+        return;
+      }
+      if (to === current.to) return;
+      const from = interpolateDockExpansion(
+        current.from,
+        current.to,
+        transitionProgress.get(),
+      );
+      transition.set({ from, to });
+      transitionProgress.set(0);
+      transitionProgress.set(
+        reduceMotion
+          ? 1
+          : withSpring(1, { ...MORPH_SPRING, overshootClamping: true }),
       );
     },
   );
@@ -230,7 +283,7 @@ export function ExpandableDock({
       setProfileOpen(open);
       scheduleOnUI(() => {
         "worklet";
-        setDockProfile(motion, open, reduceMotion);
+        motion.profileOpen.set(open);
         if (open) setMinimized(motion, 0, reduceMotion);
       });
     },
@@ -274,33 +327,49 @@ export function ExpandableDock({
   });
   const primaryFolded = profileOpen || socialIsActive;
 
-  const scene = useDerivedValue(() => {
-    const { nav, social, profile, focus, socialFocus } = frame.get();
-    const socialFusion = Math.sin(Math.PI * socialFocus);
-    const profileFusion =
-      !socialEnabled || socialPlacement === "before"
-        ? Math.sin(Math.PI * focus)
+  const glass = useDerivedValue(() => {
+    const { nav, social, profile } = frame.get();
+    const { from, to } = transition.get();
+    const fromSection = dockOutgoingSection(from, to);
+    const primary = { section: "primary" as const, rect: nav };
+    const account = { section: "profile" as const, rect: profile };
+    const socialSection = social && {
+      section: "social" as const,
+      rect: social,
+    };
+    const sections = socialSection
+      ? [primary, socialSection, account]
+      : [primary, account];
+    const light = { x: width * 0.38 + GLASS_BLEED, y: GLASS_BLEED - 68 };
+    const isolated: GlassScene["shapes"][number][] = [];
+    const merging: GlassScene["shapes"][number][] = [];
+    const join =
+      !reduceMotion &&
+      fromSection !== undefined &&
+      dockSectionsCanMerge(fromSection, to, socialEnabled, socialPlacement);
+    const progress = transitionProgress.get();
+    const mergeSmoothness =
+      join && progress > 0 && progress < 1
+        ? 31 * Math.sin(Math.PI * progress)
         : 0;
+    sections.forEach(({ section, rect }) => {
+      const shape = {
+        ...rect,
+        x: rect.x + GLASS_BLEED,
+        y: rect.y + GLASS_BLEED,
+      };
+      (join && (section === fromSection || section === to)
+        ? merging
+        : isolated
+      ).push(shape);
+    });
     return {
-      shapes: [
-        { ...nav, x: nav.x + GLASS_BLEED, y: nav.y + GLASS_BLEED },
-        ...(social
-          ? [
-              {
-                ...social,
-                x: social.x + GLASS_BLEED,
-                y: social.y + GLASS_BLEED,
-              },
-            ]
-          : []),
-        { ...profile, x: profile.x + GLASS_BLEED, y: profile.y + GLASS_BLEED },
-      ],
-      mergeSmoothness: reduceMotion
-        ? 0
-        : 31 * Math.max(socialFusion, profileFusion),
-      light: { x: width * 0.38 + GLASS_BLEED, y: GLASS_BLEED - 68 },
+      isolated: { shapes: isolated, light },
+      merging: { shapes: merging, mergeSmoothness, light },
     };
   });
+  const isolatedGlass = useDerivedValue(() => glass.get().isolated);
+  const mergingGlass = useDerivedValue(() => glass.get().merging);
 
   const thumb = useDerivedValue(() => {
     const { nav, progress } = frame.get();
@@ -370,10 +439,7 @@ export function ExpandableDock({
         { scaleX: t.width / Math.max(1, itemWidth) },
         { scaleY: t.height / THUMB_HEIGHT },
       ],
-      opacity:
-        stripClarity.get() *
-        (androidDock ? 1 : 1 - intensity) *
-        (1 - motion.socialProgress.get()),
+      opacity: stripClarity.get() * (androidDock ? 1 : 1 - intensity),
     };
   });
 
@@ -435,8 +501,15 @@ export function ExpandableDock({
             <GlassRenderer
               preset="dock"
               overSocial={socialIsActive}
-              scene={scene}
+              scene={isolatedGlass}
               shapeCount={socialEnabled ? 3 : 2}
+              style={styles.glass}
+            />
+            <GlassRenderer
+              preset="dock"
+              overSocial={socialIsActive}
+              scene={mergingGlass}
+              shapeCount={2}
               style={styles.glass}
             />
             {showPrimaryHighlight && (

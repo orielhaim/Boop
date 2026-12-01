@@ -33,6 +33,57 @@ export function resolveDockWidth(
 }
 
 export type DockSectionPlacement = "before" | "after";
+export type DockSection = "primary" | "social" | "profile";
+
+export type DockExpansion = { social: number; profile: number };
+
+export function dockExpansion(section: DockSection): DockExpansion {
+  "worklet";
+  return {
+    social: Number(section === "social"),
+    profile: Number(section === "profile"),
+  };
+}
+
+export function interpolateDockExpansion(
+  from: DockExpansion,
+  to: DockSection,
+  progress: number,
+): DockExpansion {
+  "worklet";
+  const target = dockExpansion(to);
+  const t = Math.min(Math.max(progress, 0), 1);
+  return {
+    social: from.social * (1 - t) + target.social * t,
+    profile: from.profile * (1 - t) + target.profile * t,
+  };
+}
+
+export function dockSectionsCanMerge(
+  from: DockSection,
+  to: DockSection,
+  hasSocial: boolean,
+  placement: DockSectionPlacement,
+) {
+  "worklet";
+  if (from === to) return false;
+  if (!hasSocial) return from !== "social" && to !== "social";
+  const leading = placement === "before" ? "social" : "primary";
+  return !(
+    (from === leading && to === "profile") ||
+    (to === leading && from === "profile")
+  );
+}
+
+export function dockOutgoingSection(from: DockExpansion, to: DockSection) {
+  "worklet";
+  const primary = to === "primary" ? 0 : 1 - (from.social + from.profile);
+  const social = to === "social" ? 0 : from.social;
+  const profile = to === "profile" ? 0 : from.profile;
+  if (primary > 0 && primary >= social && primary >= profile) return "primary";
+  if (social > 0 && social >= profile) return "social";
+  if (profile > 0) return "profile";
+}
 
 export type DockRect = {
   x: number;
@@ -143,20 +194,17 @@ export function dockLensIntensity(
 
 export function resolveDockFrame(
   width: number,
-  expanded: number,
+  expansion: DockExpansion,
   minimized: number,
   rtl: boolean,
   socialEnabled = false,
   socialPlacement: DockSectionPlacement = "after",
-  socialRouteProgress = 0,
 ) {
   "worklet";
-  const focus = Math.min(Math.max(expanded, 0), 1);
-  const socialFocus = socialEnabled
-    ? Math.min(Math.max(socialRouteProgress, 0), 1) * (1 - focus)
-    : 0;
-  const scroll = Math.min(Math.max(minimized, 0), 1) * (1 - focus);
-  const progress = Math.max(focus + socialFocus, scroll);
+  const focus = expansion.profile;
+  const socialFocus = socialEnabled ? expansion.social : 0;
+  const primaryFocus = Math.max(0, 1 - (focus + socialFocus));
+  const progress = 1 - primaryFocus * (1 - Math.min(Math.max(minimized, 0), 1));
   const height = EXPANDED_HEIGHT;
   const socialWidth = socialEnabled ? EXPANDED_HEIGHT : 0;
   const sectionCount = socialEnabled ? 3 : 2;

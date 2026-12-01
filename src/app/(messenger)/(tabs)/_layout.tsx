@@ -30,6 +30,7 @@ import { StyleSheet, View } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import Animated, {
   useAnimatedStyle,
+  useDerivedValue,
   useSharedValue,
 } from "react-native-reanimated";
 import { useScreenAnimation } from "react-native-screen-transitions";
@@ -201,6 +202,12 @@ function DockNavigator() {
   const tabFrame = useSharedValue<TabFrame>({ to: active, sign: 1 });
   const tabProgress = useSharedValue(1);
   const stackAnimation = useScreenAnimation();
+  const settingsCovered = useDerivedValue(() => {
+    const next = stackAnimation.get()?.next;
+    return (
+      next?.route.name === "settings" && next.progress >= 1 && !next.closing
+    );
+  });
 
   useLayoutEffect(() => {
     if (!focused || active !== "index") return;
@@ -316,6 +323,7 @@ function DockNavigator() {
       bottomOffset={bottomOffset}
       hidden={focused && keyboardVisible}
       interactive={focused}
+      settingsCovered={settingsCovered}
       closeLabel={t("common:close")}
       direction={direction}
       accountName={accountName}

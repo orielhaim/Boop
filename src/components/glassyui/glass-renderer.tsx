@@ -93,7 +93,8 @@ export function GlassRenderer({
       }
     : {
         ...glassMaterials.liquid,
-        blurRadius: 8,
+        blurRadius: 0,
+        refractionStrength: 0.8,
         refractionDepth: 13,
         thickness: 7,
         fresnelStrength: dark ? 0.6 : 0.25,
@@ -112,7 +113,6 @@ export function GlassRenderer({
       material: {
         ...material,
         tint: lens ? material.tint : ([r, g, b, tintOpacity.get()] as const),
-        blurRadius: material.blurRadius + pulse * 4,
         thickness: material.thickness + pulse * 2,
       },
     };
@@ -123,6 +123,7 @@ export function GlassRenderer({
       scene={scene}
       enabled={enabled && !preferences.reduceTransparency}
       backdrop="window"
+      backdropBlurRadius={lens ? undefined : 8}
       colorScheme={preferences.theme}
       systemStyle={lens ? "clear" : "regular"}
       systemSpacing={6}

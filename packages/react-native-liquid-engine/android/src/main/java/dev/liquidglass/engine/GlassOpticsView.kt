@@ -11,6 +11,7 @@ import android.graphics.RectF
 import android.graphics.RenderEffect
 import android.graphics.RenderNode
 import android.graphics.RuntimeShader
+import android.graphics.Shader
 import android.os.Build
 import android.util.Log
 import android.view.ViewTreeObserver
@@ -41,6 +42,8 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   var fallbackColor = Color.rgb(32, 34, 40)
 
   private val density = resources.displayMetrics.density
+  private var backdropBlurRadius = 0f
+  private var backdropBlur: RenderEffect? = null
   private val effectNode = if (Build.VERSION.SDK_INT >= 33) RenderNode("Glass region") else null
   private val platformBackdrop = if (Build.VERSION.SDK_INT >= 33) runCatching {
     RenderNode::class.java.getMethod("setBackdropRenderEffect", RenderEffect::class.java)
@@ -95,6 +98,15 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     material = FloatArray(value.size) { value[it].finiteFloat(0f) }
     effectDirty = true
     invalidate()
+  }
+
+  fun setBackdropBlur(radius: Double) {
+    val pixels = radius.finiteFloat(0f).coerceIn(0f, 36f) * density
+    if (pixels == backdropBlurRadius) return
+    backdropBlurRadius = pixels
+    backdropBlur = if (pixels > 0f) {
+      RenderEffect.createBlurEffect(pixels, pixels, Shader.TileMode.CLAMP)
+    } else null
   }
 
   private val preDraw = ViewTreeObserver.OnPreDrawListener {
@@ -247,7 +259,8 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
           abs(material[i + 5]).coerceAtMost(1f) * material[i + 2].coerceIn(0f, 80f)
         sampleRadius = max(sampleRadius, radius)
       }
-      val padding = density * (sampleRadius + scene[0].coerceIn(0f, 80f) * 0.25f)
+      val padding = density * (sampleRadius + scene[0].coerceIn(0f, 80f) * 0.25f) +
+        3f * backdropBlurRadius
       sampleBounds.setEmpty()
       for (index in 0 until count) {
         val n = SceneHeader + index * ShapeStride
@@ -288,7 +301,8 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
       }
 
       if (effectDirty) {
-        val effect = makeEffect(shader, count, sampleBounds.left, sampleBounds.top)
+        val opticsEffect = makeEffect(shader, count, sampleBounds.left, sampleBounds.top)
+        val effect = backdropBlur?.let { RenderEffect.createChainEffect(opticsEffect, it) } ?: opticsEffect
         if (useWindow) {
           platformBackdrop?.invoke(node, effect)
           previousWindowMode = true

@@ -1,11 +1,21 @@
 import { expect, test } from "bun:test";
-import { resolveDockFrame } from "../src/components/navigation/dock-geometry";
+import {
+  dockExpansion,
+  resolveDockFrame,
+} from "../src/components/navigation/dock-geometry";
 import { dockDestinationAt } from "../src/components/navigation/dock-input";
 
 test("Social remains an independent touch destination while Profile is expanded", () => {
   for (const rtl of [false, true]) {
     for (const placement of ["before", "after"] as const) {
-      const frame = resolveDockFrame(360, 1, 0, rtl, true, placement);
+      const frame = resolveDockFrame(
+        360,
+        dockExpansion("profile"),
+        0,
+        rtl,
+        true,
+        placement,
+      );
       const { social, profile, nav } = frame;
       if (!social) throw new Error("Social capsule is missing");
       const point = (x: number) =>
@@ -33,7 +43,14 @@ test("Social remains an independent touch destination while Profile is expanded"
 
 test("a primary slot uses physical order and a collapsed primary remembers a route by name", () => {
   const primary = ["people", "calls", "chats"];
-  const active = resolveDockFrame(360, 0, 0, true, true, "after");
+  const active = resolveDockFrame(
+    360,
+    dockExpansion("primary"),
+    0,
+    true,
+    true,
+    "after",
+  );
   const point = (frame: typeof active, x: number, order: string[]) =>
     dockDestinationAt({
       x,
@@ -48,7 +65,14 @@ test("a primary slot uses physical order and a collapsed primary remembers a rou
   expect(point(active, active.nav.x + 105, primary)?.name).toBe("calls");
   expect(point(active, active.nav.x + 174, primary)?.name).toBe("chats");
 
-  const folded = resolveDockFrame(360, 0, 0, true, true, "after", 1);
+  const folded = resolveDockFrame(
+    360,
+    dockExpansion("social"),
+    0,
+    true,
+    true,
+    "after",
+  );
   expect(
     point(folded, folded.nav.x + 31, ["calls", "chats", "people"])?.name,
   ).toBe("calls");

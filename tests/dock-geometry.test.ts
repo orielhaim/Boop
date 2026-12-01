@@ -2,6 +2,10 @@ import { expect, test } from "bun:test";
 import {
   dockPhysicalOrder,
   dockLensIntensity,
+  dockExpansion,
+  dockOutgoingSection,
+  dockSectionsCanMerge,
+  interpolateDockExpansion,
   resolveDockFrame,
   resolveDockPrimaryIndex,
   resolveDockStripFrame,
@@ -26,7 +30,12 @@ test("the profile expands in the same 62 point row and the gap stays constant", 
     [0.5, 175, 175],
     [1, 62, 288],
   ]) {
-    const { nav, profile } = resolveDockFrame(360, focus, 0, false);
+    const { nav, profile } = resolveDockFrame(
+      360,
+      { social: 0, profile: focus },
+      0,
+      false,
+    );
     expect(nav).toEqual({
       x: 0,
       y: 0,
@@ -45,7 +54,12 @@ test("the profile expands in the same 62 point row and the gap stays constant", 
 });
 
 test("right-to-left mirrors both segments without moving the row vertically", () => {
-  const { nav, profile } = resolveDockFrame(360, 1, 0, true);
+  const { nav, profile } = resolveDockFrame(
+    360,
+    dockExpansion("profile"),
+    0,
+    true,
+  );
   expect(nav.x).toBe(298);
   expect(profile.x).toBe(0);
   expect(profile.width).toBe(288);
@@ -53,7 +67,14 @@ test("right-to-left mirrors both segments without moving the row vertically", ()
 });
 
 test("Social occupies an independent capsule before or after the primary section", () => {
-  const after = resolveDockFrame(360, 0, 0, false, true, "after");
+  const after = resolveDockFrame(
+    360,
+    dockExpansion("primary"),
+    0,
+    false,
+    true,
+    "after",
+  );
   expect(after.nav.x).toBe(0);
   expect(after.social).toEqual({
     x: 226,
@@ -64,12 +85,26 @@ test("Social occupies an independent capsule before or after the primary section
   });
   expect(after.profile.x).toBe(298);
 
-  const before = resolveDockFrame(360, 0, 0, false, true, "before");
+  const before = resolveDockFrame(
+    360,
+    dockExpansion("primary"),
+    0,
+    false,
+    true,
+    "before",
+  );
   expect(before.social?.x).toBe(0);
   expect(before.nav.x).toBe(72);
   expect(before.profile.x).toBe(298);
 
-  const mirrored = resolveDockFrame(360, 0, 0, true, true, "after");
+  const mirrored = resolveDockFrame(
+    360,
+    dockExpansion("primary"),
+    0,
+    true,
+    true,
+    "after",
+  );
   expect(mirrored.social?.x).toBe(72);
   expect(mirrored.nav.x).toBe(144);
   expect(mirrored.profile.x).toBe(0);
@@ -78,7 +113,7 @@ test("Social occupies an independent capsule before or after the primary section
 test("Social remains independent while the profile capsule expands", () => {
   const { nav, social, profile } = resolveDockFrame(
     360,
-    1,
+    dockExpansion("profile"),
     0,
     false,
     true,
@@ -93,12 +128,11 @@ test("Social remains independent while the profile capsule expands", () => {
 test("selected Social expands while the primary and profile capsules collapse", () => {
   const { nav, social, profile, socialFocus } = resolveDockFrame(
     360,
-    0,
+    dockExpansion("social"),
     0,
     false,
     true,
     "after",
-    1,
   );
   expect(nav).toMatchObject({ x: 0, width: 62 });
   expect(social).toMatchObject({ x: 72, width: 216 });
@@ -112,12 +146,11 @@ test("the primary capsule stays anchored as middle Social hands off to Profile",
       for (const focus of [0, 0.15, 0.35, 0.5, 0.8, 1]) {
         const { nav } = resolveDockFrame(
           360,
-          focus,
+          interpolateDockExpansion(dockExpansion("social"), "profile", focus),
           minimized,
           rtl,
           true,
           "after",
-          1,
         );
         expect(nav.x).toBeCloseTo(rtl ? 298 : 0);
         expect(nav.width).toBeCloseTo(62);
@@ -127,12 +160,11 @@ test("the primary capsule stays anchored as middle Social hands off to Profile",
 
   const { nav, social, profile, socialFocus } = resolveDockFrame(
     360,
-    1,
+    dockExpansion("profile"),
     0,
     false,
     true,
     "after",
-    1,
   );
   expect(nav).toMatchObject({ x: 0, width: 62 });
   expect(social).toMatchObject({ x: 72, width: 62 });
@@ -140,21 +172,71 @@ test("the primary capsule stays anchored as middle Social hands off to Profile",
   expect(socialFocus).toBe(0);
 });
 
-test("partial Social and Profile transitions share width without overlapping", () => {
-  const frame = resolveDockFrame(360, 0.5, 0, false, true, "after", 0.5);
-  const { nav, social, profile } = frame;
-  expect(social).toBeDefined();
-  if (!social) throw new Error("Social section is missing");
-  expect(nav.x + nav.width).toBeLessThanOrEqual(social.x);
-  expect(social.x + social.width).toBeLessThanOrEqual(profile.x);
-  expect(profile.x + profile.width).toBeLessThanOrEqual(360);
+test("interrupted handoffs resume from the current frame without squeezing the gaps", () => {
+  const origin = interpolateDockExpansion(
+    dockExpansion("social"),
+    "profile",
+    0.5,
+  );
+  const interrupted = interpolateDockExpansion(origin, "primary", 0);
+  expect(interrupted).toEqual(origin);
+  for (const progress of [0, 0.25, 0.5, 0.75, 1]) {
+    const next = interpolateDockExpansion(origin, "primary", progress);
+    const { nav, social, profile } = resolveDockFrame(
+      360,
+      next,
+      0,
+      false,
+      true,
+    );
+    if (!social) throw new Error("Social section is missing");
+    expect(social.x - (nav.x + nav.width)).toBeCloseTo(10);
+    expect(profile.x - (social.x + social.width)).toBeCloseTo(10);
+    expect(nav.width + social.width + profile.width).toBeCloseTo(340);
+  }
+});
+
+test("the only pair allowed to fuse is the adjacent source and destination", () => {
+  expect(dockSectionsCanMerge("social", "profile", true, "after")).toBe(true);
+  expect(dockSectionsCanMerge("profile", "social", true, "after")).toBe(true);
+  expect(dockSectionsCanMerge("primary", "profile", true, "after")).toBe(false);
+  expect(dockSectionsCanMerge("primary", "profile", true, "before")).toBe(true);
+  expect(dockSectionsCanMerge("social", "profile", true, "before")).toBe(false);
+  expect(dockSectionsCanMerge("primary", "social", true, "before")).toBe(true);
+  expect(dockSectionsCanMerge("social", "social", true, "after")).toBe(false);
+  expect(dockSectionsCanMerge("primary", "social", false, "after")).toBe(false);
+  expect(dockSectionsCanMerge("primary", "profile", false, "after")).toBe(true);
+  const early = interpolateDockExpansion(
+    dockExpansion("social"),
+    "profile",
+    0.05,
+  );
+  expect(dockOutgoingSection(early, "primary")).toBe("social");
+  expect(dockOutgoingSection(early, "social")).toBe("profile");
+  expect(
+    dockOutgoingSection(dockExpansion("social"), "social"),
+  ).toBeUndefined();
 });
 
 test("Social expansion mirrors in RTL and supports placement before the primary", () => {
-  const before = resolveDockFrame(360, 0, 0, false, true, "before", 1);
+  const before = resolveDockFrame(
+    360,
+    dockExpansion("social"),
+    0,
+    false,
+    true,
+    "before",
+  );
   expect(before.social).toMatchObject({ x: 0, width: 216 });
   expect(before.nav).toMatchObject({ x: 226, width: 62 });
-  const rtl = resolveDockFrame(360, 0, 0, true, true, "after", 1);
+  const rtl = resolveDockFrame(
+    360,
+    dockExpansion("social"),
+    0,
+    true,
+    true,
+    "after",
+  );
   expect(rtl.social).toMatchObject({ x: 72, width: 216 });
   expect(rtl.nav).toMatchObject({ x: 298, width: 62 });
   for (const frame of [before, rtl]) {
@@ -230,22 +312,23 @@ test("scroll minimization keeps all glass sections at the same height", () => {
   for (const scroll of [0, 0.25, 0.5, 1]) {
     const { nav, profile, social } = resolveDockFrame(
       360,
-      0,
+      dockExpansion("social"),
       scroll,
       true,
       true,
       "before",
-      1,
     );
     for (const section of [nav, profile, social]) {
       expect(section?.height).toBe(62);
       expect(section?.y).toBe(0);
     }
   }
-  const scrolled = resolveDockFrame(360, 0, 1, false);
+  const scrolled = resolveDockFrame(360, dockExpansion("primary"), 1, false);
   expect(scrolled.nav.width).toBeLessThan(
-    resolveDockFrame(360, 0, 0, false).nav.width,
+    resolveDockFrame(360, dockExpansion("primary"), 0, false).nav.width,
   );
-  const opened = resolveDockFrame(360, 1, 1, false);
-  expect(opened).toEqual(resolveDockFrame(360, 1, 0, false));
+  const opened = resolveDockFrame(360, dockExpansion("profile"), 1, false);
+  expect(opened).toEqual(
+    resolveDockFrame(360, dockExpansion("profile"), 0, false),
+  );
 });
