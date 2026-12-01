@@ -140,6 +140,14 @@ public final class BoopMarmotModule: Module {
         try await session.configureNotificationRelays(relays: Array(config.lazy.filter(\.read).map(\.url).prefix(2)))
       }
     }
+    AsyncFunction("socialRelayConnectionStatuses") { (generation: String) async throws -> [[String: Any]] in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        return try await session.relayConnectionStatuses().map {
+          ["url": $0.url, "connected": $0.connected]
+        }
+      }
+    }
     AsyncFunction("socialRetire") { (generation: String) async throws in
       try await socialProtocolCall {
         let session = try await self.socialBridge.session(generation)
@@ -589,9 +597,9 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("openAccount") { (key: String, general: [String], discovery: [String], mediaOrigin: String?) async throws -> String in
+    AsyncFunction("openAccount") { (key: String, general: [String], discovery: [String], mediaOrigin: String?, chatRead: [String]?) async throws -> String in
       try await self.socialLifecycleGate.withLock {
-        try await protocolCall { try await self.runtime.open(key: key, general: general, discovery: discovery, mediaOrigin: mediaOrigin) }
+        try await protocolCall { try await self.runtime.open(key: key, general: general, discovery: discovery, mediaOrigin: mediaOrigin, chatRead: chatRead) }
       }
     }
     AsyncFunction("signNostrEvent") { (key: String, event: String) async throws -> String in
@@ -2308,6 +2316,8 @@ actor Runtime {
     let general: [String]
     let discovery: [String]
     let origin: String?
+    let chatRead: [String]?
+    let chatAccount: String?
   }
 
   private var kit: Marmot?
@@ -2633,10 +2643,10 @@ actor Runtime {
     deployment.groupImageEndpoint = next.origin
     deployment.newGroupMediaEndpoints = next.origin.map { [$0] } ?? []
     var seen = Set<String>()
-    let relays = (next.general + next.discovery).filter { seen.insert($0).inserted }
+    let relays = next.general.filter { seen.insert($0).inserted }
     let opened = try Marmot.newWithConfiguration(rootPath: root.resolvingSymlinksInPath().path, relayUrls: relays, options: MarmotOptions(
       clientName: "Boop", devicePlatform: "iOS", attachmentAcquisitionMode: .hostManaged,
-      acquirePublicAvatars: false, deployment: deployment
+      acquirePublicAvatars: false, chatReadRelays: next.chatRead, chatAccount: next.chatAccount, deployment: deployment
     ))
     kit = opened
     configuration = next
@@ -2663,7 +2673,7 @@ actor Runtime {
     defer { endTransition() }
     let current: Marmot
     if let kit { current = kit }
-    else { current = try await prepare(Configuration(general: general, discovery: discovery, origin: origin), start: false) }
+    else { current = try await prepare(Configuration(general: general, discovery: discovery, origin: origin, chatRead: nil, chatAccount: nil), start: false) }
     return try current.listAccounts().filter { $0.localSigning }.map {
       let key = $0.accountIdHex
       let readiness = try current.onboardingRecoveryRequired(accountRef: key)
@@ -2699,7 +2709,7 @@ actor Runtime {
     defer { endTransition() }
     let current: Marmot
     if let configuration { current = try await prepare(configuration) }
-    else { current = try await prepare(Configuration(general: general, discovery: discovery, origin: nil)) }
+    else { current = try await prepare(Configuration(general: general, discovery: discovery, origin: nil, chatRead: nil, chatAccount: nil)) }
     if let token {
       guard let candidate = identityImport, candidate.token == token else { throw problem("IdentityImportExpired") }
       identityImport = nil
@@ -2843,12 +2853,12 @@ actor Runtime {
     _ = try await kit.signInAccount(accountRef: key)
   }
 
-  func open(key: String, general: [String], discovery: [String], mediaOrigin: String?) async throws -> String {
+  func open(key: String, general: [String], discovery: [String], mediaOrigin: String?, chatRead: [String]?) async throws -> String {
     guard !changingAccount, transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     changingAccount = true
     defer { endTransition() }
     guard signerAccount == key else { throw problem("IdentityMismatch") }
-    let kit = try await prepare(Configuration(general: general, discovery: discovery, origin: mediaOrigin))
+    let kit = try await prepare(Configuration(general: general, discovery: discovery, origin: mediaOrigin, chatRead: chatRead, chatAccount: key))
     guard let known = try kit.listAccounts().first(where: { $0.accountIdHex == key && $0.localSigning }) else { throw problem("IdentityMismatch") }
     guard !known.unlinked && !known.signedOut else { throw problem("AccountSignedOut") }
     guard active == nil || active?.key == key else { throw problem("IdentityMismatch") }

@@ -1044,7 +1044,14 @@ async fn publication_routes(
     destinations: &std::collections::BTreeSet<String>,
     allow_loopback: bool,
 ) -> Result<Vec<String>, SocialError> {
-    let mut urls: Vec<_> = destinations.iter().cloned().collect();
+    let mut urls: Vec<_> = destinations
+        .iter()
+        .filter(|url| !routing.restricted() || routing.write_enabled(url))
+        .cloned()
+        .collect();
+    if routing.restricted() && unsigned.kind == Kind::from(1018) {
+        return Ok(urls);
+    }
     let routed = routing
         .write_routes(&unsigned.pubkey, recipients, allow_loopback)
         .await?;
@@ -1056,7 +1063,7 @@ async fn publication_routes(
             urls.push(url);
         }
     }
-    if unsigned.kind == Kind::RelayList {
+    if !routing.restricted() && unsigned.kind == Kind::RelayList {
         for tag in unsigned.tags.iter() {
             let [name, url, rest @ ..] = tag.as_slice() else {
                 continue;
@@ -1295,6 +1302,7 @@ impl SocialSession {
         let routing = self
             .with_store(operation, |store| routing::Routing::load(store, &authors))
             .await?;
+        let routing_is_restricted = routing.restricted();
         let urls = publication_routes(
             routing,
             unsigned,
@@ -1303,6 +1311,9 @@ impl SocialSession {
             self.options.allow_loopback_relay,
         )
         .await?;
+        if routing_is_restricted && urls.is_empty() {
+            return Err(SocialError::NoWriteRelays);
+        }
         self.persist_publication(operation, token, request, unsigned, &urls)
             .await
     }
@@ -1315,6 +1326,9 @@ impl SocialSession {
         request: &str,
         unsigned: &UnsignedEvent,
     ) -> Result<Publication, SocialError> {
+        if self.relay_access.restricted() {
+            return self.enqueue(operation, token, request, unsigned).await;
+        }
         let (authors, recipients) = publication_authors(unsigned);
         let destinations = std::collections::BTreeSet::new();
         let urls = self
@@ -1366,6 +1380,12 @@ impl SocialSession {
             loop {
                 if token.is_cancelled() {
                     break;
+                }
+                if !self.relay_access.ready() {
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        () = self.wake.notified() => continue,
+                    }
                 }
                 let operation = Operation::background(&token, Some(self.options.deadline()));
                 let recovery = if needs_recovery {
@@ -1550,7 +1570,7 @@ impl SocialSession {
         else {
             return AttemptOutcome::Rejected;
         };
-        let Ok(peer) = network.peer(&url, operation).await else {
+        let Ok(peer) = network.write_peer(&url, operation).await else {
             return AttemptOutcome::Retry;
         };
         if peer.connect(operation).await.is_err() {
@@ -1572,7 +1592,10 @@ impl SocialSession {
         match result {
             SendOutcome::Accepted => AttemptOutcome::Accepted,
             SendOutcome::Rejected(message) if message.starts_with("duplicate:") => {
-                match peer.fetch_exact(attempt.event.id, operation).await {
+                let Ok(reader) = network.peer(&url, operation).await else {
+                    return AttemptOutcome::Unknown;
+                };
+                match reader.fetch_exact(attempt.event.id, operation).await {
                     Ok(event) if protocol::validate(&event).is_ok() => AttemptOutcome::Accepted,
                     _ => AttemptOutcome::Unknown,
                 }

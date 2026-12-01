@@ -1,5 +1,5 @@
 import * as Clipboard from "expo-clipboard";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Share, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -15,11 +15,15 @@ export function AddressSheetContent({
   showQr,
   hideAddress = false,
   onShowQr,
+  title,
+  details,
 }: {
   address: string;
   showQr: boolean;
   hideAddress?: boolean;
   onShowQr?: () => void;
+  title?: string;
+  details?: ReactNode;
 }) {
   const { t } = useTranslation(namespaces);
   const [copied, setCopied] = useState<boolean>();
@@ -35,8 +39,9 @@ export function AddressSheetContent({
 
   return (
     <>
-      <GlassSheetTitle>{t("common:address")}</GlassSheetTitle>
+      <GlassSheetTitle>{title ?? t("common:address")}</GlassSheetTitle>
       <View style={styles.body}>
+        {details}
         {!hideAddress && (
           <Ink selectable kind="caption" style={styles.address}>
             {address}

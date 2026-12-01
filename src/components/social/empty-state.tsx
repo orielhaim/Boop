@@ -29,17 +29,21 @@ type Scene =
 
 export function SocialEmptyState({
   scene,
+  title,
+  detail,
   children,
 }: {
   scene: Scene;
+  title?: string;
+  detail?: string;
   children?: ReactNode;
 }) {
   const { t } = useTranslation("social");
   return (
     <IllustratedEmptyState
       artwork={<SocialArtwork scene={scene} />}
-      title={t(`emptyStates.${scene}.title`)}
-      detail={t(`emptyStates.${scene}.detail`)}
+      title={title ?? t(`emptyStates.${scene}.title`)}
+      detail={detail ?? t(`emptyStates.${scene}.detail`)}
       style={styles.empty}
     >
       {children}

@@ -1,5 +1,5 @@
 import { useIsFocused, useNavigation } from "expo-router";
-import { useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import { Linking, PermissionsAndroid, Platform } from "react-native";
 import { useTranslation } from "react-i18next";
 import { useDialog } from "@/components/ui/dialog";
@@ -15,7 +15,10 @@ import {
   type SocialSessionHandle,
 } from "@/core/social/native";
 import { useLocal } from "@/services/local-context";
-import { useSocialSession } from "./use-window";
+import {
+  SocialSettingsScreen,
+  useSocialSettings,
+} from "@/components/settings/social-settings-state";
 
 async function requestPermission(session: SocialSessionHandle) {
   if (Platform.OS === "ios")
@@ -29,56 +32,43 @@ async function requestPermission(session: SocialSessionHandle) {
   );
 }
 
-export function SocialNotificationSettings() {
+export default function SocialNotificationSettings() {
   const { t } = useTranslation("social");
   const { social } = useLocal();
-  const { session } = useSocialSession();
+  const { session, settings, busy, update } = useSocialSettings();
   const focused = useIsFocused();
   const navigation = useNavigation();
   const dialog = useDialog();
-  const [preference, setPreference] = useState<{
-    session: SocialSessionHandle;
-    enabled: boolean;
-  }>();
-  const [busy, setBusy] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const [failedSession, setFailedSession] = useState<SocialSessionHandle>();
-  const enabled =
-    preference?.session === session ? preference?.enabled : undefined;
-
-  useEffect(() => {
-    if (!session || !focused) return;
-    const abort = new AbortController();
-    void socialAction(
-      session,
-      { kind: "notification_device_alerts" },
-      abort.signal,
-    )
-      .then((enabled) => {
-        if (abort.signal.aborted) return;
-        setPreference({ session, enabled });
-        setFailedSession(undefined);
-      })
-      .catch(() => {
-        if (!abort.signal.aborted) setFailedSession(session);
-      });
-    return () => abort.abort();
-  }, [session, focused, attempt]);
+  const requesting = useRef<SocialSessionHandle | null>(null);
+  const [permissionBusy, setPermissionBusy] = useState(false);
+  const enabled = settings?.notification_device_alerts ?? false;
 
   async function change(next: boolean, save: boolean) {
-    if (!focused || !session || busy || social.getState().session !== session)
+    if (
+      !focused ||
+      !session ||
+      busy ||
+      requesting.current ||
+      social.getState().session !== session
+    )
       return;
-    setBusy(true);
+    requesting.current = session;
+    setPermissionBusy(true);
     try {
-      if (save) {
-        const enabled = await socialAction(session, {
+      if (
+        save &&
+        !(await update({
           kind: "set_notification_device_alerts",
           enabled: next,
-        });
-        if (social.getState().session !== session) return;
-        setPreference({ session, enabled });
-      }
-      if (!next || !navigation.isFocused()) return;
+        }))
+      )
+        return;
+      if (
+        !next ||
+        !navigation.isFocused() ||
+        social.getState().session !== session
+      )
+        return;
       if (await requestPermission(session)) {
         const current = social.getState().session;
         if (current === session)
@@ -94,32 +84,26 @@ export function SocialNotificationSettings() {
       if (social.getState().session === session)
         void dialog.show({ title: t("commandUnavailable"), tone: "error" });
     } finally {
-      setBusy(false);
+      requesting.current = null;
+      setPermissionBusy(false);
     }
   }
 
   return (
-    <>
+    <SocialSettingsScreen title={t("alerts.settings")}>
       <ListGroup>
         <PreferenceToggle
           title={t("alerts.device")}
-          value={enabled ?? false}
-          disabled={busy || enabled === undefined}
+          value={enabled}
+          disabled={busy || permissionBusy}
           icon="bell"
           onChange={(value) => void change(value, true)}
         />
-        {session && failedSession === session && enabled === undefined && (
-          <ListRow
-            title={t("retry")}
-            icon="refresh"
-            onPress={() => setAttempt((value) => value + 1)}
-          />
-        )}
         {enabled && (
           <ListRow
             title={t("alerts.permission")}
             icon="bell"
-            disabled={busy}
+            disabled={busy || permissionBusy}
             onPress={() => void change(true, false)}
           />
         )}
@@ -134,6 +118,6 @@ export function SocialNotificationSettings() {
         />
       </ListGroup>
       <SettingsDescription>{t("alerts.detail")}</SettingsDescription>
-    </>
+    </SocialSettingsScreen>
   );
 }

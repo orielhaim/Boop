@@ -74,6 +74,7 @@ type Bridge = {
     generation: string,
     relays: SocialRelayConfig[],
   ): Promise<void>;
+  socialRelayConnectionStatuses(generation: string): Promise<unknown>;
   socialRetire(generation: string): Promise<void>;
   socialOpenFeed(
     generation: string,
@@ -239,6 +240,18 @@ export function configureSocialRelays(
 ) {
   return socialCall(() =>
     native().socialConfigureRelays(handle.generation, relays),
+  );
+}
+
+const relayConnectionStatuses = z.array(
+  z.object({ url: z.string(), connected: z.boolean() }),
+);
+
+export function getSocialRelayConnectionStatuses(handle: SocialSessionHandle) {
+  return socialCall(async () =>
+    relayConnectionStatuses.parse(
+      await native().socialRelayConnectionStatuses(handle.generation),
+    ),
   );
 }
 

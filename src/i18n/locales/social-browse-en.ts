@@ -5,7 +5,8 @@ export const socialBrowseEn = {
   searchLabel: "Search public Nostr content",
   searchPlaceholder: "Search posts, people, or a Nostr address",
   searchAction: "Search",
-  searchConfiguredRelays: "Search configured public relays",
+  searchConfiguredRelays: "Search Social relays",
+  noRelaySearchRoutes: "No Social relays are enabled for search.",
   searchRelayConsentDetail:
     "Your query is sent to up to three configured read relays.",
   partialSearch:
@@ -13,13 +14,15 @@ export const socialBrowseEn = {
   profileUnavailable: "Profile details are unavailable right now.",
   profileRefreshFailed: "Couldn't refresh. Showing the saved profile.",
   nip05Unverified: "NIP-05 claim (unverified): {{claim}}",
-  partialProfile: "Connection details are based on an incomplete local graph.",
   connectionSummary: "{{mutuals}} mutual connections",
   following: "Following",
   followers: "Followers",
-  followingCount: "Following · {{count}} observed",
-  followersCount: "Followers · {{count}} observed",
-  sharedConnections: "{{mutuals}} shared connections observed",
+  followingCount: "{{total}} Following",
+  followersCount: "{{total}} Followers",
+  sharedConnections: "Shared connections · {{mutuals}}",
+  followedByOne: "Followed by {{name}}",
+  followedByTwo: "Followed by {{first}} and {{second}}",
+  followedByMore: "Followed by {{name}} and {{remaining}} more",
   sharedConnectionsTitle: "Shared connections",
   noConnections: "No locally observed connections to show yet.",
   connectionsLocalOnly:
@@ -31,21 +34,12 @@ export const socialBrowseEn = {
     topic: "Topic",
     community: "Community",
   },
-  offlineDiscovery:
-    "You're offline. Showing saved suggestions where available.",
-  discoveryRelaysDisabled: "No social relays are connected for Discover.",
-  noDiscoveries: "New suggestions appear as Discover finds posts.",
-  personalizationSettings: "Discover preferences",
-  enablePersonalization: "Turn on personalization",
-  disablePersonalization: "Turn off personalization",
   personalizationDetail:
     "Use profiles, topics, and posts you deliberately read to shape suggestions. This stays on this device.",
-  personalizationUnavailable:
-    "Discover preferences could not be loaded or saved.",
-  resetPersonalization: "Reset Discover history",
+  resetPersonalization: "Reset personalization",
   resetPersonalizationTitle: "Reset Discover personalization?",
   resetPersonalizationDetail:
-    "This clears learned suggestions and posts you hid while keeping your on/off choice.",
+    "This clears learned interests and Not interested feedback. Your personalization preference and Social moderation settings are kept.",
   cancel: "Cancel",
   retry: "Try again",
   notificationsTitle: "Notifications",

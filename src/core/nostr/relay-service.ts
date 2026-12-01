@@ -9,6 +9,18 @@ import { createNostrRelays } from "./relays-transport";
 
 const handoffMs = 3 * 24 * 60 * 60 * 1000;
 
+function sameConfiguration(
+  left: RelayConfiguration,
+  right: RelayConfiguration,
+) {
+  return (
+    sameRelays(left.inbox, right.inbox) &&
+    sameRelays(left.general, right.general) &&
+    sameRelays(left.write, right.write) &&
+    sameRelays(left.discovery, right.discovery)
+  );
+}
+
 export function createRelayService(
   signer: NDKSigner,
   initialHandoff: CallHandoff = [],
@@ -18,6 +30,7 @@ export function createRelayService(
   const listeners = new Set<() => void>();
   const connections = new Map<string, { relay: NDKRelay; close(): void }>();
   const handoff = new Map(initialHandoff);
+  let handoffAllowed: readonly string[] | undefined;
   let retiredHosts: readonly string[] | undefined;
   let configuration: RelayConfiguration = {
     general: [],
@@ -25,10 +38,13 @@ export function createRelayService(
     inbox: [],
     discovery: [],
   };
+  let identity = configuration;
+  let callsEnabled = true;
   let enabled = false;
   const prepared = new Set<string>();
   let receiveCalls = true;
   let generation = 0;
+  let routingRevision = 0;
   let handoffTimer: ReturnType<typeof setTimeout> | undefined;
   let snapshot: Readonly<
     Record<string, "connected" | "connecting" | "offline">
@@ -50,16 +66,26 @@ export function createRelayService(
     const now = Date.now();
     let pruned = false;
     for (const [url, expiry] of handoff) {
-      if (expiry <= now || !transport.permitted(url))
+      if (
+        expiry <= now ||
+        !transport.permitted(url) ||
+        handoffAllowed?.includes(url) === false
+      )
         pruned = handoff.delete(url) || pruned;
     }
     if (pruned) saveHandoff([...handoff]);
     const inbox = new Set([
       ...prepared,
-      ...(receiveCalls ? [...configuration.inbox, ...handoff.keys()] : []),
+      ...(callsEnabled && receiveCalls
+        ? [...configuration.inbox, ...handoff.keys()]
+        : []),
     ]);
     const wanted = new Set(
-      [...relayRoutes(configuration), ...inbox].filter(transport.permitted),
+      [
+        ...relayRoutes(identity),
+        ...(callsEnabled ? relayRoutes(configuration) : []),
+        ...inbox,
+      ].filter(transport.permitted),
     );
     for (const [url, connection] of connections) {
       if (wanted.has(url)) continue;
@@ -148,27 +174,50 @@ export function createRelayService(
       next: RelayConfiguration,
       allowCalls: boolean,
       blockedHosts: readonly string[],
+      identityRoutes = next,
+      allowedHandoff?: readonly string[],
     ) {
       const samePolicy = retiredHosts && sameRelays(retiredHosts, blockedHosts);
+      const sameHandoff =
+        handoffAllowed && allowedHandoff
+          ? sameRelays(handoffAllowed, allowedHandoff)
+          : handoffAllowed === allowedHandoff;
       retiredHosts = blockedHosts;
+      handoffAllowed = allowedHandoff;
       transport.setRetiredHosts(blockedHosts);
+      const sameCalls =
+        allowCalls === receiveCalls && sameConfiguration(configuration, next);
       if (
+        sameCalls &&
         samePolicy &&
-        allowCalls === receiveCalls &&
-        sameRelays(configuration.inbox, next.inbox) &&
-        sameRelays(configuration.general, next.general) &&
-        sameRelays(configuration.write, next.write) &&
-        sameRelays(configuration.discovery, next.discovery)
+        sameHandoff &&
+        sameConfiguration(identity, identityRoutes)
       )
         return;
+      if (!sameCalls || !samePolicy || !sameHandoff) {
+        routingRevision++;
+        transport.cancelCallDiscovery();
+      }
       let pruned = false;
       for (const url of next.inbox) pruned = handoff.delete(url) || pruned;
       if (pruned) saveHandoff([...handoff]);
       rememberHandoff(
-        configuration.inbox.filter((url) => !next.inbox.includes(url)),
+        configuration.inbox.filter(
+          (url) =>
+            !next.inbox.includes(url) &&
+            allowedHandoff?.includes(url) !== false,
+        ),
       );
       configuration = next;
+      identity = identityRoutes;
       receiveCalls = allowCalls;
+      reconcile();
+    },
+    setCallsEnabled(value: boolean) {
+      if (callsEnabled === value) return;
+      callsEnabled = value;
+      if (!value) transport.cancelCallDiscovery();
+      routingRevision++;
       reconcile();
     },
     start() {
@@ -192,10 +241,18 @@ export function createRelayService(
         if (!url || url === address) transport.reconnectConfigured(relay);
       publish();
     },
-    connectedRelays,
-    discoveryRelays: connectedRelays,
+    discoveryRelays: () => {
+      const urls = new Set(relayRoutes(configuration));
+      return callsEnabled
+        ? connectedRelays().filter(({ url }) => urls.has(url))
+        : [];
+    },
+    identityRelays: () => {
+      const urls = new Set(relayRoutes(identity));
+      return connectedRelays().filter(({ url }) => urls.has(url));
+    },
     inboxRelays: () =>
-      receiveCalls
+      callsEnabled && receiveCalls
         ? connectedRelays().filter(
             ({ url }) =>
               configuration.inbox.includes(url) ||
@@ -204,12 +261,13 @@ export function createRelayService(
           )
         : [],
     replyRelays: () =>
-      receiveCalls
+      callsEnabled && receiveCalls
         ? connectedRelays().filter(({ url }) =>
             configuration.inbox.includes(url),
           )
         : [],
-    configuration: () => configuration,
+    identityConfiguration: () => identity,
+    routingRevision: () => routingRevision,
     generation: () => generation,
     getStatus: () =>
       connectedRelays().length ? "online" : enabled ? "offline" : "disabled",

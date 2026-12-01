@@ -7,8 +7,9 @@ use nostr::prelude::{
 use nostrdb::Note;
 
 use crate::host::parse_account;
-use crate::presentation::{POST_KINDS, ReadView};
+use crate::presentation::{POST_KINDS, ReadView, resolution_filters};
 use crate::protocol;
+use crate::recommend;
 use crate::runtime::Operation;
 use crate::storage::{event_from_note, native_filter, public_error};
 use crate::{SocialError, relay};
@@ -398,6 +399,7 @@ pub(crate) enum PageSelection {
     Before(Option<Key>),
     After(Key, bool),
     DiscoverSample,
+    DiscoverActivity,
 }
 
 impl Key {
@@ -553,7 +555,7 @@ impl FeedQuery {
             }
         }
         if self.network == FeedNetwork::Discovery {
-            crate::recommend::retain_eligible(read, &mut discovery)?;
+            crate::recommend::retain_eligible(read, &mut discovery, operation)?;
             pending.more = discovery.len() > limit;
             pending.matching = discovery.len().min(limit);
             pending.newest = discovery.into_iter().max_by_key(|(key, _)| *key);
@@ -585,14 +587,37 @@ impl FeedQuery {
         let (upper, lower, nearest_lower) = match selection {
             PageSelection::Before(upper) => (upper, None, false),
             PageSelection::After(lower, nearest) => (None, Some(lower), nearest),
-            PageSelection::DiscoverSample => (None, None, false),
+            PageSelection::DiscoverSample | PageSelection::DiscoverActivity => (None, None, false),
         };
-        let sample = matches!(selection, PageSelection::DiscoverSample);
+        let sample = matches!(
+            selection,
+            PageSelection::DiscoverSample | PageSelection::DiscoverActivity
+        );
+        let activity_filters;
+        let filters = if matches!(selection, PageSelection::DiscoverActivity) {
+            let activity = recommend::activity_filter();
+            let yesterday = crate::time::to_nostr(crate::time::shift(
+                crate::time::now(),
+                -jiff::SignedDuration::from_hours(24),
+            ));
+            let (recent, _) = read.read_related(std::slice::from_ref(&activity), 256)?;
+            let (older, _) = read.read_related(&[activity.until(yesterday)], 256)?;
+            let targets = recommend::activity_targets(
+                recent
+                    .iter()
+                    .chain(&older)
+                    .filter_map(recommend::activity_reference),
+            );
+            activity_filters = resolution_filters(&targets);
+            &activity_filters
+        } else {
+            &self.filters
+        };
         let mut sampled_authors = BTreeMap::new();
         let mut chosen: BTreeMap<Key, Event> = BTreeMap::new();
         let mut heads = BTreeMap::new();
         let mut scanned = 0usize;
-        for filter in &self.filters {
+        for filter in filters {
             let mut filter = filter.clone();
             if let Some(upper) = upper {
                 filter = filter.until(Timestamp::from_secs(upper.time));
@@ -670,6 +695,14 @@ impl FeedQuery {
                         })();
                         match head {
                             Ok(Some(id)) if id == key.id => {}
+                            Ok(_) => return ControlFlow::Continue(Ok(())),
+                            Err(error) => return ControlFlow::Break(Err(error)),
+                        }
+                    }
+                    if self.network == FeedNetwork::Discovery && !read.in_close_circle(event.pubkey)
+                    {
+                        match read.recommendation_engagement(&event) {
+                            Ok(observed) if read.discover_eligible(&event, observed) => {}
                             Ok(_) => return ControlFlow::Continue(Ok(())),
                             Err(error) => return ControlFlow::Break(Err(error)),
                         }

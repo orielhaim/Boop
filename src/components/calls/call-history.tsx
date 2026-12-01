@@ -6,6 +6,7 @@ import { StyleSheet } from "react-native-unistyles";
 import Animated from "react-native-reanimated";
 import { Card, Icon, Row, Section, tapFeedback } from "@/components/ui/kit";
 import { IllustratedEmptyState } from "@/components/ui/illustrated-empty-state";
+import { RelayConfigurationNotice } from "@/components/ui/relay-configuration-notice";
 import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { PersonAvatar } from "@/components/people/person-avatar";
 import { usePerson } from "@/components/people/use-person";
@@ -69,7 +70,10 @@ export function CallHistory({
         },
       ]}
       ListHeaderComponent={
-        calls.length > 0 ? <Section>{t("calls:recents")}</Section> : undefined
+        <>
+          <RelayConfigurationNotice feature="calls" />
+          {calls.length > 0 && <Section>{t("calls:recents")}</Section>}
+        </>
       }
       renderItem={({ item: entry }) => (
         <CallHistoryRow

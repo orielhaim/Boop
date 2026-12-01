@@ -16,6 +16,7 @@ pub struct SocialEngine {
     storage_lock: Mutex<Option<std::fs::File>>,
     handle: Handle,
     options: SocialOptions,
+    restrict_relays: bool,
     state: AsyncMutex<State>,
     shutdown_started: Mutex<bool>,
     shutdown_finished: watch::Sender<bool>,
@@ -29,10 +30,8 @@ struct State {
     active: Option<Arc<SocialSession>>,
 }
 
-#[uniffi::export]
 impl SocialEngine {
-    #[uniffi::constructor]
-    pub fn new(options: SocialOptions) -> Result<Arc<Self>, SocialError> {
+    fn open(options: SocialOptions, restrict_relays: bool) -> Result<Arc<Self>, SocialError> {
         options.validate()?;
         let storage_lock = lock_root(std::path::Path::new(&options.storage_root))?;
         let runtime = runtime()?;
@@ -41,11 +40,27 @@ impl SocialEngine {
             runtime: Mutex::new(Some(runtime)),
             storage_lock: Mutex::new(Some(storage_lock)),
             options,
+            restrict_relays,
             state: AsyncMutex::new(State::default()),
             shutdown_started: Mutex::new(false),
             shutdown_finished: watch::channel(false).0,
             dns: Arc::new(Semaphore::new(1)),
         }))
+    }
+}
+
+#[uniffi::export]
+impl SocialEngine {
+    #[uniffi::constructor]
+    pub fn new(options: SocialOptions) -> Result<Arc<Self>, SocialError> {
+        Self::open(options, false)
+    }
+
+    /// Keep every network operation within the host's configured relay roles.
+    /// No network routes are admitted until the host configures the active session.
+    #[uniffi::constructor]
+    pub fn new_restricted(options: SocialOptions) -> Result<Arc<Self>, SocialError> {
+        Self::open(options, true)
     }
 
     /// Activate a new, initially inactive generation. The host enables it after binding it.
@@ -74,8 +89,11 @@ impl SocialEngine {
             let root = PathBuf::from(&self.options.storage_root);
             let directory = account.clone();
             let cache_mib = self.options.cache_mib;
+            let restrict_relays = self.restrict_relays;
             let store = tokio::task::spawn_blocking(move || {
-                AccountStore::open(&root, &directory, key, cache_mib)
+                let mut store = AccountStore::open(&root, &directory, key, cache_mib)?;
+                store.restrict_relays = restrict_relays;
+                Ok::<_, SocialError>(store)
             })
             .await
             .map_err(|_| SocialError::Runtime)??;
@@ -88,10 +106,12 @@ impl SocialEngine {
                     host: signer,
                 }))),
                 cache_generation: store.cache_generation.clone(),
+                public_write_stalled: Default::default(),
                 store: Arc::new(AsyncMutex::new(Some(store))),
                 runtime: self.handle.clone(),
                 options: self.options.clone(),
                 authorization: Mutex::default(),
+                relay_access: crate::relay::RelayAccess::new(restrict_relays),
                 purge_policy_state: Default::default(),
                 permit: Arc::new(Semaphore::new(16)),
                 dns: self.dns.clone(),

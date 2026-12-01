@@ -166,7 +166,15 @@ test("Expo Router discovers the feature tabs and the separate launch route", () 
     "privacy/incoming-calls",
     "privacy/permissions",
     "privacy/profile-photos",
-    "privacy/social-moderation",
+    "social/content-types",
+    "social/engagement",
+    "social/hidden-posts",
+    "social/index",
+    "social/muted-accounts",
+    "social/muted-hashtags",
+    "social/muted-words",
+    "social/notifications",
+    "social/search-privacy",
     "storage",
   ]);
 });

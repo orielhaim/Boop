@@ -98,7 +98,7 @@ export function useDirectorySearch(input: string, enabled: boolean) {
                   acceptProjections,
                 ),
               ];
-              const targets = relays.discoveryRelays().slice(0, 4);
+              const targets = relays.identityRelays().slice(0, 4);
               if (targets.length) {
                 searches.push(
                   relays.transport.discoverProfileKeys(

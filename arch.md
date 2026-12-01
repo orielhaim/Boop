@@ -833,7 +833,7 @@ Discover opens from the verified public cache. When the cache is empty or stale,
 
 The public graph stores edges from verified contact lists. Mutes apply through moderation. The separate personalization model stores bounded, decaying interest weights in the account's encrypted database. It learns from Social interactions and deliberate foreground reading and exploration. Explicit hide decisions apply to Discover. Turning personalization off suspends learning and removes graph and interest boosts. Reset clears the learned weights and Discover hide decisions. Neither control changes follows, published events or the public cache.
 
-Discover requires four verified likes from distinct people or two verified direct replies from distinct people for posts by anyone the viewer does not follow directly. The viewer's own posts are exempt. The viewer's own activity and the post author's activity do not satisfy the threshold. The SDK applies the threshold even when personalization is disabled and checks that the qualifying activity is included in the presented engagement. Discover gives engagement and content quality more weight than freshness, with graph distance and interest confidence as additional signals. Diversity reranking limits repeated authors and near-identical recommendations and reserves opportunities for unfamiliar authors. Suggestions come from ranked public posts and known public community definitions. Following remains chronological.
+Discover requires verified engagement from distinct people for posts by anyone the viewer does not follow directly. The account's engagement preference sets the minimum at 4 likes or 2 direct replies (Low, the default), 8 or 4 (Medium), or 16 or 8 (High). The viewer's own posts are exempt. The viewer's own activity and the post author's activity do not satisfy the threshold. The SDK applies the threshold even when personalization is disabled. Incomplete relay coverage can leave fewer qualifying posts. Discover gives engagement and content quality more weight than freshness, with graph distance and interest confidence as additional signals. Diversity reranking limits repeated authors and near-identical recommendations and reserves opportunities for unfamiliar authors. Suggestions come from ranked public posts and known public community definitions. Following remains chronological.
 
 Discover loads cached posts immediately and distinguishes a completed empty sample from partial or failed reads. Bounded engagement lookups use posts from the fixed public relay sample. Personalized candidates, visible post identifiers and private signals do not shape automatic Discover relay requests. Explicit navigation can use the destination's normal public lookup. Feed windows keep accepted ordering stable and use pending content to offer reranking. Older pages remain chronological and keep their independent acceptance boundary.
 
@@ -994,6 +994,26 @@ Social requires account-local acceptance of the versioned [community rules](webs
 - Notifications obey account and feature authorization.
 - Public and private media boundaries remain intact.
 - Distribution and licensing requirements are documented and addressed.
+
+---
+
+# Before Phase 5: Unified Social settings
+
+Settings → Social owns the Discover, content, moderation, notification, and search preferences. The category and its routes require the Social feature. Feature activation and dock customization remain under Features & Layout. Blocked users continue to use the shared Privacy screen.
+
+The Social SDK stores Discover, moderation, and device alert preferences in protected account storage. The Settings UI reads a native snapshot and refreshes it after mutations. Discover eligibility changes invalidate open windows in place. Stricter settings remove ineligible rows, while newly eligible rows appear through the pending-content action. The setting does not apply to Following, profiles, threads, or explicit search.
+
+Search uses the local cache by default. The account-local relay search preference exposes a separate action to send the current query to configured public read relays. Each remote search requires that action.
+
+## Feature relay routing
+
+Connections stores local, account-scoped relay assignments for Chats, Calls, and Social. Each relay can have multiple purposes and independent read, write, and discovery flags. Migration imports existing account routes and discovery preferences once. Refreshing signed relay lists does not reassign local purposes. Editing local purposes does not publish a Nostr declaration.
+
+Social opens sockets only to its eligible configured relays for their selected roles. Calls resolves peers using its own read and discovery pool. Its incoming subscription uses the intersection of published inbox relays and the Calls read pool. Inbox handoff remains available on relays still assigned to Calls.
+
+Marmot uses Chats read routes for the local inbox and relays with both read and write for new shared group routes. Existing group routes, verified peer inboxes, authenticated call reply hints, and shared identity declarations continue to follow their protocol rules. Change published inbox and NIP-65 settings explicitly under Advanced. An address published for the account can still be used for shared identity operations independently of its local purpose. Social content remains public on Nostr.
+
+Calls retains its existing inbox authentication and verification. The Social transport does not automatically sign NIP-42 challenges, so a Social relay that requires authentication can refuse reads or writes.
 
 ---
 

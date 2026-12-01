@@ -657,7 +657,7 @@ impl SocialSession {
                             crate::sync::read_interactive(
                                 &session,
                                 &network,
-                                routes.public_sample_relays().map(str::to_owned),
+                                routes.public_sample_relays(2).map(str::to_owned),
                                 std::slice::from_ref(&followers),
                                 &operation
                             )

@@ -1,7 +1,10 @@
 import { randomUUID } from "expo-crypto";
 import type { TFunction } from "i18next";
 import {
+  createContext,
   useCallback,
+  useContext,
+  type ReactNode,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -14,7 +17,9 @@ import {
   Pressable,
   ScrollView,
   Share,
+  type StyleProp,
   View,
+  type ViewStyle,
 } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
@@ -695,6 +700,27 @@ function PostInteractions({
     }
   }
 
+  function hidePost() {
+    const signal = owner.current?.signal;
+    if (!session || !signal) return;
+    return act(async () => {
+      await socialAction(
+        session,
+        {
+          kind: "moderation_update",
+          change: {
+            kind: "list_entry",
+            list: "hidden_events",
+            value: post.id,
+            present: true,
+          },
+        },
+        signal,
+      );
+      if (!signal.aborted && routeActive.current) media?.close();
+    });
+  }
+
   const canInteract = Boolean(session && active);
   const canMutate = canInteract && !pendingAction;
   const reposted =
@@ -721,18 +747,26 @@ function PostInteractions({
             ...(allowHideRecommendation
               ? [
                   {
-                    id: "hide",
+                    id: "hideRecommendation",
                     title: t("post.notInterested"),
                     icon: "subtract" as const,
                     attributes: { disabled: !canHide },
                   },
                 ]
               : []),
+            {
+              id: "hidePost",
+              title: t("post.hidePost"),
+              icon: "eyeOff",
+              attributes: { disabled: !canMutate || busy },
+            },
             { id: "report", title: t("post.reportOnNostr"), icon: "report" },
           ]}
           mountOnOpen
           onSelect={(id) => {
-            if (id === "hide" && canHide) void hideRecommendation();
+            if (id === "hideRecommendation" && canHide)
+              void hideRecommendation();
+            else if (id === "hidePost" && canMutate && !busy) void hidePost();
             else if (id === "report" && active)
               reportOnNostr(dialog, t, session, {
                 author: post.author.public_key,
@@ -1119,21 +1153,13 @@ function PostInteractions({
 type FollowProps = {
   publicKey: string;
   following: boolean | null;
+
   disabled?: boolean;
   active?: boolean;
   media?: boolean;
+  buttonStyle?: StyleProp<ViewStyle>;
+  iconOnly?: boolean;
 };
-
-export function SocialFollowButton(props: FollowProps) {
-  const { session } = useSocialSession();
-  return (
-    <FollowButton
-      key={`${session?.generation ?? "inactive"}:${props.publicKey}`}
-      {...props}
-      session={session}
-    />
-  );
-}
 
 export function useSocialAuthorModerationMenu(publicKey: string) {
   const { t } = useTranslation("social");
@@ -1218,188 +1244,108 @@ export function useSocialAuthorModerationMenu(publicKey: string) {
   };
 }
 
-function FollowButton({
+type FollowActionProps = Pick<
+  FollowProps,
+  "publicKey" | "following" | "active"
+>;
+
+function useFollowAction({
   publicKey,
   following,
-  disabled = false,
   active = true,
-  media = false,
-  session,
-}: FollowProps & { session: SocialSessionHandle | null }) {
-  const { t } = useTranslation("social");
-  const dialog = useDialog();
-  const [busy, setBusy] = useState(false);
-  const [followState, setFollowState] = useState({
-    observed: following,
-    optimistic: following,
-  });
-  if (following !== followState.observed) {
-    setFollowState({ observed: following, optimistic: following });
-  }
-  const current =
-    followState.observed === following ? followState.optimistic : following;
-  const [locked, setLocked] = useState(false);
-  const [pending, setPending] = useState(false);
-  const [pendingState, setPendingState] =
-    useState<SocialPublication["state"]>("possibly_published");
-  const token = useRef<string | undefined>(undefined);
-  const pendingTarget = useRef<boolean | undefined>(undefined);
-  const navigation = useSocialNavigation();
-  useEffect(() => {
-    if (!session) return;
-    const activeSession = session;
-    if (!active || !pending || !locked || !token.current) return;
-    const operationToken = token.current;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let attempts = 0;
+}: FollowActionProps) {
+  const { session } = useSocialSession();
+  const { follows } = useLocal();
+  const optimistic = useSyncExternalStore(
+    useCallback(
+      (listener) => follows.subscribe(publicKey, listener),
+      [follows, publicKey],
+    ),
+    useCallback(() => follows.get(publicKey), [follows, publicKey]),
+  );
+  return {
+    current: optimistic ?? following,
+    unavailable: !active || !session,
+    toggle: () => {
+      if (session && active) follows.toggle(publicKey, following === true);
+    },
+  };
+}
 
-    async function reconcileFollow() {
-      attempts += 1;
-      const wanted = pendingTarget.current;
-      if (wanted === undefined) return;
-      try {
-        let receipt = await socialAction(
-          activeSession,
-          { kind: "publication", token: operationToken },
-          controller.signal,
-        );
-        if (controller.signal.aborted) return;
-        // MDK-owned writes have an identity receipt, with no separate event in
-        // the Social outbox. Replaying the original intent checks that receipt.
-        if (receipt === null) {
-          receipt = await socialAction(
-            activeSession,
-            {
-              kind: "follow",
-              pubkey: publicKey,
-              following: wanted,
-              token: operationToken,
-            },
-            controller.signal,
-          );
-        }
-        if (controller.signal.aborted) return;
-        if (receipt === null || confirmed(receipt)) {
-          setFollowState({ observed: following, optimistic: wanted });
-          token.current = undefined;
-          pendingTarget.current = undefined;
-          setPending(false);
-          setLocked(false);
-          return;
-        }
-        if (receipt?.state === "rejected" || receipt?.state === "cancelled") {
-          token.current = undefined;
-          pendingTarget.current = undefined;
-          setPending(false);
-          setLocked(false);
-          return;
-        }
-        if (receipt) setPendingState(receipt.state);
-      } catch (error) {
-        if (!controller.signal.aborted && definitiveFailure(error)) {
-          token.current = undefined;
-          pendingTarget.current = undefined;
-          setPending(false);
-          setLocked(false);
-          return;
-        }
-        // Keep the follow operation locked while its outcome is unknown.
-      }
-      if (!controller.signal.aborted && attempts < 20)
-        timer = setTimeout(() => void reconcileFollow(), 1500);
-    }
+type FollowAction = ReturnType<typeof useFollowAction>;
+const ScopedFollow = createContext<FollowAction | null>(null);
 
-    timer = setTimeout(() => void reconcileFollow(), 0);
-    return () => {
-      controller.abort();
-      if (timer) clearTimeout(timer);
-    };
-  }, [active, following, locked, pending, publicKey, session]);
-  const next = !current;
+export function SocialFollowScope({
+  children,
+  ...props
+}: FollowActionProps & { children: ReactNode }) {
+  const action = useFollowAction(props);
   return (
-    <View style={styles.followGroup}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ disabled: disabled || busy || locked || !active }}
-        disabled={disabled || busy || locked || !active || !session}
-        onPress={async () => {
-          if (!session || busy) return;
-          setBusy(true);
-          try {
-            const operationToken = token.current ?? randomUUID();
-            token.current = operationToken;
-            const result = await socialAction(session, {
-              kind: "follow",
-              pubkey: publicKey,
-              following: next,
-              token: operationToken,
-            });
-            if (result && uncertain(result)) {
-              setLocked(true);
-              setPending(true);
-              setPendingState(result.state);
-              pendingTarget.current = next;
-            } else if (result === null || (result && confirmed(result))) {
-              token.current = undefined;
-              setFollowState({ observed: following, optimistic: next });
-            } else {
-              token.current = undefined;
-              await dialog.show({
-                title: t("post.actionFailed"),
-                tone: "error",
-              });
-            }
-          } catch (error) {
-            if (!definitiveFailure(error)) {
-              setLocked(true);
-              setPending(true);
-              pendingTarget.current = next;
-              try {
-                const result = token.current
-                  ? await socialAction(session, {
-                      kind: "publication",
-                      token: token.current,
-                    })
-                  : null;
-                if (result) setPendingState(result.state);
-              } catch {
-                // Keep the original follow token while the result is unknown.
-              }
-            } else {
-              token.current = undefined;
-            }
-            await dialog.show({ title: t("post.actionFailed"), tone: "error" });
-          } finally {
-            setBusy(false);
-          }
-        }}
-        style={[
-          styles.follow,
-          current && styles.following,
-          media && styles.mediaFollow,
-        ]}
-      >
+    <ScopedFollow.Provider value={action}>{children}</ScopedFollow.Provider>
+  );
+}
+
+type FollowControlProps = Pick<
+  FollowProps,
+  "active" | "disabled" | "media" | "iconOnly" | "buttonStyle"
+>;
+
+export function ScopedSocialFollowButton(props: FollowControlProps) {
+  const action = useContext(ScopedFollow);
+  return action ? <FollowControl action={action} {...props} /> : null;
+}
+
+export function SocialFollowButton({
+  publicKey,
+  following,
+  active,
+  ...props
+}: FollowProps) {
+  const action = useFollowAction({ publicKey, following, active });
+  return <FollowControl action={action} {...props} />;
+}
+
+function FollowControl({
+  action,
+  active = true,
+  disabled = false,
+  media = false,
+  iconOnly = false,
+  buttonStyle,
+}: FollowControlProps & { action: FollowAction }) {
+  const { t } = useTranslation("social");
+  const { current, toggle, unavailable } = action;
+  const inactive = disabled || !active || unavailable;
+  const label = t(current ? "post.unfollow" : "post.follow");
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: inactive }}
+      disabled={inactive}
+      onPress={toggle}
+      style={[
+        styles.follow,
+        current && styles.following,
+        media && current && styles.mediaFollow,
+        iconOnly && styles.iconFollow,
+        buttonStyle,
+      ]}
+    >
+      {iconOnly ? (
+        <Icon name={current ? "check" : "addPerson"} size={18} />
+      ) : (
         <Ink
           kind="label"
           numberOfLines={1}
-          style={media && styles.mediaFollowText}
+          adjustsFontSizeToFit
+          minimumFontScale={0.85}
+          style={media ? styles.mediaFollowText : !current && styles.followText}
         >
-          {busy || pending
-            ? t("post.saving")
-            : t(current ? "post.unfollow" : "post.follow")}
+          {label}
         </Ink>
-      </Pressable>
-      {pending ? (
-        <Pressable accessibilityRole="button" onPress={navigation.publications}>
-          <Ink kind="caption" muted>
-            {t("post.actionPending", {
-              state: t(publicationLabel(pendingState)),
-            })}
-          </Ink>
-        </Pressable>
-      ) : null}
-    </View>
+      )}
+    </Pressable>
   );
 }
 
@@ -1651,9 +1597,10 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     alignItems: "center",
     justifyContent: "center",
     borderRadius: 20,
-    backgroundColor: colors.accent,
+    backgroundColor: colors.outgoing,
     paddingHorizontal: space.md,
   },
-  following: { backgroundColor: colors.selected },
-  followGroup: { alignItems: "flex-start", gap: space.xs },
+  followText: { color: colors.outgoingInk },
+  iconFollow: { backgroundColor: colors.raised },
+  following: { backgroundColor: colors.raised },
 }));

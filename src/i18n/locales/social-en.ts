@@ -1,34 +1,23 @@
+import { socialModerationEn } from "./social-moderation-en";
 import { socialPostEn } from "./social-post-en";
+import { socialSettingsEn } from "./social-settings-en";
 
 export const socialEn = {
+  settings: socialSettingsEn,
+  moderationLists: socialModerationEn,
   moderation: {
-    title: "Social moderation",
-    help: "These filters apply to Social content on this account. Social mutes stay separate from messaging blocks.",
-    loading: "Loading moderation settings…",
-    unavailable:
-      "Moderation settings are unavailable. Try again when Social is ready.",
-    saveFailed: "Moderation settings could not be saved.",
-    add: "Add",
-    remove: "Remove",
-    removeItem: "Remove {{value}}",
-    mutedAuthors: "Muted authors",
-    mutedWords: "Muted words",
-    mutedHashtags: "Muted hashtags",
-    hiddenEvents: "Hidden posts",
-    authorPlaceholder: "Public key or npub",
-    wordPlaceholder: "Word or phrase",
-    hashtagPlaceholder: "Hashtag",
-    eventPlaceholder: "Public event ID",
     sensitiveMedia: "Sensitive content",
     sensitive_show: "Show",
     sensitive_warn: "Ask before showing",
     sensitive_hide: "Hide",
     filterSpam: "Filter likely spam",
-    socialDistance: "Social distance",
+    socialDistance: "Maximum social distance",
     distance_all: "Any distance",
     distance_1: "People I follow",
     distance_2: "Up to two connections",
   },
+  noSocialReadRelays:
+    "No Social relays are enabled for reading. Showing saved content.",
   profilePosts: "Posts",
   loadingProfilePosts: "Loading posts",
   listEditor: {
@@ -61,6 +50,7 @@ export const socialEn = {
     publicDetail:
       "Anyone on Nostr may see this. It is separate from private chats, and relay copies may remain available.",
     post: "Post",
+    noWriteRelays: "No Social relays are enabled for publishing.",
     reply: "Reply",
     quote: "Quote",
     poll: "Poll",
@@ -186,6 +176,10 @@ export const socialEn = {
   myProfile: "Your public profile",
   compose: "Write a post",
   offline: "You're offline. Showing saved posts.",
+  emptyNoReadRelays: "Enable a Social relay for reading in Connections.",
+  emptyFeedIncomplete: "Boop couldn’t finish checking your relays.",
+  emptyFeedChecking: "Checking your Social relays for posts.",
+  connectionsSettings: "Connections",
   unavailable: "Your feed is unavailable right now.",
   sensitive: "Sensitive post",
   newPosts_one: "{{count}}{{more}} new post",

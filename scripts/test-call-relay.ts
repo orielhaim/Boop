@@ -251,11 +251,19 @@ function startRelay(tls: string) {
 
 async function runScenario(tls: string) {
   const relay = startRelay(tls);
+  const identityRelay = startRelay(tls);
   const alice = client("01");
   const bob = client("02");
   try {
     const { url, events } = relay;
     alice.start(url);
+    alice.relays.configure(
+      { general: [url], write: [url], inbox: [url], discovery: [] },
+      true,
+      [],
+      { general: [identityRelay.url], write: [], inbox: [], discovery: [] },
+      [url],
+    );
     bob.start(url);
     for (const client of [alice, bob]) {
       const event = await client.declaration(url);
@@ -278,6 +286,18 @@ async function runScenario(tls: string) {
       expiresAt: createdAt + 30_000,
       offer: { peerId: "A".repeat(20), offerId: "O".repeat(20), offer: opaque },
     };
+    await waitFor(
+      "separate identity relay",
+      () => alice.relays.identityRelays().length === 1,
+    );
+    const bobDeclaration = await bob.declaration(url);
+    const savedDeclaration = relay.withdrawInbox(bob.key);
+    identityRelay.events.set(bobDeclaration.id, bobDeclaration);
+    if (await alice.signaling.send(invitation, () => true))
+      throw new Error("Call discovery fell back to an identity relay");
+    if (identityRelay.lookups.includes(bob.key))
+      throw new Error("Call discovery queried an identity relay");
+    savedDeclaration();
     if (!(await alice.signaling.send(invitation, () => true)))
       throw new Error("Call publication failed");
     await waitFor("first-contact invitation", () =>
@@ -336,7 +356,7 @@ async function runScenario(tls: string) {
   } finally {
     alice.stop();
     bob.stop();
-    await relay.stop();
+    await Promise.all([relay.stop(), identityRelay.stop()]);
   }
 }
 
@@ -545,6 +565,20 @@ async function runHandoffScenario(tls: string) {
       ).length !== 1
     )
       throw new Error("Call transport published a relay declaration");
+    const current = {
+      general: [next.url],
+      write: [next.url],
+      inbox: [next.url],
+      discovery: [],
+    };
+    reopened.relays.configure(current, true, [], current, [next.url]);
+    if (
+      reopened.relays.inboxRelays().some(({ url }) => url === old.url) ||
+      old.url in reopened.relays.getRelayStates()
+    )
+      throw new Error(
+        "A revoked Calls assignment kept the old handoff connected",
+      );
     console.info(
       "Verified authenticated inbox preparation, restart-safe handoff, and no NDK relay-list publication.",
     );

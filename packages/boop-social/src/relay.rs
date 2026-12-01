@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::SocialError;
 use crate::config::{MAX_CONTACT_LIST_BYTES, MAX_EVENT_BYTES, MAX_RELAY_MESSAGE_BYTES};
+use crate::routing::RelayConfig;
 use crate::runtime::Operation;
 
 fn admitted_ip(ip: IpAddr) -> bool {
@@ -135,26 +136,34 @@ impl WebSocketTransport for CheckedTransport {
                 .cloned()
                 .ok_or_else(|| Error::transport(SocialError::UnsafeRelay))?;
             let operation = Operation::background(&self.policy, Some(CONNECT_TIMEOUT));
-            let addresses = endpoint
-                .resolve(self.dns.clone(), &operation)
-                .await
-                .map_err(Error::transport)?;
-            let socket = operation
-                .wait(connect_addresses(addresses, |address| async move {
-                    let tcp = TcpStream::connect(address).await.ok()?;
-                    let config = WebSocketConfig::default()
-                        .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                        .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                        .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
-                    let (socket, _) =
-                        client_async_tls_with_config(url.as_str(), tcp, Some(config), None)
-                            .await
-                            .ok()?;
-                    Some(socket)
-                }))
-                .await
-                .map_err(Error::transport)?;
-            operation.check().map_err(Error::transport)?;
+            let revoked = channel.revoked.clone();
+            let socket = tokio::select! {
+                biased;
+                () = revoked.cancelled() => return Err(Error::transport(SocialError::Cancelled)),
+                result = async {
+                    let addresses = endpoint
+                        .resolve(self.dns.clone(), &operation)
+                        .await
+                        .map_err(Error::transport)?;
+                    let socket = operation
+                        .wait(connect_addresses(addresses, |address| async move {
+                            let tcp = TcpStream::connect(address).await.ok()?;
+                            let config = WebSocketConfig::default()
+                                .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                                .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                                .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
+                            let (socket, _) =
+                                client_async_tls_with_config(url.as_str(), tcp, Some(config), None)
+                                    .await
+                                    .ok()?;
+                            Some(socket)
+                        }))
+                        .await
+                        .map_err(Error::transport)?;
+                    operation.check().map_err(Error::transport)?;
+                    Ok::<_, Error>(socket)
+                } => result?,
+            };
             let incoming = Incoming(channel.clone(), self.frame_bytes.clone());
             let (sink, stream) = CheckedSocket {
                 socket,
@@ -168,6 +177,7 @@ impl WebSocketTransport for CheckedTransport {
                 Box::pin(
                     stream
                         .take_until(self.policy.clone().cancelled_owned())
+                        .take_until(revoked.cancelled_owned())
                         .map(move |message| {
                             if let Ok(Message::Text(raw)) = &message {
                                 incoming.observe(raw);
@@ -189,7 +199,7 @@ struct CheckedSocket {
 
 impl CheckedSocket {
     fn check(&self) -> Result<(), Error> {
-        if self.policy.is_cancelled() {
+        if self.policy.is_cancelled() || self.channel.revoked.is_cancelled() {
             return Err(Error::transport(SocialError::Cancelled));
         }
         self.pending_event
@@ -404,6 +414,7 @@ pub(crate) struct RelayText {
 
 #[derive(Debug)]
 struct RelayChannel {
+    revoked: CancellationToken,
     frames: broadcast::Sender<Frame>,
     sends: Mutex<BTreeMap<EventId, PendingSend>>,
 }
@@ -522,8 +533,89 @@ pub enum RequestPriority {
     Discovery,
 }
 
+#[derive(uniffi::Record)]
+pub struct RelayConnectionStatus {
+    pub url: String,
+    pub connected: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct RelayAccess(Option<Arc<Mutex<RestrictedRelayAccess>>>);
+
+#[derive(Default)]
+struct RestrictedRelayAccess {
+    ready: bool,
+    grants: BTreeMap<String, RelayGrant>,
+}
+
+struct RelayGrant {
+    config: RelayConfig,
+    revoked: CancellationToken,
+}
+
+impl RelayAccess {
+    pub(crate) fn new(restricted: bool) -> Self {
+        Self(restricted.then(|| Arc::new(Mutex::new(RestrictedRelayAccess::default()))))
+    }
+
+    pub(crate) fn restricted(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|access| access.lock().unwrap().ready)
+    }
+
+    pub(crate) fn replace(&self, configured: Vec<RelayConfig>) {
+        let Some(grants) = &self.0 else {
+            return;
+        };
+        let mut access = grants.lock().unwrap();
+        let mut previous = std::mem::take(&mut access.grants);
+        for config in configured {
+            let grant = if previous
+                .get(&config.url)
+                .is_some_and(|grant| grant.config == config)
+            {
+                previous.remove(&config.url).unwrap()
+            } else {
+                RelayGrant {
+                    config,
+                    revoked: CancellationToken::new(),
+                }
+            };
+            access.grants.insert(grant.config.url.clone(), grant);
+        }
+        for grant in previous.into_values() {
+            grant.revoked.cancel();
+        }
+        access.ready = true;
+    }
+
+    fn token(
+        &self,
+        url: &str,
+        permits: impl FnOnce(&RelayConfig) -> bool,
+    ) -> Result<CancellationToken, SocialError> {
+        let Some(grants) = &self.0 else {
+            return Ok(CancellationToken::new());
+        };
+        grants
+            .lock()
+            .unwrap()
+            .grants
+            .get(url)
+            .filter(|grant| permits(&grant.config))
+            .map(|grant| grant.revoked.clone())
+            .ok_or(SocialError::Unauthorized)
+    }
+}
+
 pub(crate) struct Network {
     pub(crate) policy: CancellationToken,
+    access: RelayAccess,
     pub(crate) live_subscriptions: crate::window_sync::LiveSubscriptions,
     client: Client,
     streams: Arc<Mutex<BTreeMap<String, Arc<RelayChannel>>>>,
@@ -537,10 +629,11 @@ pub(crate) struct Network {
 }
 
 impl Network {
-    pub(crate) fn new(
+    pub(crate) fn with_access(
         policy: CancellationToken,
         dns: Arc<Semaphore>,
         allow_loopback: bool,
+        access: RelayAccess,
     ) -> Self {
         let streams = Arc::new(Mutex::new(BTreeMap::new()));
         let frame_bytes = Arc::new(Semaphore::new(MAX_FRAME_QUEUE_BYTES));
@@ -558,6 +651,7 @@ impl Network {
             .build();
         Self {
             policy,
+            access,
             live_subscriptions: Default::default(),
             client,
             streams,
@@ -617,18 +711,54 @@ impl Network {
         url: &str,
         operation: &Operation,
     ) -> Result<Arc<Peer>, SocialError> {
+        self.peer_for(url, operation, |relay| relay.read).await
+    }
+
+    pub(crate) async fn discovery_peer(
+        &self,
+        url: &str,
+        operation: &Operation,
+    ) -> Result<Arc<Peer>, SocialError> {
+        self.peer_for(url, operation, |relay| relay.discovery).await
+    }
+
+    pub(crate) async fn write_peer(
+        &self,
+        url: &str,
+        operation: &Operation,
+    ) -> Result<Arc<Peer>, SocialError> {
+        self.peer_for(url, operation, |relay| relay.write).await
+    }
+
+    async fn peer_for(
+        &self,
+        url: &str,
+        operation: &Operation,
+        permits: impl FnOnce(&RelayConfig) -> bool,
+    ) -> Result<Arc<Peer>, SocialError> {
         operation
             .wait(async {
                 let mut leases = self.leases.lock().await;
+                let revoked = self.access.token(url, permits)?;
                 let now = tokio::time::Instant::now();
                 if let Some((peer, used)) = leases.get_mut(url) {
-                    *used = now;
-                    return Ok(peer.clone());
+                    if !peer.channel.revoked.is_cancelled() {
+                        *used = now;
+                        return Ok(peer.clone());
+                    }
+                    self.client
+                        .remove_relay(url)
+                        .await
+                        .map_err(|_| SocialError::Relay)?;
+                    self.streams.lock().unwrap().remove(url);
+                    leases.remove(url);
                 }
                 if leases.len() == MAX_CONNECTIONS {
                     let idle = leases
                         .iter()
-                        .filter(|(_, (peer, _))| Arc::strong_count(peer) == 1)
+                        .filter(|(_, (peer, _))| {
+                            peer.channel.revoked.is_cancelled() || Arc::strong_count(peer) == 1
+                        })
                         .min_by_key(|(_, (_, used))| *used)
                         .map(|(url, _)| url.clone())
                         .ok_or(SocialError::Busy)?;
@@ -650,6 +780,7 @@ impl Network {
                     .map_err(|_| SocialError::Relay)?
                     .ok_or(SocialError::Relay)?;
                 let channel = Arc::new(RelayChannel {
+                    revoked,
                     frames: broadcast::channel(256).0,
                     sends: Mutex::default(),
                 });
@@ -666,6 +797,21 @@ impl Network {
                 Ok(peer)
             })
             .await
+    }
+
+    pub(crate) async fn connection_statuses(
+        &self,
+        urls: Vec<String>,
+    ) -> Vec<RelayConnectionStatus> {
+        let leases = self.leases.lock().await;
+        urls.into_iter()
+            .map(|url| {
+                let connected = leases.get(&url).is_some_and(|(peer, _)| {
+                    !peer.channel.revoked.is_cancelled() && peer.relay.status().is_connected()
+                });
+                RelayConnectionStatus { url, connected }
+            })
+            .collect()
     }
 
     pub(crate) async fn live_slot(
@@ -904,6 +1050,7 @@ mod tests {
         let mut received = frames.subscribe();
         let incoming = Incoming(
             Arc::new(RelayChannel {
+                revoked: CancellationToken::new(),
                 frames,
                 sends: Mutex::default(),
             }),
@@ -950,6 +1097,7 @@ mod tests {
         let frames = broadcast::channel(4).0;
         let mut received = frames.subscribe();
         let channel = Arc::new(RelayChannel {
+            revoked: CancellationToken::new(),
             frames,
             sends: Mutex::default(),
         });
@@ -1025,6 +1173,7 @@ mod tests {
                 .unwrap();
             let cancellation = crate::SocialCancellation::new();
             let channel = Arc::new(RelayChannel {
+                revoked: CancellationToken::new(),
                 frames: broadcast::channel(4).0,
                 sends: Mutex::new(BTreeMap::from([(
                     event.id,

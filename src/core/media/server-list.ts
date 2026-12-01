@@ -6,17 +6,9 @@ export function createBlossomServerList(
   publicKey: string,
   canPublishMedia: () => boolean,
 ) {
-  const { transport, connectedRelays } = relays;
+  const { transport, identityRelays } = relays;
   let lastMediaList = 0;
-  const listRelays = () => {
-    const targets = new Set([
-      ...relays.configuration().general,
-      ...relays.configuration().discovery,
-    ]);
-    return connectedRelays()
-      .filter((relay) => targets.has(relay.url))
-      .slice(0, 8);
-  };
+  const listRelays = () => identityRelays().slice(0, 8);
   async function readMediaList(author = publicKey) {
     return transport.lookupLists(author, listRelays(), [serverListKind]);
   }
@@ -47,7 +39,7 @@ export function createBlossomServerList(
       const event = await transport.publishServerList(
         selected.map((origin) => ["server", origin]),
         timestamp,
-        relays.configuration().write,
+        relays.identityConfiguration().write,
         active,
       );
       return Boolean(event);

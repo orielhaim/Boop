@@ -354,7 +354,7 @@ actor SocialNativeOwner {
       if let current = self.engine {
         engine = current
       } else {
-        engine = try SocialEngine(options: SocialOptions(
+        engine = try SocialEngine.newRestricted(options: SocialOptions(
           storageRoot: storageRoot, cacheMib: 64, operationTimeoutMs: 5_000,
           allowLoopbackRelay: false
         ))
@@ -470,7 +470,7 @@ actor SocialNativeOwner {
       guard !closed else { throw HostError.Unauthorized }
       if session?.account() == account { try await retireCurrent() }
       if engine == nil {
-        engine = try SocialEngine(options: SocialOptions(
+        engine = try SocialEngine.newRestricted(options: SocialOptions(
           storageRoot: storageRoot, cacheMib: 64, operationTimeoutMs: 5_000,
           allowLoopbackRelay: false
         ))

@@ -1,0 +1,207 @@
+diff --git a/crates/marmot-app/src/config.rs b/crates/marmot-app/src/config.rs
+index bc16547..4847df5 100644
+--- a/crates/marmot-app/src/config.rs
++++ b/crates/marmot-app/src/config.rs
+@@ -116,6 +116,14 @@ pub struct MarmotAppConfig {
+     /// delivery. Empty preserves the historical behavior of falling back to
+     /// the operational relay set.
+     pub directory_relay_urls: Vec<String>,
++    /// Optional relay allowlist for this client's own inbox reads. `None`
++    /// preserves the historical account-inbox fallback; `Some([])` explicitly
++    /// disables that fallback. A published inbox declaration is always
++    /// intersected with this list when present.
++    pub chat_read_relays: Option<Vec<String>>,
++    /// Restrict network workers and the inbox override to one selected account.
++    /// `None` preserves the shared-runtime behavior.
++    pub chat_account: Option<String>,
+     /// The services this deployment's users rely on: recovery relays,
+     /// discovery indexers, media and image servers, Open Ranking, the
+     /// KeyPackage client preference, the moderation label namespace and the
+@@ -265,6 +273,8 @@ impl Default for MarmotAppConfig {
+             usage_diagnostics_silent: false,
+             directory_max_future_skew: DEFAULT_DIRECTORY_MAX_FUTURE_SKEW,
+             directory_relay_urls: Vec::new(),
++            chat_read_relays: None,
++            chat_account: None,
+             deployment: MarmotDeployment::neutral(),
+             service_endpoints: MarmotServiceEndpoints::compiled(),
+             cursor_persistence: CursorPersistence::Advance,
+@@ -326,6 +336,19 @@ impl MarmotAppConfig {
+         self
+     }
+ 
++    /// Restrict this client's own inbox reads to the configured Chat read
++    /// relays. `None` keeps the existing relay-list/default behavior.
++    pub fn with_chat_read_relays(mut self, relay_urls: Option<Vec<String>>) -> Self {
++        self.chat_read_relays = relay_urls;
++        self
++    }
++
++    pub fn with_chat_account(mut self, account_id_hex: Option<String>) -> Self {
++        self.chat_account = account_id_hex;
++        self
++    }
++
++
+     /// Use `deployment` for every deployment service; see [`MarmotDeployment`].
+     pub fn with_deployment(mut self, deployment: MarmotDeployment) -> Self {
+         self.deployment = deployment.normalize();
+diff --git a/crates/marmot-app/src/lib.rs b/crates/marmot-app/src/lib.rs
+index d2677ef..fcb5f91 100644
+--- a/crates/marmot-app/src/lib.rs
++++ b/crates/marmot-app/src/lib.rs
+@@ -5784,7 +5784,7 @@ impl MarmotApp {
+         }
+ 
+         Ok(AppTransportRouting::new(AppRoutingState {
+-            local_inbox_endpoints: self.account_inbox_endpoints(&state.label, &relay_lists),
++            local_inbox_endpoints: self.account_inbox_endpoints(&account.account_id_hex, &relay_lists),
+             key_package_endpoints: self.key_package_endpoints(&state.label, &relay_lists)?,
+             inbox_routes,
+             group_routes,
+@@ -7093,7 +7093,7 @@ impl MarmotApp {
+             .unwrap_or_else(|_| AccountRelayListStatus::empty());
+         AccountProfile {
+             inbox_endpoints: self
+-                .account_inbox_endpoints(&account.label, &relay_lists)
++                .account_inbox_endpoints(&account.account_id_hex, &relay_lists)
+                 .into_iter()
+                 .map(|endpoint| endpoint.0)
+                 .collect(),
+@@ -7103,34 +7103,61 @@ impl MarmotApp {
+ 
+     fn account_inbox_endpoints(
+         &self,
+-        _label: &str,
++        account_id_hex: &str,
+         relay_lists: &AccountRelayListStatus,
+     ) -> Vec<TransportEndpoint> {
+-        let offered = relay_lists.inbox.relays.len();
+-        let safe = self.retain_safe_discovered_endpoints(
+-            relay_lists
++        let declared = relay_lists.inbox.created_at > 0 || !relay_lists.inbox.relays.is_empty();
++        let configured = self
++            .config
++            .chat_read_relays
++            .as_ref()
++            .filter(|_| self.config.chat_account.as_deref() == Some(account_id_hex))
++            .map(|urls| {
++                self.retain_safe_discovered_endpoints(
++                    urls.iter().cloned().map(TransportEndpoint).collect(),
++                    "configured Chat inbox reads",
++                )
++            });
++        let allowed_keys = configured.as_ref().map(|allowed| {
++            allowed
++                .iter()
++                .map(relay_endpoint_key)
++                .collect::<HashSet<_>>()
++        });
++        if declared {
++            let candidates = relay_lists
+                 .inbox
+                 .relays
+                 .iter()
+                 .cloned()
+                 .map(TransportEndpoint)
+-                .collect(),
+-            "local account inbox activation",
+-        );
+-        if !safe.is_empty() {
+-            return safe;
++                .filter(|endpoint| {
++                    allowed_keys.as_ref().is_none_or(|allowed| {
++                        allowed.contains(&relay_endpoint_key(endpoint))
++                    })
++                })
++                .collect();
++            let safe = self
++                .retain_safe_discovered_endpoints(candidates, "local account inbox activation");
++            if !safe.is_empty() || configured.is_some() {
++                return safe;
++            }
++            let fallback = self.relay_endpoints();
++            if !relay_lists.inbox.relays.is_empty() {
++                tracing::warn!(
++                    target: "marmot_app::relay_plane",
++                    method = "account_inbox_endpoints",
++                    offered = relay_lists.inbox.relays.len(),
++                    fallback = fallback.len(),
++                    "published account inbox has no usable endpoints; using configured defaults"
++                );
++            }
++            return fallback;
+         }
+-        let fallback = self.relay_endpoints();
+-        if offered > 0 {
+-            tracing::warn!(
+-                target: "marmot_app::relay_plane",
+-                method = "account_inbox_endpoints",
+-                offered = offered,
+-                fallback = fallback.len(),
+-                "published account inbox has no usable endpoints; using configured defaults"
+-            );
++        if let Some(configured) = configured {
++            return configured;
+         }
+-        fallback
++        self.relay_endpoints()
+     }
+ 
+     fn key_package_endpoints(
+diff --git a/crates/marmot-app/src/runtime/mod.rs b/crates/marmot-app/src/runtime/mod.rs
+index c7cc0f9..84ef1f7 100644
+--- a/crates/marmot-app/src/runtime/mod.rs
++++ b/crates/marmot-app/src/runtime/mod.rs
+@@ -7998,6 +7998,15 @@ impl AccountManager {
+     /// command permission. An eligible account's temporary startup failure
+     /// must not mean it has no worker.
+     fn account_worker_eligible(&self, account: &AccountSummary) -> Result<bool, AppError> {
++        if self
++            .app
++            .config
++            .chat_account
++            .as_deref()
++            .is_some_and(|selected| selected != account.account_id_hex)
++        {
++            return Ok(false);
++        }
+         if self.account_is_tearing_down(&account.account_id_hex) || !self.signs_on_worker(account) {
+             return Ok(false);
+         }
+diff --git a/crates/marmot-uniffi/src/lib.rs b/crates/marmot-uniffi/src/lib.rs
+index 140d8ae..a82d785 100644
+--- a/crates/marmot-uniffi/src/lib.rs
++++ b/crates/marmot-uniffi/src/lib.rs
+@@ -258,6 +258,13 @@ pub struct MarmotOptions {
+     /// Disable public avatar HTTP when the host manages profile-image permissions.
+     #[uniffi(default = None)]
+     pub acquire_public_avatars: Option<bool>,
++    /// Optional allowlist for reads from this client's own published inbox.
++    /// `None` preserves runtime fallback behavior; `Some([])` disables it.
++    #[uniffi(default = None)]
++    pub chat_read_relays: Option<Vec<String>>,
++    /// Selected local account whose worker owns the configured Chat runtime.
++    #[uniffi(default = None)]
++    pub chat_account: Option<String>,
+     /// Destination for private moderation reports (`submit_moderation_report`). Set per
+     /// build flavor. Invalid values leave reporting unconfigured; `configure_moderation_reporting`
+     /// reports why.
+@@ -282,6 +289,8 @@ impl MarmotOptions {
+             secret_store: None,
+             attachment_acquisition_mode: None,
+             acquire_public_avatars: None,
++            chat_read_relays: None,
++            chat_account: None,
+             moderation_report_config: None,
+             deployment,
+         }
+@@ -312,6 +321,8 @@ impl MarmotOptions {
+             )
+             .with_key_package_client_name(self.client_name.clone())
+             .with_device_platform(self.device_platform.clone())
++            .with_chat_read_relays(self.chat_read_relays.clone())
++            .with_chat_account(self.chat_account.clone())
+             .with_moderation_report_config(self.moderation_report_config.clone().map(Into::into))
+             .with_deployment(self.deployment.clone().into())
+     }

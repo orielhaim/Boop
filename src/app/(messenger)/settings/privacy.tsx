@@ -16,18 +16,13 @@ import { Screen } from "@/components/ui/kit";
 import { usePrivacy } from "@/components/ui/privacy-actions";
 import { linkPreviewPolicies } from "@/core/messaging/link-previews";
 import { namespaces } from "@/i18n";
-import {
-  useChatsEnabled,
-  useFeatureEnabled,
-  useLocal,
-} from "@/services/local-context";
+import { useChatsEnabled, useLocal } from "@/services/local-context";
 
 export default function Privacy() {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
   const { lock } = useLocal();
   const chatsEnabled = useChatsEnabled();
-  const socialEnabled = useFeatureEnabled("social");
   const privacy = usePrivacy();
   const selected = privacy.preferences();
   const strict = selected.messages === "initiated";
@@ -135,13 +130,6 @@ export default function Privacy() {
           icon="lock"
           onPress={() => router.push("/settings/privacy/blocked")}
         />
-        {socialEnabled ? (
-          <ListRow
-            title={t("social:moderation.title")}
-            icon="filters"
-            onPress={() => router.push("/settings/privacy/social-moderation")}
-          />
-        ) : null}
         <PreferenceToggle
           title={t("security:telemetry")}
           detail={t("security:telemetryHelp")}

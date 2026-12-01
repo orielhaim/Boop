@@ -106,6 +106,7 @@ import {
 } from "@/core/social/runtime";
 import { socialAction } from "@/core/social/mutations";
 import { createPostLikeQueue } from "@/core/social/post-likes";
+import { createFollowQueue } from "@/core/social/follows";
 import {
   createMarmotCatchUp,
   createMarmotSession,
@@ -130,8 +131,10 @@ import {
   callHandoffPreference,
   callInboxDisabledPreference,
   discoveryPreference,
+  featureRelaysPreference,
   initialAccountRelays,
   readDiscovery,
+  readFeatureRelays,
   readCallHandoff,
   relayRoutes,
   sameRelays,
@@ -254,6 +257,15 @@ async function start() {
     const socialTerms = createStore<boolean>(
       () => preference(db, socialTermsKey) === socialTermsVersion,
     );
+    const relaySearchKey = "social.relay-search";
+    const socialRelaySearch = createStore<boolean>(
+      () => preference(db, relaySearchKey) === "1",
+    );
+    function setSocialRelaySearch(enabled: boolean) {
+      if (!socialAuthorized()) throw new Error("AccountClosed");
+      setPreference(db, relaySearchKey, enabled ? "1" : "0");
+      socialRelaySearch.setState(enabled);
+    }
     function acceptSocialTerms() {
       if (!active() || !featureEnabled("social"))
         throw new Error("AccountClosed");
@@ -269,12 +281,15 @@ async function start() {
       featureEnabled("social") &&
       deviceController.getState().connection !== "unlinked";
     const socialAuthorized = () =>
-      socialEnabled() && socialTerms.getState() && active();
+      socialEnabled() &&
+      socialTerms.getState() &&
+      active() &&
+      accountRelays.snapshot().lists !== undefined;
     const social = createSocialRuntime({
       account: account.key,
       enabled: socialEnabled,
       authorized: socialAuthorized,
-      relays: () => socialRelayConfiguration(relays.configuration()),
+      relays: () => socialRelayConfiguration(accountRelays.snapshot().eligible),
       bridge: {
         activate: activateSocial,
         authorize: setSocialAuthorization,
@@ -291,17 +306,27 @@ async function start() {
       status: (session, token) =>
         socialAction(session, { kind: "publication", token }),
     });
-    const unsubscribePostLikes = social.subscribe(() =>
+    const follows = createFollowQueue({
+      token: randomUUID,
+      submit: (session, request) =>
+        socialAction(session, { kind: "follow", ...request }),
+    });
+    const unsubscribeSocialMutations = social.subscribe(() => {
+      const { session } = social.getState();
+      follows.setSession(session);
       postLikes.setSession(
-        social.getState().session,
-        JSON.stringify(socialRelayConfiguration(relays.configuration())),
-      ),
-    );
+        session,
+        JSON.stringify(
+          socialRelayConfiguration(accountRelays.snapshot().eligible),
+        ),
+      );
+    });
     retirement.signal.addEventListener(
       "abort",
       () => {
-        unsubscribePostLikes();
+        unsubscribeSocialMutations();
         postLikes.stop();
+        follows.stop();
       },
       { once: true },
     );
@@ -379,16 +404,18 @@ async function start() {
       readCallHandoff(preference(db, callHandoffPreference)),
       (rows) => setPreference(db, callHandoffPreference, JSON.stringify(rows)),
     );
+    relays.setCallsEnabled(featureEnabled("calls"));
     const accountRelays = createAccountRelays({
       owner: account.key,
       source: marmotRelays,
       initial: {
+        relays: readFeatureRelays(preference(db, featureRelaysPreference)),
         discovery: readDiscovery(preference(db, discoveryPreference)),
         incomingCalls: preference(db, callInboxDisabledPreference) !== "1",
       },
-      save({ discovery, incomingCalls }) {
-        if (discovery)
-          setPreference(db, discoveryPreference, JSON.stringify(discovery));
+      save({ incomingCalls, relays }) {
+        if (relays)
+          setPreference(db, featureRelaysPreference, JSON.stringify(relays));
         if (incomingCalls !== undefined)
           setPreference(
             db,
@@ -444,7 +471,7 @@ async function start() {
       },
       active,
       privacy.isBlocked,
-      () => relayRoutes(relays.configuration()).slice(0, 8),
+      () => relayRoutes(relays.identityConfiguration()).slice(0, 8),
     );
     const avatars = createAvatars(
       db,
@@ -478,12 +505,13 @@ async function start() {
     );
     let beforeAccountClose: (() => Promise<void>) | undefined;
     const marmotSession = createMarmotSession({
-      async open(discovery, mediaOrigin) {
+      async open(discovery, mediaOrigin, routes) {
         if (!isCurrent()) throw new Error("AccountClosed");
         return marmotAccounts.open(
           account.key,
-          { general: initialRelays.general, discovery },
+          { general: routes?.general ?? [], discovery },
           mediaOrigin,
+          routes?.read ?? [],
         );
       },
       close: marmot.closeAccount,
@@ -1104,7 +1132,6 @@ async function start() {
       const attachmentOrigin = () =>
         mediaSdk.configured("attachment")[0]?.origin ?? null;
       let mediaOrigin = attachmentOrigin();
-      let discovery = accountRelays.snapshot().discovery;
       let mounted = true;
       let eligible = false;
       let networkRevision = 0;
@@ -1184,8 +1211,17 @@ async function start() {
           .catch(() => undefined);
       }
       function connectMessaging() {
-        if (active() && featureEnabled("chats"))
-          void marmotSession.start(discovery, mediaOrigin);
+        if (
+          !active() ||
+          !featureEnabled("chats") ||
+          !accountRelays.snapshot().lists
+        )
+          return;
+        const config = accountRelays.configuration("chats");
+        void marmotSession.start(config.discovery, mediaOrigin, {
+          read: config.general,
+          general: config.general.filter((url) => config.write.includes(url)),
+        });
       }
       function observeBlocks() {
         if (mounted && isCurrent() && !marmotSession.transitioning())
@@ -1235,6 +1271,7 @@ async function start() {
                 calling.revoke();
                 calling.setForeground(false);
                 callSignaling.stop();
+                relays.setCallsEnabled(false);
               }
             })();
             return;
@@ -1249,12 +1286,14 @@ async function start() {
           calling.revoke();
           calling.setForeground(false);
           callSignaling.stop();
+          relays.setCallsEnabled(false);
           return;
         }
         if (teardownPermit) {
           teardownPermit = undefined;
           callSignaling.stop();
         }
+        relays.setCallsEnabled(true);
         calling.setForeground(AppState.currentState === "active");
         if (active() && blocks.ready()) callSignaling.start();
       }
@@ -1416,15 +1455,11 @@ async function start() {
             client: marmot,
           }),
         );
-        let profileRoutes = relayRoutes(relays.configuration());
+        let profileRoutes = relayRoutes(relays.identityConfiguration());
         own(
           accountRelays.subscribe(() => {
-            const next = accountRelays.snapshot().discovery;
-            if (!sameRelays(discovery, next)) {
-              discovery = next;
-              connectMessaging();
-            }
-            const routes = relayRoutes(relays.configuration());
+            connectMessaging();
+            const routes = relayRoutes(relays.identityConfiguration());
             if (!sameRelays(profileRoutes, routes)) {
               profileRoutes = routes;
               profiles.routesChanged();
@@ -1817,7 +1852,10 @@ async function start() {
       features,
       social,
       postLikes,
+      follows,
       socialTerms,
+      socialRelaySearch,
+      setSocialRelaySearch,
       acceptSocialTerms,
       marmotSession,
       conversations,

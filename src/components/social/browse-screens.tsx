@@ -13,9 +13,11 @@ import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Avatar, Icon, Ink, Search } from "@/components/ui/kit";
 import { CompactAction, QuietState } from "@/components/ui/messenger-ui";
-import { PreferenceToggle } from "@/components/ui/list-group";
-import { useDialog } from "@/components/ui/dialog";
-import { usePersonIdentity } from "@/components/people/use-person";
+import { useSocialRelaySearch } from "@/components/settings/social-settings-state";
+import {
+  usePersonIdentity,
+  usePublicProfile,
+} from "@/components/people/use-person";
 import { PersonAvatar } from "@/components/people/person-avatar";
 import { useAvatar } from "@/core/avatars/use-avatar";
 import { useLocal } from "@/services/local-context";
@@ -40,16 +42,10 @@ import {
   type SocialSessionHandle,
 } from "@/core/social/native";
 import {
-  useSocialConnectivity,
   useSocialRelays,
   useSocialSession,
 } from "@/components/social/use-window";
-import { SocialFollowButton } from "@/components/social/interactions";
 import { useSocialPersonalizationDwell } from "./use-personalization-dwell";
-import {
-  socialAction,
-  type SocialPersonalizationStatus,
-} from "@/core/social/mutations";
 
 type ProfileSummary = SocialProfileView["profile"];
 type NotificationRecord = SocialNotificationPage["notifications"][number];
@@ -60,7 +56,6 @@ type SearchScreenState = {
   generation: string | undefined;
   query: string;
   submitted: { text: string; token: number };
-  remoteConsent: boolean;
   result: SocialSearchResult | null;
   loading: boolean;
   failed: boolean;
@@ -80,8 +75,7 @@ function emptySearchState(generation: string | undefined): SearchScreenState {
   return {
     generation,
     query: "",
-    submitted: { text: "", token: 0 },
-    remoteConsent: false,
+    submitted: emptySubmitted,
     result: null,
     loading: false,
     failed: false,
@@ -143,7 +137,17 @@ function BrowseState({
 
 export function SocialSearchScreen() {
   const { session, status } = useSocialSession();
+  const { social, socialRelaySearch } = useLocal();
+  const relaySearchEnabled = useSocialRelaySearch();
   const relays = useSocialRelays();
+  const readRelays = useMemo(
+    () =>
+      relays
+        .filter(({ read }) => read)
+        .slice(0, 3)
+        .map(({ url }) => url),
+    [relays],
+  );
   const { t } = useTranslation("socialBrowse");
   const navigation = useSocialNavigation();
   const focused = useIsFocused();
@@ -157,7 +161,6 @@ export function SocialSearchScreen() {
       : undefined;
   const query = current?.query ?? "";
   const submitted = current?.submitted ?? emptySubmitted;
-  const remoteConsent = current?.remoteConsent ?? false;
   const result = current?.result ?? null;
   const loading = current?.loading ?? false;
   const failed = current?.failed ?? status === "failed";
@@ -192,98 +195,66 @@ export function SocialSearchScreen() {
   );
 
   useEffect(() => {
-    const text = submitted.text.trim();
+    return () => {
+      if (!activeSearch.current) return;
+      activeSearch.current.abort();
+      activeSearch.current = undefined;
+      setState((previous) =>
+        previous.loading
+          ? { ...previous, submitted: emptySubmitted, loading: false }
+          : previous,
+      );
+    };
+  }, [focused, relays, relaySearchEnabled, session]);
+
+  const search = (remote = false) => {
+    const text = query.trim();
     if (
-      !session ||
-      status !== "active" ||
-      state.generation !== session.generation ||
       !focused ||
+      !session ||
       !text ||
-      result
+      social.getState().session !== session ||
+      (remote && (!readRelays.length || !socialRelaySearch.getState()))
     )
       return;
-    const generation = session.generation;
-    const requestToken = submitted.token;
-    const controller = new AbortController();
-    activeSearch.current = controller;
-    const timer = setTimeout(() => {
-      setState((currentState) =>
-        currentState.generation === generation
-          ? { ...currentState, loading: true, failed: false }
-          : currentState,
-      );
-      void browseSocial(
-        session,
-        {
-          kind: "search",
-          text,
-          scope: "all",
-          remote_relays: remoteConsent
-            ? relays
-                .filter((relay) => relay.read)
-                .slice(0, 3)
-                .map((relay) => relay.url)
-            : [],
-        },
-        controller.signal,
-      )
-        .then((value) => {
-          if (!controller.signal.aborted)
-            setState((currentState) =>
-              currentState.generation === generation &&
-              currentState.submitted.token === requestToken
-                ? { ...currentState, result: value }
-                : currentState,
-            );
-        })
-        .catch(() => {
-          if (!controller.signal.aborted)
-            setState((currentState) =>
-              currentState.generation === generation &&
-              currentState.submitted.token === requestToken
-                ? { ...currentState, failed: true }
-                : currentState,
-            );
-        })
-        .finally(() => {
-          if (!controller.signal.aborted)
-            setState((currentState) =>
-              currentState.generation === generation &&
-              currentState.submitted.token === requestToken
-                ? { ...currentState, loading: false }
-                : currentState,
-            );
-        });
-    }, 180);
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-      if (activeSearch.current === controller) activeSearch.current = undefined;
-    };
-  }, [
-    focused,
-    relays,
-    remoteConsent,
-    result,
-    session,
-    state.generation,
-    status,
-    submitted,
-  ]);
+    activeSearch.current?.abort();
+    const job = new AbortController();
+    activeSearch.current = job;
+    setState((previous) => ({
+      ...stateForGeneration(previous, session.generation),
+      submitted: { text, token: previous.submitted.token + 1 },
+      result: null,
+      loading: true,
+      failed: false,
+    }));
 
-  const search = () => {
-    if (!session) return;
-    setState((previous) => {
-      const currentState = stateForGeneration(previous, session.generation);
-      return {
-        ...currentState,
-        submitted: { text: query, token: currentState.submitted.token + 1 },
-        result: null,
-        loading: false,
-        failed: false,
-      };
-    });
+    void browseSocial(
+      session,
+      {
+        kind: "search",
+        text,
+        scope: "all",
+        remote_relays: remote ? readRelays : [],
+      },
+      job.signal,
+    )
+      .then((result) => {
+        if (!job.signal.aborted && social.getState().session === session)
+          setState((previous) => ({ ...previous, result, loading: false }));
+      })
+      .catch(() => {
+        if (!job.signal.aborted && social.getState().session === session)
+          setState((previous) => ({
+            ...previous,
+            failed: true,
+            loading: false,
+          }));
+      })
+      .finally(() => {
+        if (activeSearch.current === job) activeSearch.current = undefined;
+      });
   };
+
   const changeQuery = (value: string) => {
     if (value === query) return;
     activeSearch.current?.abort();
@@ -292,7 +263,10 @@ export function SocialSearchScreen() {
       return {
         ...currentState,
         query: value,
-        submitted: { text: "", token: currentState.submitted.token + 1 },
+        submitted: {
+          ...emptySubmitted,
+          token: currentState.submitted.token + 1,
+        },
         result: null,
         loading: false,
         failed: false,
@@ -324,7 +298,7 @@ export function SocialSearchScreen() {
                 autoCapitalize="none"
                 autoCorrect={false}
                 onChangeText={changeQuery}
-                onSubmitEditing={search}
+                onSubmitEditing={() => search()}
                 placeholder={t("searchPlaceholder")}
                 returnKeyType="search"
                 style={styles.input}
@@ -333,34 +307,21 @@ export function SocialSearchScreen() {
               <CompactAction
                 icon="search"
                 label={t("searchAction")}
-                onPress={search}
+                onPress={() => search()}
                 iconOnly
               />
             </View>
-            <PreferenceToggle
-              title={t("searchConfiguredRelays")}
-              detail={t("searchRelayConsentDetail")}
-              value={remoteConsent}
-              onChange={(value) => {
-                setState((previous) => {
-                  const currentState = stateForGeneration(
-                    previous,
-                    session?.generation,
-                  );
-                  return {
-                    ...currentState,
-                    remoteConsent: value,
-                    submitted: {
-                      ...currentState.submitted,
-                      token: currentState.submitted.token + 1,
-                    },
-                    result: null,
-                    loading: false,
-                    failed: false,
-                  };
-                });
-              }}
-            />
+            {relaySearchEnabled && query.trim() ? (
+              readRelays.length ? (
+                <CompactAction
+                  icon="connection"
+                  label={t("searchConfiguredRelays")}
+                  onPress={() => search(true)}
+                />
+              ) : (
+                <Ink muted>{t("noRelaySearchRoutes")}</Ink>
+              )
+            ) : null}
             {hasPartialCoverage ? <Ink muted>{t("partialSearch")}</Ink> : null}
           </View>
         }
@@ -411,22 +372,20 @@ function ProfileResult({
   );
 }
 
-export function SocialProfileHeader({
+export function useSocialProfileHeader({
   publicKey,
-  refreshPublicProfile,
+  enabled,
   trackInterest,
 }: {
   publicKey: string;
-  refreshPublicProfile: boolean;
+  enabled: boolean;
   trackInterest: boolean;
 }) {
   const { session, status } = useSocialSession();
-  const { t } = useTranslation("socialBrowse");
-  const navigation = useSocialNavigation();
   const focused = useIsFocused();
   useSocialPersonalizationDwell(
     { kind: "profile", publicKey },
-    focused && trackInterest && session?.account !== publicKey,
+    enabled && focused && trackInterest && session?.account !== publicKey,
   );
   const [state, setState] = useState<{
     generation: string;
@@ -438,11 +397,10 @@ export function SocialProfileHeader({
   const refreshedKey = useRef<string | undefined>(undefined);
 
   useEffect(() => {
-    if (!session || status !== "active" || !focused) return;
+    if (!enabled || !session || status !== "active" || !focused) return;
     const generation = session.generation;
     const requestKey = `${session.account}:${generation}:${publicKey}`;
-    const refreshing =
-      refreshPublicProfile && refreshedKey.current !== requestKey;
+    const refreshing = refreshedKey.current !== requestKey;
     const controller = new AbortController();
     void (async () => {
       let cached: SocialProfileView | undefined;
@@ -492,69 +450,141 @@ export function SocialProfileHeader({
       }
     })();
     return () => controller.abort();
-  }, [focused, publicKey, refreshPublicProfile, session, status]);
+  }, [enabled, focused, publicKey, session, status]);
 
   const currentState =
+    enabled &&
     session &&
     status === "active" &&
     state?.generation === session.generation &&
     state.publicKey === publicKey
       ? state
       : undefined;
-  const currentProfile = currentState?.view?.profile;
-  const currentRelationship = currentState?.view?.relationship;
+  const relationship = currentState?.view?.relationship;
   const loading =
+    enabled &&
     focused &&
-    !currentRelationship &&
+    !relationship &&
     (status === "starting" ||
       (status === "active" && (!currentState || currentState.refreshing)));
+  const sharedCount = relationship?.mutual_connections ?? 0;
+  const [sharedPreview, setSharedPreview] = useState<{
+    session: SocialSessionHandle;
+    publicKey: string;
+    keys: string[];
+  }>();
+  useEffect(() => {
+    if (!session || !focused || sharedCount === 0 || currentState?.refreshing)
+      return;
+    const controller = new AbortController();
+    void browseSocial(
+      session,
+      {
+        kind: "connections",
+        public_key: publicKey,
+        direction: "shared",
+        after: null,
+      },
+      controller.signal,
+    )
+      .then((page) => {
+        if (!controller.signal.aborted)
+          setSharedPreview({
+            session,
+            publicKey,
+            keys: page.public_keys.slice(0, 2),
+          });
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [currentState?.refreshing, focused, publicKey, session, sharedCount]);
+  const sharedKeys =
+    sharedPreview?.session === session && sharedPreview?.publicKey === publicKey
+      ? sharedPreview.keys
+      : undefined;
+  return {
+    currentState,
+    focused,
+    loading,
+
+    relationship,
+    session,
+    sharedKeys,
+    status,
+  };
+}
+
+export function SocialProfileHeader({
+  publicKey,
+  profile,
+  active,
+}: {
+  publicKey: string;
+  profile: ReturnType<typeof useSocialProfileHeader>;
+  active: boolean;
+}) {
+  const { currentState, loading, relationship, sharedKeys, status } = profile;
+  const { t, i18n } = useTranslation("socialBrowse");
+  const navigation = useSocialNavigation();
+  const currentProfile = currentState?.view?.profile;
+  const locale = i18n.resolvedLanguage;
+  const numbers = useMemo(
+    () => ({
+      compact: new Intl.NumberFormat(locale, {
+        notation: "compact",
+        maximumFractionDigits: 1,
+      }),
+      full: new Intl.NumberFormat(locale),
+    }),
+    [locale],
+  );
   return (
     <View style={styles.profileHeader}>
-      {currentRelationship &&
-      currentRelationship.public_key !== session?.account ? (
+      {relationship ? (
         <>
-          <SocialFollowButton
-            publicKey={publicKey}
-            following={currentRelationship.follows}
-            active={focused}
-          />
+          <View style={styles.connectionActions}>
+            {(["following", "followers"] as const).map((direction) => {
+              const count =
+                direction === "following"
+                  ? relationship.following_count
+                  : relationship.followers_count;
+              const key = `${direction}Count` as const;
+              return (
+                <Pressable
+                  key={direction}
+                  accessibilityRole="button"
+                  accessibilityLabel={t(key, {
+                    total: numbers.full.format(count),
+                  })}
+                  onPress={() => navigation.connections(publicKey, direction)}
+                  style={styles.connectionStat}
+                >
+                  <Ink kind="label" style={styles.connectionNumber}>
+                    {(count < 1000 ? numbers.full : numbers.compact).format(
+                      count,
+                    )}
+                  </Ink>
+                  <Ink kind="label" muted>
+                    {t(direction)}
+                  </Ink>
+                </Pressable>
+              );
+            })}
+          </View>
+          {relationship.mutual_connections > 0 && (
+            <SharedConnectionsPreview
+              keys={sharedKeys}
+              total={relationship.mutual_connections}
+              active={active && profile.focused}
+              onPress={() => navigation.connections(publicKey, "shared")}
+            />
+          )}
         </>
-      ) : null}
-      {currentRelationship ? (
-        <View style={styles.connectionActions}>
-          {(["following", "followers", "shared"] as const).map((direction) => (
-            <Pressable
-              key={direction}
-              accessibilityRole="button"
-              onPress={() => navigation.connections(publicKey, direction)}
-            >
-              <Ink kind="caption" muted>
-                {direction === "shared"
-                  ? t("sharedConnections", {
-                      mutuals: currentRelationship.mutual_connections,
-                    })
-                  : t(`${direction}Count`, {
-                      count:
-                        direction === "following"
-                          ? currentRelationship.following_count
-                          : currentRelationship.followers_count,
-                    })}
-              </Ink>
-            </Pressable>
-          ))}
-        </View>
       ) : null}
       {currentState?.failed ? (
         <Ink muted>
           {currentProfile ? t("profileRefreshFailed") : t("profileUnavailable")}
         </Ink>
-      ) : null}
-      {currentState?.view &&
-      (currentState.view.relay_coverage.some(
-        (item) => item.state !== "complete",
-      ) ||
-        !currentRelationship?.distance_coverage_complete) ? (
-        <Ink muted>{t("partialProfile")}</Ink>
       ) : null}
       {loading ? (
         <View
@@ -563,11 +593,7 @@ export function SocialProfileHeader({
           accessibilityState={{ busy: true }}
           style={styles.profilePlaceholder}
         >
-          {session?.account !== publicKey ? (
-            <View style={styles.followPlaceholder} />
-          ) : null}
           <View style={styles.connectionActions}>
-            <View style={styles.connectionPlaceholder} />
             <View style={styles.connectionPlaceholder} />
             <View style={styles.connectionPlaceholder} />
           </View>
@@ -577,6 +603,73 @@ export function SocialProfileHeader({
         <Ink muted>{t("profileUnavailable")}</Ink>
       ) : null}
     </View>
+  );
+}
+
+function SharedConnectionsPreview({
+  keys,
+  total,
+  active,
+  onPress,
+}: {
+  keys?: readonly string[];
+  total: number;
+  active: boolean;
+  onPress: () => void;
+}) {
+  const { t } = useTranslation("socialBrowse");
+  const [firstKey = "", secondKey = ""] = keys ?? [];
+  const first = usePublicProfile(firstKey, active && Boolean(firstKey));
+  const second = usePublicProfile(secondKey, active && Boolean(secondKey));
+  const firstPhoto = useAvatar(firstKey, false);
+  const secondPhoto = useAvatar(secondKey, false);
+  const firstName = first?.name?.trim();
+  const secondName = second?.name?.trim();
+  const names = [firstName, secondName].filter(Boolean);
+  const text =
+    names.length === 2 && total === 2
+      ? t("followedByTwo", { first: firstName, second: secondName })
+      : names[0] && total === 1
+        ? t("followedByOne", { name: names[0] })
+        : names[0]
+          ? t("followedByMore", { name: names[0], remaining: total - 1 })
+          : t("sharedConnections", { mutuals: total });
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={text}
+      onPress={onPress}
+      style={styles.sharedConnections}
+    >
+      {!firstKey && <Icon name="people" size={22} />}
+      {firstKey && (
+        <View style={styles.sharedAvatars}>
+          <View style={styles.sharedAvatar}>
+            <PersonAvatar
+              publicKey={firstKey}
+              name={firstName ?? ""}
+              hasName={Boolean(firstName)}
+              photo={firstPhoto}
+              size="xs"
+            />
+          </View>
+          {secondKey && (
+            <View style={[styles.sharedAvatar, styles.overlappingAvatar]}>
+              <PersonAvatar
+                publicKey={secondKey}
+                name={secondName ?? ""}
+                hasName={Boolean(secondName)}
+                photo={secondPhoto}
+                size="xs"
+              />
+            </View>
+          )}
+        </View>
+      )}
+      <Ink kind="caption" muted style={styles.sharedConnectionsText}>
+        {text}
+      </Ink>
+    </Pressable>
   );
 }
 
@@ -742,154 +835,24 @@ function SocialConnectionRow({
   );
 }
 
-export function SocialDiscoveryPreferences({
-  focused,
-  onChange,
-}: {
-  focused: boolean;
-  onChange: () => void;
-}) {
-  const { session, status } = useSocialSession();
-  const { t } = useTranslation("socialBrowse");
-  const dialog = useDialog();
-  const [personalization, setPersonalization] =
-    useState<SocialPersonalizationStatus>();
-  const [personalizationGeneration, setPersonalizationGeneration] =
-    useState<string>();
-  const [personalizationFailed, setPersonalizationFailed] = useState(false);
-  const [personalizationBusy, setPersonalizationBusy] = useState(false);
-  const [preferenceAttempt, setPreferenceAttempt] = useState(0);
-
-  useEffect(() => {
-    if (!session || status !== "active") return;
-    const controller = new AbortController();
-    void socialAction(
-      session,
-      { kind: "personalization_status" },
-      controller.signal,
-    )
-      .then((value) => {
-        if (controller.signal.aborted) return;
-        setPersonalization(value);
-        setPersonalizationGeneration(session.generation);
-        setPersonalizationFailed(false);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setPersonalizationFailed(true);
-      });
-    return () => controller.abort();
-  }, [preferenceAttempt, session, status]);
-
-  const changePersonalization = async (enabled: boolean) => {
-    if (!session || !personalization || personalizationBusy) return;
-    setPersonalizationBusy(true);
-    setPersonalizationFailed(false);
-    try {
-      await socialAction(session, { kind: "personalization_enable", enabled });
-      setPersonalization({ ...personalization, enabled });
-      onChange();
-    } catch {
-      setPersonalizationFailed(true);
-    } finally {
-      setPersonalizationBusy(false);
-    }
-  };
-
-  const resetPersonalization = async () => {
-    if (!session || personalizationBusy) return;
-    const selected = await dialog.show({
-      title: t("resetPersonalizationTitle"),
-      message: t("resetPersonalizationDetail"),
-      actions: [
-        { label: t("cancel"), tone: "cancel" },
-        { label: t("resetPersonalization"), tone: "danger" },
-      ],
-    });
-    if (selected !== 1) return;
-    setPersonalizationBusy(true);
-    setPersonalizationFailed(false);
-    try {
-      await socialAction(session, { kind: "personalization_reset" });
-      const next = await socialAction(session, {
-        kind: "personalization_status",
-      });
-      setPersonalization(next);
-      setPersonalizationGeneration(session.generation);
-      onChange();
-    } catch {
-      setPersonalizationFailed(true);
-    } finally {
-      setPersonalizationBusy(false);
-    }
-  };
-
-  const currentPersonalization =
-    session && personalizationGeneration === session.generation
-      ? personalization
-      : undefined;
-  const openPersonalization = async () => {
-    if (!currentPersonalization || personalizationFailed) {
-      const selected = await dialog.show({
-        title: t("personalizationSettings"),
-        message: t("personalizationUnavailable"),
-        actions: [
-          { label: t("cancel"), tone: "cancel" },
-          { label: t("retry") },
-        ],
-      });
-      if (selected === 1) setPreferenceAttempt((value) => value + 1);
-      return;
-    }
-    const nextEnabled = !currentPersonalization.enabled;
-    const selected = await dialog.show({
-      title: t("personalizationSettings"),
-      message: t("personalizationDetail"),
-      actions: [
-        { label: t("cancel"), tone: "cancel" },
-        {
-          label: t(
-            nextEnabled ? "enablePersonalization" : "disablePersonalization",
-          ),
-        },
-        { label: t("resetPersonalization") },
-      ],
-    });
-    if (selected === 1) await changePersonalization(nextEnabled);
-    if (selected === 2) await resetPersonalization();
-  };
-  return (
-    <CompactAction
-      icon="filters"
-      iconOnly
-      label={t("personalizationSettings")}
-      disabled={
-        !focused ||
-        personalizationBusy ||
-        (!currentPersonalization && !personalizationFailed)
-      }
-      onPress={() => void openPersonalization()}
-    />
-  );
-}
-
 export function SocialDiscoveryHeader({
   refreshKey = 0,
+  active,
 }: {
   refreshKey?: number;
+  active: boolean;
 }) {
   const { session, status } = useSocialSession();
-  const connectivity = useSocialConnectivity();
+  const relays = useSocialRelays();
   const { t } = useTranslation("socialBrowse");
   const navigation = useSocialNavigation();
   const [discovery, setDiscovery] = useState<SocialDiscoveryResult | null>(
     null,
   );
   const [discoveryGeneration, setDiscoveryGeneration] = useState<string>();
-  const [failedGeneration, setFailedGeneration] = useState<string>();
-  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
-    if (!session || status !== "active") return;
+    if (!active || !session || status !== "active") return;
     const controller = new AbortController();
     void browseSocial(session, { kind: "discover" }, controller.signal)
       .then((value) => {
@@ -898,19 +861,14 @@ export function SocialDiscoveryHeader({
           setDiscoveryGeneration(session.generation);
         }
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailedGeneration(session.generation);
-      });
+      .catch(() => {});
     return () => controller.abort();
-  }, [refreshKey, retry, session, status]);
+  }, [active, refreshKey, relays, session, status]);
 
   const currentDiscovery =
     session && status === "active" && discoveryGeneration === session.generation
       ? discovery
       : null;
-  const failed =
-    status === "failed" ||
-    (session !== null && failedGeneration === session.generation);
   const people = (currentDiscovery?.candidates ?? [])
     .flatMap(({ profile }) => {
       const label = profile.display_name?.trim() || profile.name?.trim();
@@ -943,106 +901,72 @@ export function SocialDiscoveryHeader({
       coordinate,
     })),
   ];
-  if (
-    !suggestions.length &&
-    !failed &&
-    !currentDiscovery &&
-    connectivity !== "offline" &&
-    connectivity !== "disabled"
-  )
-    return null;
+  if (!suggestions.length) return null;
   return (
     <View style={styles.discovery}>
-      {failed ? (
-        <View style={styles.discoveryFailure}>
-          <Ink muted>{t("unavailable")}</Ink>
-          {session && status === "active" ? (
-            <CompactAction
-              icon="refresh"
-              label={t("retry")}
-              onPress={() => setRetry((value) => value + 1)}
-            />
-          ) : null}
-        </View>
-      ) : null}
-      {connectivity === "offline" ? (
+      <View style={styles.suggestions}>
         <Ink kind="caption" muted>
-          {t("offlineDiscovery")}
+          {t("discoverSuggestions")}
         </Ink>
-      ) : null}
-      {connectivity === "disabled" ? (
-        <Ink kind="caption" muted>
-          {t("discoveryRelaysDisabled")}
-        </Ink>
-      ) : null}
-      {suggestions.length ? (
-        <View style={styles.suggestions}>
-          <Ink kind="caption" muted>
-            {t("discoverSuggestions")}
-          </Ink>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.discoveryShelf}
-          >
-            {suggestions.map((suggestion) => {
-              const icon =
-                suggestion.kind === "profile"
-                  ? "person"
-                  : suggestion.kind === "topic"
-                    ? "hashtag"
-                    : "people";
-              const onPress = () => {
-                switch (suggestion.kind) {
-                  case "profile":
-                    navigation.onProfile(suggestion.publicKey);
-                    break;
-                  case "topic":
-                    navigation.onHashtag(suggestion.hashtag);
-                    break;
-                  case "community":
-                    navigation.openFeed(
-                      { kind: "community", coordinate: suggestion.coordinate },
-                      suggestion.label,
-                    );
-                    break;
-                }
-              };
-              return (
-                <Pressable
-                  key={`${suggestion.kind}:${suggestion.key}`}
-                  accessibilityRole="button"
-                  accessibilityLabel={suggestion.label}
-                  onPress={onPress}
-                  style={styles.discoveryCard}
-                >
-                  {suggestion.kind === "profile" ? (
-                    <Avatar
-                      name={suggestion.label}
-                      publicKey={suggestion.publicKey}
-                      size="sm"
-                      autoLoad={false}
-                    />
-                  ) : (
-                    <Icon name={icon} />
-                  )}
-                  <View style={styles.discoveryCardCopy}>
-                    <Ink kind="label" numberOfLines={1}>
-                      {suggestion.label}
-                    </Ink>
-                    <Ink kind="caption" muted>
-                      {t(`suggestionKind.${suggestion.kind}`)}
-                    </Ink>
-                  </View>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
-      ) : null}
-      {currentDiscovery && connectivity === "online" && !suggestions.length ? (
-        <Ink muted>{t("noDiscoveries")}</Ink>
-      ) : null}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.discoveryShelf}
+        >
+          {suggestions.map((suggestion) => {
+            const icon =
+              suggestion.kind === "profile"
+                ? "person"
+                : suggestion.kind === "topic"
+                  ? "hashtag"
+                  : "people";
+            const onPress = () => {
+              switch (suggestion.kind) {
+                case "profile":
+                  navigation.onProfile(suggestion.publicKey);
+                  break;
+                case "topic":
+                  navigation.onHashtag(suggestion.hashtag);
+                  break;
+                case "community":
+                  navigation.openFeed(
+                    { kind: "community", coordinate: suggestion.coordinate },
+                    suggestion.label,
+                  );
+                  break;
+              }
+            };
+            return (
+              <Pressable
+                key={`${suggestion.kind}:${suggestion.key}`}
+                accessibilityRole="button"
+                accessibilityLabel={suggestion.label}
+                onPress={onPress}
+                style={styles.discoveryCard}
+              >
+                {suggestion.kind === "profile" ? (
+                  <Avatar
+                    name={suggestion.label}
+                    publicKey={suggestion.publicKey}
+                    size="sm"
+                    autoLoad={false}
+                  />
+                ) : (
+                  <Icon name={icon} />
+                )}
+                <View style={styles.discoveryCardCopy}>
+                  <Ink kind="label" numberOfLines={1}>
+                    {suggestion.label}
+                  </Ink>
+                  <Ink kind="caption" muted>
+                    {t(`suggestionKind.${suggestion.kind}`)}
+                  </Ink>
+                </View>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
     </View>
   );
 }
@@ -1581,29 +1505,41 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     minHeight: 44,
   },
   profileHeader: {
-    paddingHorizontal: space.lg,
-    paddingVertical: space.md,
-    gap: space.md,
+    gap: space.xs,
   },
-  profilePlaceholder: { gap: space.md, alignItems: "flex-start" },
-  followPlaceholder: {
-    width: 100,
-    height: 40,
-    borderRadius: radius.round,
-    backgroundColor: colors.line,
-  },
+  profilePlaceholder: { minHeight: 32, justifyContent: "center" },
   connectionPlaceholder: {
     width: 69,
     height: 14,
     borderRadius: radius.round,
     backgroundColor: colors.line,
   },
-  profileTop: { flexDirection: "row", alignItems: "center", gap: space.md },
   connectionActions: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: space.md,
+    columnGap: space.md,
   },
+  connectionStat: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+    minHeight: 32,
+  },
+  connectionNumber: { fontWeight: "700" },
+  sharedConnections: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    minHeight: 36,
+  },
+  sharedConnectionsText: { flexShrink: 1 },
+  sharedAvatars: { flexDirection: "row", alignItems: "center" },
+  sharedAvatar: {
+    borderRadius: radius.round,
+    borderWidth: 2,
+    borderColor: colors.background,
+  },
+  overlappingAvatar: { marginStart: -8 },
   connectionList: {
     flexGrow: 1,
     paddingHorizontal: space.lg,
@@ -1639,7 +1575,6 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     backgroundColor: colors.raised,
   },
   discoveryCardCopy: { flex: 1, gap: 2 },
-  discoveryFailure: { alignItems: "flex-start", gap: space.xs },
   notification: {
     flexDirection: "row",
     alignItems: "center",

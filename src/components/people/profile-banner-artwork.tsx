@@ -3,9 +3,17 @@ import { LinearGradient } from "expo-linear-gradient";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTheme } from "@/theme";
+import { avatarGradient } from "@/theme/tokens";
 
-export function ProfileBannerArtwork({ source }: { source?: string }) {
+export function ProfileBannerArtwork({
+  source,
+  identityKey,
+}: {
+  source?: string;
+  identityKey?: string;
+}) {
   const { colors, reduceTransparency } = useTheme();
+  const [from, to] = avatarGradient(identityKey);
   return (
     <View pointerEvents="none" style={styles.artwork}>
       {!reduceTransparency && (
@@ -22,9 +30,16 @@ export function ProfileBannerArtwork({ source }: { source?: string }) {
           contentFit="cover"
           style={StyleSheet.absoluteFill}
         />
-      ) : (
+      ) : identityKey && !reduceTransparency ? (
+        <LinearGradient
+          colors={[`${from}48`, `${to}25`]}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={StyleSheet.absoluteFill}
+        />
+      ) : !identityKey ? (
         <View style={styles.orbit} />
-      )}
+      ) : null}
     </View>
   );
 }

@@ -170,9 +170,6 @@ export type SocialDraft = z.infer<typeof draft>;
 export type SocialDraftContent = SocialDraft["content"];
 export type SocialPostAttachment = z.infer<typeof attachment>;
 export type SocialPublication = z.infer<typeof publication>;
-export type SocialPersonalizationStatus = z.infer<
-  (typeof results)["personalization_status"]
->;
 export type SocialListAddress = z.infer<typeof listAddress>;
 export type SocialListEntry = z.infer<typeof listEntry>;
 export type SocialList = z.infer<typeof list>;
@@ -190,6 +187,15 @@ export type SocialListChange =
       present: boolean;
     };
 export type SocialModerationSettings = z.infer<typeof moderationSettings>;
+export const discoverEngagementLevel = z.enum(["low", "medium", "high"]);
+export type DiscoverEngagementLevel = z.infer<typeof discoverEngagementLevel>;
+const settingsSnapshot = z.object({
+  personalization_enabled: z.boolean(),
+  discover_engagement: discoverEngagementLevel,
+  moderation: moderationSettings,
+  notification_device_alerts: z.boolean(),
+});
+export type SocialSettingsSnapshot = z.infer<typeof settingsSnapshot>;
 export type SocialReportReason = z.infer<typeof socialReportReasonSchema>;
 export type SocialModerationUpdate =
   | {
@@ -204,10 +210,22 @@ export type SocialModerationUpdate =
       policy: SocialModerationSettings["sensitive_media"];
     }
   | { kind: "filter_spam"; enabled: boolean }
-  | { kind: "social_distance"; maximum: 1 | 2 | null };
+  | { kind: "social_distance"; maximum: 1 | 2 | null }
+  | { kind: "excluded_kinds"; event_kinds: number[]; excluded: boolean };
+
+export type SocialSettingsMutation =
+  | { kind: "personalization_enable"; enabled: boolean }
+  | { kind: "personalization_reset" }
+  | { kind: "set_discover_engagement"; level: DiscoverEngagementLevel }
+  | { kind: "moderation_update"; change: SocialModerationUpdate }
+  | { kind: "set_notification_device_alerts"; enabled: boolean };
 
 const results = {
-  notification_device_alerts: z.boolean(),
+  settings_snapshot: settingsSnapshot,
+  set_discover_engagement: z.object({
+    level: discoverEngagementLevel,
+    revision: decimal,
+  }),
   set_notification_device_alerts: z.boolean(),
   retry_notification_delivery: z.null(),
   drafts: z.array(draft),
@@ -221,7 +239,6 @@ const results = {
   retry_publication: publication,
   cancel_publication: publication,
   follow: publication.nullable(),
-  personalization_status: z.object({ enabled: z.boolean(), revision: decimal }),
   personalization_enable: z.object({}),
   personalization_reset: z.object({}),
   personalization_hide: z.object({}),
@@ -236,7 +253,6 @@ const results = {
   read_list: list.nullable(),
   edit_list: publication.nullable(),
   moderation_settings: moderationSettings,
-  set_moderation_settings: z.object({}),
   moderation_update: z.object({}),
   report: publication,
 };
@@ -245,8 +261,9 @@ type DraftRevision = Pick<SocialDraft, "id" | "revision">;
 type Token = { token: string };
 type Target = { target: SocialTarget };
 type Request =
-  | { kind: "notification_device_alerts" | "retry_notification_delivery" }
-  | { kind: "set_notification_device_alerts"; enabled: boolean }
+  | SocialSettingsMutation
+  | { kind: "settings_snapshot" }
+  | { kind: "retry_notification_delivery" }
   | { kind: "drafts" | "publications" }
   | ({ kind: "read_draft" } & Pick<SocialDraft, "id">)
   | { kind: "create_draft"; content: SocialDraftContent }
@@ -256,9 +273,6 @@ type Request =
       kind: "publication" | "retry_publication" | "cancel_publication";
     } & Token)
   | ({ kind: "follow"; pubkey: string; following: boolean } & Token)
-  | { kind: "personalization_status" }
-  | { kind: "personalization_enable"; enabled: boolean }
-  | { kind: "personalization_reset" }
   | { kind: "personalization_hide"; event_id: string }
   | {
       kind: "personalization_dwell";
@@ -292,8 +306,6 @@ type Request =
       change: SocialListChange;
     } & Token)
   | { kind: "moderation_settings" }
-  | { kind: "set_moderation_settings"; settings: SocialModerationSettings }
-  | { kind: "moderation_update"; change: SocialModerationUpdate }
   | ({
       kind: "report";
       author: string;

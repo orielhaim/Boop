@@ -11,6 +11,9 @@ import {
 } from "@/components/ui/list-group";
 import { useLocal } from "@/services/local-context";
 
+export const socialContentPolicyUrl =
+  "https://boop.orielhaim.com/social-policy";
+
 export function useSocialTermsAccepted() {
   const { socialTerms } = useLocal();
   return useSyncExternalStore(socialTerms.subscribe, socialTerms.getState);
@@ -44,9 +47,7 @@ export function SocialTermsGate({
           title={t("terms.read")}
           icon="info"
           onPress={() => {
-            void Linking.openURL(
-              "https://boop.orielhaim.com/social-policy",
-            ).catch(() =>
+            void Linking.openURL(socialContentPolicyUrl).catch(() =>
               dialog.show({ title: t("terms.openFailed"), tone: "error" }),
             );
           }}

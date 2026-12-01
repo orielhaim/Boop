@@ -3,7 +3,7 @@ import type {
   LegendListRef,
   LegendListRenderItemProps,
 } from "@legendapp/list/react-native";
-import { useIsFocused, usePathname } from "expo-router";
+import { router, useIsFocused, usePathname } from "expo-router";
 import {
   type ReactNode,
   useCallback,
@@ -41,10 +41,7 @@ import {
 } from "@/core/social/native";
 import { threadDisplayOrder } from "@/core/social/projection";
 import { space, useTheme } from "@/theme";
-import {
-  SocialDiscoveryHeader,
-  SocialDiscoveryPreferences,
-} from "./browse-screens";
+import { SocialDiscoveryHeader } from "./browse-screens";
 import { useSocialPersonalizationDwell } from "./use-personalization-dwell";
 import { SocialEmptyState } from "./empty-state";
 import { useSocialNavigation } from "./navigation";
@@ -55,7 +52,11 @@ import {
   postItemType,
   postViewability,
 } from "./list-post";
-import { useSocialSession, useSocialWindow } from "./use-window";
+import {
+  useSocialRelays,
+  useSocialSession,
+  useSocialWindow,
+} from "./use-window";
 
 const feeds = [
   { kind: "following" },
@@ -167,10 +168,6 @@ export default function SocialHome() {
                 </GlassSegmentedControlItem>
               ))}
             </GlassSegmentedControl>
-            <SocialDiscoveryPreferences
-              focused={focused}
-              onChange={refreshDiscoverSuggestions}
-            />
           </View>
         </View>
         <View style={styles.body}>
@@ -200,7 +197,10 @@ export default function SocialHome() {
                   onDiscover={feed.kind === "following" ? discover : undefined}
                   header={
                     feed.kind === "discover" && (warm || visible) ? (
-                      <SocialDiscoveryHeader refreshKey={discoveryRefreshKey} />
+                      <SocialDiscoveryHeader
+                        refreshKey={discoveryRefreshKey}
+                        active={active}
+                      />
                     ) : undefined
                   }
                 />
@@ -218,6 +218,7 @@ type FeedProps = {
   keepWarm?: boolean;
   tab?: boolean;
   header?: ReactNode;
+  onAnimatedScroll?: ReturnType<typeof useAnimatedScrollHandler>;
   onDiscover?: () => void;
   onDiscoverRefresh?: () => void;
 } & (
@@ -344,13 +345,25 @@ export function SocialFeed({
   keepWarm,
   tab,
   header,
+  onAnimatedScroll,
   onDiscover,
   onDiscoverRefresh,
 }: FeedProps) {
   const source = useMemo(() => (feed ? { feed } : { thread }), [feed, thread]);
-  const { snapshot, command, reportVisible, failed, retry, status } =
-    useSocialWindow(source, { active, keepWarm });
+  const {
+    snapshot,
+    settledSync,
+    command,
+    reportVisible,
+    failed,
+    retry,
+    status,
+  } = useSocialWindow(source, { active, keepWarm });
   const { session } = useSocialSession();
+  const relays = useSocialRelays();
+  const hasReadRelay = relays.some(
+    ({ url, read }) => read && (feed?.kind !== "relay" || feed.url === url),
+  );
   const { t } = useTranslation("social");
   const { reduceMotion } = useTheme();
   const nav = useSocialNavigation();
@@ -405,6 +418,7 @@ export function SocialFeed({
   });
   const onScroll = useComposedEventHandler([
     tab && !reduceMotion ? dockScroll : null,
+    onAnimatedScroll ?? null,
     pendingScroll,
   ]);
   const firstVisiblePost = useRef<string>(undefined);
@@ -587,10 +601,10 @@ export function SocialFeed({
           info.pending.more ||
           info.pending.eligibility_changed)
       ) {
-        const applied = await execute({ kind: "jump" });
-        if (applied && feed?.kind === "discover") onDiscoverRefresh?.();
+        await execute({ kind: "jump" });
       }
-      await execute({ kind: "refresh" });
+      const refreshed = await execute({ kind: "refresh" });
+      if (refreshed && feed?.kind === "discover") onDiscoverRefresh?.();
     } finally {
       setRefreshing(false);
     }
@@ -648,16 +662,26 @@ export function SocialFeed({
   );
 
   const sync = info?.sync;
+  const homeFeed = feed?.kind === "following" || feed?.kind === "discover";
   const profileFeed = feed?.kind === "profile";
+  const profileSync =
+    sync === "syncing" || sync === "suspended" ? settledSync : sync;
   const sessionKey = session?.generation ?? "inactive";
   const profileLoading =
     profileFeed &&
-    active &&
     (status === "starting" ||
-      (status === "active" &&
-        (!snapshot || sync === "syncing" || sync === "suspended")));
+      (status === "active" && profileSync === undefined));
   const profileCoverageIncomplete =
-    profileFeed && (sync === "partial" || sync === "offline");
+    profileFeed && (profileSync === "partial" || profileSync === "offline");
+  const emptySync = profileFeed || homeFeed ? profileSync : sync;
+  const homeFailed = homeFeed && (failed || status === "failed");
+  const homeNeedsRetry =
+    homeFeed &&
+    (homeFailed ||
+      (!onDiscover && (emptySync === "partial" || emptySync === "offline")));
+  const homeNeedsRelays = homeFeed && session !== null && !hasReadRelay;
+  const homeChecking =
+    !emptySync || emptySync === "syncing" || emptySync === "suspended";
   const showPending = Boolean(
     info &&
     (info.pending.count ||
@@ -681,7 +705,10 @@ export function SocialFeed({
     sync !== "syncing" &&
     posts.some((post) => post.id === focusId && post.visibility === "visible"),
   );
-  const statusText = sync === "offline" ? t("offline") : undefined;
+  const statusText =
+    sync === "offline" && (!homeFeed || posts.length > 0)
+      ? t("offline")
+      : undefined;
   const canLookOlder =
     posts.length > 0 &&
     (info?.next_cached ||
@@ -730,6 +757,11 @@ export function SocialFeed({
 
   return (
     <View style={styles.body}>
+      {session && !hasReadRelay && (!homeFeed || posts.length > 0) ? (
+        <Ink kind="caption" muted style={styles.notice}>
+          {t("noSocialReadRelays")}
+        </Ink>
+      ) : null}
       <SocialListPostScope value={postScope}>
         <AnimatedLegendList
           ref={list}
@@ -744,7 +776,7 @@ export function SocialFeed({
           recycleItems
           maintainVisibleContentPosition={anchorConfig}
           onFirstVisibleItemChanged={onFirstVisibleItemChanged}
-          onScroll={delayedPending ? onScroll : undefined}
+          onScroll={delayedPending || onAnimatedScroll ? onScroll : undefined}
           scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
           viewabilityConfig={postViewability}
@@ -756,7 +788,47 @@ export function SocialFeed({
             profileFeed || !posts.length ? headerContent : undefined
           }
           ListEmptyComponent={
-            failed || status === "failed" || profileCoverageIncomplete ? (
+            homeFeed && (homeNeedsRelays || homeNeedsRetry || snapshot) ? (
+              <SocialEmptyState
+                scene={emptyScene}
+                title={
+                  homeNeedsRelays || homeNeedsRetry
+                    ? t("emptyStates.unavailable.title")
+                    : homeChecking && !onDiscover
+                      ? t("emptyFeedChecking")
+                      : undefined
+                }
+                detail={
+                  homeNeedsRelays
+                    ? t("emptyNoReadRelays")
+                    : homeNeedsRetry
+                      ? t("emptyFeedIncomplete")
+                      : homeChecking && !onDiscover
+                        ? ""
+                        : undefined
+                }
+              >
+                {homeNeedsRelays ? (
+                  <CompactAction
+                    icon="settings"
+                    label={t("connectionsSettings")}
+                    onPress={() => router.push("/settings/connections")}
+                  />
+                ) : homeNeedsRetry ? (
+                  <CompactAction
+                    icon="refresh"
+                    label={t("retry")}
+                    onPress={homeFailed ? retry : () => void refresh()}
+                  />
+                ) : onDiscover ? (
+                  <CompactAction
+                    icon="search"
+                    label={t("discover")}
+                    onPress={onDiscover}
+                  />
+                ) : null}
+              </SocialEmptyState>
+            ) : failed || status === "failed" || profileCoverageIncomplete ? (
               <SocialEmptyState scene="unavailable">
                 <CompactAction
                   icon="refresh"
@@ -771,16 +843,9 @@ export function SocialFeed({
                 layout="posts"
                 label={t("loadingProfilePosts")}
               />
-            ) : snapshot && (sync === "current" || sync === "local") ? (
-              <SocialEmptyState scene={emptyScene}>
-                {onDiscover ? (
-                  <CompactAction
-                    icon="search"
-                    label={t("discover")}
-                    onPress={onDiscover}
-                  />
-                ) : null}
-              </SocialEmptyState>
+            ) : snapshot &&
+              (emptySync === "current" || emptySync === "local") ? (
+              <SocialEmptyState scene={emptyScene} />
             ) : undefined
           }
           ListFooterComponent={

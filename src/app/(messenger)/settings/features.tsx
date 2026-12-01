@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { router } from "expo-router";
 import { useTranslation } from "react-i18next";
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { DockLayoutEditor } from "@/components/settings/dock-layout-editor";
@@ -82,18 +81,6 @@ export default function Features() {
             onChange={(value) => void toggle(id, value)}
           />
         ))}
-        {enabled.social && (
-          <ListRow
-            title={t("social:alerts.settings")}
-            icon="bell"
-            onPress={() =>
-              router.push({
-                pathname: "/social-browse/[view]",
-                params: { view: "notification-settings" },
-              })
-            }
-          />
-        )}
       </ListGroup>
       <ListGroup title={t("settings:layoutTitle")}>
         <DockLayoutEditor

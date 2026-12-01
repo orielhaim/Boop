@@ -7,6 +7,10 @@ import { createRecovery } from "./recovery";
 type Configuration = {
   discovery: readonly string[];
   mediaOrigin: string | null;
+  routes?: {
+    general: readonly string[];
+    read: readonly string[];
+  };
 };
 type State =
   { status: "pending" | "ready" } | { status: "failed"; cause: unknown };
@@ -15,6 +19,16 @@ const terminal = new Set([
   "AccountSignedOut",
   "SecretNotFound",
 ]);
+
+function sameRoutes(a: Configuration, b: Configuration) {
+  return (
+    sameRelays(a.discovery, b.discovery) &&
+    (a.routes && b.routes
+      ? sameRelays(a.routes.read, b.routes.read) &&
+        sameRelays(a.routes.general, b.routes.general)
+      : a.routes === b.routes)
+  );
+}
 
 export function createMarmotCatchUp({
   allowed,
@@ -78,6 +92,7 @@ export function createMarmotSession({
   open: (
     discovery: readonly string[],
     mediaOrigin: string | null,
+    routes?: Configuration["routes"],
   ) => Promise<MarmotReadiness>;
   close: (pauseMessaging: boolean) => Promise<void>;
   beforeClose: () => Promise<void> | undefined;
@@ -121,13 +136,15 @@ export function createMarmotSession({
       try {
         if ((active && active !== next) || pauseMessaging) {
           if (active) await beforeClose();
-          await close(pauseMessaging);
+          const routesChanged =
+            active && next && next.routes && !sameRoutes(active, next);
+          await close(pauseMessaging || Boolean(routesChanged));
           active = null;
         }
         if (next !== desired) return;
         if (next && active !== next) {
           if (!canOpen()) throw new Error("AccountClosed");
-          await open(next.discovery, next.mediaOrigin);
+          await open(next.discovery, next.mediaOrigin, next.routes);
           active = next;
         }
         if (next === desired) {
@@ -150,14 +167,15 @@ export function createMarmotSession({
   }
 
   return {
-    start(discovery: readonly string[], mediaOrigin: string | null) {
+    start(
+      discovery: readonly string[],
+      mediaOrigin: string | null,
+      routes?: Configuration["routes"],
+    ) {
       if (!canOpen()) return transition;
-      if (
-        desired?.mediaOrigin === mediaOrigin &&
-        sameRelays(discovery, desired.discovery)
-      )
+      const next = { discovery, mediaOrigin, routes };
+      if (desired?.mediaOrigin === mediaOrigin && sameRoutes(next, desired))
         return transition;
-      const next = { discovery, mediaOrigin };
       recovery.reset();
       desired = next;
       return reconcile();

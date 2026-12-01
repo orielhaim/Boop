@@ -5,6 +5,7 @@ import { Icon, type IconName } from "@/components/ui/icon";
 
 export const settingsCategories = [
   "features",
+  "social",
   "appearance",
   "calls",
   "audio",
@@ -24,6 +25,10 @@ const categories = {
   features: {
     icon: "filters",
     colors: ["#8D9DDB", "#545CB3"],
+  },
+  social: {
+    icon: "social",
+    colors: ["#AE88CE", "#6A489C"],
   },
   appearance: {
     icon: "palette",

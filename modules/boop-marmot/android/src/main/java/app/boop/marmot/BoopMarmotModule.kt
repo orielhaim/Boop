@@ -172,6 +172,13 @@ class BoopMarmotModule : Module() {
         active.configureNotificationRelays(config.asSequence().filter { it.read }.map { it.url }.take(2).toList())
       }
     }
+    AsyncFunction("socialRelayConnectionStatuses") Coroutine { generation: String ->
+      socialProtocol {
+        socialSession(generation).relayConnectionStatuses().map {
+          mapOf("url" to it.url, "connected" to it.connected)
+        }
+      }
+    }
     AsyncFunction("socialRetire") Coroutine { generation: String ->
       socialProtocol {
         val active = socialSession(generation)
@@ -763,9 +770,9 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("openAccount") Coroutine { key: String, general: List<String>, discovery: List<String>, mediaOrigin: String? ->
+    AsyncFunction("openAccount") Coroutine { key: String, general: List<String>, discovery: List<String>, mediaOrigin: String?, chatRead: List<String>? ->
       socialLifecycle.withLock {
-        withRuntime(general, discovery, mediaOrigin) { kit ->
+        withRuntime(general, discovery, mediaOrigin, chatRead, key) { kit ->
           if (transitioningAccounts.isNotEmpty()) throw problem("AccountBusy")
           if (signerAccount != key) throw problem("IdentityMismatch")
           val known = kit.listAccounts().singleOrNull { it.accountIdHex == key && it.localSigning }
@@ -2021,6 +2028,8 @@ class BoopMarmotModule : Module() {
 
   private data class RuntimeConfiguration(
     val general: List<String>, val discovery: List<String>, val mediaOrigin: String?,
+    val chatRead: List<String>? = null,
+    val chatAccount: String? = null,
   )
 
   private fun discardImport() {
@@ -2049,11 +2058,13 @@ class BoopMarmotModule : Module() {
       initializeBindings(context)
       val kit = Marmot.newWithConfiguration(
         File(context.noBackupFilesDir, "marmot-accounts").canonicalPath,
-        (configuration.general + configuration.discovery).distinct(),
+        configuration.general.distinct(),
         MarmotOptions(
           clientName = "Boop", devicePlatform = "Android",
           attachmentAcquisitionMode = AttachmentAcquisitionModeFfi.HOST_MANAGED,
           acquirePublicAvatars = false,
+          chatReadRelays = configuration.chatRead,
+          chatAccount = configuration.chatAccount,
           deployment = marmotDeploymentNeutral().copy(
             keychainService = "app.boop.accounts",
             discoveryIndexerRelays = configuration.discovery,
@@ -2080,12 +2091,14 @@ class BoopMarmotModule : Module() {
 
   private suspend fun <T> withRuntime(
     general: List<String>, discovery: List<String>, mediaOrigin: String?,
+    chatRead: List<String>? = null,
+    chatAccount: String? = null,
     reconfigure: Boolean = true, start: Boolean = true,
     work: suspend (Marmot) -> T,
   ): T = lifecycle.withLock {
     protocol {
       if (closingAccount) throw problem("AccountBusy")
-      val configuration = RuntimeConfiguration(general, discovery, mediaOrigin)
+      val configuration = RuntimeConfiguration(general, discovery, mediaOrigin, chatRead, chatAccount)
       if (reconfigure && marmotRuntime != null && runtimeConfiguration != configuration && socialSignerCalls.isNotEmpty())
         throw problem("AccountBusy")
       val kit = if (marmotRuntime != null && (!reconfigure || runtimeConfiguration == configuration)) {

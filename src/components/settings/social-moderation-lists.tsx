@@ -1,0 +1,546 @@
+import { router, useIsFocused } from "expo-router";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { useTranslation } from "react-i18next";
+import { View } from "react-native";
+import { StyleSheet } from "react-native-unistyles";
+import { GlassInput } from "@/components/glassyui/glass-input";
+import {
+  SocialSettingsScreen,
+  useSocialSettings,
+} from "@/components/settings/social-settings-state";
+import { Action, Avatar, Search } from "@/components/ui/kit";
+import {
+  ListGroup,
+  ListRow,
+  SettingsDescription,
+} from "@/components/ui/list-group";
+import { usePrivacy } from "@/components/ui/privacy-actions";
+import { toNpub } from "@/core/identity/keys";
+import type { SocialModerationUpdate } from "@/core/social/mutations";
+import {
+  browseSocial,
+  type SocialCachedReference,
+  type SocialProfile,
+  type SocialSessionHandle,
+} from "@/core/social/native";
+import { useLocal } from "@/services/local-context";
+
+type ListName = Extract<SocialModerationUpdate, { kind: "list_entry" }>["list"];
+type ListProps = {
+  values: string[];
+  busy: boolean;
+  change: (value: string, present: boolean) => Promise<boolean>;
+};
+type CachedListProps = ListProps & {
+  session: SocialSessionHandle;
+  focused: boolean;
+  focusRevision: number;
+};
+type HiddenPreview = NonNullable<SocialCachedReference["preview"]>;
+
+const pageSize = 24;
+const profileBatchSize = 32;
+const titleKeys = {
+  muted_authors: "mutedAccounts",
+  muted_words: "mutedWords",
+  muted_hashtags: "mutedHashtags",
+  hidden_events: "hiddenPosts",
+} as const satisfies Record<ListName, string>;
+
+export function MutedAccountsScreen() {
+  return <ModerationListScreen list="muted_authors" />;
+}
+
+export function MutedWordsScreen() {
+  return <ModerationListScreen list="muted_words" />;
+}
+
+export function MutedHashtagsScreen() {
+  return <ModerationListScreen list="muted_hashtags" />;
+}
+
+export function HiddenPostsScreen() {
+  return <ModerationListScreen list="hidden_events" />;
+}
+
+function ModerationListScreen({ list }: { list: ListName }) {
+  const { t } = useTranslation("social", { keyPrefix: "moderationLists" });
+  const { lock } = useLocal();
+  const focused = useIsFocused();
+  const [focus, setFocus] = useState({ focused, revision: 0 });
+  if (focus.focused !== focused) {
+    setFocus({
+      focused,
+      revision: focused ? focus.revision + 1 : focus.revision,
+    });
+  }
+  const active = useSyncExternalStore(lock.subscribe, () => {
+    const state = lock.getState();
+    return state.active && !state.locked;
+  });
+  const { settings, session, busy, update } = useSocialSettings();
+
+  function change(value: string, present: boolean) {
+    if (!focused || !active) return Promise.resolve(false);
+    return update({
+      kind: "moderation_update",
+      change: { kind: "list_entry", list, value, present },
+    });
+  }
+
+  return (
+    <SocialSettingsScreen title={t(titleKeys[list])}>
+      {settings && session && active && (
+        <ModerationList
+          key={`${session.account}:${session.generation}:${list}`}
+          list={list}
+          session={session}
+          focused={focused}
+          focusRevision={focus.revision}
+          values={settings.moderation[list]}
+          busy={busy}
+          change={change}
+        />
+      )}
+    </SocialSettingsScreen>
+  );
+}
+
+function ModerationList({
+  list,
+  ...props
+}: CachedListProps & { list: ListName }) {
+  switch (list) {
+    case "muted_authors":
+      return <MutedAccounts {...props} />;
+    case "hidden_events":
+      return <HiddenPosts {...props} />;
+    case "muted_words":
+    case "muted_hashtags":
+      return <MutedTerms {...props} hashtags={list === "muted_hashtags"} />;
+  }
+}
+
+function ShowMore({ onPress }: { onPress: () => void }) {
+  const { t } = useTranslation("social", { keyPrefix: "moderationLists" });
+  return (
+    <Action variant="soft" onPress={onPress}>
+      {t("loadMore")}
+    </Action>
+  );
+}
+
+function MutedTerms({
+  values,
+  busy,
+  change,
+  hashtags,
+}: ListProps & { hashtags: boolean }) {
+  const { t } = useTranslation("social", { keyPrefix: "moderationLists" });
+  const [input, setInput] = useState("");
+  const [limit, setLimit] = useState(pageSize);
+  const entries = [...new Set(values)];
+  const value = input.trim();
+  const placeholder = t(hashtags ? "hashtagPlaceholder" : "wordPlaceholder");
+  const canAdd = Boolean(value && (!hashtags || !/^[#＃﹟]$/u.test(value)));
+
+  async function add() {
+    if (!canAdd || busy) return;
+    if (await change(value, true)) setInput("");
+  }
+
+  return (
+    <>
+      <View style={styles.entry}>
+        <View style={styles.input}>
+          <GlassInput
+            value={input}
+            onChangeText={setInput}
+            placeholder={placeholder}
+            accessibilityLabel={placeholder}
+            autoCapitalize="none"
+            autoCorrect={false}
+            editable={!busy}
+            onSubmitEditing={() => void add()}
+            returnKeyType="done"
+          />
+        </View>
+        <Action disabled={!canAdd || busy} onPress={() => void add()}>
+          {t("add")}
+        </Action>
+      </View>
+      {entries.length ? (
+        <ListGroup>
+          {entries.slice(0, limit).map((entry) => {
+            const label = hashtags ? `#${entry}` : entry;
+            return (
+              <ListRow
+                key={entry}
+                title={label}
+                trailing={
+                  <Action
+                    variant="soft"
+                    size="sm"
+                    accessibilityLabel={t("removeValue", { value: label })}
+                    disabled={busy}
+                    onPress={() => void change(entry, false)}
+                  >
+                    {t("remove")}
+                  </Action>
+                }
+              />
+            );
+          })}
+        </ListGroup>
+      ) : (
+        <SettingsDescription>
+          {t(hashtags ? "noMutedHashtags" : "noMutedWords")}
+        </SettingsDescription>
+      )}
+      {entries.length > limit && (
+        <ShowMore onPress={() => setLimit(limit + pageSize)} />
+      )}
+    </>
+  );
+}
+
+function useCachedMutedProfiles(
+  session: SocialSessionHandle,
+  values: string[],
+  focused: boolean,
+  focusRevision: number,
+) {
+  const [resolved, setResolved] = useState<{
+    scope: string;
+    focusRevision: number;
+    profiles: Map<string, SocialProfile>;
+    loading: boolean;
+  }>();
+  const scope = values.join(",");
+  useLayoutEffect(() => {
+    if (!scope || !focused) return;
+    const request = new AbortController();
+    const keys = scope.split(",");
+    void (async () => {
+      const profiles = new Map<string, SocialProfile>();
+      for (let begin = 0; begin < keys.length; begin += profileBatchSize) {
+        const rows = await browseSocial(
+          session,
+          {
+            kind: "muted_accounts",
+            public_keys: keys.slice(begin, begin + profileBatchSize),
+          },
+          request.signal,
+        ).catch(() => []);
+        if (request.signal.aborted) return;
+        for (const row of rows) profiles.set(row.public_key, row);
+        setResolved({
+          scope,
+          focusRevision,
+          profiles: new Map(profiles),
+          loading: begin + profileBatchSize < keys.length,
+        });
+      }
+    })();
+    return () => request.abort();
+  }, [focusRevision, focused, scope, session]);
+  return resolved?.scope === scope && resolved.focusRevision === focusRevision
+    ? resolved
+    : { profiles: undefined, loading: Boolean(scope) };
+}
+
+function MutedAccounts({
+  values,
+  busy,
+  change,
+  session,
+  focused,
+  focusRevision,
+}: CachedListProps) {
+  const { t } = useTranslation("social", { keyPrefix: "moderationLists" });
+  const { isBlocked } = usePrivacy();
+  const [search, setSearch] = useState("");
+  const [limit, setLimit] = useState(pageSize);
+  const { profiles, loading } = useCachedMutedProfiles(
+    session,
+    values,
+    focused,
+    focusRevision,
+  );
+  const query = search.trim().toLocaleLowerCase();
+  const accounts = useMemo(
+    () => values.map((key) => ({ key, address: toNpub(key) })),
+    [values],
+  );
+  const matches = accounts
+    .map(({ key, address }) => {
+      const blocked = isBlocked(key);
+      const profile = blocked ? undefined : profiles?.get(key);
+      const handle = profile?.name?.trim();
+      const name = profile?.display_name?.trim() || handle;
+      return { key, name, handle, address, blocked };
+    })
+    .filter(({ key, name, handle, address }) =>
+      [key, name, handle, handle && `@${handle}`, address].some((value) =>
+        value?.toLocaleLowerCase().includes(query),
+      ),
+    );
+
+  return (
+    <>
+      <SettingsDescription>{t("mutedAccountsHelp")}</SettingsDescription>
+      {values.length > 0 && (
+        <Search
+          value={search}
+          onChangeText={(value) => {
+            setSearch(value);
+            setLimit(pageSize);
+          }}
+          placeholder={t("searchMutedAccounts")}
+          accessibilityLabel={t("searchMutedAccounts")}
+          autoCapitalize="none"
+        />
+      )}
+      {matches.length ? (
+        <ListGroup>
+          {matches
+            .slice(0, limit)
+            .map(({ key, name, handle, address, blocked }) => {
+              const shortAddress = `${address.slice(0, 18)}…`;
+              const title = name || t("unknownAccount");
+              return (
+                <ListRow
+                  key={key}
+                  title={title}
+                  detail={handle ? `@${handle}` : shortAddress}
+                  detailLines={1}
+                  leading={
+                    <Avatar
+                      name={name ?? ""}
+                      publicKey={key}
+                      autoLoad={false}
+                      size="sm"
+                    />
+                  }
+                  onTitlePress={
+                    blocked
+                      ? undefined
+                      : () =>
+                          router.push({
+                            pathname: "/person/[key]",
+                            params: { key },
+                          })
+                  }
+                  trailing={
+                    <Action
+                      variant="soft"
+                      size="sm"
+                      accessibilityLabel={t("unmuteAccount", {
+                        account: name || shortAddress,
+                      })}
+                      disabled={busy}
+                      onPress={() => void change(key, false)}
+                    >
+                      {t("unmute")}
+                    </Action>
+                  }
+                />
+              );
+            })}
+        </ListGroup>
+      ) : (
+        <SettingsDescription>
+          {t(
+            values.length === 0
+              ? "noMutedAccounts"
+              : loading
+                ? "loadingAccounts"
+                : "noMatchingAccounts",
+          )}
+        </SettingsDescription>
+      )}
+      {matches.length > limit && (
+        <ShowMore onPress={() => setLimit(limit + pageSize)} />
+      )}
+    </>
+  );
+}
+
+function useCachedHiddenPosts(
+  session: SocialSessionHandle,
+  values: string[],
+  focused: boolean,
+  focusRevision: number,
+) {
+  const cache = useRef(new Map<string, HiddenPreview | null>());
+  const [resolved, setResolved] = useState<{
+    focusRevision: number;
+    previews: Map<string, HiddenPreview | null>;
+  }>();
+  const scope = values.join(",");
+  useLayoutEffect(() => {
+    if (!focused) {
+      cache.current.clear();
+      return;
+    }
+    const request = new AbortController();
+    const events = new Set(scope ? scope.split(",") : []);
+    for (const id of cache.current.keys()) {
+      if (!events.has(id)) cache.current.delete(id);
+    }
+    void (async () => {
+      for (const id of events) {
+        if (cache.current.has(id)) continue;
+        const row = await browseSocial(
+          session,
+          {
+            kind: "hidden_post",
+            event_id: id,
+          },
+          request.signal,
+        ).catch(() => null);
+        if (request.signal.aborted) return;
+        const preview =
+          row?.preview?.visibility === "visible" && row.preview.id === id
+            ? row.preview
+            : null;
+        cache.current.set(id, preview);
+        setResolved({ focusRevision, previews: new Map(cache.current) });
+      }
+    })();
+    return () => request.abort();
+  }, [focusRevision, focused, scope, session]);
+  return resolved?.focusRevision === focusRevision
+    ? resolved.previews
+    : undefined;
+}
+
+function HiddenPosts({
+  values,
+  busy,
+  change,
+  session,
+  focused,
+  focusRevision,
+}: CachedListProps) {
+  const { t } = useTranslation("social", { keyPrefix: "moderationLists" });
+  const { isBlocked } = usePrivacy();
+  const [limit, setLimit] = useState(pageSize);
+  const visible = values.slice(0, limit);
+  const previews = useCachedHiddenPosts(
+    session,
+    visible,
+    focused,
+    focusRevision,
+  );
+
+  return (
+    <>
+      <SettingsDescription>{t("hiddenPostsHelp")}</SettingsDescription>
+      {visible.length ? (
+        <ListGroup>
+          {visible.map((id) => {
+            const preview = previews?.get(id);
+            return (
+              <HiddenPostRow
+                key={id}
+                id={id}
+                preview={
+                  preview && isBlocked(preview.author.public_key)
+                    ? null
+                    : preview
+                }
+                busy={busy}
+                unhide={() => void change(id, false)}
+              />
+            );
+          })}
+        </ListGroup>
+      ) : (
+        <SettingsDescription>{t("noHiddenPosts")}</SettingsDescription>
+      )}
+      {values.length > limit && (
+        <ShowMore onPress={() => setLimit(limit + pageSize)} />
+      )}
+    </>
+  );
+}
+
+function HiddenPostRow({
+  id,
+  preview,
+  busy,
+  unhide,
+}: {
+  id: string;
+  preview: HiddenPreview | null | undefined;
+  busy: boolean;
+  unhide: () => void;
+}) {
+  const { t } = useTranslation("social", { keyPrefix: "moderationLists" });
+  const [expired, setExpired] = useState<number>();
+  const deadline = preview?.expires_at;
+  useEffect(() => {
+    if (deadline == null) return;
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule(at: number) {
+      const remaining = at * 1_000 - Date.now();
+      if (remaining <= 0) setExpired(at);
+      else
+        timer = setTimeout(
+          () => schedule(at),
+          Math.min(remaining, 2_147_483_647),
+        );
+    }
+    timer = setTimeout(() => schedule(deadline), 0);
+    return () => clearTimeout(timer);
+  }, [deadline]);
+  const readable =
+    deadline !== undefined && expired === deadline ? null : preview;
+  const author =
+    readable &&
+    (readable.author.display_name ||
+      readable.author.name ||
+      t("unknownAccount"));
+  const shortId = id.slice(0, 8);
+
+  return (
+    <ListRow
+      title={
+        author || t(preview === undefined ? "loadingPost" : "unavailablePost")
+      }
+      detail={
+        readable
+          ? [readable.title, readable.excerpt].filter(Boolean).join("\n")
+          : shortId
+      }
+      trailing={
+        <Action
+          variant="soft"
+          size="sm"
+          accessibilityLabel={
+            author
+              ? t("unhidePost", { author })
+              : t("unhideUnavailablePost", { id: shortId })
+          }
+          disabled={busy}
+          onPress={unhide}
+        >
+          {t("unhide")}
+        </Action>
+      }
+    />
+  );
+}
+
+const styles = StyleSheet.create(({ space }) => ({
+  entry: { flexDirection: "row", alignItems: "center", gap: space.sm },
+  input: { flex: 1 },
+}));

@@ -173,6 +173,7 @@ export function createCallSignalingService({
   async function send(signal: CallSignal, active: () => boolean) {
     const session = generation;
     const relaySession = relays.generation();
+    const relayRoutes = relays.routingRevision();
     const publicKey = signer.userSync.pubkey;
     const live = () =>
       disconnect !== undefined &&
@@ -180,12 +181,14 @@ export function createCallSignalingService({
       active() &&
       session === generation &&
       relaySession === relays.generation() &&
+      relayRoutes === relays.routingRevision() &&
       Date.now() < signal.expiresAt &&
       !isBlocked(signal.recipientKey);
     if (
       !live() ||
       signal.senderKey !== publicKey ||
-      !relays.connectedRelays().length
+      (!relays.discoveryRelays().length &&
+        !replyTargets(signal.callId, signal.recipientKey).length)
     )
       return false;
     const targets = replyTargets(signal.callId, signal.recipientKey);

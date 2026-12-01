@@ -5,19 +5,29 @@ import type {
   marmotRelays,
 } from "../marmot/native";
 import {
+  featureRelayConfiguration,
+  featureRelaySchema,
   initialAccountRelays,
+  relayPurposes,
+  type FeatureRelay,
+  type RelayPurpose,
   type RelayConfiguration,
   sameRelays,
 } from "./config";
 import { relayUrl, secureRelays } from "./relays";
 
 type AccountList = "general" | "inbox";
-type RelayRole = AccountList | "discovery";
-type Preferences = { discovery: string[]; incomingCalls: boolean };
+type Preferences = {
+  discovery: string[];
+  incomingCalls: boolean;
+  relays?: FeatureRelay[];
+};
 export type RelayEdit =
-  | { list: RelayRole; url: string; enabled: boolean }
-  | { list: "restore" }
-  | { list: "incomingCalls"; enabled: boolean };
+  | { list: AccountList; url: string; enabled: boolean }
+  | { list: "incomingCalls"; enabled: boolean }
+  | { list: "featureRelay"; relay: FeatureRelay; replace?: string }
+  | { list: "removeFeatureRelay"; url: string }
+  | { list: "restoreFeatureRelays" };
 
 const normalize = (url: string) => relayUrl.safeParse(url).data ?? url;
 
@@ -39,6 +49,8 @@ export function createAccountRelays({
     routes: RelayConfiguration,
     incomingCalls: boolean,
     retiredHosts: readonly string[],
+    identity: RelayConfiguration,
+    handoffAllowed: readonly string[],
   ) => void;
   prepareInbox: (
     additions: readonly string[],
@@ -47,10 +59,15 @@ export function createAccountRelays({
   ) => Promise<(() => void) | null>;
 }) {
   const store = createStore<
-    Preferences & { lists?: MarmotRelayLists; liveness: MarmotRelayLiveness[] }
+    Preferences & {
+      lists?: MarmotRelayLists;
+      liveness: MarmotRelayLiveness[];
+      eligible: FeatureRelay[];
+    }
   >(() => ({
     ...initial,
     liveness: [],
+    eligible: [],
   }));
   let pending = Promise.resolve();
 
@@ -80,25 +97,112 @@ export function createAccountRelays({
     };
   }
 
-  function apply(change: Partial<Preferences> & { lists?: MarmotRelayLists }) {
-    const { lists, discovery, incomingCalls } = {
+  function configuration(purpose: RelayPurpose) {
+    const { eligible, lists } = store.getState();
+    return featureRelayConfiguration(
+      eligible,
+      purpose,
+      lists ? routes(lists).inbox : [],
+    );
+  }
+
+  function apply(change: Partial<ReturnType<typeof store.getState>>) {
+    const { lists, eligible, incomingCalls } = {
       ...store.getState(),
       ...change,
     };
-    if (lists)
+    if (lists) {
+      const calls = featureRelayConfiguration(
+        eligible,
+        "calls",
+        routes(lists).inbox,
+      );
       configure(
-        { ...routes(lists), discovery },
+        calls,
         incomingCalls,
         lists.retiredHosts,
+        identityRoutes(lists, eligible),
+        calls.general,
       );
+    }
     store.setState(change);
+  }
+
+  function identityRoutes(lists: MarmotRelayLists, eligible: FeatureRelay[]) {
+    return {
+      ...routes(lists),
+      discovery: eligible
+        .filter(
+          (relay) =>
+            relay.discovery &&
+            (relay.purposes.includes("chats") ||
+              relay.purposes.includes("calls")),
+        )
+        .map(({ url }) => url),
+    };
+  }
+
+  function migrate(current: MarmotRelayLists, discovery: string[]) {
+    const { general, write, inbox } = routes(current);
+    const chatDefaults = general.some((url) => write.includes(url))
+      ? []
+      : initialAccountRelays.general.filter(
+          (url) =>
+            ![...general, ...write, ...inbox, ...discovery].includes(url),
+        );
+    return secureRelays([
+      ...general,
+      ...write,
+      ...inbox,
+      ...discovery,
+      ...chatDefaults,
+    ])
+      .slice(0, 64)
+      .map((url): FeatureRelay => ({
+        url,
+        purposes:
+          general.includes(url) ||
+          write.includes(url) ||
+          discovery.includes(url)
+            ? [...relayPurposes]
+            : inbox.includes(url)
+              ? ["chats", "calls"]
+              : ["chats"],
+        read:
+          general.includes(url) ||
+          inbox.includes(url) ||
+          chatDefaults.includes(url),
+        write: write.includes(url) || chatDefaults.includes(url),
+        discovery: discovery.includes(url),
+      }));
+  }
+
+  async function admit(relays: FeatureRelay[], active: () => boolean) {
+    const policies = relays.length
+      ? await source.classify(
+          owner,
+          relays.map(({ url }) => url),
+        )
+      : [];
+    check(active);
+    if (policies.length !== relays.length) throw new Error("RelayPolicy");
+    const selected = relays.filter((_, index) => policies[index] === "allowed");
+    const previous = store.getState().eligible;
+    return selected.length === previous.length &&
+      selected.every((relay, index) => relay === previous[index])
+      ? previous
+      : selected;
   }
 
   async function read(active: () => boolean) {
     check(active);
     const lists = await source.read(owner);
     check(active);
-    apply({ lists });
+    const preferences = store.getState();
+    const relays = preferences.relays ?? migrate(lists, preferences.discovery);
+    const eligible = await admit(relays, active);
+    if (preferences.relays === undefined) save({ relays });
+    apply({ lists, relays, eligible });
     return lists;
   }
 
@@ -108,15 +212,12 @@ export function createAccountRelays({
   }
 
   async function replace(
-    list: RelayRole,
+    list: AccountList,
     urls: string[],
     current: MarmotRelayLists,
     active: () => boolean,
   ) {
-    const before =
-      list === "discovery"
-        ? store.getState().discovery.map(normalize)
-        : current[list].map(normalize);
+    const before = current[list].map(normalize);
     if (sameRelays(before, urls.map(normalize))) return;
     if (list === "inbox" && !urls.length)
       return saveLocal({ incomingCalls: false });
@@ -137,8 +238,6 @@ export function createAccountRelays({
     if (list === "inbox" && safeUrls.length > 3) throw new Error("InboxLimit");
     if (list === "inbox" && !safeUrls.length)
       return saveLocal({ incomingCalls: false });
-    if (list === "discovery") return saveLocal({ discovery: safeUrls });
-
     const release =
       list === "inbox"
         ? await prepareInbox(
@@ -174,6 +273,7 @@ export function createAccountRelays({
   return {
     snapshot: store.getState,
     subscribe: store.subscribe,
+    configuration,
     setLiveness: (liveness: MarmotRelayLiveness[]) =>
       store.setState({ liveness }),
     refresh: (network = false) =>
@@ -181,11 +281,11 @@ export function createAccountRelays({
         const lists = await read(active);
         if (!network) return;
         const relays = secureRelays([
+          ...identityRoutes(lists, store.getState().eligible).discovery,
           ...routes(lists).general,
-          ...store.getState().discovery,
-          ...initialAccountRelays.general,
+          ...lists.bootstrap,
         ]).slice(0, 12);
-        await source.refresh(owner, relays);
+        if (relays.length) await source.refresh(owner, relays);
         await read(active);
       }),
     edit: (edit: RelayEdit) =>
@@ -195,31 +295,42 @@ export function createAccountRelays({
           return saveLocal({ incomingCalls: edit.enabled });
 
         const current = await read(active);
-        if (edit.list === "restore") {
-          await replace(
-            "general",
-            initialAccountRelays.general,
-            current,
-            active,
-          );
-          await replace(
-            "inbox",
-            initialAccountRelays.inbox,
-            store.getState().lists ?? current,
-            active,
-          );
-          await replace(
-            "discovery",
-            initialAccountRelays.discovery,
-            current,
-            active,
-          );
+        if (
+          edit.list === "featureRelay" ||
+          edit.list === "removeFeatureRelay" ||
+          edit.list === "restoreFeatureRelays"
+        ) {
+          const before = store.getState().relays ?? [];
+          let relays: FeatureRelay[];
+          if (edit.list === "restoreFeatureRelays") {
+            relays = migrate(current, initialAccountRelays.discovery);
+          } else if (edit.list === "removeFeatureRelay") {
+            relays = before.filter(({ url }) => url !== normalize(edit.url));
+          } else {
+            const relay = featureRelaySchema.parse(edit.relay);
+            relay.purposes = [...new Set(relay.purposes)];
+            const previous = edit.replace ? normalize(edit.replace) : relay.url;
+            if (
+              previous !== relay.url &&
+              before.some(({ url }) => url === relay.url)
+            )
+              throw new Error("RelayDuplicate");
+            relays = before.some(({ url }) => url === previous)
+              ? before.map((item) => (item.url === previous ? relay : item))
+              : [...before, relay];
+            if (relays.length > 64) throw new Error("RelayLimit");
+          }
+          const eligible = await admit(relays, active);
+          if (
+            edit.list === "featureRelay" &&
+            !eligible.some(({ url }) => url === normalize(edit.relay.url))
+          )
+            throw new Error("RelayPolicy");
+          save({ relays });
+          apply({ relays, eligible });
           return;
         }
-        const roles =
-          edit.list === "discovery"
-            ? store.getState().discovery
-            : current[edit.list];
+        const roles = current[edit.list];
         const url = normalize(edit.url);
         const urls = roles.filter((item) => normalize(item) !== url);
         if (edit.enabled) urls.push(url);

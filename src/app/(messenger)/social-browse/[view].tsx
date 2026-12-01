@@ -15,7 +15,6 @@ import {
 import { SocialFeed } from "@/components/social/following";
 import { SocialListEditor } from "@/components/social/list-editor";
 import { SocialEmptyState } from "@/components/social/empty-state";
-import { SocialNotificationSettings } from "@/components/social/notification-settings";
 import { SocialTermsGate } from "@/components/social/terms";
 import { useSocialNavigation } from "@/components/social/navigation";
 import { Screen } from "@/components/ui/kit";
@@ -97,13 +96,6 @@ function SocialBrowse() {
       </Screen>
     );
   }
-  if (view === "notification-settings") {
-    return (
-      <Screen navigationHeader={<ScreenHeader title={t("alerts.settings")} />}>
-        <SocialNotificationSettings />
-      </Screen>
-    );
-  }
   if (view === "manage-lists") {
     return (
       <Screen
@@ -134,19 +126,24 @@ function SocialBrowse() {
                     })
                   }
                 />
-              ) : view === "notifications" ? (
+              ) : (
                 <CompactAction
                   icon="settings"
                   iconOnly
-                  label={t("alerts.settings")}
+                  label={
+                    view === "notifications"
+                      ? t("alerts.settings")
+                      : t("settings.searchPrivacy")
+                  }
                   onPress={() =>
-                    router.push({
-                      pathname: "/social-browse/[view]",
-                      params: { view: "notification-settings" },
-                    })
+                    router.push(
+                      view === "notifications"
+                        ? "/settings/social/notifications"
+                        : "/settings/social/search-privacy",
+                    )
                   }
                 />
-              ) : undefined
+              )
             }
           />
         }

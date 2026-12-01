@@ -10,6 +10,47 @@ export const initialAccountRelays = {
 export const discoveryPreference = "relay.discovery";
 export const callInboxDisabledPreference = "relay.calls.disabled";
 export const callHandoffPreference = "relay.calls.handoff";
+export const featureRelaysPreference = "relay.features.v1";
+
+export const relayPurposes = ["chats", "calls", "social"] as const;
+export type RelayPurpose = (typeof relayPurposes)[number];
+export const featureRelaySchema = z.object({
+  url: relayUrl,
+  purposes: z.array(z.enum(relayPurposes)).max(relayPurposes.length),
+  read: z.boolean(),
+  write: z.boolean(),
+  discovery: z.boolean(),
+});
+const featureRelayList = z.array(featureRelaySchema).max(64);
+export type FeatureRelay = z.infer<typeof featureRelaySchema>;
+
+export function readFeatureRelays(
+  value: string | null,
+): FeatureRelay[] | undefined {
+  if (value === null) return undefined;
+  try {
+    return featureRelayList.parse(JSON.parse(value));
+  } catch {
+    return [];
+  }
+}
+
+export function featureRelayConfiguration(
+  relays: readonly FeatureRelay[],
+  purpose: RelayPurpose,
+  inbox: readonly string[] = [],
+): RelayConfiguration {
+  const assigned = relays.filter((relay) => relay.purposes.includes(purpose));
+  const general = assigned.filter(({ read }) => read).map(({ url }) => url);
+  return {
+    general,
+    write: assigned.filter(({ write }) => write).map(({ url }) => url),
+    discovery: assigned
+      .filter(({ discovery }) => discovery)
+      .map(({ url }) => url),
+    inbox: inbox.filter((url) => general.includes(url)),
+  };
+}
 
 export type RelayConfiguration = {
   general: readonly string[];

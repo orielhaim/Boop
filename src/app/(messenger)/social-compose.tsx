@@ -49,7 +49,10 @@ import {
   type SocialPostAttachment,
 } from "@/core/social/mutations";
 import type { SocialTarget } from "@/core/social/native";
-import { useSocialSession } from "@/components/social/use-window";
+import {
+  useSocialRelays,
+  useSocialSession,
+} from "@/components/social/use-window";
 import { usePersonIdentity } from "@/components/people/use-person";
 import { useDialog } from "@/components/ui/dialog";
 import { SocialBridgeError } from "@/core/social/errors";
@@ -244,6 +247,7 @@ function SocialComposer({
   const { name } = usePersonIdentity(identity.publicKey);
   const dialog = useDialog();
   const { session, status } = useSocialSession();
+  const hasWriteRelay = useSocialRelays().some(({ write }) => write);
   const routeFocused = useIsFocused();
   const pathname = usePathname();
   const focused = routeFocused && pathname === "/social-compose";
@@ -306,18 +310,20 @@ function SocialComposer({
       (fields.mode === "article" &&
         !fields.title.trim() &&
         !fields.summary.trim()));
-  const canPublish = Boolean(
-    content &&
-    (fields.mode === "poll"
-      ? fields.question.trim() &&
-        fields.choices.length >= 2 &&
-        fields.choices.every((choice) => choice.trim())
-      : fields.mode === "article"
-        ? fields.title.trim() && fields.text.trim()
-        : fields.mode === "quote" ||
-          fields.text.trim() ||
-          fields.attachments.length),
-  );
+  const canPublish =
+    hasWriteRelay &&
+    Boolean(
+      content &&
+      (fields.mode === "poll"
+        ? fields.question.trim() &&
+          fields.choices.length >= 2 &&
+          fields.choices.every((choice) => choice.trim())
+        : fields.mode === "article"
+          ? fields.title.trim() && fields.text.trim()
+          : fields.mode === "quote" ||
+            fields.text.trim() ||
+            fields.attachments.length),
+    );
   const mainInput = useRef<ComponentRef<typeof TextInput>>(null);
   const titleInput = useRef<ComponentRef<typeof TextInput>>(null);
 
@@ -1036,7 +1042,8 @@ function SocialComposer({
           draftError ||
           publishError ||
           receiptCheckFailed ||
-          alreadySubmitted ? (
+          alreadySubmitted ||
+          (active && !hasWriteRelay) ? (
             <Ink
               kind="caption"
               accessibilityRole="alert"
@@ -1052,7 +1059,9 @@ function SocialComposer({
                       ? t("composer.alreadySubmitted")
                       : draftError
                         ? t("composer.saveFailed")
-                        : t("composer.publishFailed")}
+                        : !hasWriteRelay
+                          ? t("composer.noWriteRelays")
+                          : t("composer.publishFailed")}
             </Ink>
           ) : null}
           <View style={styles.audienceRow}>

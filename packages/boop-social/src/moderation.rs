@@ -65,6 +65,10 @@ pub(crate) enum ModerationChange {
     FilterSpam {
         enabled: bool,
     },
+    ExcludedKinds {
+        event_kinds: Vec<u16>,
+        excluded: bool,
+    },
     SocialDistance {
         maximum: Option<u8>,
     },
@@ -134,8 +138,10 @@ impl Mutes {
         self.refresh_word_matcher();
     }
 
-    fn matches(&self, event: &Event) -> bool {
-        if self.authors.contains(&event.pubkey) || self.events.contains(&event.id) {
+    fn matches(&self, event: &Event, include_direct_event: bool) -> bool {
+        if self.authors.contains(&event.pubkey)
+            || (include_direct_event && self.events.contains(&event.id))
+        {
             return true;
         }
         if !self.events.is_empty() {
@@ -251,6 +257,8 @@ impl Moderation {
                 Ok(event)
             })
             .collect::<Result<HashSet<_>, SocialError>>()?;
+        settings.hidden_events.sort();
+        settings.hidden_events.dedup();
         for value in &mut settings.muted_words {
             *value = crate::lists::normalize_mute_word(value)
                 .ok_or(SocialError::InvalidConfiguration)?;
@@ -259,6 +267,12 @@ impl Moderation {
             *value = crate::content::normalize_hashtag(value.trim())
                 .ok_or(SocialError::InvalidConfiguration)?;
         }
+        settings.muted_words.sort();
+        settings.muted_words.dedup();
+        settings.muted_hashtags.sort();
+        settings.muted_hashtags.dedup();
+        settings.excluded_kinds.sort_unstable();
+        settings.excluded_kinds.dedup();
         self.local = Mutes {
             authors,
             events,
@@ -295,14 +309,36 @@ impl Moderation {
                     ModerationList::MutedWords => crate::lists::normalize_mute_word(&value)
                         .ok_or(SocialError::InvalidConfiguration)?,
                 };
-                if present {
+                if present && !values.contains(&value) {
                     values.push(value);
-                } else {
+                } else if !present {
                     values.retain(|entry| entry != &value);
                 }
             }
             ModerationChange::SensitiveMedia { policy } => settings.sensitive_media = policy,
             ModerationChange::FilterSpam { enabled } => settings.filter_spam = enabled,
+            ModerationChange::ExcludedKinds {
+                event_kinds,
+                excluded,
+            } => {
+                if event_kinds.is_empty()
+                    || event_kinds.len() > 32
+                    || event_kinds
+                        .iter()
+                        .any(|kind| !crate::presentation::POST_KINDS.contains(kind))
+                {
+                    return Err(SocialError::InvalidConfiguration);
+                }
+                let mut kinds: BTreeSet<_> = settings.excluded_kinds.into_iter().collect();
+                if excluded {
+                    kinds.extend(event_kinds);
+                } else {
+                    for kind in event_kinds {
+                        kinds.remove(&kind);
+                    }
+                }
+                settings.excluded_kinds = kinds.into_iter().collect();
+            }
             ModerationChange::SocialDistance { maximum } => settings.max_social_distance = maximum,
         }
         self.apply(settings)
@@ -396,6 +432,24 @@ impl Moderation {
         event: &Event,
         distances: Option<&BTreeMap<PublicKey, u8>>,
     ) -> PostVisibility {
+        self.decide(event, distances, false)
+    }
+
+    pub(crate) fn hidden_preview_allowed(
+        &self,
+        event: &Event,
+        distances: Option<&BTreeMap<PublicKey, u8>>,
+    ) -> bool {
+        self.local.events.contains(&event.id)
+            && self.decide(event, distances, true) == PostVisibility::Visible
+    }
+
+    fn decide(
+        &self,
+        event: &Event,
+        distances: Option<&BTreeMap<PublicKey, u8>>,
+        reveal_local_hide: bool,
+    ) -> PostVisibility {
         if !self.ready() {
             return PostVisibility::ModerationUnavailable;
         }
@@ -416,10 +470,10 @@ impl Moderation {
                 None => return PostVisibility::DistanceUnavailable,
             }
         }
-        if self.local.events.contains(&event.id) {
+        if !reveal_local_hide && self.local.events.contains(&event.id) {
             return PostVisibility::Hidden;
         }
-        if self.local.matches(event) || self.published.matches(event) {
+        if self.local.matches(event, !reveal_local_hide) || self.published.matches(event, true) {
             return PostVisibility::Muted;
         }
         if self.settings.filter_spam
@@ -445,6 +499,19 @@ impl Moderation {
 
     pub(crate) fn author_muted(&self, author: PublicKey) -> bool {
         self.local.authors.contains(&author) || self.published.authors.contains(&author)
+    }
+
+    pub(crate) fn settings(&self) -> &ModerationSettings {
+        &self.settings
+    }
+
+    pub(crate) fn muted_profile_allowed(&self, author: PublicKey) -> bool {
+        self.ready()
+            && self.local.authors.contains(&author)
+            && self
+                .blocks
+                .as_ref()
+                .is_some_and(|blocks| !blocks.contains(&author))
     }
 
     pub(crate) fn hidden_authors(&self) -> Option<BTreeSet<String>> {
@@ -536,6 +603,9 @@ impl SocialSession {
                         ..Default::default()
                     };
                     next.apply_change(change)?;
+                    if next.settings == store.moderation.settings {
+                        return Ok(());
+                    }
                     let document = serde_json::to_string(&next.settings)
                         .map_err(|_| SocialError::PrivateStorage)?;
                     store
@@ -823,7 +893,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(moderation.settings.muted_hashtags, ["strasse"]);
-        assert!(moderation.local.matches(&event));
+        assert!(moderation.local.matches(&event, true));
         assert_eq!(
             crate::content::hashtags_in_text(
                 "plain #Straße `#ＳＴＲＡＳＳＥ` https://e.test/#strasse"
@@ -1066,8 +1136,8 @@ mod tests {
             )
         };
 
-        assert!(moderation.local.matches(&make_event("שלום עולם!")));
-        assert!(!moderation.local.matches(&make_event("השלום עולם!")));
+        assert!(moderation.local.matches(&make_event("שלום עולם!"), true));
+        assert!(!moderation.local.matches(&make_event("השלום עולם!"), true));
     }
 
     #[test]

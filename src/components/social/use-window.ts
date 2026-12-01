@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import {
+  getSocialRelayConnectionStatuses,
   openSocialFeed,
   openSocialThread,
   SocialBridgeError,
@@ -29,20 +30,60 @@ export function useSocialSession() {
 }
 
 export function useSocialRelays(): SocialRelayConfig[] {
-  const { relays } = useLocal();
-  const configuration = useSyncExternalStore(
-    relays.subscribe,
-    relays.configuration,
+  const { accountRelays } = useLocal();
+  const { eligible } = useSyncExternalStore(
+    accountRelays.subscribe,
+    accountRelays.snapshot,
   );
-  return useMemo(
-    () => socialRelayConfiguration(configuration),
-    [configuration],
-  );
+  return useMemo(() => socialRelayConfiguration(eligible), [eligible]);
 }
 
-export function useSocialConnectivity() {
-  const { relays } = useLocal();
-  return useSyncExternalStore(relays.subscribe, relays.getStatus);
+const emptyRelayConnections: ReadonlyMap<string, boolean> = new Map();
+
+export function useSocialRelayConnections(
+  active: boolean,
+): ReadonlyMap<string, boolean> {
+  const { session } = useSocialSession();
+  const relays = useSocialRelays();
+  const [snapshot, setSnapshot] = useState<{
+    session: SocialSessionHandle;
+    relays: SocialRelayConfig[];
+    connections: ReadonlyMap<string, boolean>;
+  }>();
+
+  useEffect(() => {
+    if (!active || !session || !relays.length) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = async () => {
+      try {
+        const rows = await getSocialRelayConnectionStatuses(session);
+        if (!stopped)
+          setSnapshot({
+            session,
+            relays,
+            connections: new Map(
+              rows.map(({ url, connected }) => [url, connected]),
+            ),
+          });
+      } catch {
+        if (!stopped) setSnapshot(undefined);
+      }
+      if (!stopped) timer = setTimeout(() => void refresh(), 2_000);
+    };
+    void refresh();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [active, relays, session]);
+
+  return active &&
+    snapshot &&
+    snapshot.session === session &&
+    snapshot.relays === relays
+    ? snapshot.connections
+    : emptyRelayConnections;
 }
 
 type Source = { feed: SocialFeedSource } | { thread: SocialTarget };
@@ -54,7 +95,29 @@ type Lease = {
   leave: () => Promise<void>;
   priority: number;
 };
-type View = { lease: Lease; snapshot: SocialSnapshot };
+type SettledSync = Exclude<
+  SocialSnapshot["info"]["sync"],
+  "syncing" | "suspended"
+>;
+type View = {
+  lease: Lease;
+  snapshot: SocialSnapshot;
+  settledSync?: SettledSync;
+};
+
+function settleView(
+  lease: Lease,
+  snapshot: SocialSnapshot,
+  previous?: View,
+): View {
+  const sync = snapshot.info.sync;
+  return {
+    lease,
+    snapshot,
+    settledSync:
+      sync === "syncing" || sync === "suspended" ? previous?.settledSync : sync,
+  };
+}
 
 const retained = new Set<Lease>();
 const retainedLimit = 6;
@@ -139,7 +202,7 @@ export function useSocialWindow(
           await window.close().catch(() => {});
           return;
         }
-        const next = { lease, snapshot: window.initial };
+        const next = settleView(lease, window.initial);
         latest.current = next;
         setView(next);
       } catch {
@@ -222,7 +285,7 @@ export function useSocialWindow(
             social.getState().session !== lease.session
           )
             break;
-          const next = { lease, snapshot };
+          const next = settleView(lease, snapshot, latest.current);
           latest.current = next;
           setView(next);
           if (
@@ -329,6 +392,7 @@ export function useSocialWindow(
 
   return {
     snapshot: current?.snapshot,
+    settledSync: current?.settledSync,
     command,
     reportVisible,
     failed,

@@ -1,27 +1,15 @@
 import { createStore } from "zustand/vanilla";
-import type { RelayConfiguration } from "@/core/nostr/config";
+import type { FeatureRelay } from "@/core/nostr/config";
 import type { SocialRelayConfig, SocialSessionHandle } from "./native";
 
 export function socialRelayConfiguration(
-  configuration: RelayConfiguration,
+  relays: readonly FeatureRelay[],
 ): SocialRelayConfig[] {
-  const entries = new Map<string, SocialRelayConfig>();
-  for (const [role, urls] of [
-    ["read", configuration.general],
-    ["write", configuration.write],
-    ["discovery", configuration.discovery],
-  ] as const) {
-    for (const url of urls) {
-      const entry = entries.get(url) ?? {
-        url,
-        read: false,
-        write: false,
-        discovery: false,
-      };
-      entries.set(url, { ...entry, [role]: true });
-    }
-  }
-  return [...entries.values()];
+  return relays.flatMap(({ url, purposes, read, write, discovery }) =>
+    purposes.includes("social") && (read || write || discovery)
+      ? [{ url, read, write, discovery }]
+      : [],
+  );
 }
 
 type Bridge = {

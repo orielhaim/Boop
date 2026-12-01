@@ -157,6 +157,33 @@ test("configuration changes drain the previous session before opening its replac
   await session.stop();
 });
 
+test("changing the local Chats relay policy pauses the previous native transport", async () => {
+  const events: unknown[] = [];
+  const session = createMarmotSession({
+    async open(indexers, _mediaOrigin, routes) {
+      events.push({ indexers, routes });
+      return "local_ready";
+    },
+    async close(pause) {
+      events.push(pause);
+    },
+    beforeClose: () => undefined,
+  });
+  const first = {
+    general: ["wss://chats.example.com/"],
+    read: ["wss://chats.example.com/"],
+  };
+  const empty = { general: [], read: [] };
+  await session.start(discovery, null, first);
+  await session.start([], null, empty);
+  expect(events).toEqual([
+    { indexers: discovery, routes: first },
+    true,
+    { indexers: [], routes: empty },
+  ]);
+  await session.stop();
+});
+
 test("a rapid Chats re-enable still pauses the previous native messaging generation", async () => {
   let enabled = true;
   const events: string[] = [];

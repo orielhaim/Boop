@@ -2,24 +2,100 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bitcoin_hashes::sha256;
-use nostr::prelude::{Coordinate, Event, Filter, Kind, PublicKey};
+use nostr::prelude::{Coordinate, Event, Filter, Kind, PublicKey, Timestamp};
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::DiscoverEngagement;
 use crate::SocialError;
 use crate::feed::Key;
 use crate::personalization::Personalization;
-use crate::presentation::{ReadView, RecommendationEngagement};
+use crate::presentation::{
+    ReadView, Target, reaction_label, reaction_target, reply_references, valid_reply,
+};
+use crate::runtime::Operation;
 
 const ROOT_KINDS: [u16; 9] = [1, 20, 21, 22, 1068, 1111, 30023, 34235, 34236];
 pub(crate) const SAMPLE_LIMIT: usize = 192;
 pub(crate) const SCAN_LIMIT: usize = 768;
+pub(crate) const ACTIVITY_TARGET_LIMIT: usize = 16;
 const MAX_PER_AUTHOR: usize = 2;
 const MAX_TOPICS_PER_POST: usize = 8;
 
 pub(crate) fn post_filter() -> Filter {
     Filter::new().kinds(ROOT_KINDS.map(Kind::from))
+}
+
+pub(crate) fn activity_filter() -> Filter {
+    Filter::new().kinds([Kind::Reaction, Kind::Comment])
+}
+
+pub(crate) fn activity_reference(event: &Event) -> Option<(Target, PublicKey, Timestamp)> {
+    let target = match event.kind {
+        Kind::Reaction if reaction_label(event).is_some_and(|label| label.text == "❤️") => {
+            reaction_target(event)
+        }
+        Kind::Comment => reply_references(event)
+            .parent
+            .map(|reference| reference.target),
+        _ => None,
+    }?;
+    matches!(target, Target::Event(_) | Target::Address(_)).then_some((
+        target,
+        event.pubkey,
+        event.created_at,
+    ))
+}
+
+pub(crate) fn activity_targets(
+    references: impl IntoIterator<Item = (Target, PublicKey, Timestamp)>,
+) -> Vec<Target> {
+    let mut candidates = BTreeMap::<_, (BTreeSet<_>, _)>::new();
+    for (target, author, created_at) in references {
+        let (actors, latest) = candidates
+            .entry(target)
+            .or_insert_with(|| (BTreeSet::new(), created_at));
+        actors.insert(author);
+        *latest = (*latest).max(created_at);
+    }
+    let mut candidates: Vec<_> = candidates.into_iter().collect();
+    candidates.sort_by_key(|(_, (actors, latest))| std::cmp::Reverse((actors.len(), *latest)));
+    candidates
+        .into_iter()
+        .take(ACTIVITY_TARGET_LIMIT)
+        .map(|(target, _)| target)
+        .collect()
+}
+
+pub(crate) fn supporting_activity(post: &Event, events: Vec<Event>) -> Option<Vec<Event>> {
+    let now = crate::time::to_nostr(crate::time::now());
+    let mut likes = BTreeSet::new();
+    let mut replies = BTreeSet::new();
+    let evidence = events
+        .into_iter()
+        .filter(|event| {
+            if event.pubkey == post.pubkey
+                || event.created_at < post.created_at
+                || event.is_expired_at(now)
+            {
+                return false;
+            }
+            match event.kind {
+                Kind::Reaction if likes.len() < 32 => activity_reference(event)
+                    .is_some_and(|(target, actor, _)| target.matches(post) && likes.insert(actor)),
+                Kind::TextNote | Kind::Comment if replies.len() < 16 => {
+                    valid_reply(event, post) && replies.insert(event.pubkey)
+                }
+                _ => false,
+            }
+        })
+        .collect();
+    // This is only a public sampling floor. Projection checks the account's
+    // own threshold, moderation and withdrawals against committed evidence.
+    DiscoverEngagement::Low
+        .qualifies(likes.len() as u32, replies.len() as u32)
+        .then_some(evidence)
 }
 
 pub(crate) fn community_coordinate(value: &str) -> Option<Coordinate> {
@@ -192,27 +268,22 @@ struct Entry {
     negative: bool,
 }
 
-fn eligible(read: &ReadView<'_>, event: &Event, engagement: RecommendationEngagement) -> bool {
-    read.in_close_circle(event.pubkey) || engagement.qualifies()
-}
-
 pub(crate) fn retain_eligible(
     read: &ReadView<'_>,
     rows: &mut Vec<(Key, Event)>,
+    operation: &Operation,
 ) -> Result<(), SocialError> {
-    let engagement = read.recommendation_engagement(
-        rows.iter()
-            .map(|(_, event)| event)
-            .filter(|event| !read.in_close_circle(event.pubkey)),
-        false,
-    )?;
-    rows.retain(|(_, event)| {
-        eligible(
-            read,
-            event,
-            engagement.get(&event.id).copied().unwrap_or_default(),
-        )
-    });
+    let mut retained = Vec::with_capacity(rows.len());
+    for row in std::mem::take(rows) {
+        operation.check()?;
+        let event = &row.1;
+        if read.in_close_circle(event.pubkey)
+            || read.discover_eligible(event, read.recommendation_engagement(event)?)
+        {
+            retained.push(row);
+        }
+    }
+    *rows = retained;
     Ok(())
 }
 
@@ -221,14 +292,17 @@ pub(crate) fn rank(
     rows: Vec<(Key, Event)>,
     interests: &Personalization,
     count: usize,
+    operation: &Operation,
 ) -> Result<Vec<(Key, Event)>, SocialError> {
-    let engagement =
-        read.recommendation_engagement(rows.iter().map(|(_, event)| event), interests.enabled())?;
     let now = crate::time::to_nostr(crate::time::now()).as_secs();
     let mut entries = Vec::new();
     for (index, (_, event)) in rows.iter().enumerate() {
-        let observed = engagement.get(&event.id).copied().unwrap_or_default();
-        if interests.hidden(event.id) || !eligible(read, event, observed) {
+        operation.check()?;
+        if interests.hidden(event.id) {
+            continue;
+        }
+        let observed = read.recommendation_engagement(event)?;
+        if !read.discover_eligible(event, observed) {
             continue;
         }
         let topics = interest_features(event);
@@ -253,7 +327,7 @@ pub(crate) fn rank(
             fingerprint,
             topics,
             score: quality
-                + observed.score.ln_1p() * 2.5
+                + observed.score(interests.enabled()).ln_1p() * 2.5
                 + f64::from(observed.likes + observed.replies).ln_1p() * 1.5
                 + graph
                 + affinity

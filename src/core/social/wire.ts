@@ -350,6 +350,8 @@ export const browseResults = {
     relay_coverage: z.array(relayCoverage),
   }),
   reference: cachedReference,
+  hidden_post: cachedReference,
+  muted_accounts: z.array(profile),
   connections: z.object({
     public_keys: z.array(hexId),
     observed_total: count,
@@ -429,6 +431,8 @@ type BrowseInputs = {
     remote_relays: string[];
   };
   profile: { public_key: string; refresh: boolean };
+  hidden_post: { event_id: string };
+  muted_accounts: { public_keys: string[] };
   reference: { target: z.input<typeof target> };
   connections: {
     public_key: string;

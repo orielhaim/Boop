@@ -1,34 +1,22 @@
+import { socialModerationHe } from "./social-moderation-he";
 import { socialPostHe } from "./social-post-he";
+import { socialSettingsHe } from "./social-settings-he";
 
 export const socialHe = {
+  settings: socialSettingsHe,
+  moderationLists: socialModerationHe,
   moderation: {
-    title: "פיקוח ב‑Social",
-    help: "המסננים האלה חלים על תוכן Social בחשבון הזה. השתקות Social נפרדות מחסימות בהודעות.",
-    loading: "הגדרות הפיקוח נטענות…",
-    unavailable:
-      "הגדרות הפיקוח אינן זמינות. כדאי לנסות שוב כש‑Social יהיה מוכן.",
-    saveFailed: "לא ניתן לשמור את הגדרות הפיקוח.",
-    add: "הוספה",
-    remove: "הסרה",
-    removeItem: "הסרת {{value}}",
-    mutedAuthors: "כותבים מושתקים",
-    mutedWords: "מילים מושתקות",
-    mutedHashtags: "תגיות מושתקות",
-    hiddenEvents: "פוסטים מוסתרים",
-    authorPlaceholder: "מפתח ציבורי או npub",
-    wordPlaceholder: "מילה או ביטוי",
-    hashtagPlaceholder: "תגית",
-    eventPlaceholder: "מזהה אירוע ציבורי",
     sensitiveMedia: "תוכן רגיש",
     sensitive_show: "הצגה",
     sensitive_warn: "בקשת אישור לפני הצגה",
     sensitive_hide: "הסתרה",
     filterSpam: "סינון ספאם אפשרי",
-    socialDistance: "מרחק חברתי",
+    socialDistance: "מרחק חברתי מרבי",
     distance_all: "כל מרחק",
     distance_1: "אנשים שאני עוקב אחריהם",
     distance_2: "עד שני קשרים",
   },
+  noSocialReadRelays: "אין ממסרים חברתיים מופעלים לקריאה. מוצג תוכן שמור.",
   profilePosts: "פוסטים",
   loadingProfilePosts: "הפוסטים נטענים",
   listEditor: {
@@ -60,6 +48,7 @@ export const socialHe = {
     publicDetail:
       "כל משתמשי Nostr עשויים לראות את הפוסט. הוא נפרד מהשיחות הפרטיות, ועותקים אצל ממסרים עשויים להישאר זמינים.",
     post: "פוסט",
+    noWriteRelays: "אין ממסרים חברתיים מופעלים לפרסום.",
     reply: "תגובה",
     quote: "ציטוט",
     poll: "סקר",
@@ -183,6 +172,11 @@ export const socialHe = {
   myProfile: "הפרופיל הציבורי שלך",
   compose: "כתיבת פוסט",
   offline: "אין חיבור לאינטרנט. מוצגים פוסטים שמורים.",
+  emptyNoReadRelays:
+    "כדי לראות פוסטים, יש להפעיל קריאה מממסר חברתי בהגדרות החיבורים.",
+  emptyFeedIncomplete: "בדיקת הממסרים לא הושלמה.",
+  emptyFeedChecking: "מתבצעת בדיקה אם יש פוסטים בממסרים החברתיים.",
+  connectionsSettings: "חיבורים",
   unavailable: "הפיד שלך אינו זמין כרגע.",
   sensitive: "פוסט רגיש",
   newPosts_one: "פוסט חדש אחד{{more}}",

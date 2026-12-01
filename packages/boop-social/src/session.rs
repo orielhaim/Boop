@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use nostr::prelude::{Coordinate, EventId, Kind};
 use tokio::runtime::Handle;
@@ -22,11 +23,13 @@ pub struct SocialSession {
     pub(crate) signer: Mutex<Option<Arc<AccountSigner>>>,
     pub(crate) store: Arc<AsyncMutex<Option<AccountStore>>>,
     pub(crate) cache_generation: Arc<AtomicU64>,
+    pub(crate) public_write_stalled: AtomicBool,
     pub(crate) account: String,
     pub(crate) generation: u64,
     pub(crate) runtime: Handle,
     pub(crate) options: SocialOptions,
     pub(crate) authorization: Mutex<Authorization>,
+    pub(crate) relay_access: crate::relay::RelayAccess,
     pub(crate) purge_policy_state: AtomicBool,
     pub(crate) permit: Arc<Semaphore>,
     pub(crate) dns: Arc<Semaphore>,
@@ -136,10 +139,11 @@ impl SocialSession {
         if policy.permits_operations() {
             if authorization.active.is_none() {
                 let token = CancellationToken::new();
-                let network = Arc::new(Network::new(
+                let network = Arc::new(Network::with_access(
                     token.clone(),
                     self.dns.clone(),
                     self.options.allow_loopback_relay,
+                    self.relay_access.clone(),
                 ));
                 authorization.active = Some(network.clone());
                 let session = self.clone();
@@ -290,6 +294,39 @@ impl SocialSession {
 }
 
 impl SocialSession {
+    pub(crate) async fn maintain_public_cache_if_needed(
+        self: Arc<Self>,
+        policy: &CancellationToken,
+    ) -> Result<(), SocialError> {
+        let operation = Operation::background(policy, Some(Duration::from_secs(20)));
+        let cache_mib = self.options.cache_mib;
+        let pressure = self
+            .with_store(&operation, |store| {
+                let now = tokio::time::Instant::now();
+                if store.cache_pressure_due.is_some_and(|due| due > now) {
+                    return Ok(None);
+                }
+                let stalled = self.public_write_stalled.swap(false, Ordering::AcqRel);
+                let pressure = store
+                    .public_cache_under_pressure(cache_mib)
+                    .unwrap_or(stalled);
+                store.cache_pressure_due =
+                    Some(now + Duration::from_secs(if pressure { 60 } else { 10 }));
+                Ok(pressure.then(|| store.cache_epoch()))
+            })
+            .await?;
+        if let Some(cache_epoch) = pressure {
+            self.maintain_cache(&operation, move |store, operation| {
+                if store.cache_epoch() == cache_epoch {
+                    store.compact_cache_under_pressure(cache_mib, operation)?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn maintain_cache(
         self: Arc<Self>,
         operation: &Operation,
@@ -461,6 +498,7 @@ mod tests {
             generation: 1,
             signer: Mutex::new(None),
             cache_generation: store.cache_generation.clone(),
+            public_write_stalled: AtomicBool::default(),
             store: Arc::new(AsyncMutex::new(Some(store))),
             runtime: runtime.handle().clone(),
             options: SocialOptions {
@@ -470,6 +508,7 @@ mod tests {
                 allow_loopback_relay: false,
             },
             authorization: Default::default(),
+            relay_access: crate::relay::RelayAccess::new(false),
             purge_policy_state: Default::default(),
             permit: Arc::new(Semaphore::new(16)),
             dns: Arc::new(Semaphore::new(1)),

@@ -233,6 +233,7 @@ struct State {
     accepted_moderation: u64,
     discover_head: Arc<Vec<Key>>,
     accepted_interests: u64,
+    accepted_discover_engagement: u64,
     keys: Vec<Key>,
     navigation: Option<(u64, Option<EventId>, WindowNavigation)>,
     navigation_target: Option<String>,
@@ -264,6 +265,7 @@ struct VisibilityRevision {
     cache: u64,
     expiration: Option<Timestamp>,
     graph: Option<GraphPolicyRevision>,
+    discover_engagement: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -284,6 +286,7 @@ pub struct SocialWindow {
     state: Mutex<Option<State>>,
     moderation_revision: Arc<AtomicU64>,
     private_list_revision: Option<Arc<AtomicU64>>,
+    discover_engagement: Option<watch::Receiver<crate::DiscoverEngagementStatus>>,
     changed: watch::Sender<u64>,
     pub(crate) network_wake: Arc<Notify>,
     activity: Mutex<(WindowActivity, Vec<String>, CancellationToken)>,
@@ -577,7 +580,7 @@ impl SocialWindow {
                     let stop = policy.child_token();
                     let activity_operation = stop.child_token();
                     let mut state = State::new(page)?;
-                    let (changes, moderation_revision, private_list_revision, personalization_changes) = session
+                    let (changes, moderation_revision, private_list_revision, personalization_changes, discover_engagement) = session
                         .with_store(&operation, |store| {
                             Ok((
                                 store.changes.subscribe(),
@@ -586,6 +589,8 @@ impl SocialWindow {
                                     .then(|| store.private_list_revision.clone()),
                                 matches!(&source, WindowSource::Feed(Source::Discover))
                                     .then(|| store.personalization_changes.subscribe()),
+                                matches!(&source, WindowSource::Feed(Source::Discover))
+                                    .then(|| store.discover_engagement.subscribe()),
                             ))
                         })
                         .await?;
@@ -599,6 +604,7 @@ impl SocialWindow {
                         state: Mutex::new(None),
                         moderation_revision,
                         private_list_revision,
+                        discover_engagement: discover_engagement.clone(),
                         changed: watch::channel(0).0,
                         network_wake: Arc::new(Notify::new()),
                         activity: Mutex::new((activity, Vec::new(), activity_operation)),
@@ -627,7 +633,7 @@ impl SocialWindow {
                     session.tasks.spawn_on(
                         async move {
                             tokio::join!(
-                                observe_store(weak.clone(), changes, personalization_changes, stop),
+                                observe_store(weak.clone(), changes, personalization_changes, discover_engagement, stop),
                                 network_future
                             );
                             if let Some(window) = weak.upgrade() {
@@ -779,6 +785,8 @@ impl SocialWindow {
         let mut history_complete = state.history_complete;
         let was_presented = state.accepted.is_some();
         let reveal = matches!(command, Some(Command::Reveal(_)));
+        let discover_engagement = matches!(&self.source, WindowSource::Feed(Source::Discover))
+            .then(|| *store.discover_engagement.borrow());
         if matches!(command, Some(Command::Refresh)) {
             request += 1;
             history_complete = false;
@@ -808,7 +816,7 @@ impl SocialWindow {
             }
             let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
             let graph_revision = (store.cache_epoch(), public.graph_revision());
-            let discover_source = matches!(&self.source, WindowSource::Feed(Source::Discover));
+            let discover_source = discover_engagement.is_some();
             let read = ReadView::new(
                 &public.db,
                 &store.private,
@@ -829,7 +837,7 @@ impl SocialWindow {
                         current: public.graph_revision_signal(),
                         expiration: graph_data_expiration,
                     });
-            let (read, discovery) = if discover_source {
+            let (read, discovery) = if let Some(settings) = discover_engagement {
                 let graph = store.graph.discover(
                     &read,
                     graph_revision,
@@ -838,7 +846,11 @@ impl SocialWindow {
                     &store.moderation,
                     operation,
                 )?;
-                (read.with_distances(Some(&graph.distances)), Some(graph))
+                (
+                    read.with_distances(Some(&graph.distances))
+                        .with_discover_engagement(settings.level),
+                    Some(graph),
+                )
             } else {
                 (read.with_distances(store.graph.distances()), None)
             };
@@ -1047,6 +1059,14 @@ impl SocialWindow {
         } else {
             info.pending.eligibility_changed |= state.accepted_moderation != moderation;
         }
+        if let Some(settings) = discover_engagement {
+            if reveal || !was_presented || state.reset_epoch != store.reset_epoch {
+                state.accepted_discover_engagement = settings.revision;
+            } else {
+                info.pending.eligibility_changed |=
+                    state.accepted_discover_engagement != settings.revision;
+            }
+        }
         let expiration = expiration
             .into_iter()
             .chain(store.moderation.next_expiration())
@@ -1093,6 +1113,12 @@ impl SocialWindow {
         state.visibility.private_list = store.private_list_revision.load(Ordering::Acquire);
         state.visibility.cache = store.cache_epoch();
         state.visibility.expiration = expiration;
+        let discover_revision = discover_engagement.map(|status| status.revision);
+        let policy_changed = state
+            .visibility
+            .discover_engagement
+            .is_some_and(|previous| Some(previous) != discover_revision);
+        state.visibility.discover_engagement = discover_revision;
         state.request = request;
         if plan.network != FeedNetwork::Discovery {
             plan.engagement = engagement_demands(&posts, plan.thread_live.is_empty());
@@ -1100,7 +1126,7 @@ impl SocialWindow {
         if *state.plan != plan {
             state.plan = Arc::new(plan);
         }
-        self.publish(state, posts, info);
+        self.publish(state, posts, info, policy_changed);
         Ok(())
     }
 
@@ -1234,14 +1260,26 @@ impl SocialWindow {
                     .map(|event| (key, event))
             })
         };
-        let candidates = query.page_excluding(
+        let mut candidates = query.page_excluding(
             read,
             operation,
             PageSelection::DiscoverSample,
             crate::recommend::SAMPLE_LIMIT,
             hidden,
         )?;
-        let ranked = crate::recommend::rank(read, candidates, interests, state.page)?;
+        let excluded = hidden
+            .iter()
+            .copied()
+            .chain(candidates.iter().map(|(key, _)| key.id))
+            .collect();
+        candidates.extend(query.page_excluding(
+            read,
+            operation,
+            PageSelection::DiscoverActivity,
+            crate::recommend::ACTIVITY_TARGET_LIMIT,
+            &excluded,
+        )?);
+        let ranked = crate::recommend::rank(read, candidates, interests, state.page, operation)?;
         let mut rows = Vec::new();
         if reveal || state.accepted.is_none() {
             rows = ranked;
@@ -1262,7 +1300,7 @@ impl SocialWindow {
                     rows.push(row);
                 }
             }
-            crate::recommend::retain_eligible(read, &mut rows)?;
+            crate::recommend::retain_eligible(read, &mut rows, operation)?;
             let unaccepted =
                 query.pending_excluding(read, operation, PENDING_LIMIT, false, hidden)?;
             pending = PendingContent {
@@ -1288,7 +1326,7 @@ impl SocialWindow {
                 crate::recommend::SAMPLE_LIMIT,
                 &excluded,
             )?;
-            crate::recommend::retain_eligible(read, &mut page)?;
+            crate::recommend::retain_eligible(read, &mut page, operation)?;
             if matches!(selection, PageSelection::After(_, true)) {
                 page.drain(..page.len().saturating_sub(count));
             } else {
@@ -1319,7 +1357,7 @@ impl SocialWindow {
                     ranked.push(row);
                 }
             }
-            crate::recommend::retain_eligible(read, &mut ranked)?;
+            crate::recommend::retain_eligible(read, &mut ranked, operation)?;
             if let Some((key, _)) = ranked.first() {
                 at_head = state
                     .discover_head
@@ -1431,11 +1469,18 @@ impl SocialWindow {
         }) {
             return Err(SocialError::IdentityUnavailable);
         }
+        if self
+            .discover_engagement
+            .as_ref()
+            .is_some_and(|current| revision.discover_engagement != Some(current.borrow().revision))
+        {
+            return Err(SocialError::ModerationUnavailable);
+        }
         Ok(())
     }
 
-    fn publish(&self, state: &mut State, posts: Vec<PostView>, info: WindowInfo) {
-        if posts == state.snapshot.posts && info == state.snapshot.info {
+    fn publish(&self, state: &mut State, posts: Vec<PostView>, info: WindowInfo, force: bool) {
+        if !force && posts == state.snapshot.posts && info == state.snapshot.info {
             return;
         }
         let previous = state.snapshot.revision;
@@ -1537,7 +1582,7 @@ impl SocialWindow {
             .into_iter()
             .chain(updated.next_expiration)
             .min();
-        self.publish(state, posts, state.snapshot.info.clone());
+        self.publish(state, posts, state.snapshot.info.clone(), false);
         Ok(())
     }
 
@@ -1702,6 +1747,7 @@ impl State {
             accepted_moderation: 0,
             discover_head: Arc::default(),
             accepted_interests: 0,
+            accepted_discover_engagement: 0,
             keys: Vec::new(),
             navigation: None,
             navigation_target: None,
@@ -1724,6 +1770,7 @@ async fn observe_store(
     window: Weak<SocialWindow>,
     mut changes: watch::Receiver<u64>,
     mut personalization: Option<watch::Receiver<u64>>,
+    mut discover_engagement: Option<watch::Receiver<crate::DiscoverEngagementStatus>>,
     stop: CancellationToken,
 ) {
     let Some(mut revision) = window.upgrade().map(|window| window.changed.subscribe()) else {
@@ -1756,6 +1803,16 @@ async fn observe_store(
                 }
                 result = async {
                     if let Some(changes) = personalization.as_mut() {
+                        changes.changed().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    if result.is_err() { break; }
+                    true
+                }
+                result = async {
+                    if let Some(changes) = discover_engagement.as_mut() {
                         changes.changed().await
                     } else {
                         std::future::pending().await

@@ -27,6 +27,7 @@ mod routing;
 mod runtime;
 mod search;
 mod session;
+mod settings;
 mod storage;
 mod sync;
 mod thread;
@@ -74,6 +75,7 @@ pub use presentation::{
 };
 pub use protocol::{EventReference, PublicEventClass, PublicEventInfo};
 pub use publication::{Publication, PublicationState, RelayPublication, RelayPublicationState};
+pub use relay::RelayConnectionStatus;
 pub use relay::RequestPriority;
 pub use routing::RelayConfig;
 pub use runtime::SocialCancellation;
@@ -82,6 +84,7 @@ pub use search::{
     SearchRequest, SearchResult, SearchScope,
 };
 pub use session::SocialSession;
+pub use settings::{DiscoverEngagement, DiscoverEngagementStatus};
 pub use sync::{Coverage, CoverageState, RelayReadCoverage, SyncQuery};
 pub use thread::{ThreadContext, ThreadReply, ThreadView};
 pub use window::{

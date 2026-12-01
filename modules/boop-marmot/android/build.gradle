@@ -7,7 +7,10 @@ group = 'app.boop'
 version = '1.0.0'
 
 def patch = file('../mdk-0.19.0.patch')
-def revision = java.security.MessageDigest.getInstance('SHA-256').digest(patch.bytes).encodeHex().toString()
+def chatRoutesPatch = file('../mdk-0.19.0-chat-routes.patch')
+def patchDigest = java.security.MessageDigest.getInstance('SHA-256')
+patchDigest.update(patch.bytes)
+def revision = patchDigest.digest(chatRoutesPatch.bytes).encodeHex().toString()
 def sdk = file("../sdk/marmotkit-android-0.19.0-boop-${revision.take(12)}")
 def abis = project.findProperty('reactNativeArchitectures') ?: 'armeabi-v7a,arm64-v8a,x86,x86_64'
 def prepareMarmotKit = tasks.register('prepareMarmotKit', Exec) {

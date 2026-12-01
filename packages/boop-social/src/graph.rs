@@ -769,7 +769,9 @@ impl SocialSession {
                         &store.moderation,
                         &operation,
                     )?;
-                    let read = read.with_distances(Some(&discover.distances));
+                    let read = read
+                        .with_distances(Some(&discover.distances))
+                        .with_discover_engagement(store.discover_engagement.borrow().level);
                     let query =
                         crate::feed::Source::Discover.query(&read, viewer, Some(discover))?;
                     let interests = crate::personalization::Personalization::load(
@@ -785,7 +787,7 @@ impl SocialSession {
                         crate::recommend::SAMPLE_LIMIT,
                         interests.hidden_ids(),
                     )?;
-                    let ranked = crate::recommend::rank(&read, rows, &interests, 48)?;
+                    let ranked = crate::recommend::rank(&read, rows, &interests, 48, &operation)?;
                     let suggestions = crate::recommend::suggestions(&read, &ranked)?;
                     let mut authors = suggestions.authors;
                     for key in discover.authors.iter().filter(|_| interests.enabled()) {

@@ -613,6 +613,7 @@ type Bridge = {
     general: readonly string[],
     discovery: readonly string[],
     mediaOrigin: string | null,
+    chatRead: readonly string[] | null,
   ): Promise<unknown>;
   signNostrEvent(key: string, event: string): Promise<string>;
   nostrCipher(
@@ -1143,9 +1144,16 @@ export const marmotAccounts = {
     key: string,
     { general, discovery }: Omit<MarmotRelays, "inbox">,
     mediaOrigin: string | null,
+    chatRead: readonly string[] | null = null,
   ) {
     return readiness.parse(
-      await native().openAccount(key, general, discovery, mediaOrigin),
+      await native().openAccount(
+        key,
+        general,
+        discovery,
+        mediaOrigin,
+        chatRead,
+      ),
     );
   },
   async onboarding(key: string, command: OnboardingAction) {

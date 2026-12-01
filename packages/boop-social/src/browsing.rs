@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::presentation::{CachedReference, Target};
+use crate::presentation::{ReadView, Target};
 use crate::{
     ContentTarget, FeedSource, GraphDirection, MediaAttachment, ProfileLookup, PublicMediaDownload,
     SearchQuery, SearchRequest, SearchScope, SocialCancellation, SocialError, SocialSession,
@@ -47,6 +47,12 @@ enum BrowseRequest {
     },
     Reference {
         target: ContentTarget,
+    },
+    HiddenPost {
+        event_id: String,
+    },
+    MutedAccounts {
+        public_keys: Vec<String>,
     },
     Connections {
         public_key: String,
@@ -138,7 +144,38 @@ impl SocialSession {
                 .await?,
             ),
             BrowseRequest::Reference { target } => {
-                write(self.cached_reference(target, cancellation).await?)
+                let parsed = Target::parse(&target)?;
+                write(
+                    self.cached_moderated_read(cancellation, move |read| {
+                        read.cached_reference(&parsed.view())
+                    })
+                    .await?,
+                )
+            }
+            BrowseRequest::HiddenPost { event_id } => {
+                let id = nostr::prelude::EventId::from_hex(&event_id)
+                    .map_err(|_| SocialError::InvalidEvent)?;
+                write(
+                    self.cached_moderated_read(cancellation, move |read| {
+                        read.cached_hidden_post(id)
+                    })
+                    .await?,
+                )
+            }
+            BrowseRequest::MutedAccounts { public_keys } => {
+                if public_keys.len() > 32 {
+                    return Err(SocialError::InvalidConfiguration);
+                }
+                let authors = public_keys
+                    .into_iter()
+                    .map(|key| crate::host::parse_account(&key))
+                    .collect::<Result<_, _>>()?;
+                write(
+                    self.cached_moderated_read(cancellation, move |read| {
+                        read.cached_muted_profiles(&authors)
+                    })
+                    .await?,
+                )
             }
             BrowseRequest::Connections {
                 public_key,
@@ -214,12 +251,11 @@ impl SocialSession {
 }
 
 impl SocialSession {
-    async fn cached_reference(
+    async fn cached_moderated_read<T: Send + 'static>(
         self: Arc<Self>,
-        target: ContentTarget,
         cancellation: Arc<SocialCancellation>,
-    ) -> Result<CachedReference, SocialError> {
-        let parsed = Target::parse(&target)?;
+        project: impl FnOnce(ReadView<'_>) -> Result<T, SocialError> + Send + 'static,
+    ) -> Result<T, SocialError> {
         self.run(cancellation, move |session, operation, _| async move {
             session.ensure_blocks(&operation).await?;
             let viewer = session.account_signer()?.account;
@@ -229,11 +265,11 @@ impl SocialSession {
                         return Err(SocialError::ModerationUnavailable);
                     }
                     crate::moderation::refresh_distance(store, viewer, &operation)?;
-                    store
+                    let read = store
                         .read_view()?
                         .with_state(&store.moderation, &store.lists)
-                        .with_distances(store.graph.distances())
-                        .cached_reference(&parsed.view())
+                        .with_distances(store.graph.distances());
+                    project(read)
                 })
                 .await
         })

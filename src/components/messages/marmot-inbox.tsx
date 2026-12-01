@@ -25,6 +25,7 @@ import { useBlankStackStore } from "react-native-screen-transitions";
 import { Action, Icon, IconButton, Ink, Screen } from "@/components/ui/kit";
 import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { QuietState } from "@/components/ui/messenger-ui";
+import { RelayConfigurationNotice } from "@/components/ui/relay-configuration-notice";
 import { useTabFabVisibility } from "@/components/navigation/tab-fab-visibility";
 import { useIdentitySheet } from "@/components/people/identity-sheet";
 import { usePresentedPerson } from "@/components/people/use-person";
@@ -391,6 +392,7 @@ export function MarmotInbox({
         ) : undefined
       }
     >
+      {!invitations && <RelayConfigurationNotice feature="chats" />}
       <ChatList<ChatRow>
         {...kit}
         labels={{

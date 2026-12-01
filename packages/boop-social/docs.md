@@ -19,7 +19,7 @@ The host authorizes each callback against the active account and generation. Kee
 
 ### Discover
 
-Open `FeedSource::Discover` through the usual feed window API. The SDK samples public candidates from configured read relays and ranks eligible cached posts on device. The network sample is independent of the local interest model. `Following` still reads the signed follow graph in chronological order.
+Open `FeedSource::Discover` through the usual feed window API. The SDK samples posts and public engagement across multiple days on configured read relays. It resolves active discussions and ranks them alongside recent candidates and older cached posts. Every result must pass the same on-device eligibility policy. Relay sampling is independent of the local interest model. `Following` reads the signed follow graph in chronological order.
 
 Use `browse_json` with `{"kind":"discover"}` for suggested authors, hashtags and public communities observed in the local cache. The graph APIs continue to describe verified edges. Community feeds show posts tagged with a public NIP-72 community coordinate. [NIP-72](https://github.com/nostr-protocol/nips/blob/master/72.md)
 
@@ -31,7 +31,7 @@ The ranker uses bounded retrieval, time-decayed local features, capped engagemen
 
 ## Protect account state
 
-The SDK keeps the public event cache separate from encrypted drafts, receipts, list state, notification state, and checkpoints. Use cache maintenance APIs for the public cache. Preserve the encrypted store across routine cache resets. If private storage fills up, discard unused drafts or release completed receipts to reclaim space without dropping pending work.
+The SDK keeps the public event cache separate from encrypted drafts, receipts, list state, notification state, and checkpoints. Active network windows compact the public cache near its size limit, reclaiming space from older cached events while retaining the account's signed events and withdrawal evidence. Use the cache maintenance APIs for explicit compaction or reset. If private storage fills up, discard unused drafts or release completed receipts to reclaim space without dropping pending work.
 
 Keep private list references local. Use public Social relay configuration and media handles exclusively for public activity. Social media transfers check destinations and pin validated DNS addresses. A media fallback requires a known SHA-256 digest. Relay connections use public TLS endpoints without redirects or NIP-42 authentication. Enable plaintext loopback only for local relay fixtures.
 

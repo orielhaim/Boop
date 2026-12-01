@@ -27,7 +27,7 @@ import { ScreenInsets } from "@/components/ui/screen-insets";
 import { ParallaxScrollView } from "@/components/ui/templates/parallax-header/components/AnimatedScrollView";
 import { useAvatar } from "@/core/avatars/use-avatar";
 import { namespaces } from "@/i18n";
-import { useLocal } from "@/services/local-context";
+import { useFeatureEnabled, useLocal } from "@/services/local-context";
 import { useTheme } from "@/theme";
 import { CountBadge } from "@/components/kinetik/count-badge";
 import { countSecurityItems } from "@/components/devices/presentation";
@@ -38,6 +38,12 @@ const categoryRows = [
     titleKey: "settings:featuresAndLayout",
     detailKey: "settings:categoryFeaturesHelp",
     route: "/settings/features",
+  },
+  {
+    category: "social",
+    titleKey: "social:title",
+    detailKey: "social:settings.description",
+    route: "/settings/social",
   },
   {
     category: "appearance",
@@ -180,6 +186,7 @@ function BannerAction({
 export default function Settings() {
   const { t } = useTranslation(namespaces);
   const focused = useIsFocused();
+  const socialEnabled = useFeatureEnabled("social");
   const { colors } = useTheme();
   const { height } = useWindowDimensions();
   const { top } = useSafeAreaInsets();
@@ -275,25 +282,27 @@ export default function Settings() {
               </Ink>
             </View>
             {[
-              categoryRows.slice(0, 6),
-              categoryRows.slice(6, 10),
-              categoryRows.slice(10),
+              categoryRows.slice(0, 7),
+              categoryRows.slice(7, 11),
+              categoryRows.slice(11),
             ].map((group) => (
               <ListGroup key={group[0]?.category} dividers="none">
-                {group.map((row) => (
-                  <CategoryRow
-                    key={row.category}
-                    category={row.category}
-                    title={t(row.titleKey)}
-                    detail={
-                      row.category === "devices" && attention
-                        ? t("devices:attentionCount", { count: attention })
-                        : t(row.detailKey)
-                    }
-                    count={row.category === "devices" ? attention : undefined}
-                    onPress={() => router.push(row.route)}
-                  />
-                ))}
+                {group
+                  .filter((row) => row.category !== "social" || socialEnabled)
+                  .map((row) => (
+                    <CategoryRow
+                      key={row.category}
+                      category={row.category}
+                      title={t(row.titleKey)}
+                      detail={
+                        row.category === "devices" && attention
+                          ? t("devices:attentionCount", { count: attention })
+                          : t(row.detailKey)
+                      }
+                      count={row.category === "devices" ? attention : undefined}
+                      onPress={() => router.push(row.route)}
+                    />
+                  ))}
               </ListGroup>
             ))}
           </SafeAreaView>

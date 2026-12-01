@@ -38,6 +38,7 @@ import { DeviceMobileIcon } from "phosphor-react-native/src/icons/DeviceMobile";
 import { DevicesIcon } from "phosphor-react-native/src/icons/Devices";
 import { DownloadSimpleIcon } from "phosphor-react-native/src/icons/DownloadSimple";
 import { EnvelopeIcon } from "phosphor-react-native/src/icons/Envelope";
+import { EyeSlashIcon } from "phosphor-react-native/src/icons/EyeSlash";
 import { FileIcon } from "phosphor-react-native/src/icons/File";
 import { FileArchiveIcon } from "phosphor-react-native/src/icons/FileArchive";
 import { FileDocIcon } from "phosphor-react-native/src/icons/FileDoc";
@@ -135,6 +136,7 @@ const icons = {
   people: UsersIcon,
   add: PlusIcon,
   subtract: MinusIcon,
+  eyeOff: EyeSlashIcon,
   addPerson: UserPlusIcon,
   search: MagnifyingGlassIcon,
   media: ImagesIcon,

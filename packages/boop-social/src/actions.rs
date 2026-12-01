@@ -4,14 +4,20 @@ use serde::Deserialize;
 
 use crate::moderation::ModerationChange;
 use crate::{
-    ContentTarget, DraftContent, EngagementDetailKind, IdentityBase, IdentityMutationOutcome,
-    ListAddress, ListChange, ModerationSettings, PublicMediaLimits, PublicMediaSource, Publication,
-    ReportReason, ReportRequest, SocialCancellation, SocialError, SocialReaction, SocialSession,
+    ContentTarget, DiscoverEngagement, DraftContent, EngagementDetailKind, IdentityBase,
+    IdentityMutationOutcome, ListAddress, ListChange, ModerationSettings, PublicMediaLimits,
+    PublicMediaSource, Publication, ReportReason, ReportRequest, SocialCancellation, SocialError,
+    SocialReaction, SocialSession,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Request {
+    SettingsSnapshot,
+    DiscoverEngagementStatus,
+    SetDiscoverEngagement {
+        level: DiscoverEngagement,
+    },
     NotificationDeviceAlerts,
     SetNotificationDeviceAlerts {
         enabled: bool,
@@ -148,6 +154,13 @@ impl SocialSession {
     ) -> Result<String, SocialError> {
         use crate::browsing::{read_limited, write};
         match read_limited(&request_json, 48 * 1024)? {
+            Request::SettingsSnapshot => write(self.settings_snapshot(cancellation).await?),
+            Request::DiscoverEngagementStatus => {
+                write(self.discover_engagement_status(cancellation).await?)
+            }
+            Request::SetDiscoverEngagement { level } => {
+                write(self.set_discover_engagement(level, cancellation).await?)
+            }
             Request::NotificationDeviceAlerts => {
                 write(self.notification_device_alerts(None, cancellation).await?)
             }
