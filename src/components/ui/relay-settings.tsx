@@ -1,18 +1,35 @@
-import { useIsFocused } from "expo-router";
-import { useRef, useState, useSyncExternalStore } from "react";
+import { setStringAsync } from "expo-clipboard";
+import { router, useFocusEffect, useIsFocused } from "expo-router";
+import { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import { View } from "react-native";
+import {
+  AccessibilityInfo,
+  Pressable,
+  View,
+  type TextInputProps,
+} from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { GlassInput } from "@/components/glassyui/glass-input";
-import { useSocialRelayConnections } from "@/components/social/use-window";
+import {
+  GlassSheet,
+  GlassSheetContent,
+  GlassSheetTitle,
+} from "@/components/glassyui/glass-sheet";
+import { ScreenHeader } from "@/components/navigation/screen-header";
+import {
+  useSocialRelayConnections,
+  useSocialSession,
+} from "@/components/social/use-window";
 import { useDialog } from "@/components/ui/dialog";
-import { Action, Icon } from "@/components/ui/kit";
+import { Action, Icon, Ink, Screen, tapFeedback } from "@/components/ui/kit";
 import {
   ListGroup,
   ListRow,
   PreferenceToggle,
   SettingsDescription,
 } from "@/components/ui/list-group";
+import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
+import { Switch } from "@/components/ui/switch";
 import { marmotRelays, type MarmotRelayLists } from "@/core/marmot/native";
 import type { RelayEdit } from "@/core/nostr/account-relays";
 import {
@@ -21,8 +38,9 @@ import {
   type RelayPurpose,
 } from "@/core/nostr/config";
 import { relayUrl } from "@/core/nostr/relays";
-import { namespaces, resolveLanguage } from "@/i18n";
-import { formatDateTime, isolateText } from "@/i18n/format";
+import { reconnectSocialRelay } from "@/core/social/native";
+import { directionFor, namespaces, resolveLanguage } from "@/i18n";
+import { isolateText } from "@/i18n/format";
 import { useFeatureConfiguration, useLocal } from "@/services/local-context";
 import { useTheme } from "@/theme";
 
@@ -30,9 +48,10 @@ const statusLabels = {
   connected: "connections:connected",
   connecting: "connections:connecting",
   offline: "connections:disconnected",
-  unknown: "common:unknown",
-  disabled: "common:off",
+  unknown: "connections:notObserved",
+  disabled: "connections:notInUse",
   blocked: "common:unavailable",
+  mixed: "connections:mixedStatus",
 } as const;
 
 const editErrors = {
@@ -44,38 +63,28 @@ const editErrors = {
   RelayDuplicate: "connections:duplicate",
 } as const;
 
-const capabilities = ["read", "write", "discovery"] as const;
+export const relayPermissions = ["read", "write", "discovery"] as const;
 const declarations = ["general", "inbox"] as const;
 type Declaration = (typeof declarations)[number];
 type Status = keyof typeof statusLabels;
-type Panel = { kind: "add" } | { kind: "details" | "edit"; url: string };
 type Commit = (edit: RelayEdit) => Promise<boolean>;
-
-function editError(error: unknown) {
-  if (!(error instanceof Error)) return "connections:saveError";
-  return (
-    Object.entries(editErrors).find(([code]) => code === error.message)?.[1] ??
-    "connections:saveError"
-  );
-}
 
 const normalize = (url: string) => relayUrl.safeParse(url).data ?? url;
 const hasCapability = ({ read, write, discovery }: FeatureRelay) =>
   read || write || discovery;
 
-export function RelaySettings() {
-  const { t, i18n } = useTranslation(namespaces);
+export function useRelayManagement({ live = false } = {}) {
+  const { t } = useTranslation(namespaces);
   const dialog = useDialog();
   const focused = useIsFocused();
   const { accountRelays, relays, marmotSession } = useLocal();
   const { enabled } = useFeatureConfiguration();
-  const { colors } = useTheme();
   const {
     lists,
     relays: saved,
     eligible,
     incomingCalls,
-    liveness: nativeStates,
+    liveness,
   } = useSyncExternalStore(accountRelays.subscribe, accountRelays.snapshot);
   const callStates = useSyncExternalStore(
     relays.subscribe,
@@ -85,31 +94,36 @@ export function RelaySettings() {
     marmotSession.subscribe,
     marmotSession.status,
   );
+  const { session } = useSocialSession();
   const socialStates = useSocialRelayConnections(
-    focused &&
-      enabled.social &&
-      eligible.some(
-        (relay) => relay.purposes.includes("social") && hasCapability(relay),
-      ),
+    live && focused && enabled.social,
   );
-  const [panel, setPanel] = useState<Panel>();
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [error, setError] = useState("");
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [retrying, setRetrying] = useState<string>();
   const nativeByUrl = new Map(
-    nativeStates.map((state) => [normalize(state.url), state]),
+    liveness.map((state) => [normalize(state.url), state]),
   );
-  const eligibleUrls = new Set(eligible.map(({ url }) => url));
-  const activeRelays = eligible.filter(hasCapability);
-  const configuredPurposes = new Set(
-    activeRelays.flatMap(({ purposes }) => purposes),
+  const activeUrls = new Set(
+    eligible.filter(({ enabled }) => enabled).map(({ url }) => url),
   );
-  const emptyPurposes = relayPurposes.filter(
-    (purpose) => !configuredPurposes.has(purpose),
+  const missingPurposes = relayPurposes.filter(
+    (purpose) =>
+      enabled[purpose] &&
+      !eligible.some(
+        (relay) =>
+          relay.enabled &&
+          hasCapability(relay) &&
+          relay.purposes.includes(purpose),
+      ),
   );
 
-  async function run(work: () => Promise<void>) {
+  async function run(
+    work: () => Promise<void>,
+    reconnect = false,
+    rethrow = false,
+  ) {
     if (pending.current) return false;
     pending.current = true;
     setBusy(true);
@@ -117,6 +131,20 @@ export function RelaySettings() {
     try {
       await work();
       return true;
+    } catch (failure) {
+      const code = failure instanceof Error ? failure.message : "";
+      const key = Object.entries(editErrors).find(
+        ([name]) => name === code,
+      )?.[1];
+      setError(
+        t(
+          reconnect
+            ? "connections:retryFailed"
+            : (key ?? "connections:saveError"),
+        ),
+      );
+      if (rethrow) throw failure;
+      return false;
     } finally {
       pending.current = false;
       setBusy(false);
@@ -124,9 +152,7 @@ export function RelaySettings() {
   }
 
   function commit(edit: RelayEdit) {
-    return run(async () => {
-      await accountRelays.edit(edit);
-    });
+    return run(() => accountRelays.edit(edit));
   }
 
   async function confirm(
@@ -136,8 +162,8 @@ export function RelaySettings() {
     tone: "primary" | "danger",
     edit: RelayEdit,
   ) {
-    setError("");
-    const result = await dialog.show({
+    let saved = false;
+    await dialog.show({
       title,
       message,
       actions: [
@@ -146,406 +172,452 @@ export function RelaySettings() {
           label,
           tone,
           run: async () => {
-            try {
-              await commit(edit);
-            } catch (failure) {
-              setError(t(editError(failure)));
-              throw failure;
-            }
+            saved = await run(() => accountRelays.edit(edit), false, true);
           },
         },
       ],
     });
-    return result === 1;
+    return saved;
   }
 
-  async function reconnect() {
-    try {
-      await run(async () => {
-        if (enabled.calls) {
-          for (const { url, purposes } of activeRelays)
-            if (purposes.includes("calls")) relays.reconnect(url);
-        }
-        if (!enabled.chats || !configuredPurposes.has("chats")) return;
-        if (runtime === "failed") await marmotSession.retry();
-        if (runtime !== "ready") return;
-        const chatUrls = new Set(
-          activeRelays
-            .filter(({ purposes }) => purposes.includes("chats"))
-            .map(({ url }) => url),
-        );
-        const targets = nativeStates.filter(({ url }) =>
-          chatUrls.has(normalize(url)),
-        );
-        const outcomes = await Promise.allSettled(
-          targets.map(({ url }) => marmotRelays.reconnect(url)),
-        );
-        if (outcomes.some(({ status }) => status === "rejected"))
-          setError(t("connections:reconnectError"));
-      });
-    } catch {
-      setError(t("connections:reconnectError"));
-    }
-  }
-
-  function relayStatus(relay: FeatureRelay, purpose: RelayPurpose): Status {
-    const { url } = relay;
+  function status(relay: FeatureRelay, purpose: RelayPurpose): Status {
+    if (
+      !relay.enabled ||
+      !relay.purposes.includes(purpose) ||
+      !enabled[purpose] ||
+      !hasCapability(relay)
+    )
+      return "disabled";
     if (!lists) return "unknown";
-    if (!eligibleUrls.has(url)) return "blocked";
-    if (!enabled[purpose] || !hasCapability(relay)) return "disabled";
-    if (purpose === "chats") {
+    if (!activeUrls.has(relay.url)) return "blocked";
+    if (purpose === "chats")
       return runtime === "ready"
-        ? (nativeByUrl.get(url)?.status ?? "unknown")
+        ? (nativeByUrl.get(relay.url)?.status ?? "unknown")
         : "unknown";
-    }
-    if (purpose === "calls") return callStates[url] ?? "unknown";
-    const connected = socialStates.get(url);
-    if (connected === undefined) return "unknown";
-    return connected ? "connected" : "offline";
+    if (purpose === "calls") return callStates[relay.url] ?? "unknown";
+    const connected = socialStates.get(relay.url);
+    return connected === undefined
+      ? "unknown"
+      : connected
+        ? "connected"
+        : "offline";
   }
 
-  function disclosure(open: boolean) {
+  function summary(relay: FeatureRelay): Status {
+    const states = relay.purposes
+      .map((purpose) => status(relay, purpose))
+      .filter((state) => state !== "disabled");
+    const first = states[0] ?? "disabled";
+    return states.every((state) => state === first) ? first : "mixed";
+  }
+
+  function canReconnect(relay: FeatureRelay) {
     return (
-      <Icon
-        name={open ? "collapse" : "expand"}
-        size={18}
-        color={colors.muted}
-      />
+      activeUrls.has(relay.url) &&
+      hasCapability(relay) &&
+      relay.purposes.some((purpose) => enabled[purpose])
     );
   }
+
+  async function reconnect(relay: FeatureRelay) {
+    if (!canReconnect(relay) || pending.current) return false;
+    setRetrying(relay.url);
+    return run(async () => {
+      const targets: Promise<unknown>[] = [];
+      if (relay.purposes.includes("chats") && enabled.chats) {
+        if (runtime === "failed") targets.push(marmotSession.retry());
+        else if (runtime === "ready")
+          targets.push(
+            marmotRelays.reconnect(
+              nativeByUrl.get(relay.url)?.url ?? relay.url,
+            ),
+          );
+      }
+      if (relay.purposes.includes("calls") && enabled.calls)
+        relays.reconnect(relay.url);
+      if (relay.purposes.includes("social") && enabled.social) {
+        if (session) targets.push(reconnectSocialRelay(session, relay.url));
+        else targets.push(Promise.reject(new Error("SocialSessionClosed")));
+      }
+      const results = await Promise.allSettled(targets);
+      if (results.some((result) => result.status === "rejected"))
+        throw new Error("RelayReconnect");
+    }, true).finally(() => setRetrying(undefined));
+  }
+
+  return {
+    saved,
+    lists,
+    eligible,
+    incomingCalls,
+    busy,
+    error,
+    retrying,
+    nativeByUrl,
+    missingPurposes,
+    status,
+    summary,
+    canReconnect,
+    reconnect,
+    commit,
+    confirm,
+    checkAddress: accountRelays.checkAddress,
+  };
+}
+
+export type RelayManagement = ReturnType<typeof useRelayManagement>;
+
+export function RelayStatus({ status }: { status: Status }) {
+  const { t } = useTranslation(namespaces);
+  const { colors } = useTheme();
+  return (
+    <View style={styles.status}>
+      <View
+        style={[
+          styles.dot,
+          {
+            backgroundColor:
+              status === "connected"
+                ? colors.positive
+                : status === "connecting" || status === "mixed"
+                  ? colors.accent
+                  : status === "blocked"
+                    ? colors.danger
+                    : colors.muted,
+          },
+        ]}
+      />
+      <Ink kind="description" muted>
+        {t(statusLabels[status])}
+      </Ink>
+    </View>
+  );
+}
+
+export function RelaySettings() {
+  const { t, i18n } = useTranslation(namespaces);
+  const { colors } = useTheme();
+  const management = useRelayManagement({ live: true });
+  const {
+    saved,
+    lists,
+    missingPurposes,
+    busy,
+    error,
+    commit,
+    summary,
+    reconnect,
+    canReconnect,
+    confirm,
+  } = management;
+  const [menu, setMenu] = useState<{ url: string; removing: boolean }>();
+  const [copyFailed, setCopyFailed] = useState(false);
+  const rtl = directionFor(resolveLanguage(i18n.resolvedLanguage)) === "rtl";
+  const selected = saved?.find(({ url }) => url === menu?.url);
+  useFocusEffect(useCallback(() => () => setMenu(undefined), []));
+
+  if (!saved) return <LoadingSkeleton label={t("connections:loading")} />;
 
   return (
     <>
       <ListGroup title={t("connections:relays")}>
-        {saved?.map((relay) => {
-          const { url, purposes } = relay;
-          const open = panel?.kind !== "add" && panel?.url === url;
-          const states = purposes.map((purpose) => ({
-            purpose,
-            status: relayStatus(relay, purpose),
-          }));
-          const first = states[0]?.status ?? "disabled";
-          const summary = states.every(({ status }) => status === first)
-            ? statusLabels[first]
-            : "connections:mixedStatus";
-          const flags = capabilities.filter((key) => relay[key]);
-          const chatState =
-            purposes.includes("chats") && runtime === "ready"
-              ? nativeByUrl.get(url)
-              : undefined;
-
+        {saved.map((relay) => {
+          const host = new URL(relay.url);
+          const address =
+            host.host + (host.pathname === "/" ? "" : host.pathname);
+          const purposes = relay.purposes.length
+            ? relay.purposes
+                .map((purpose) => t(`connections:${purpose}`))
+                .join(" · ")
+            : t("connections:noPurposes");
+          const openMenu = () => {
+            tapFeedback();
+            setCopyFailed(false);
+            setMenu({ url: relay.url, removing: false });
+          };
+          const openRelay = () => {
+            tapFeedback();
+            router.push({
+              pathname: "/settings/connections/relays/[relay]",
+              params: { relay: relay.url },
+            });
+          };
           return (
-            <View key={url}>
-              <ListRow
-                title={isolateText(url)}
-                detail={
-                  purposes.length
-                    ? purposes
-                        .map((purpose) => t(`connections:${purpose}`))
-                        .join(" · ")
-                    : t("connections:noPurposes")
+            <View key={relay.url} style={styles.relayRow}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={address}
+                accessibilityHint={
+                  relay.enabled
+                    ? `${t(statusLabels[summary(relay)])}. ${purposes}`
+                    : purposes
                 }
-                value={t(summary)}
-                trailing={disclosure(open)}
-                expanded={open}
-                disabled={busy}
-                onPress={() => {
-                  setError("");
-                  setPanel(open ? undefined : { kind: "details", url });
+                accessibilityActions={[
+                  { name: "longpress", label: t("connections:relayActions") },
+                ]}
+                onAccessibilityAction={({ nativeEvent }) => {
+                  if (nativeEvent.actionName === "longpress") openMenu();
                 }}
-              />
-              {open && panel.kind === "edit" ? (
-                <RelayEditor
-                  relay={relay}
-                  saved={saved}
-                  busy={busy}
-                  commit={commit}
-                  onClose={(updatedUrl) =>
-                    setPanel({ kind: "details", url: updatedUrl ?? url })
-                  }
-                />
-              ) : open ? (
-                <View style={styles.detail}>
-                  {states.map(({ purpose, status }) => (
-                    <ListRow
-                      key={purpose}
-                      title={t(`connections:${purpose}`)}
-                      value={t(statusLabels[status])}
-                    />
-                  ))}
-                  <ListRow
-                    title={t("connections:capabilities")}
-                    value={
-                      flags.length
-                        ? flags
-                            .map((flag) => t(`connections:${flag}`))
-                            .join(" · ")
-                        : t("connections:noCapabilities")
-                    }
-                  />
-                  {lists && !eligibleUrls.has(url) ? (
-                    <SettingsDescription>
-                      {t("connections:relayPolicy")}
-                    </SettingsDescription>
-                  ) : null}
-                  {chatState?.lastAttempt ? (
-                    <ListRow
-                      title={t("connections:lastAttempt")}
-                      value={formatDateTime(
-                        chatState.lastAttempt * 1_000,
-                        resolveLanguage(i18n.resolvedLanguage),
-                      )}
-                    />
-                  ) : null}
-                  <ListRow
-                    title={t("connections:edit")}
-                    icon="edit"
-                    disabled={busy}
-                    onPress={() => setPanel({ kind: "edit", url })}
-                  />
-                  <ListRow
-                    title={t("connections:remove")}
-                    icon="trash"
-                    disabled={busy}
-                    onPress={() => {
-                      void confirm(
-                        t("connections:removeConfirm"),
-                        isolateText(url),
-                        t("common:remove"),
-                        "danger",
-                        { list: "removeFeatureRelay", url },
-                      ).then((removed) => {
-                        if (removed) setPanel(undefined);
-                      });
-                    }}
-                  />
+                onLongPress={openMenu}
+                onPress={openRelay}
+                style={({ pressed }) => [
+                  styles.relayLink,
+                  pressed && { backgroundColor: colors.pressed },
+                ]}
+              >
+                <View style={styles.relayText}>
+                  <Ink kind="rowTitle" numberOfLines={2}>
+                    {isolateText(address)}
+                  </Ink>
+                  {relay.enabled && <RelayStatus status={summary(relay)} />}
+                  <Ink kind="description" muted>
+                    {purposes}
+                  </Ink>
                 </View>
-              ) : null}
+              </Pressable>
+              <Switch
+                accessibilityLabel={t("connections:enabledFor", { address })}
+                checked={relay.enabled}
+                disabled={busy}
+                rtl={rtl}
+                onCheckedChange={(enabled) =>
+                  void commit({
+                    list: "featureRelay",
+                    relay: { ...relay, enabled },
+                  })
+                }
+              />
+              <Pressable
+                accessible={false}
+                importantForAccessibility="no-hide-descendants"
+                onPress={openRelay}
+                onLongPress={openMenu}
+                style={styles.relayChevron}
+              >
+                <Icon name="next" size={16} color={colors.muted} />
+              </Pressable>
             </View>
           );
         })}
-        {!saved ? (
-          <ListRow title={t("connections:loading")} />
-        ) : saved.length === 0 ? (
-          <ListRow title={t("connections:empty")} />
-        ) : null}
-        <View>
-          <ListRow
-            title={t("connections:add")}
-            icon="add"
-            trailing={disclosure(panel?.kind === "add")}
-            expanded={panel?.kind === "add"}
-            disabled={busy || !saved}
-            onPress={() => {
-              setError("");
-              setPanel(panel?.kind === "add" ? undefined : { kind: "add" });
-            }}
-          />
-          {panel?.kind === "add" && (
-            <RelayEditor
-              busy={busy}
-              saved={saved}
-              commit={commit}
-              onClose={(url) =>
-                setPanel(url ? { kind: "details", url } : undefined)
-              }
-            />
-          )}
-        </View>
+        {saved.length === 0 && <ListRow title={t("connections:empty")} />}
         <ListRow
-          title={t("connections:reconnect")}
-          icon="refresh"
-          disabled={
-            busy ||
-            (!(configuredPurposes.has("calls") && enabled.calls) &&
-              !(configuredPurposes.has("chats") && enabled.chats))
-          }
-          onPress={() => void reconnect()}
+          title={t("connections:add")}
+          icon="add"
           showChevron={false}
+          onPress={() => router.push("/settings/connections/relays/add")}
         />
       </ListGroup>
-      {saved && lists && emptyPurposes.length ? (
+      {lists && missingPurposes.length > 0 && (
         <SettingsDescription>
           {t("connections:noPurposeRelays", {
-            purposes: emptyPurposes
+            purposes: missingPurposes
               .map((purpose) => t(`connections:${purpose}`))
               .join(", "),
           })}
         </SettingsDescription>
-      ) : null}
+      )}
       <ListGroup>
         <ListRow
+          title={t("connections:advanced")}
+          detail={t("connections:advancedSummary")}
+          onPress={() => router.push("/settings/connections/relays/published")}
+        />
+        <ListRow
           title={t("connections:restoreDefaults")}
-          disabled={busy || !saved}
-          onPress={() => {
+          disabled={busy}
+          onPress={() =>
             void confirm(
               t("connections:restoreConfirm"),
               t("connections:restoreHint"),
               t("connections:restore"),
               "primary",
               { list: "restoreFeatureRelays" },
-            ).then((restored) => {
-              if (restored) setPanel(undefined);
-            });
-          }}
-        />
-        <ListRow
-          title={t("connections:advanced")}
-          detail={t("connections:advancedSummary")}
-          trailing={disclosure(showAdvanced)}
-          expanded={showAdvanced}
-          disabled={busy}
-          onPress={() => setShowAdvanced(!showAdvanced)}
+            )
+          }
         />
       </ListGroup>
-      {showAdvanced && (
-        <PublishedRelays
-          lists={lists}
-          busy={busy}
-          incomingCalls={incomingCalls}
-          commit={async (edit) => {
-            try {
-              return await commit(edit);
-            } catch (failure) {
-              setError(t(editError(failure)));
-              return false;
-            }
-          }}
-          confirm={confirm}
-        />
+      {error && <SettingsDescription>{error}</SettingsDescription>}
+      {management.retrying && (
+        <SettingsDescription>
+          {t("connections:retryingRelay")}
+        </SettingsDescription>
       )}
-      {error ? <SettingsDescription>{error}</SettingsDescription> : null}
-      {busy ? (
-        <SettingsDescription>{t("connections:saving")}</SettingsDescription>
-      ) : null}
+      {copyFailed && (
+        <SettingsDescription>{t("connections:copyFailed")}</SettingsDescription>
+      )}
+      <GlassSheet
+        open={!!selected}
+        onOpenChange={(open) => {
+          if (!open) setMenu(undefined);
+        }}
+      >
+        <GlassSheetContent>
+          {selected && (
+            <>
+              <GlassSheetTitle>{isolateText(selected.url)}</GlassSheetTitle>
+              {menu?.removing ? (
+                <>
+                  <Ink>{t("connections:removeConfirm")}</Ink>
+                  <Action
+                    variant="prominent"
+                    disabled={busy}
+                    onPress={() =>
+                      void commit({
+                        list: "removeFeatureRelay",
+                        url: selected.url,
+                      }).then((removed) => {
+                        if (removed) setMenu(undefined);
+                      })
+                    }
+                  >
+                    {t("connections:remove")}
+                  </Action>
+                  <Action
+                    variant="soft"
+                    onPress={() =>
+                      setMenu({ url: selected.url, removing: false })
+                    }
+                  >
+                    {t("common:cancel")}
+                  </Action>
+                  {error && <SettingsDescription>{error}</SettingsDescription>}
+                </>
+              ) : (
+                <>
+                  <ListRow
+                    icon="refresh"
+                    title={t("connections:reconnectRelay")}
+                    disabled={busy || !canReconnect(selected)}
+                    showChevron={false}
+                    onPress={() => {
+                      setMenu(undefined);
+                      void reconnect(selected);
+                    }}
+                  />
+                  <ListRow
+                    icon="copy"
+                    title={t("connections:copyAddress")}
+                    showChevron={false}
+                    onPress={() => {
+                      setMenu(undefined);
+                      void setStringAsync(selected.url).then(
+                        (copied) => {
+                          if (copied)
+                            AccessibilityInfo.announceForAccessibility(
+                              t("connections:addressCopied"),
+                            );
+                          else setCopyFailed(true);
+                        },
+                        () => setCopyFailed(true),
+                      );
+                    }}
+                  />
+                  <ListRow
+                    leading={
+                      <Icon name="trash" size={20} color={colors.danger} />
+                    }
+                    title={t("connections:remove")}
+                    showChevron={false}
+                    onPress={() =>
+                      setMenu({ url: selected.url, removing: true })
+                    }
+                  />
+                </>
+              )}
+            </>
+          )}
+        </GlassSheetContent>
+      </GlassSheet>
     </>
   );
 }
 
-function RelayEditor({
+export function RelayConfigurationFields({
   relay,
-  saved,
-  busy,
-  commit,
-  onClose,
+  disabled,
+  onChange,
+  management,
 }: {
-  relay?: FeatureRelay;
-  saved?: readonly FeatureRelay[];
-  busy: boolean;
-  commit: Commit;
-  onClose: (url?: string) => void;
+  relay: FeatureRelay;
+  disabled?: boolean;
+  onChange: (relay: FeatureRelay) => void;
+  management?: RelayManagement;
 }) {
-  const { t } = useTranslation(namespaces);
-  const [draft, setDraft] = useState<FeatureRelay>(
-    relay ?? {
-      url: "",
-      purposes: [],
-      read: true,
-      write: true,
-      discovery: false,
-    },
-  );
-  const [error, setError] = useState("");
-
-  async function save() {
-    if (busy) return;
-    setError("");
-    const result = relayUrl.safeParse(draft.url.trim());
-    if (!result.success) {
-      setError(t("connections:invalidUrl"));
-      return;
-    }
-    const url = result.data;
-    if (url !== relay?.url && saved?.some((row) => row.url === url)) {
-      setError(t("connections:duplicate"));
-      return;
-    }
-    try {
-      if (
-        await commit({
-          list: "featureRelay",
-          relay: { ...draft, url },
-          replace: relay && url !== relay.url ? relay.url : undefined,
-        })
-      )
-        onClose(url);
-    } catch (failure) {
-      setError(t(editError(failure)));
-    }
-  }
-
+  const { t, i18n } = useTranslation(namespaces);
+  const rtl = directionFor(resolveLanguage(i18n.resolvedLanguage)) === "rtl";
   return (
-    <View style={styles.detail}>
-      <View style={styles.input}>
-        <RelayAddress
-          value={draft.url}
-          disabled={busy}
-          onChange={(url) => {
-            setDraft((previous) => ({ ...previous, url }));
-            setError("");
-          }}
-        />
-      </View>
-      {relayPurposes.map((purpose) => (
-        <PreferenceToggle
-          key={purpose}
-          title={t(`connections:${purpose}`)}
-          detail={
-            purpose === "social" ? t("connections:socialHint") : undefined
-          }
-          value={draft.purposes.includes(purpose)}
-          disabled={busy}
-          onChange={(value) => {
-            setDraft((previous) => ({
-              ...previous,
-              purposes: value
-                ? relayPurposes.filter(
-                    (item) =>
-                      item === purpose || previous.purposes.includes(item),
-                  )
-                : previous.purposes.filter((item) => item !== purpose),
-            }));
-            setError("");
-          }}
-        />
-      ))}
-      <View style={styles.editorDivider} />
-      {capabilities.map((capability) => (
-        <PreferenceToggle
-          key={capability}
-          title={t(`connections:${capability}`)}
-          value={draft[capability]}
-          disabled={busy}
-          onChange={(value) =>
-            setDraft((previous) => ({ ...previous, [capability]: value }))
-          }
-        />
-      ))}
-      {error ? <SettingsDescription>{error}</SettingsDescription> : null}
-      <View style={styles.actions}>
-        <Action variant="soft" disabled={busy} onPress={() => onClose()}>
-          {t("common:cancel")}
-        </Action>
-        <Action
-          variant="prominent"
-          disabled={busy || !draft.url.trim()}
-          onPress={() => void save()}
-        >
-          {t(relay ? "common:save" : "connections:addAction")}
-        </Action>
-      </View>
-    </View>
+    <>
+      <ListGroup title={t("connections:purposes")}>
+        {relayPurposes.map((purpose) => {
+          const assigned = relay.purposes.includes(purpose);
+          const status =
+            management && assigned && relay.enabled
+              ? t(statusLabels[management.status(relay, purpose)])
+              : undefined;
+          return (
+            <PreferenceToggle
+              key={purpose}
+              icon={
+                purpose === "chats"
+                  ? "chat"
+                  : purpose === "calls"
+                    ? "phone"
+                    : "social"
+              }
+              title={t(`connections:${purpose}`)}
+              detail={status}
+              value={assigned}
+              disabled={disabled}
+              rtl={rtl}
+              onChange={(value) =>
+                onChange({
+                  ...relay,
+                  purposes: relayPurposes.filter((item) =>
+                    item === purpose ? value : relay.purposes.includes(item),
+                  ),
+                })
+              }
+            />
+          );
+        })}
+      </ListGroup>
+      <ListGroup title={t("connections:localPermissions")}>
+        {relayPermissions.map((permission) => (
+          <PreferenceToggle
+            key={permission}
+            title={t(`connections:${permission}`)}
+            detail={t(`connections:${permission}Hint`)}
+            value={relay[permission]}
+            disabled={disabled}
+            rtl={rtl}
+            onChange={(value) => onChange({ ...relay, [permission]: value })}
+          />
+        ))}
+        {relay.purposes.includes("calls") && (
+          <PreferenceToggle
+            title={t("connections:callInbox")}
+            detail={t("connections:callInboxHint")}
+            value={relay.inbox}
+            disabled={disabled}
+            rtl={rtl}
+            onChange={(value) => onChange({ ...relay, inbox: value })}
+          />
+        )}
+      </ListGroup>
+    </>
   );
 }
 
-function RelayAddress({
+export function RelayAddress({
   value,
   disabled,
   onChange,
+  onSubmitEditing,
 }: {
   value: string;
-  disabled: boolean;
+  disabled?: boolean;
   onChange: (value: string) => void;
+  onSubmitEditing?: TextInputProps["onSubmitEditing"];
 }) {
   const { t } = useTranslation(namespaces);
   return (
@@ -555,6 +627,8 @@ function RelayAddress({
       value={value}
       editable={!disabled}
       onChangeText={onChange}
+      onSubmitEditing={onSubmitEditing}
+      returnKeyType={onSubmitEditing ? "go" : "done"}
       autoCapitalize="none"
       style={styles.addressInput}
       autoCorrect={false}
@@ -564,6 +638,21 @@ function RelayAddress({
   );
 }
 
+export function PublishedRelaySettings() {
+  const { t } = useTranslation(namespaces);
+  const { lists, busy, error, incomingCalls, commit, confirm } =
+    useRelayManagement();
+  return (
+    <Screen
+      navigationHeader={
+        <ScreenHeader title={t("connections:publishedRelays")} />
+      }
+    >
+      <PublishedRelays {...{ lists, busy, incomingCalls, commit, confirm }} />
+      {error && <SettingsDescription>{error}</SettingsDescription>}
+    </Screen>
+  );
+}
 function PublishedRelays({
   lists,
   busy,
@@ -694,23 +783,30 @@ function PublishedRelays({
 }
 
 const styles = StyleSheet.create(({ space, colors }) => ({
-  detail: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-    paddingVertical: space.sm,
-  },
-  input: { padding: space.lg, gap: space.sm },
-  addressInput: { writingDirection: "ltr", textAlign: "left" },
-  editorDivider: {
-    backgroundColor: colors.line,
-    height: StyleSheet.hairlineWidth,
-    marginHorizontal: space.lg,
-  },
-  actions: {
-    padding: space.lg,
+  relayRow: {
     flexDirection: "row",
-    flexWrap: "wrap",
-    justifyContent: "flex-end",
+    alignItems: "center",
     gap: space.sm,
   },
+  relayLink: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    minHeight: 76,
+    paddingStart: space.lg,
+    paddingVertical: space.sm,
+    gap: space.sm,
+    borderRadius: 12,
+  },
+  relayText: { flex: 1, gap: 2 },
+  relayChevron: {
+    minWidth: 44,
+    alignSelf: "stretch",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  status: { flexDirection: "row", alignItems: "center", gap: space.sm },
+  dot: { width: 7, height: 7, borderRadius: 4 },
+  input: { padding: space.lg, gap: space.sm },
+  addressInput: { writingDirection: "ltr", textAlign: "left" },
 }));

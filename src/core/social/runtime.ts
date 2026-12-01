@@ -5,8 +5,8 @@ import type { SocialRelayConfig, SocialSessionHandle } from "./native";
 export function socialRelayConfiguration(
   relays: readonly FeatureRelay[],
 ): SocialRelayConfig[] {
-  return relays.flatMap(({ url, purposes, read, write, discovery }) =>
-    purposes.includes("social") && (read || write || discovery)
+  return relays.flatMap(({ url, enabled, purposes, read, write, discovery }) =>
+    enabled && purposes.includes("social") && (read || write || discovery)
       ? [{ url, read, write, discovery }]
       : [],
   );

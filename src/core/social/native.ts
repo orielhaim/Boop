@@ -75,6 +75,12 @@ type Bridge = {
     relays: SocialRelayConfig[],
   ): Promise<void>;
   socialRelayConnectionStatuses(generation: string): Promise<unknown>;
+  socialReconnectRelay(generation: string, url: string): Promise<void>;
+  relayCheckHealth(
+    account: string,
+    url: string,
+    cancellationId: string,
+  ): Promise<unknown>;
   socialRetire(generation: string): Promise<void>;
   socialOpenFeed(
     generation: string,
@@ -253,6 +259,24 @@ export function getSocialRelayConnectionStatuses(handle: SocialSessionHandle) {
       await native().socialRelayConnectionStatuses(handle.generation),
     ),
   );
+}
+
+export function reconnectSocialRelay(handle: SocialSessionHandle, url: string) {
+  return socialCall(() =>
+    native().socialReconnectRelay(handle.generation, url),
+  );
+}
+
+export function probeRelayHealth(
+  account: string,
+  url: string,
+  signal?: AbortSignal,
+) {
+  return cancellable(signal, async (id) => {
+    const result = await native().relayCheckHealth(account, url, id);
+    checkCancellation(signal);
+    return result;
+  });
 }
 
 export function retireSocial(handle: SocialSessionHandle) {

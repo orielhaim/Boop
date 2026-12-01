@@ -29,6 +29,7 @@ import app.boop.social.ffi.SocialException
 import app.boop.social.ffi.SocialWindow
 import app.boop.social.ffi.SocialCancellation
 import app.boop.social.ffi.RelayConfig
+import app.boop.social.ffi.relayCheckHealth
 import app.boop.social.ffi.WindowActivity
 import app.boop.social.ffi.WindowRevision
 import app.boop.social.ffi.PublicMediaDownload
@@ -177,6 +178,36 @@ class BoopMarmotModule : Module() {
         socialSession(generation).relayConnectionStatuses().map {
           mapOf("url" to it.url, "connected" to it.connected)
         }
+      }
+    }
+    AsyncFunction("socialReconnectRelay") Coroutine { generation: String, url: String ->
+      socialProtocol {
+        socialSession(generation).socialReconnectRelay(url)
+        Unit
+      }
+    }
+    AsyncFunction("relayCheckHealth") Coroutine { account: String, url: String, cancellationId: String ->
+      socialProtocol {
+        if (!account.matches(Regex("^[0-9a-f]{64}$"))) throw problem("SocialInvalidArgument")
+        val token = socialCancellation(cancellationId)
+        try {
+          synchronized(socialCancellationLock) {
+            if (socialCancellations[cancellationId] !== token) throw problem("SocialCancelled")
+          }
+          withSigner(account) { Unit }
+          synchronized(socialCancellationLock) {
+            if (socialCancellations[cancellationId] !== token) throw problem("SocialCancelled")
+          }
+          val result = relayCheckHealth(url, token)
+          synchronized(socialCancellationLock) {
+            if (socialCancellations[cancellationId] !== token) throw problem("SocialCancelled")
+          }
+          mapOf(
+            "connectivity" to result.connectivity,
+            "protocol" to result.protocol,
+            "latencyMs" to result.latencyMs?.toDouble(),
+          )
+        } finally { socialCancellations.remove(cancellationId, token) }
       }
     }
     AsyncFunction("socialRetire") Coroutine { generation: String ->

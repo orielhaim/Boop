@@ -682,6 +682,14 @@ export function SocialFeed({
   const homeNeedsRelays = homeFeed && session !== null && !hasReadRelay;
   const homeChecking =
     !emptySync || emptySync === "syncing" || emptySync === "suspended";
+  const homeLoading =
+    homeFeed &&
+    active &&
+    !homeNeedsRelays &&
+    !homeNeedsRetry &&
+    posts.length === 0 &&
+    (status === "starting" ||
+      (status === "active" && (!snapshot || homeChecking)));
   const showPending = Boolean(
     info &&
     (info.pending.count ||
@@ -788,7 +796,13 @@ export function SocialFeed({
             profileFeed || !posts.length ? headerContent : undefined
           }
           ListEmptyComponent={
-            homeFeed && (homeNeedsRelays || homeNeedsRetry || snapshot) ? (
+            homeLoading ? (
+              <LoadingSkeleton
+                layout="posts"
+                showStatus
+                label={t("loadingProfilePosts")}
+              />
+            ) : homeFeed && (homeNeedsRelays || homeNeedsRetry || snapshot) ? (
               <SocialEmptyState
                 scene={emptyScene}
                 title={

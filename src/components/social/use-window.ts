@@ -45,14 +45,15 @@ export function useSocialRelayConnections(
 ): ReadonlyMap<string, boolean> {
   const { session } = useSocialSession();
   const relays = useSocialRelays();
+  const relayKey = relays.length ? JSON.stringify(relays) : "";
   const [snapshot, setSnapshot] = useState<{
     session: SocialSessionHandle;
-    relays: SocialRelayConfig[];
+    relayKey: string;
     connections: ReadonlyMap<string, boolean>;
   }>();
 
   useEffect(() => {
-    if (!active || !session || !relays.length) return;
+    if (!active || !session || !relayKey) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async () => {
@@ -61,7 +62,7 @@ export function useSocialRelayConnections(
         if (!stopped)
           setSnapshot({
             session,
-            relays,
+            relayKey,
             connections: new Map(
               rows.map(({ url, connected }) => [url, connected]),
             ),
@@ -76,12 +77,12 @@ export function useSocialRelayConnections(
       stopped = true;
       clearTimeout(timer);
     };
-  }, [active, relays, session]);
+  }, [active, relayKey, session]);
 
   return active &&
     snapshot &&
     snapshot.session === session &&
-    snapshot.relays === relays
+    snapshot.relayKey === relayKey
     ? snapshot.connections
     : emptyRelayConnections;
 }

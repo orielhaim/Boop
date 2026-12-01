@@ -12,6 +12,8 @@ import { Pressable, ScrollView, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Avatar, Icon, Ink, Search } from "@/components/ui/kit";
+import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
+import { LoadingStatus } from "@/components/ui/loading-status";
 import { CompactAction, QuietState } from "@/components/ui/messenger-ui";
 import { useSocialRelaySearch } from "@/components/settings/social-settings-state";
 import {
@@ -129,7 +131,7 @@ function BrowseState({
 }) {
   const { t } = useTranslation("socialBrowse");
   return loading && !failed ? (
-    <QuietState icon="history" title={t("loading")} />
+    <LoadingSkeleton layout="posts" showStatus label={t("loading")} />
   ) : (
     <SocialEmptyState scene={failed ? "unavailable" : scene} />
   );
@@ -787,7 +789,11 @@ export function SocialConnectionsScreen({
             disabled={loading}
           />
         ) : loading || pending || (!session && status !== "failed") ? (
-          <Ink muted>{t("loading")}</Ink>
+          visiblePage ? (
+            <LoadingStatus label={t("loading")} />
+          ) : (
+            <LoadingSkeleton layout="posts" showStatus label={t("loading")} />
+          )
         ) : visiblePage?.next_cursor ? (
           <CompactAction
             icon="expand"
@@ -1430,8 +1436,8 @@ export function SocialLibraryScreen() {
             <Ink muted>{t("noLists")}</Ink>
           ) : null}
           {failed ? <Ink muted>{t("unavailable")}</Ink> : null}
-          {initialLoading && !inventory ? (
-            <Ink muted>{t("loading")}</Ink>
+          {initialLoading && !inventory && items.length === 0 ? (
+            <LoadingSkeleton layout="posts" showStatus label={t("loading")} />
           ) : null}
           {items.length > 0 ? (
             <Ink kind="section" accessibilityRole="header">

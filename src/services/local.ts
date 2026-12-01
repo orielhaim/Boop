@@ -1220,7 +1220,7 @@ async function start() {
         const config = accountRelays.configuration("chats");
         void marmotSession.start(config.discovery, mediaOrigin, {
           read: config.general,
-          general: config.general.filter((url) => config.write.includes(url)),
+          general: config.write,
         });
       }
       function observeBlocks() {

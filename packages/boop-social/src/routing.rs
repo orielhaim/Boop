@@ -446,6 +446,21 @@ pub(crate) fn merge_interaction_routes(
 
 #[uniffi::export]
 impl SocialSession {
+    pub async fn social_reconnect_relay(self: Arc<Self>, url: String) -> Result<(), SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, network| async move {
+                let url = canonical_url(&url, session.options.allow_loopback_relay)?;
+                let peer = network.reconnect_peer(&url, &operation).await?;
+                peer.connect(&operation).await?;
+                session.wake.notify_one();
+                session.notify_network_change();
+                Ok(())
+            },
+        )
+        .await
+    }
+
     pub async fn configure_relays(
         self: Arc<Self>,
         relays: Vec<RelayConfig>,

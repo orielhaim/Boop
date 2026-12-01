@@ -75,6 +75,10 @@ actor SocialBridge {
 
   func cancel(_ id: String) { cancellations.removeValue(forKey: id)?.cancel() }
 
+  func validateCancellation(_ id: String, token: SocialCancellation) throws {
+    guard cancellations[id] === token else { throw problem("SocialCancelled") }
+  }
+
   func revokeMedia(_ generation: String) {
     guard let active, String(active.generation()) == generation else { return }
     mediaEpoch &+= 1

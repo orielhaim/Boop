@@ -13,9 +13,11 @@ import { radius, space, useTheme } from "@/theme";
 export function LoadingSkeleton({
   label,
   layout = "settings",
+  showStatus = layout !== "posts",
 }: {
   label: string;
   layout?: "chats" | "person" | "posts" | "settings" | "storage";
+  showStatus?: boolean;
 }) {
   const { i18n } = useTranslation();
   const focused = useIsFocused();
@@ -35,9 +37,9 @@ export function LoadingSkeleton({
   return (
     <View
       style={[styles.container, { direction }]}
-      accessible={layout === "posts"}
-      accessibilityLabel={layout === "posts" ? label : undefined}
-      accessibilityState={layout === "posts" ? { busy: true } : undefined}
+      accessible={!showStatus}
+      accessibilityLabel={!showStatus ? label : undefined}
+      accessibilityState={!showStatus ? { busy: true } : undefined}
     >
       <View
         accessibilityElementsHidden
@@ -67,7 +69,7 @@ export function LoadingSkeleton({
           </View>
         ))}
       </View>
-      {layout !== "posts" && <LoadingStatus label={label} />}
+      {showStatus && <LoadingStatus label={label} />}
     </View>
   );
 }

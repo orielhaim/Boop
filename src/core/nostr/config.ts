@@ -16,10 +16,12 @@ export const relayPurposes = ["chats", "calls", "social"] as const;
 export type RelayPurpose = (typeof relayPurposes)[number];
 export const featureRelaySchema = z.object({
   url: relayUrl,
+  enabled: z.boolean().default(true),
   purposes: z.array(z.enum(relayPurposes)).max(relayPurposes.length),
   read: z.boolean(),
   write: z.boolean(),
   discovery: z.boolean(),
+  inbox: z.boolean().default(true),
 });
 const featureRelayList = z.array(featureRelaySchema).max(64);
 export type FeatureRelay = z.infer<typeof featureRelaySchema>;
@@ -40,7 +42,9 @@ export function featureRelayConfiguration(
   purpose: RelayPurpose,
   inbox: readonly string[] = [],
 ): RelayConfiguration {
-  const assigned = relays.filter((relay) => relay.purposes.includes(purpose));
+  const assigned = relays.filter(
+    (relay) => relay.enabled && relay.purposes.includes(purpose),
+  );
   const general = assigned.filter(({ read }) => read).map(({ url }) => url);
   return {
     general,
@@ -48,7 +52,9 @@ export function featureRelayConfiguration(
     discovery: assigned
       .filter(({ discovery }) => discovery)
       .map(({ url }) => url),
-    inbox: inbox.filter((url) => general.includes(url)),
+    inbox: assigned
+      .filter((relay) => relay.read && relay.inbox && inbox.includes(relay.url))
+      .map(({ url }) => url),
   };
 }
 

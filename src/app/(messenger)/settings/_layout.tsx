@@ -16,6 +16,10 @@ export default function SettingsLayout() {
       <BlankStack screenOptions={push} screenLayout={navigationScene}>
         <BlankStack.Screen name="index" />
         <BlankStack.Screen name="devices" />
+        <BlankStack.Screen name="connections" />
+        <BlankStack.Screen name="connections/relays/[relay]" />
+        <BlankStack.Screen name="connections/relays/add" />
+        <BlankStack.Screen name="connections/relays/published" />
         <BlankStack.Screen
           name="identity-keys"
           options={{ gestureEnabled: false }}

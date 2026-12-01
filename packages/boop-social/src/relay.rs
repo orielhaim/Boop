@@ -141,23 +141,7 @@ impl WebSocketTransport for CheckedTransport {
                 biased;
                 () = revoked.cancelled() => return Err(Error::transport(SocialError::Cancelled)),
                 result = async {
-                    let addresses = endpoint
-                        .resolve(self.dns.clone(), &operation)
-                        .await
-                        .map_err(Error::transport)?;
-                    let socket = operation
-                        .wait(connect_addresses(addresses, |address| async move {
-                            let tcp = TcpStream::connect(address).await.ok()?;
-                            let config = WebSocketConfig::default()
-                                .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                                .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
-                                .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
-                            let (socket, _) =
-                                client_async_tls_with_config(url.as_str(), tcp, Some(config), None)
-                                    .await
-                                    .ok()?;
-                            Some(socket)
-                        }))
+                    let socket = connect_checked(&endpoint, self.dns.clone(), &operation)
                         .await
                         .map_err(Error::transport)?;
                     operation.check().map_err(Error::transport)?;
@@ -478,6 +462,31 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_CONCURRENCY: usize = 4;
 const ADDRESS_STAGGER: Duration = Duration::from_millis(150);
 const ADDRESS_ROTATION: Duration = Duration::from_millis(900);
+static HEALTH_RUNTIME: LazyLock<Result<tokio::runtime::Runtime, SocialError>> =
+    LazyLock::new(crate::runtime::runtime);
+static HEALTH_DNS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+async fn connect_checked(
+    endpoint: &RelayEndpoint,
+    dns: Arc<Semaphore>,
+    operation: &Operation,
+) -> Result<TungsteniteStream<MaybeTlsStream<TcpStream>>, SocialError> {
+    let addresses = endpoint.resolve(dns, operation).await?;
+    operation
+        .wait(connect_addresses(addresses, |address| async move {
+            let tcp = TcpStream::connect(address).await.ok()?;
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                .max_frame_size(Some(MAX_RELAY_MESSAGE_BYTES))
+                .max_write_buffer_size(MAX_RELAY_MESSAGE_BYTES * 2);
+            let (socket, _) =
+                client_async_tls_with_config(endpoint.0.as_str(), tcp, Some(config), None)
+                    .await
+                    .ok()?;
+            Some(socket)
+        }))
+        .await
+}
 
 async fn connect_addresses<T, F: Future<Output = Option<T>>>(
     mut addresses: Vec<SocketAddr>,
@@ -537,6 +546,154 @@ pub enum RequestPriority {
 pub struct RelayConnectionStatus {
     pub url: String,
     pub connected: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct RelayHealth {
+    pub connectivity: String,
+    pub protocol: String,
+    pub latency_ms: Option<u64>,
+}
+
+/// Check a relay without using account policy, relay grants, or a leased peer.
+/// The probe sends only an unsigned REQ for a random nonexistent event ID.
+#[uniffi::export]
+pub async fn relay_check_health(
+    url: String,
+    cancellation: Arc<crate::SocialCancellation>,
+) -> Result<RelayHealth, SocialError> {
+    let runtime = HEALTH_RUNTIME.as_ref().map_err(Clone::clone)?;
+    let handle = runtime.handle().clone();
+    crate::runtime::spawn(&handle, probe_relay_health(url, cancellation, false)).await
+}
+
+async fn probe_relay_health(
+    url: String,
+    cancellation: Arc<crate::SocialCancellation>,
+    allow_loopback: bool,
+) -> Result<RelayHealth, SocialError> {
+    let started = tokio::time::Instant::now();
+    let endpoint = RelayEndpoint::parse(&url, allow_loopback)?;
+    let operation = Operation::new(
+        CancellationToken::new(),
+        cancellation,
+        CancellationToken::new(),
+        Some(CONNECT_TIMEOUT + Duration::from_secs(2)),
+    );
+    let socket = match connect_checked(
+        &endpoint,
+        HEALTH_DNS.clone(),
+        &operation.limited_to(CONNECT_TIMEOUT),
+    )
+    .await
+    {
+        Ok(socket) => socket,
+        Err(SocialError::Deadline) => {
+            return Ok(RelayHealth {
+                connectivity: "timeout".into(),
+                protocol: "unverified".into(),
+                latency_ms: None,
+            });
+        }
+        Err(SocialError::Relay) => {
+            return Ok(RelayHealth {
+                connectivity: "unreachable".into(),
+                protocol: "unverified".into(),
+                latency_ms: None,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let handshake_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+
+    let event_id = EventId::from_byte_array(
+        nostr::prelude::Keys::generate()
+            .secret_key()
+            .to_secret_bytes(),
+    );
+    let subscription = nostr::prelude::SubscriptionId::new(format!(
+        "boop-health-{}",
+        &event_id.to_hex()[..24]
+    ));
+    let request = serde_json::json!([
+        "REQ",
+        subscription,
+        { "ids": [event_id.to_hex()] }
+    ])
+    .to_string();
+    let close = serde_json::json!(["CLOSE", subscription]).to_string();
+    let (mut sink, mut stream) = socket.split();
+    if let Err(error) = operation
+        .limited_to(Duration::from_secs(2))
+        .wait(async {
+            sink.send(NativeMessage::Text(request.into()))
+                .await
+                .map_err(|_| SocialError::Relay)
+        })
+        .await
+    {
+        if matches!(error, SocialError::Cancelled) {
+            return Err(error);
+        }
+        return Ok(RelayHealth {
+            connectivity: "reachable".into(),
+            protocol: "unverified".into(),
+            latency_ms: Some(handshake_ms),
+        });
+    }
+
+    let response = operation
+        .limited_to(Duration::from_secs(2))
+        .wait(async {
+            Ok(tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = stream.next().await.ok_or(SocialError::Relay)?;
+                    let frame = frame.map_err(|_| SocialError::Relay)?;
+                    let NativeMessage::Text(raw) = frame else {
+                        continue;
+                    };
+                    let Ok(message) = RelayMessage::from_json(raw.as_str().as_bytes()) else {
+                        continue;
+                    };
+                    match message {
+                        RelayMessage::EndOfStoredEvents(subscription_id)
+                            if subscription_id.as_ref() == &subscription =>
+                        {
+                            return Ok("compatible");
+                        }
+                        RelayMessage::Closed {
+                            subscription_id, ..
+                        } if subscription_id.as_ref() == &subscription => {
+                            return Ok("restricted");
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await)
+        })
+        .await;
+    let protocol = match response {
+        Ok(Ok(Ok(protocol))) => protocol,
+        Ok(Ok(Err(SocialError::Cancelled))) | Err(SocialError::Cancelled) => {
+            return Err(SocialError::Cancelled);
+        }
+        _ => "unverified",
+    };
+    let _ = operation
+        .limited_to(Duration::from_millis(200))
+        .wait(async {
+            sink.send(NativeMessage::Text(close.into()))
+                .await
+                .map_err(|_| SocialError::Relay)
+        })
+        .await;
+    operation.check_cancelled()?;
+    Ok(RelayHealth {
+        connectivity: "reachable".into(),
+        protocol: protocol.into(),
+        latency_ms: Some(handshake_ms),
+    })
 }
 
 #[derive(Clone)]
@@ -712,6 +869,14 @@ impl Network {
         operation: &Operation,
     ) -> Result<Arc<Peer>, SocialError> {
         self.peer_for(url, operation, |relay| relay.read).await
+    }
+
+    pub(crate) async fn reconnect_peer(
+        &self,
+        url: &str,
+        operation: &Operation,
+    ) -> Result<Arc<Peer>, SocialError> {
+        self.peer_for(url, operation, |_| true).await
     }
 
     pub(crate) async fn discovery_peer(
@@ -1013,6 +1178,76 @@ impl Drop for Sending<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::eose("EOSE", "compatible")]
+    #[case::closed("CLOSED", "restricted")]
+    #[case::auth_then_eose("AUTH_EOSE", "compatible")]
+    #[tokio::test]
+    async fn health_probe_sends_only_req_and_close_and_classifies_response(
+        #[case] response: &str,
+        #[case] expected: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let response = response.to_owned();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let request = match socket.next().await.unwrap().unwrap() {
+                    NativeMessage::Text(text) => {
+                        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+                    }
+                    other => panic!("expected REQ text, got {other:?}"),
+                };
+                assert_eq!(request[0], "REQ");
+                let subscription = request[1].as_str().unwrap().to_owned();
+                assert!(subscription.len() <= 64);
+                let ids = request[2]["ids"].as_array().unwrap();
+                assert_eq!(ids.len(), 1);
+                assert_eq!(ids[0].as_str().unwrap().len(), 64);
+                if response == "AUTH_EOSE" {
+                    socket
+                        .send(NativeMessage::Text(
+                            serde_json::json!(["AUTH", "challenge"]).to_string().into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+                let response = if response == "EOSE" || response == "AUTH_EOSE" {
+                    serde_json::json!(["EOSE", subscription])
+                } else {
+                    serde_json::json!(["CLOSED", subscription, "authentication required"])
+                };
+                socket
+                    .send(NativeMessage::Text(response.to_string().into()))
+                    .await
+                    .unwrap();
+                let close = match socket.next().await.unwrap().unwrap() {
+                    NativeMessage::Text(text) => {
+                        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+                    }
+                    other => panic!("expected CLOSE text, got {other:?}"),
+                };
+                assert_eq!(close, serde_json::json!(["CLOSE", subscription]));
+                socket.close(None).await.unwrap();
+            });
+            let result = probe_relay_health(
+                format!("ws://{address}"),
+                crate::SocialCancellation::new(),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.connectivity, "reachable");
+            assert_eq!(result.protocol, expected);
+            assert!(result.latency_ms.is_some());
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[rstest::rstest]
     #[case(1, 1, 2_200)]

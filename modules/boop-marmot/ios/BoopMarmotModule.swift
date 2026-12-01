@@ -148,6 +148,32 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
+    AsyncFunction("socialReconnectRelay") { (generation: String, url: String) async throws in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        try await session.socialReconnectRelay(url: url)
+      }
+    }
+    AsyncFunction("relayCheckHealth") { (account: String, url: String, cancellationId: String) async throws -> [String: Any] in
+      try await socialProtocolCall {
+        guard account.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+          throw problem("SocialInvalidArgument")
+        }
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        try await self.socialBridge.validateCancellation(cancellationId, token: token)
+        try await self.withSigner(account) { _ in () }
+        try await self.socialBridge.validateCancellation(cancellationId, token: token)
+        let health = try await relayCheckHealth(url: url, cancellation: token)
+        try await self.socialBridge.validateCancellation(cancellationId, token: token)
+        var result: [String: Any] = [
+          "connectivity": health.connectivity,
+          "protocol": health.protocol,
+        ]
+        result["latencyMs"] = health.latencyMs.map { NSNumber(value: $0) as Any } ?? NSNull()
+        return result
+      }
+    }
     AsyncFunction("socialRetire") { (generation: String) async throws in
       try await socialProtocolCall {
         let session = try await self.socialBridge.session(generation)

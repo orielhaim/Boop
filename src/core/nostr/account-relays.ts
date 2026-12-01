@@ -51,6 +51,7 @@ export function createAccountRelays({
     retiredHosts: readonly string[],
     identity: RelayConfiguration,
     handoffAllowed: readonly string[],
+    disabledUrls?: readonly string[],
   ) => void;
   prepareInbox: (
     additions: readonly string[],
@@ -107,7 +108,7 @@ export function createAccountRelays({
   }
 
   function apply(change: Partial<ReturnType<typeof store.getState>>) {
-    const { lists, eligible, incomingCalls } = {
+    const { lists, eligible, incomingCalls, relays } = {
       ...store.getState(),
       ...change,
     };
@@ -121,19 +122,45 @@ export function createAccountRelays({
         calls,
         incomingCalls,
         lists.retiredHosts,
-        identityRoutes(lists, eligible),
-        calls.general,
+        identityRoutes(lists, eligible, relays ?? []),
+        eligible
+          .filter(
+            (relay) =>
+              relay.enabled &&
+              relay.read &&
+              relay.inbox &&
+              relay.purposes.includes("calls"),
+          )
+          .map(({ url }) => url),
+        (relays ?? []).filter((relay) => !relay.enabled).map(({ url }) => url),
       );
     }
     store.setState(change);
   }
 
-  function identityRoutes(lists: MarmotRelayLists, eligible: FeatureRelay[]) {
+  function identityRoutes(
+    lists: MarmotRelayLists,
+    eligible: FeatureRelay[],
+    configured: readonly FeatureRelay[] = store.getState().relays ?? [],
+  ) {
+    const disabled = new Set(
+      configured
+        .filter((relay) => !relay.enabled)
+        .map(({ url }) => normalize(url)),
+    );
+    const declared = routes(lists);
+    const enabledRoutes = {
+      general: declared.general.filter((url) => !disabled.has(normalize(url))),
+      write: declared.write.filter((url) => !disabled.has(normalize(url))),
+      inbox: declared.inbox.filter((url) => !disabled.has(normalize(url))),
+    };
     return {
-      ...routes(lists),
+      ...enabledRoutes,
       discovery: eligible
         .filter(
           (relay) =>
+            relay.enabled &&
+            !disabled.has(normalize(relay.url)) &&
             relay.discovery &&
             (relay.purposes.includes("chats") ||
               relay.purposes.includes("calls")),
@@ -160,6 +187,8 @@ export function createAccountRelays({
       .slice(0, 64)
       .map((url): FeatureRelay => ({
         url,
+        enabled: true,
+        inbox: true,
         purposes:
           general.includes(url) ||
           write.includes(url) ||
@@ -192,6 +221,16 @@ export function createAccountRelays({
       selected.every((relay, index) => relay === previous[index])
       ? previous
       : selected;
+  }
+
+  async function checkAddress(url: string) {
+    const epoch = eligibility();
+    if (epoch === null) throw new Error("AccountClosed");
+    const parsed = relayUrl.safeParse(url);
+    if (!parsed.success) return false;
+    const policies = await source.classify(owner, [parsed.data]);
+    if (eligibility() !== epoch) throw new Error("AccountClosed");
+    return policies.length === 1 && policies[0] === "allowed";
   }
 
   async function read(active: () => boolean) {
@@ -259,10 +298,15 @@ export function createAccountRelays({
                 current.write.map(normalize).includes(normalize(url)),
             )
           : [];
+      const disabled = new Set(
+        (store.getState().relays ?? [])
+          .filter((relay) => !relay.enabled)
+          .map(({ url }) => url),
+      );
       const bootstrap = secureRelays([
         ...outbox,
         ...initialAccountRelays.general,
-      ]);
+      ]).filter((url) => !disabled.has(url));
       await source.set(owner, list, safeUrls, bootstrap);
       await read(active);
     } finally {
@@ -274,17 +318,27 @@ export function createAccountRelays({
     snapshot: store.getState,
     subscribe: store.subscribe,
     configuration,
+    checkAddress,
     setLiveness: (liveness: MarmotRelayLiveness[]) =>
       store.setState({ liveness }),
     refresh: (network = false) =>
       enqueue(async (active) => {
         const lists = await read(active);
         if (!network) return;
+        const state = store.getState();
+        const identity = identityRoutes(lists, state.eligible);
+        const disabled = new Set(
+          (state.relays ?? [])
+            .filter((relay) => !relay.enabled)
+            .map(({ url }) => url),
+        );
         const relays = secureRelays([
-          ...identityRoutes(lists, store.getState().eligible).discovery,
-          ...routes(lists).general,
+          ...identity.discovery,
+          ...identity.general,
           ...lists.bootstrap,
-        ]).slice(0, 12);
+        ])
+          .filter((url) => !disabled.has(url))
+          .slice(0, 12);
         if (relays.length) await source.refresh(owner, relays);
         await read(active);
       }),
@@ -323,6 +377,8 @@ export function createAccountRelays({
           const eligible = await admit(relays, active);
           if (
             edit.list === "featureRelay" &&
+            (edit.relay.enabled ||
+              !before.some(({ url }) => url === normalize(edit.relay.url))) &&
             !eligible.some(({ url }) => url === normalize(edit.relay.url))
           )
             throw new Error("RelayPolicy");

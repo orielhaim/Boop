@@ -32,6 +32,7 @@ export function createRelayService(
   const handoff = new Map(initialHandoff);
   let handoffAllowed: readonly string[] | undefined;
   let retiredHosts: readonly string[] | undefined;
+  let disabledUrls: readonly string[] = [];
   let configuration: RelayConfiguration = {
     general: [],
     write: [],
@@ -83,7 +84,9 @@ export function createRelayService(
     const wanted = new Set(
       [
         ...relayRoutes(identity),
+        ...identity.write,
         ...(callsEnabled ? relayRoutes(configuration) : []),
+        ...(callsEnabled ? configuration.write : []),
         ...inbox,
       ].filter(transport.permitted),
     );
@@ -176,6 +179,7 @@ export function createRelayService(
       blockedHosts: readonly string[],
       identityRoutes = next,
       allowedHandoff?: readonly string[],
+      disabled: readonly string[] = [],
     ) {
       const samePolicy = retiredHosts && sameRelays(retiredHosts, blockedHosts);
       const sameHandoff =
@@ -185,16 +189,20 @@ export function createRelayService(
       retiredHosts = blockedHosts;
       handoffAllowed = allowedHandoff;
       transport.setRetiredHosts(blockedHosts);
+      const sameEnabled = sameRelays(disabledUrls, disabled);
+      disabledUrls = disabled;
+      if (!sameEnabled) transport.setDisabledUrls(disabled);
       const sameCalls =
         allowCalls === receiveCalls && sameConfiguration(configuration, next);
       if (
         sameCalls &&
         samePolicy &&
+        sameEnabled &&
         sameHandoff &&
         sameConfiguration(identity, identityRoutes)
       )
         return;
-      if (!sameCalls || !samePolicy || !sameHandoff) {
+      if (!sameCalls || !samePolicy || !sameHandoff || !sameEnabled) {
         routingRevision++;
         transport.cancelCallDiscovery();
       }

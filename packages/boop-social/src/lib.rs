@@ -75,8 +75,8 @@ pub use presentation::{
 };
 pub use protocol::{EventReference, PublicEventClass, PublicEventInfo};
 pub use publication::{Publication, PublicationState, RelayPublication, RelayPublicationState};
-pub use relay::RelayConnectionStatus;
 pub use relay::RequestPriority;
+pub use relay::{RelayConnectionStatus, RelayHealth, relay_check_health};
 pub use routing::RelayConfig;
 pub use runtime::SocialCancellation;
 pub use search::{
