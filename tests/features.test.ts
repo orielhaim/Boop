@@ -12,30 +12,23 @@ function database(sqlite: Database) {
   return drizzle(sqlite, { schema });
 }
 
-test("migrates account preferences while preserving other settings", () => {
+test("starts with default feature configuration and preserves other settings", () => {
   using sqlite = new Database(":memory:");
   const db = database(sqlite);
-  setPreference(db, "chat.enabled", "false");
-  setPreference(db, "calls.separate-tab", "on");
-  setPreference(db, "calls.default-screen", "calls");
   setPreference(db, "chat.presentation", '{"textSize":20}');
   const features = createFeaturePreferences(db);
 
   expect(features.getSnapshot()).toEqual({
-    enabled: { chats: false, calls: true, social: false },
+    enabled: { chats: true, calls: true, social: false },
     layout: {
-      primaryOrder: ["calls", "chats", "people"],
-      separateCalls: true,
+      primaryOrder: ["chats", "people", "calls"],
+      separateCalls: false,
       socialPlacement: "after",
-      launch: "calls",
+      launch: "chats",
     },
   });
-  for (const key of [
-    "chat.enabled",
-    "calls.separate-tab",
-    "calls.default-screen",
-  ])
-    expect(preference(db, key)).toBeNull();
+  features.setEnabled("chats", false);
+  expect(createFeaturePreferences(db).getSnapshot().enabled.chats).toBe(false);
   expect(preference(db, "chat.presentation")).toBe('{"textSize":20}');
 });
 

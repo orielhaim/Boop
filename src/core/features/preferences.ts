@@ -1,6 +1,5 @@
 import { preference, setPreference } from "@/db/queries";
 import * as schema from "@/db/schema";
-import { inArray } from "drizzle-orm";
 import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
@@ -39,11 +38,6 @@ const defaultLayout: FeatureLayout = {
 };
 const defaultEnabled = { chats: true, calls: true, social: false };
 const key = "features.configuration";
-const legacy = {
-  chats: "chat.enabled",
-  separateCallsTab: "calls.separate-tab",
-  launch: "calls.default-screen",
-};
 const recoverConfiguration = z
   .object({
     enabled: z
@@ -72,7 +66,8 @@ const recoverConfiguration = z
   })
   .catch({ enabled: defaultEnabled, layout: defaultLayout });
 
-function readConfiguration(raw: string): FeatureConfiguration {
+function readConfiguration(raw: string | null): FeatureConfiguration {
+  if (raw === null) return { enabled: defaultEnabled, layout: defaultLayout };
   let saved: unknown;
   try {
     saved = JSON.parse(raw);
@@ -83,36 +78,7 @@ function readConfiguration(raw: string): FeatureConfiguration {
 export function createFeaturePreferences<Result>(
   db: BaseSQLiteDatabase<"sync", Result, typeof schema>,
 ) {
-  const stored = preference(db, key);
-  let current =
-    stored === null
-      ? db.transaction((tx) => {
-          const separateCalls =
-            preference(tx, legacy.separateCallsTab) === "on";
-          const startsWithCalls = preference(tx, legacy.launch) === "calls";
-          const initial: FeatureConfiguration = {
-            enabled: {
-              ...defaultEnabled,
-              chats: preference(tx, legacy.chats) !== "false",
-            },
-            layout: {
-              ...defaultLayout,
-              separateCalls,
-              launch: startsWithCalls ? "calls" : "chats",
-              primaryOrder: separateCalls
-                ? startsWithCalls
-                  ? ["calls", "chats", "people"]
-                  : ["chats", "calls", "people"]
-                : defaultLayout.primaryOrder,
-            },
-          };
-          setPreference(tx, key, JSON.stringify(initial));
-          tx.delete(schema.settings)
-            .where(inArray(schema.settings.key, Object.values(legacy)))
-            .run();
-          return initial;
-        })
-      : readConfiguration(stored);
+  let current = readConfiguration(preference(db, key));
   const listeners = new Set<() => void>();
 
   function save(next: FeatureConfiguration) {

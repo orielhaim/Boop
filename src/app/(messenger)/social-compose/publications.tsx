@@ -178,7 +178,7 @@ export default function SocialPublicationsRoute() {
           {mayRetry(item.state) ? (
             <Action
               variant="soft"
-              disabled={working === item.token}
+              disabled={working !== undefined}
               onPress={() => void update(item, "retry_publication")}
             >
               {working === item.token
@@ -189,7 +189,7 @@ export default function SocialPublicationsRoute() {
           {mayCancel(item.state) ? (
             <Action
               variant="soft"
-              disabled={working === item.token}
+              disabled={working !== undefined}
               onPress={() => void confirmCancel(item)}
             >
               {t("composer.cancelPublication")}

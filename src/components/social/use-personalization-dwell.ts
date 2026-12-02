@@ -28,18 +28,13 @@ export function useSocialPersonalizationDwell(
     : undefined;
 
   useLayoutEffect(() => {
-    if (
-      !targetKind ||
-      !targetValue ||
-      !session ||
-      !eligible ||
-      AppState.currentState !== "active"
-    )
-      return;
+    if (!targetKind || !targetValue || !session || !eligible) return;
     const key = `${session.generation}:${targetKind}:${targetValue}`;
     if (recorded.current === key) return;
     const controller = new AbortController();
-    const timer = setTimeout(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const record = () => {
+      timer = undefined;
       if (
         AppState.currentState !== "active" ||
         social.getState().session !== session
@@ -65,8 +60,19 @@ export function useSocialPersonalizationDwell(
                 foreground_seconds: 8,
               };
       void socialAction(session, action, controller.signal).catch(() => {});
-    }, dwellMs);
+    };
+    const update = (state: typeof AppState.currentState) => {
+      if (state !== "active") {
+        clearTimeout(timer);
+        timer = undefined;
+      } else if (timer === undefined && recorded.current !== key) {
+        timer = setTimeout(record, dwellMs);
+      }
+    };
+    const subscription = AppState.addEventListener("change", update);
+    update(AppState.currentState);
     return () => {
+      subscription.remove();
       clearTimeout(timer);
       controller.abort();
     };

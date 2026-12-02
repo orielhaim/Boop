@@ -431,10 +431,15 @@ export function SocialFeed({
   const [scrollRequest, setScrollRequest] = useState<ScrollRequest>();
   const handledScroll = useRef<ScrollRequest>(undefined);
   const initializedThread = useRef<string | null>(null);
+  const interruptedThread = useRef<string | null>(null);
+  const initialScroll = useRef<{ key: string }>(undefined);
   const revealedReply = useRef<string | undefined>(undefined);
   const info = snapshot?.info;
   const context = info?.thread;
   const focusId = context?.focus_id;
+  const threadScrollKey = focusId
+    ? `${snapshot?.revision.generation}:${focusId}`
+    : null;
   const hasAncestors = Boolean(context?.ancestors.length);
   const posts = snapshot?.posts ?? noPosts;
   const selectedPost = focusId
@@ -551,9 +556,11 @@ export function SocialFeed({
     if (!active || !snapshot || !list.current) return;
     const firstFocus =
       !reply &&
-      focusId &&
+      threadScrollKey &&
       hasAncestors &&
-      initializedThread.current !== focusId;
+      initializedThread.current !== threadScrollKey &&
+      interruptedThread.current !== threadScrollKey &&
+      initialScroll.current?.key !== threadScrollKey;
     const request =
       scrollRequest?.revision.generation === snapshot.revision.generation
         ? scrollRequest
@@ -567,9 +574,12 @@ export function SocialFeed({
     )
       return;
     if (!posts.some(({ id }) => id === target)) return;
-    if (firstFocus && !request) initializedThread.current = focusId;
+    const attempt =
+      firstFocus && !request ? { key: threadScrollKey } : undefined;
+    initialScroll.current = attempt;
     handledScroll.current = request;
-    const position = list.current.scrollToKey({
+    const scroller = list.current;
+    const position = scroller.scrollToKey({
       key: target,
       animated: false,
       viewPosition: 0,
@@ -581,11 +591,47 @@ export function SocialFeed({
           current === request ? undefined : current,
         );
       });
-  }, [active, hasAncestors, focusId, posts, reply, scrollRequest, snapshot]);
+    else if (attempt)
+      void position.then(() => {
+        if (initialScroll.current !== attempt) return;
+        initialScroll.current = undefined;
+        const anchor = scroller.anchorVisibleContent({
+          key: target,
+          hold: false,
+        });
+        if (!anchor || list.current !== scroller) return;
+        const { distanceFromEnd, scrollLength } = scroller.getState();
+        if (
+          Math.abs(anchor.offset) <= 1 ||
+          (distanceFromEnd <= 1 &&
+            anchor.offset < 0 &&
+            -anchor.offset < scrollLength)
+        )
+          initializedThread.current = attempt.key;
+      });
+  }, [
+    active,
+    hasAncestors,
+    focusId,
+    posts,
+    reply,
+    scrollRequest,
+    snapshot,
+    threadScrollKey,
+  ]);
 
   useLayoutEffect(() => {
-    if (!active) list.current?.cancelScroll();
-  }, [active]);
+    if (!active) return;
+    const scroller = list.current;
+    return () => {
+      initialScroll.current = undefined;
+      scroller?.cancelScroll();
+    };
+  }, [active, threadScrollKey]);
+  const interruptInitialScroll = useCallback(() => {
+    interruptedThread.current = threadScrollKey;
+    initialScroll.current = undefined;
+  }, [threadScrollKey]);
 
   const refresh = useCallback(async () => {
     if (refreshing) return;
@@ -842,14 +888,15 @@ export function SocialFeed({
       </>
     );
   }, [header, missingAncestry, statusText, t]);
+  const stableHeader = profileFeed || feed?.kind === "discover";
   const rows = useMemo(
     (): FeedRow[] =>
       !postRows.length
         ? noRows
-        : !profileFeed && headerContent
+        : !stableHeader && headerContent
           ? [{ kind: "header", content: headerContent }, ...postRows]
           : postRows,
-    [headerContent, postRows, profileFeed],
+    [headerContent, postRows, stableHeader],
   );
 
   return (
@@ -875,6 +922,9 @@ export function SocialFeed({
           recycleItems
           maintainVisibleContentPosition={anchorConfig}
           onFirstVisibleItemChanged={onFirstVisibleItemChanged}
+          onScrollBeginDrag={
+            threadScrollKey ? interruptInitialScroll : undefined
+          }
           onScroll={onScroll}
           scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
@@ -884,7 +934,7 @@ export function SocialFeed({
             { paddingBottom: space.xl + (tab ? dockClearance : 0) },
           ]}
           ListHeaderComponent={
-            profileFeed || !posts.length ? headerContent : undefined
+            stableHeader || !posts.length ? headerContent : undefined
           }
           ListEmptyComponent={
             homeLoading ? (

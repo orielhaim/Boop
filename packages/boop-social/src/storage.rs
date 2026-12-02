@@ -909,13 +909,13 @@ impl AccountStore {
     }
 
     pub(crate) fn reset_cache(&mut self, cache_mib: u32) -> Result<(), SocialError> {
+        crate::media_cache::clear(self)?;
         crate::sync::clear_coverage(&self.private)?;
         crate::routing::clear_discovery(&self.private)?;
         self.invalidate_cache()?;
         self.reset_epoch = self.cache_epoch();
         drop(self.public.take());
         clear_public_files(&self.directory)?;
-        crate::media_cache::clear(self)?;
         self.public = Some(PublicStore::open(
             &self.directory.join(PUBLIC),
             cache_mib,
@@ -1448,6 +1448,28 @@ mod tests {
                     .enabled()
             );
         }
+    }
+
+    #[test]
+    fn media_cache_reset_failure_keeps_public_store_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::generate();
+        let mut store = AccountStore::open(
+            dir.path(),
+            &keys.public_key().to_hex(),
+            Zeroizing::new(vec![42; 32]),
+            16,
+        )
+        .unwrap();
+        let epoch = store.cache_epoch();
+        store
+            .private
+            .execute("DROP TABLE public_media_cache", [])
+            .unwrap();
+
+        assert!(store.reset_cache(16).is_err());
+        assert_eq!(store.cache_epoch(), epoch);
+        assert!(store.read_view().is_ok());
     }
 
     #[tokio::test]

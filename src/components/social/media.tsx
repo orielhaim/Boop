@@ -357,6 +357,7 @@ function ActiveGallery({
   );
   const [opened, setOpened] = useState<number>();
   const videoPositions = useRef(new Map<string, number>());
+  const audioPositions = useRef(new Map<number, number>());
   const publish = useCallback((index: number, item: GalleryMedia) => {
     setMedia((current) =>
       item.kind === "loading" && current.get(index)?.kind === "loading"
@@ -394,6 +395,7 @@ function ActiveGallery({
               media={media.get(index)}
               viewerOpen={opened !== undefined}
               videoPositions={videoPositions}
+              audioPosition={{ positions: audioPositions, index }}
               onLoad={() => load(index)}
               onOpen={() => open(index)}
             />
@@ -414,6 +416,7 @@ function ActiveGallery({
               selected={selected}
               load={() => load(index)}
               videoPositions={videoPositions}
+              audioPosition={{ positions: audioPositions, index }}
             />
           )}
           onClose={() => setOpened(undefined)}
@@ -504,6 +507,7 @@ function GalleryTile({
   media,
   viewerOpen,
   videoPositions,
+  audioPosition,
   onLoad,
   onOpen,
 }: {
@@ -512,6 +516,7 @@ function GalleryTile({
   media: GalleryMedia | undefined;
   viewerOpen: boolean;
   videoPositions: VideoPositions;
+  audioPosition: AudioPosition;
   onLoad: () => void;
   onOpen: () => void;
 }) {
@@ -540,7 +545,12 @@ function GalleryTile({
   if (!viewerOpen && media.mime.startsWith("audio/")) {
     return (
       <View style={mediaStyles.loaded}>
-        <LoadedAudio uri={media.uri} alt={attachment.alt} compact={compact} />
+        <LoadedAudio
+          uri={media.uri}
+          alt={attachment.alt}
+          compact={compact}
+          position={audioPosition}
+        />
         <MediaExpandButton onPress={onOpen} label={t("media.openGallery")} />
       </View>
     );
@@ -584,12 +594,14 @@ function GallerySlide({
   selected,
   load,
   videoPositions,
+  audioPosition,
 }: {
   attachment: SocialAttachment;
   media: GalleryMedia | undefined;
   selected: boolean;
   load: () => void;
   videoPositions: VideoPositions;
+  audioPosition: AudioPosition;
 }) {
   const { t } = useTranslation("social");
   const { colors } = useTheme();
@@ -642,7 +654,12 @@ function GallerySlide({
     return (
       <View style={mediaStyles.viewerPlaceholder}>
         <View style={mediaStyles.viewerAudio}>
-          <LoadedAudio uri={media.uri} alt={attachment.alt} compact={false} />
+          <LoadedAudio
+            uri={media.uri}
+            alt={attachment.alt}
+            compact={false}
+            position={audioPosition}
+          />
         </View>
       </View>
     );
@@ -929,19 +946,64 @@ function MediaExpandButton({
   );
 }
 
+type AudioPosition = {
+  positions: RefObject<Map<number, number>>;
+  index: number;
+};
+
 function LoadedAudio({
   uri,
   alt,
   compact,
+  position,
 }: {
   uri: string;
   alt?: string | null;
   compact: boolean;
+  position?: AudioPosition;
 }) {
   const { t } = useTranslation("social");
   const { colors } = useTheme();
   const player = useAudioPlayer(uri);
   const status = useAudioPlayerStatus(player);
+  const positions = position?.positions;
+  const index = position?.index;
+  const [restoredPlayer, setRestoredPlayer] = useState<typeof player>();
+  const restoration = useRef<{ started: boolean; ready: boolean }>(undefined);
+  useLayoutEffect(() => {
+    if (!positions || index === undefined) return;
+    const state = { started: false, ready: false };
+    restoration.current = state;
+    return () => {
+      restoration.current = undefined;
+      player.pause();
+      if (state.ready) positions.current.set(index, player.currentTime);
+    };
+  }, [index, player, positions]);
+  useLayoutEffect(() => {
+    const state = restoration.current;
+    if (
+      !positions ||
+      index === undefined ||
+      !status.isLoaded ||
+      !state ||
+      state.started
+    )
+      return;
+    state.started = true;
+    const restore = async () => {
+      const seconds = positions.current.get(index) ?? 0;
+      try {
+        if (seconds > 0) await player.seekTo(seconds);
+      } finally {
+        if (restoration.current === state) {
+          state.ready = true;
+          setRestoredPlayer(player);
+        }
+      }
+    };
+    void restore().catch(() => {});
+  }, [index, player, positions, status.isLoaded]);
   return (
     <View
       style={[
@@ -952,6 +1014,7 @@ function LoadedAudio({
     >
       <Pressable
         accessibilityRole="button"
+        disabled={position !== undefined && restoredPlayer !== player}
         accessibilityLabel={status.playing ? t("media.pause") : t("media.play")}
         onPress={() => (status.playing ? player.pause() : player.play())}
         style={mediaStyles.audioButton}

@@ -90,7 +90,8 @@ class BoopMarmotModule : Module() {
   private val socialMedia = SocialMediaRegistry<PublicMediaDownload>(release = PublicMediaDownload::release)
   private val socialCancellations = ConcurrentHashMap<String, SocialCancellation>()
   private val socialCancellationLock = Any()
-  @Volatile private var socialBridgeSession: SocialSession? = null
+  private data class SocialBridgeSession(val token: String, val session: SocialSession)
+  @Volatile private var socialBridgeSession: SocialBridgeSession? = null
   private var socialOwnerClosing = false // Guarded by this@BoopMarmotModule.
   private var marmotRuntime: Marmot? = null
   private var identityImport: Pair<String, PreparedIdentityImport>? = null
@@ -143,19 +144,26 @@ class BoopMarmotModule : Module() {
     AsyncFunction("socialActivate") Coroutine { account: String ->
       socialProtocol {
         if (!Regex("[0-9a-f]{64}").matches(account)) throw problem("SocialInvalidArgument")
-        val opened = activateSocialForNativeOwner(account)
-        socialWindows.activate(opened.generation()).forEach { it.closeWindow() }
-        socialMedia.activate(opened.generation())
-        retireSocialCancellations()
-        socialBridgeSession = opened
-        opened.generation().toString()
+        socialLifecycle.withLock {
+          val opened = activateSocialForNativeOwner(account)
+          synchronized(socialCancellationLock) {
+            socialWindows.activate(opened.generation()).forEach { it.closeWindow() }
+            socialMedia.activate(opened.generation())
+            retireSocialCancellations()
+            SocialBridgeSession(socialBridgeGeneration.incrementAndGet().toString(), opened).also {
+              socialBridgeSession = it
+            }.token
+          }
+        }
       }
     }
     AsyncFunction("socialSetAuthorization") Coroutine { generation: String, enabled: Boolean, unlocked: Boolean ->
       socialProtocol {
-        val active = socialSession(generation)
-        setSocialAuthorizationForNativeOwner(active, enabled, unlocked)
-        if (!enabled || !unlocked) socialMedia.revoke(active.generation())
+        socialLifecycle.withLock {
+          val active = socialSession(generation)
+          socialOwner?.setAuthorization(active, enabled, unlocked)
+          if (!enabled || !unlocked) socialMedia.revoke(active.generation())
+        }
       }
     }
     AsyncFunction("socialConfigureRelays") Coroutine { generation: String, relays: List<Map<String, Any>> ->
@@ -212,13 +220,10 @@ class BoopMarmotModule : Module() {
     }
     AsyncFunction("socialRetire") Coroutine { generation: String ->
       socialProtocol {
-        val active = socialSession(generation)
-        active.invalidate()
-        socialWindows.retire(active.generation()).forEach { it.closeWindow() }
-        socialMedia.retire(active.generation())
-        retireSocialCancellations()
-        socialOwner?.retire(active.account())
-        if (socialBridgeSession === active) socialBridgeSession = null
+        socialLifecycle.withLock {
+          val active = socialSession(generation)
+          retireSocialOwner(active.account())
+        }
       }
     }
     AsyncFunction("socialOpenFeed") Coroutine { generation: String, sourceJson: String, size: Int, cancellationId: String ->
@@ -462,7 +467,9 @@ class BoopMarmotModule : Module() {
         foregroundGeneration.incrementAndGet()
       }
       socialOwner?.setForeground(false, generation)
-      socialBridgeSession?.let { socialMedia.revoke(it.generation()) }
+      synchronized(socialCancellationLock) {
+        socialBridgeSession?.let { socialMedia.revoke(it.session.generation()) }
+      }
       observations.forEach { (id, observation) ->
         if (!observation.accountScoped && observations.remove(id, observation)) observation.ticket.cancel()
       }
@@ -1937,8 +1944,12 @@ class BoopMarmotModule : Module() {
       }
       var socialShutdownSucceeded = owner == null
       try {
-        owner?.shutdown()
-        socialShutdownSucceeded = true
+        try {
+          retireSocialBridgeAccount()
+        } finally {
+          owner?.shutdown()
+          socialShutdownSucceeded = true
+        }
       } catch (error: Throwable) {
         Log.w("BoopMarmot", "Social shutdown failed", error)
       } finally {
@@ -2481,31 +2492,28 @@ class BoopMarmotModule : Module() {
     }
   }
 
-  /** Bootstrap and policy updates are native-owner APIs; no JavaScript route is registered. */
-  internal suspend fun activateSocialForNativeOwner(account: String): SocialSession {
-    return socialLifecycle.withLock {
-      val context = appContext.reactContext?.applicationContext ?: throw problem("AccountClosed")
-      withSigner(account) { Unit }
-      val owner = nativeSocialOwner()
-      val (foreground, generation) = synchronized(foregroundLock) {
-        downloadsForeground to foregroundGeneration.get()
-      }
-      val storageKey = withContext(Dispatchers.IO) { SocialStorageKey.load(context, account) }
-      try {
-        owner.activate(account, storageKey, foreground, generation)
-      } finally {
-        storageKey.fill(0)
-      }
+  /** Called with socialLifecycle held so shutdown cannot race bridge registration. */
+  private suspend fun activateSocialForNativeOwner(account: String): SocialSession {
+    val context = appContext.reactContext?.applicationContext ?: throw problem("AccountClosed")
+    withSigner(account) { Unit }
+    val owner = nativeSocialOwner()
+    val (foreground, generation) = synchronized(foregroundLock) {
+      downloadsForeground to foregroundGeneration.get()
+    }
+    val storageKey = withContext(Dispatchers.IO) { SocialStorageKey.load(context, account) }
+    return try {
+      owner.activate(account, storageKey, foreground, generation)
+    } finally {
+      storageKey.fill(0)
     }
   }
 
-  internal fun setSocialAuthorizationForNativeOwner(current: SocialSession, enabled: Boolean, unlocked: Boolean) {
-    socialOwner?.setAuthorization(current, enabled, unlocked)
-  }
-
   private suspend fun retireSocialOwner(account: String) {
-    socialOwner?.retire(account)
-    retireSocialBridgeAccount(account)
+    try {
+      retireSocialBridgeAccount(account)
+    } finally {
+      socialOwner?.retire(account)
+    }
   }
 
   private fun retireSocialCancellations() = synchronized(socialCancellationLock) {
@@ -2513,21 +2521,31 @@ class BoopMarmotModule : Module() {
     socialCancellations.clear()
   }
 
-  private fun retireSocialBridgeAccount(account: String) {
-    val active = socialBridgeSession?.takeIf { it.account() == account } ?: return
-    active.invalidate()
-    socialWindows.retire(active.generation()).forEach { it.closeWindow() }
-    socialMedia.retire(active.generation())
-    retireSocialCancellations()
-    synchronized(this) {
-      if (socialBridgeSession === active) socialBridgeSession = null
+  private fun retireSocialBridgeAccount(account: String? = null) {
+    synchronized(socialCancellationLock) {
+      val active = socialBridgeSession?.session
+      if (account != null && active?.account() != account) return
+      socialBridgeSession = null
+      retireSocialCancellations()
+      if (active != null) {
+        val generation = active.generation()
+        try {
+          active.invalidate()
+        } finally {
+          socialMedia.retire(generation)
+          socialWindows.retire(generation).forEach { window ->
+            runCatching { window.closeWindow() }
+              .onFailure { Log.w("BoopMarmot", "Social window close failed", it) }
+          }
+        }
+      }
     }
   }
 
   private fun socialSession(generation: String): SocialSession {
     val active = socialBridgeSession ?: throw problem("SocialSessionClosed")
-    if (active.generation().toString() != generation) throw problem("SocialSessionClosed")
-    return active
+    if (active.token != generation) throw problem("SocialSessionClosed")
+    return active.session
   }
 
   private fun socialPickerFile(uri: String): java.nio.file.Path {
@@ -2764,6 +2782,7 @@ class BoopMarmotModule : Module() {
   }
 
   companion object {
+    private val socialBridgeGeneration = AtomicLong()
     // Expo can create the next module while the previous module drains asynchronously.
     private val runtimeOwner = Mutex()
     private val HEX = Regex("[a-f0-9]{64}")

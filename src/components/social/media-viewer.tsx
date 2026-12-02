@@ -254,127 +254,130 @@ function ViewerContent({
           </ActionMenu>
         ) : null}
       </View>
-      {showChrome || !isImage ? (
-        <View
-          pointerEvents="box-none"
-          onLayout={(event) => setFooterHeight(event.nativeEvent.layout.height)}
-          style={[
-            styles.footer,
-            {
-              paddingBottom: insets.bottom + 12,
-              paddingLeft: insets.left,
-              paddingRight: insets.right,
-              direction: rtl ? "rtl" : "ltr",
-            },
-          ]}
-        >
-          {reduceTransparency ? (
-            <View
-              pointerEvents="none"
-              style={[StyleSheet.absoluteFillObject, styles.opaqueFooter]}
-            />
-          ) : (
-            <LinearGradient
-              pointerEvents="none"
-              colors={["transparent", "rgba(10, 11, 15, 0.70)", "#101116"]}
-              locations={[0, 0.58, 1]}
-              style={StyleSheet.absoluteFillObject}
-            />
-          )}
-          {tiles.length > 1 ? (
-            <Thumbnails
-              tiles={tiles}
-              media={media}
-              selected={selected}
-              page={page(selected)}
-              reduceMotion={reduceMotion}
-              select={setSelected}
-            />
-          ) : null}
-          <View style={styles.post}>
-            <View style={styles.authorRow}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("post.openProfile", {
-                  name: authorLabel,
-                })}
-                style={styles.author}
-                onPress={() => {
-                  onClose();
-                  openProfile();
-                }}
-              >
-                <Avatar
-                  name={authorLabel}
-                  publicKey={post.author.public_key}
-                  autoLoad={false}
-                  size="md"
-                />
-                <View style={styles.authorText}>
-                  <Ink kind="label" numberOfLines={1} style={styles.ink}>
-                    {authorLabel}
-                  </Ink>
-                  {post.author.name && post.author.name !== authorLabel ? (
-                    <Ink kind="caption" numberOfLines={1} style={styles.muted}>
-                      {post.author.name}
-                    </Ink>
-                  ) : null}
-                </View>
-              </Pressable>
-              {!post.relationship.is_self &&
-              post.relationship.follows !== null ? (
-                <SocialFollowButton
-                  publicKey={post.author.public_key}
-                  following={post.relationship.follows}
-                  media
-                />
-              ) : null}
-            </View>
-            {caption && openThread ? (
-              <Pressable accessibilityRole="button" onPress={viewPost}>
-                <Ink numberOfLines={2} style={styles.ink}>
-                  {caption}
+      <View
+        pointerEvents={showChrome || !isImage ? "box-none" : "none"}
+        accessibilityElementsHidden={!showChrome && isImage}
+        importantForAccessibility={
+          !showChrome && isImage ? "no-hide-descendants" : "auto"
+        }
+        onLayout={(event) => setFooterHeight(event.nativeEvent.layout.height)}
+        style={[
+          styles.footer,
+          !showChrome && isImage && { opacity: 0 },
+          {
+            paddingBottom: insets.bottom + 12,
+            paddingLeft: insets.left,
+            paddingRight: insets.right,
+            direction: rtl ? "rtl" : "ltr",
+          },
+        ]}
+      >
+        {reduceTransparency ? (
+          <View
+            pointerEvents="none"
+            style={[StyleSheet.absoluteFillObject, styles.opaqueFooter]}
+          />
+        ) : (
+          <LinearGradient
+            pointerEvents="none"
+            colors={["transparent", "rgba(10, 11, 15, 0.70)", "#101116"]}
+            locations={[0, 0.58, 1]}
+            style={StyleSheet.absoluteFillObject}
+          />
+        )}
+        {tiles.length > 1 ? (
+          <Thumbnails
+            tiles={tiles}
+            media={media}
+            selected={selected}
+            page={page(selected)}
+            reduceMotion={reduceMotion}
+            select={setSelected}
+          />
+        ) : null}
+        <View style={styles.post}>
+          <View style={styles.authorRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("post.openProfile", {
+                name: authorLabel,
+              })}
+              style={styles.author}
+              onPress={() => {
+                onClose();
+                openProfile();
+              }}
+            >
+              <Avatar
+                name={authorLabel}
+                publicKey={post.author.public_key}
+                autoLoad={false}
+                size="md"
+              />
+              <View style={styles.authorText}>
+                <Ink kind="label" numberOfLines={1} style={styles.ink}>
+                  {authorLabel}
                 </Ink>
-              </Pressable>
-            ) : caption ? (
+                {post.author.name && post.author.name !== authorLabel ? (
+                  <Ink kind="caption" numberOfLines={1} style={styles.muted}>
+                    {post.author.name}
+                  </Ink>
+                ) : null}
+              </View>
+            </Pressable>
+            {!post.relationship.is_self &&
+            post.relationship.follows !== null ? (
+              <SocialFollowButton
+                publicKey={post.author.public_key}
+                following={post.relationship.follows}
+                media
+              />
+            ) : null}
+          </View>
+          {caption && openThread ? (
+            <Pressable accessibilityRole="button" onPress={viewPost}>
               <Ink numberOfLines={2} style={styles.ink}>
                 {caption}
               </Ink>
-            ) : openThread ? (
-              <Pressable accessibilityRole="button" onPress={viewPost}>
-                <Ink kind="label" style={styles.ink}>
-                  {t("post.openPost")}
-                </Ink>
-              </Pressable>
-            ) : null}
-            <SocialPostInteractions
-              post={post}
-              session={session}
-              previewReaction={(reaction) => {
-                onClose();
-                previewReaction(reaction);
-              }}
-              media={{ reply, share, close: onClose }}
-            />
-            <Pressable
-              accessibilityRole="button"
-              onPress={reply}
-              style={styles.reply}
-            >
-              <Avatar
-                name={name}
-                publicKey={session.account}
-                autoLoad={false}
-                size="sm"
-              />
-              <Ink numberOfLines={1} style={styles.replyLabel}>
-                {t("media.writeReply")}
-              </Ink>
-              <Icon name="fullscreen" size={19} color={colors.onMedia} />
             </Pressable>
-          </View>
+          ) : caption ? (
+            <Ink numberOfLines={2} style={styles.ink}>
+              {caption}
+            </Ink>
+          ) : openThread ? (
+            <Pressable accessibilityRole="button" onPress={viewPost}>
+              <Ink kind="label" style={styles.ink}>
+                {t("post.openPost")}
+              </Ink>
+            </Pressable>
+          ) : null}
+          <SocialPostInteractions
+            post={post}
+            session={session}
+            previewReaction={(reaction) => {
+              onClose();
+              previewReaction(reaction);
+            }}
+            media={{ reply, share, close: onClose }}
+          />
+          <Pressable
+            accessibilityRole="button"
+            onPress={reply}
+            style={styles.reply}
+          >
+            <Avatar
+              name={name}
+              publicKey={session.account}
+              autoLoad={false}
+              size="sm"
+            />
+            <Ink numberOfLines={1} style={styles.replyLabel}>
+              {t("media.writeReply")}
+            </Ink>
+            <Icon name="fullscreen" size={19} color={colors.onMedia} />
+          </Pressable>
         </View>
-      ) : null}
+      </View>
     </View>
   );
 }

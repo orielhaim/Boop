@@ -296,6 +296,86 @@ mod tests {
     use super::*;
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys};
 
+    #[tokio::test]
+    async fn discover_scan_pages_past_an_ineligible_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let viewer = Keys::generate();
+        let other = Keys::generate();
+        let store = crate::storage::AccountStore::open(
+            directory.path(),
+            &viewer.public_key().to_hex(),
+            zeroize::Zeroizing::new(vec![42; 32]),
+            16,
+        )
+        .unwrap();
+        let public = store.public().unwrap();
+        let mut commits = public
+            .db
+            .subscribe(&[nostrdb::Filter::new().build()])
+            .unwrap()
+            .stream(&public.db)
+            .notes_per_await(1);
+        let post = |index, author: &Keys| {
+            EventBuilder::new(
+                Kind::TextNote,
+                format!("An older discussion about restoring radios {index}"),
+            )
+            .custom_created_at(Timestamp::from_secs(10_000 + index as u64))
+            .finalize(author)
+            .unwrap()
+        };
+        let eligible = post(0, &viewer);
+        public.enqueue(&eligible).unwrap();
+        for index in 1..=recommend::SCAN_LIMIT + 1 {
+            public.enqueue(&post(index, &other)).unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for _ in 0..recommend::SCAN_LIMIT + 2 {
+                futures::StreamExt::next(&mut commits).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let read = store.read_view().unwrap();
+        let query = FeedQuery {
+            filters: vec![recommend::post_filter()],
+            network_filters: Vec::new(),
+            has_private_members: false,
+            authority: None,
+            graph_inputs: Vec::new(),
+            network: FeedNetwork::Discovery,
+            next_expiration: None,
+        };
+        let operation = Operation::background(&tokio_util::sync::CancellationToken::new(), None);
+        let mut cursor = None;
+        assert!(
+            query
+                .scan_page(
+                    &read,
+                    &operation,
+                    PageSelection::Before(None),
+                    recommend::SAMPLE_LIMIT,
+                    &BTreeSet::new(),
+                    &mut cursor,
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert!(cursor.is_some());
+        let older = query
+            .page(
+                &read,
+                &operation,
+                PageSelection::Before(cursor),
+                recommend::SAMPLE_LIMIT,
+            )
+            .unwrap();
+        assert_eq!(
+            older.iter().map(|(key, _)| key.id).collect::<Vec<_>>(),
+            vec![eligible.id]
+        );
+    }
+
     #[test]
     fn private_follow_members_stay_out_of_network_filters() {
         let public_member = Keys::generate().public_key();
@@ -740,11 +820,10 @@ impl FeedQuery {
                             Err(error) => return ControlFlow::Break(Err(error)),
                         }
                     }
-                    if self.network == FeedNetwork::Discovery && !read.in_close_circle(event.pubkey)
-                    {
-                        match read.recommendation_engagement(&event) {
-                            Ok(observed) if read.discover_eligible(&event, observed) => {}
-                            Ok(_) => return ControlFlow::Continue(Ok(())),
+                    if self.network == FeedNetwork::Discovery {
+                        match recommend::eligible(read, &event) {
+                            Ok(true) => {}
+                            Ok(false) => return ControlFlow::Continue(Ok(())),
                             Err(error) => return ControlFlow::Break(Err(error)),
                         }
                     }

@@ -342,6 +342,11 @@ impl PartialEq for RankBound {
 
 impl Eq for RankBound {}
 
+pub(crate) fn eligible(read: &ReadView<'_>, event: &Event) -> Result<bool, SocialError> {
+    Ok(read.in_close_circle(event.pubkey)
+        || read.discover_eligible(event, read.recommendation_engagement(event)?))
+}
+
 pub(crate) fn retain_eligible(
     read: &ReadView<'_>,
     rows: &mut Vec<(Key, Event)>,
@@ -350,10 +355,7 @@ pub(crate) fn retain_eligible(
     let mut retained = Vec::with_capacity(rows.len());
     for row in std::mem::take(rows) {
         operation.check()?;
-        let event = &row.1;
-        if read.in_close_circle(event.pubkey)
-            || read.discover_eligible(event, read.recommendation_engagement(event)?)
-        {
+        if eligible(read, &row.1)? {
             retained.push(row);
         }
     }
