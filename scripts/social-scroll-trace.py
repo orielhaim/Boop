@@ -3,9 +3,11 @@
 import argparse
 import csv
 import json
+import re
 from collections import Counter
 from math import ceil
 from pathlib import Path
+
 
 def query_rows(processor, sql):
     return [row.__dict__ for row in processor.query(sql)]
@@ -158,6 +160,26 @@ def main():
     frame_report = (args.directory / "frames.txt").read_text(encoding="utf-8-sig")
     start = int(frame_report.split("Stats since: ", 1)[1].split("ns", 1)[0])
     output = {"graphics_stages": graphics_stages(frame_report)}
+    jank = re.search(r"^Janky frames: (\d+) \(([\d.]+)%\)", frame_report, re.MULTILINE)
+    rendered = re.search(r"^Total frames rendered: (\d+)", frame_report, re.MULTILINE)
+    if jank and rendered:
+        output["gfxinfo"] = {
+            "frames": int(rendered[1]),
+            "janky_frames": int(jank[1]),
+            "janky_percent": float(jank[2]),
+        }
+    output["memory"] = {}
+    for step in ("before", "after"):
+        path = args.directory / f"memory-{step}.txt"
+        if not path.exists():
+            continue
+        memory = path.read_text(encoding="utf-8-sig")
+        totals = re.search(r"TOTAL PSS:\s+(\d+)\s+TOTAL RSS:\s+(\d+)", memory)
+        if totals:
+            output["memory"][step] = {
+                "pss_mib": round(int(totals[1]) / 1024, 1),
+                "rss_mib": round(int(totals[2]) / 1024, 1),
+            }
     trace = args.directory / "scroll.pftrace"
     if not trace.exists():
         print(json.dumps(output, indent=2))

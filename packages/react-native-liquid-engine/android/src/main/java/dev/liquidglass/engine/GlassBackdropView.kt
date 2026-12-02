@@ -31,8 +31,10 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
       invalidate()
     }
   private var sourceRoot: View? = null
-  internal val recording = if (Build.VERSION.SDK_INT >= 33) RenderNode("Glass source") else null
-  private val childrenRecording = if (Build.VERSION.SDK_INT >= 33) RenderNode("Glass source children") else null
+  private var recordedBackground = false
+  internal var recording: RenderNode? = null
+    private set
+  private var childrenRecording: RenderNode? = null
   private val consumers = LinkedHashSet<GlassOpticsView>()
 
   fun acquire(consumer: GlassOpticsView) {
@@ -73,35 +75,41 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
   }
 
   override fun dispatchDraw(canvas: Canvas) {
-    val node = recording
-    val children = childrenRecording
-    if (node == null || children == null || !canvas.isHardwareAccelerated || width <= 0 || height <= 0 ||
+    if (Build.VERSION.SDK_INT < 33 || !canvas.isHardwareAccelerated || width <= 0 || height <= 0 ||
         consumers.isEmpty() || !allowsGlass(modules)) {
       discardRecording()
       super.dispatchDraw(canvas)
       return
     }
 
+    val node = recording ?: RenderNode("Glass source").also { recording = it }
+    val children = childrenRecording ?: RenderNode("Glass source children").also {
+      it.setClipToBounds(false)
+      childrenRecording = it
+    }
     Trace.beginSection("Boop/Glass/recordSource")
+    val newlyAvailable = !node.hasDisplayList()
     try {
       children.setPosition(0, 0, width, height)
-      // Match ViewGroup dispatch, whose children can draw beyond this view's bounds.
-      children.setClipToBounds(false)
       val target = children.beginRecording()
       try {
         super.dispatchDraw(target)
       } finally {
         children.endRecording()
       }
-      node.setPosition(0, 0, width, height)
-      val sample = node.beginRecording()
-      try {
-        // View.draw already paints the background on the display canvas.
-        // Include it only in the sampled version of the source.
-        background?.draw(sample)
-        sample.drawRenderNode(children)
-      } finally {
-        node.endRecording()
+      val background = background
+      if (newlyAvailable || node.width != width || node.height != height ||
+          recordedBackground || background != null) {
+        node.setPosition(0, 0, width, height)
+        val sample = node.beginRecording()
+        try {
+          // View.draw already paints the background on the display canvas.
+          background?.draw(sample)
+          sample.drawRenderNode(children)
+        } finally {
+          node.endRecording()
+        }
+        recordedBackground = background != null
       }
     } finally {
       Trace.endSection()
@@ -111,20 +119,25 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
     canvas.clipRect(0, 0, 0, 0)
     canvas.drawRenderNode(node)
     canvas.restoreToCount(save)
-    for (consumer in consumers) consumer.sourceRecorded()
+    // Consumers that are already drawing this node see updated descendants through HWUI.
+    // Only views that previously drew a fallback need to rebuild their display list.
+    if (newlyAvailable) for (consumer in consumers) consumer.sourceAvailabilityChanged()
   }
 
   override fun onDetachedFromWindow() {
     unregister()
     discardRecording()
-    for (consumer in consumers) consumer.sourceRecorded()
     consumers.clear()
     super.onDetachedFromWindow()
   }
 
   private fun discardRecording() {
-    recording?.discardDisplayList()
+    val node = recording ?: return
+    node.discardDisplayList()
     childrenRecording?.discardDisplayList()
+    recording = null
+    childrenRecording = null
+    for (consumer in consumers) consumer.sourceAvailabilityChanged()
   }
 }
 

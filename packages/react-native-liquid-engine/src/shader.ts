@@ -35,6 +35,7 @@ uniform float3 lightA;
 uniform float3 lightB;
 uniform int usesShapeMaterials;
 uniform float4 shapeMaterials[48];
+const bool translucent = false;
 
 ${liquidContours}
 
@@ -58,24 +59,35 @@ float contour(float2 p, float4 rect, float4 radii, float4 transform) {
   return edge + min(max(d.x, d.y), 0.0) - radius;
 }
 
-float3 field(float2 p) {
+float4 field(float2 p) {
   float d = contour(p, shapeRect[0], shapeRadii[0], shapeTransform[0]);
-  float2 center = shapeRect[0].xy;
+  float3 profile = shapeRect[0].xyw;
   for (int i = 1; i < 8; ++i) {
     if (i >= shapeCount) break;
     float next = contour(p, shapeRect[i], shapeRadii[i], shapeTransform[i]);
     if (mergeRadius <= 0.0) {
       if (next < d) {
         d = next;
-        center = shapeRect[i].xy;
+        profile = shapeRect[i].xyw;
       }
     } else {
       float mixRatio = unionWeight(d, next, mergeRadius);
       d = smoothUnion(d, next, mergeRadius, mixRatio);
-      center = mix(shapeRect[i].xy, center, mixRatio);
+      profile = mix(shapeRect[i].xyw, profile, mixRatio);
     }
   }
-  return float3(d, p - center);
+  return float4(d, p - profile.xy, profile.z);
+}
+
+float fieldDistance(float2 p) {
+  float d = contour(p, shapeRect[0], shapeRadii[0], shapeTransform[0]);
+  for (int i = 1; i < 8; ++i) {
+    if (i >= shapeCount) break;
+    float next = contour(p, shapeRect[i], shapeRadii[i], shapeTransform[i]);
+    d = mergeRadius <= 0.0 ? min(d, next)
+                         : smoothUnion(d, next, mergeRadius, unionWeight(d, next, mergeRadius));
+  }
+  return d;
 }
 
 struct Material {
@@ -117,24 +129,25 @@ half3 sampleBackdrop(float2 p) {
   return source.rgb + half3(fallback.rgb) * (1.0 - source.a);
 }
 
-half3 frost(float2 p, float radius) {
-  if (radius <= 0.01) return sampleBackdrop(p);
+half3 frost(float2 p, float radius, half3 center) {
+  if (radius <= 0.01) return center;
   float2 x = float2(radius * 0.56, 0.0);
   float2 y = x.yx;
-  return sampleBackdrop(p) * 0.28 + (sampleBackdrop(p + x) + sampleBackdrop(p - x)
+  return center * 0.28 + (sampleBackdrop(p + x) + sampleBackdrop(p - x)
        + sampleBackdrop(p + y) + sampleBackdrop(p - y)) * 0.12
        + (sampleBackdrop(p + x + y) + sampleBackdrop(p - x + y)
        + sampleBackdrop(p + x - y) + sampleBackdrop(p - x - y)) * 0.06;
 }
 
 float diffuse(float2 n, float2 p, float3 light) {
+  if (light.z == 0.0) return 0.0;
   float2 ray = light.xy - p;
   return max(dot(n, ray / max(length(ray), 0.001)), 0.0) * light.z;
 }
 
 half4 main(float2 p) {
   if (shapeCount == 0) return refractContent != 0 ? backdrop.eval(p) : half4(0.0);
-  float3 sd = field(p);
+  float4 sd = field(p);
   Material m = materialAt(p);
   float coverage = 1.0 - smoothstep(-extras.y, extras.y, sd.x);
   if (coverage <= 0.0) {
@@ -143,12 +156,37 @@ half4 main(float2 p) {
     return half4(0.0, 0.0, 0.0, m.finish.y * shadow * shadow);
   }
 
-  float2 gradient = float2(field(p + float2(extras.y, 0.0)).x - field(p - float2(extras.y, 0.0)).x,
-                           field(p + float2(0.0, extras.y)).x - field(p - float2(0.0, extras.y)).x);
-  float2 normal = gradient / max(length(gradient), 0.0001);
   float depth = clamp(-sd.x / max(m.optics.z, 0.001), 0.0, 1.0);
   float slope = (1.0 - depth) * (1.0 - depth);
   float bend = m.optics.y * m.optics.w * slope;
+  float rim = 1.0 - smoothstep(0.0, max(m.lighting.z, 0.001), abs(sd.x));
+  bool needsNormal = (!translucent && bend != 0.0) ||
+    (refractContent == 0 && (lightA.z != 0.0 || lightB.z != 0.0) &&
+    (m.lighting.x * rim != 0.0 || (m.lighting.y + m.finish.x) * slope != 0.0));
+  float2 normal = float2(0.0);
+  if (needsNormal) {
+    float2 dx = float2(extras.y, 0.0);
+    float2 dy = dx.yx;
+    float2 gradient = float2(fieldDistance(p + dx) - fieldDistance(p - dx),
+                             fieldDistance(p + dy) - fieldDistance(p - dy));
+    normal = gradient / max(length(gradient), 0.0001);
+  }
+  if (translucent) {
+    float height = clamp(0.5 + 0.5 * sd.z / max(sd.w, 0.001), 0.0, 1.0);
+    float sheen = (1.0 - height) * (1.0 - height);
+    float lit = diffuse(normal, p, lightA) + diffuse(normal, p, lightB);
+    float glint = m.lighting.y * pow(min(lit, 1.0), 8.0) * slope * 0.48;
+    float reflection = m.lighting.x * rim * (m.lighting.w + 0.38 * lit);
+    float inside = m.finish.x * slope * (1.0 - min(lit, 1.0)) * 0.42;
+    float coat = mix(0.26, 0.94, m.tint.a);
+    float3 base = mix(fallback.rgb, m.tint.rgb, min(m.tint.a * 2.0, 1.0));
+    base *= 1.0 - inside - 0.04 * height;
+    float highlight = clamp(0.075 * sheen + reflection + glint, 0.0, 0.72);
+    float alpha = coverage * m.extras.w;
+    return half4(mix(clamp(base, 0.0, 1.0) * coat, float3(1.0), highlight) * alpha,
+                 mix(coat, 1.0, highlight) * alpha);
+  }
+
   // Magnification follows the center, so it stays continuous where the rim normal flips.
   float2 radial = sd.yz;
   float zoom = m.extras.x * (1.0 - slope) * min(1.0, m.optics.z / max(length(radial), 0.001));
@@ -168,10 +206,11 @@ half4 main(float2 p) {
     half3 rgb = half3(red.r, green.g, blue.b) + half3(fallback.rgb) * (alpha - channelAlpha);
     return mix(original, half4(rgb, alpha), coverage * m.extras.w);
   }
-  half3 rgb = frost(samplePoint, m.optics.x);
+  half3 center = sampleBackdrop(samplePoint);
+  half3 rgb = frost(samplePoint, m.optics.x, center);
   if (m.finish.w > 0.0 && abs(bend) > 0.01) {
-    rgb.r += sampleBackdrop(samplePoint + spread).r - sampleBackdrop(samplePoint).r;
-    rgb.b += sampleBackdrop(samplePoint - spread).b - sampleBackdrop(samplePoint).b;
+    rgb.r += sampleBackdrop(samplePoint + spread).r - center.r;
+    rgb.b += sampleBackdrop(samplePoint - spread).b - center.b;
   }
 
   float gray = dot(float3(rgb), float3(0.2126, 0.7152, 0.0722));
@@ -182,10 +221,10 @@ half4 main(float2 p) {
   rgb = mix(rgb, half3(m.tint.rgb), m.tint.a);
 
   float lit = diffuse(normal, p, lightA) + diffuse(normal, p, lightB);
-  float rim = 1.0 - smoothstep(0.0, max(m.lighting.z, 0.001), abs(sd.x));
   float reflection = m.lighting.x * rim * (m.lighting.w + 0.38 * lit);
   float glint = m.lighting.y * pow(min(lit, 1.0), 8.0) * slope * 0.48;
-  float grain = (fract(sin(dot(floor(p / extras.y), float2(12.9898, 78.233))) * 43758.5453) - 0.5) * m.finish.z;
+  float grain = m.finish.z == 0.0 ? 0.0 :
+    (fract(sin(dot(floor(p / extras.y), float2(12.9898, 78.233))) * 43758.5453) - 0.5) * m.finish.z;
   rgb *= 1.0 - m.finish.x * slope * (1.0 - min(lit, 1.0)) * 0.42;
   rgb += half3(reflection + glint + grain);
   float alpha = coverage * m.extras.w;

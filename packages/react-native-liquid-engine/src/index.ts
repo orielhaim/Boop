@@ -9,6 +9,7 @@ export {
 export type {
   GlassContentLensProps,
   GlassRendererProps,
+  GlassRenderingMode,
   GlassSurfaceProps,
 } from "./components";
 export { MAX_GLASS_SHAPES, smoothUnion, stretchGlassShape } from "./geometry";

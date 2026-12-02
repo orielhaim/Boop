@@ -13,7 +13,13 @@ import {
   useRef,
   useState,
 } from "react";
-import { Keyboard, Pressable, useWindowDimensions, View } from "react-native";
+import {
+  Keyboard,
+  Platform,
+  Pressable,
+  useWindowDimensions,
+  View,
+} from "react-native";
 import {
   useAnimatedScrollHandler,
   useComposedEventHandler,
@@ -158,6 +164,7 @@ export default function SocialHome() {
           </CompactHeader>
           <View style={styles.feedTabs}>
             <GlassSegmentedControl
+              mode={Platform.OS === "android" ? "translucent" : undefined}
               style={styles.feedSegments}
               value={selected}
               onValueChange={change}

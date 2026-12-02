@@ -30,7 +30,12 @@ abstract class GenerateGlassShader extends DefaultTask {
     def glass = shaderSource.get().asFile.getText('UTF-8')
     def contours = template(glass, 'liquidContours')
     def absorption = absorptionSource.get().asFile.getText('UTF-8')
-    writeShader('dev.liquidglass.engine.agsl', template(glass, 'glassShader'), contours)
+    def optics = template(glass, 'glassShader')
+    writeShader('dev.liquidglass.engine.agsl', optics, contours)
+    writeShader('dev.liquidglass.translucent.agsl', optics
+      .replace('const bool translucent = false;', 'const bool translucent = true;')
+      .replace('uniform shader backdrop;', 'half4 transparentInput(float2 p) { return half4(0.0); }')
+      .replace('backdrop.eval(', 'transparentInput('), contours)
     writeShader('dev.liquidglass.absorption.agsl', template(absorption, 'absorptionShader'), contours)
   }
 

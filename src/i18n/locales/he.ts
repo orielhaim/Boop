@@ -1181,6 +1181,7 @@ export const he = {
       pattern: "דוגמת הרקע",
       stress: "שמונה צורות",
       backend: "תצוגת Skia",
+      translucent: "זכוכית שקופה למחצה",
       frames: "מדידת קצב פריימים",
       theme: "רקע כהה",
       decrease: "הפחתה",

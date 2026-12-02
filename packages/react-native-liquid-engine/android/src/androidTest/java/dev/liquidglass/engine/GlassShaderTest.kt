@@ -19,10 +19,70 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GlassShaderTest {
-  private fun shader(): RuntimeShader {
+  private fun shader(translucent: Boolean = false): RuntimeShader {
     val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
-    return assets.open("dev.liquidglass.engine.agsl").bufferedReader().use {
+    val file = if (translucent) "dev.liquidglass.translucent.agsl" else "dev.liquidglass.engine.agsl"
+    return assets.open(file).bufferedReader().use {
       RuntimeShader(it.readText())
+    }
+  }
+
+  @Test
+  fun translucentMaterialCompositesWithoutInputAndPreservesFusion() {
+    val split = render(0f, 0f, translucent = true)
+    val merged = render(32f, 0f, translucent = true)
+    assertEquals(0, split[0][3])
+    assertTrue("The settled material must transmit the destination", split[1][3] in 40..220)
+    assertTrue("The same smooth union must join the translucent surfaces", merged[0][3] in 40..220)
+    assertEquals("Changing optical displacement cannot change source-free pixels",
+      merged, render(32f, 2f, translucent = true))
+    assertTrue("The exposed edge must reflect more light than the bridge", merged[1][0] > merged[0][0])
+  }
+
+  @Test
+  fun retainedOpticalRegionReadsNewSourceDisplayLists() {
+    val renderer = HardwareRenderer()
+    val source = RenderNode("Test live source")
+    val sample = RenderNode("Test retained sampling wrapper")
+    val optic = RenderNode("Test retained glass")
+    val root = RenderNode("Test live source and glass")
+    try {
+      ImageReader.newInstance(96, 48, PixelFormat.RGBA_8888, 2).use { reader ->
+        source.setPosition(0, 0, 48, 48)
+        sample.setPosition(0, 0, 48, 48)
+        optic.setPosition(48, 0, 96, 48)
+        root.setPosition(0, 0, 96, 48)
+        source.beginRecording().drawColor(Color.RED)
+        source.endRecording()
+        sample.beginRecording().drawRenderNode(source)
+        sample.endRecording()
+        optic.beginRecording().drawRenderNode(sample)
+        optic.endRecording()
+        optic.setRenderEffect(RenderEffect.createBlurEffect(2f, 2f, Shader.TileMode.CLAMP))
+        val canvas = root.beginRecording()
+        canvas.drawRenderNode(source)
+        canvas.drawRenderNode(optic)
+        root.endRecording()
+        renderer.setSurface(reader.surface)
+        renderer.setContentRoot(root)
+        fun redAtOpticCenter(): Int {
+          renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
+          return checkNotNull(reader.acquireNextImage()).use { image ->
+            val plane = image.planes.first()
+            plane.buffer.get(24 * plane.rowStride + 72 * plane.pixelStride).toInt() and 0xff
+          }
+        }
+        assertEquals(255, redAtOpticCenter())
+        source.beginRecording().drawColor(Color.BLUE)
+        source.endRecording()
+        assertEquals(0, redAtOpticCenter())
+      }
+    } finally {
+      renderer.destroy()
+      root.discardDisplayList()
+      optic.discardDisplayList()
+      sample.discardDisplayList()
+      source.discardDisplayList()
     }
   }
 
@@ -139,6 +199,7 @@ class GlassShaderTest {
     magnification: Float = 0f,
     blurRadius: Float = 0f,
     outputClip: Rect? = null,
+    translucent: Boolean = false,
   ): List<List<Int>> {
     val size = 96
     val renderer = HardwareRenderer()
@@ -165,7 +226,7 @@ class GlassShaderTest {
         }
         source.endRecording()
 
-        val shader = shader()
+        val shader = shader(translucent)
         val rects = FloatArray(32)
         if (magnification > 0f) {
           floatArrayOf(48f, 48f, 38f, 16f).copyInto(rects)
@@ -182,7 +243,11 @@ class GlassShaderTest {
         shader.setFloatUniform("mergeRadius", merge)
         shader.setFloatUniform("optics", 0f, strength, 12f, 6f)
         shader.setFloatUniform("colorControls", 1f, 1f, 1f, 0f)
-        shader.setFloatUniform("lighting", 0f, 0f, 0f, 0f)
+        if (translucent) {
+          shader.setFloatUniform("lighting", 0.6f, 0f, 6f, 0.6f)
+        } else {
+          shader.setFloatUniform("lighting", 0f, 0f, 0f, 0f)
+        }
         shader.setFloatUniform("finish", 0f, if (blurRadius > 0f) 0.4f else 0f, 0f,
           if (content || blurRadius > 0f) 0.45f else 0f)
         shader.setFloatUniform("extras", magnification, 0.75f, 14f, 1f)
@@ -206,13 +271,18 @@ class GlassShaderTest {
         }
 
         output.setPosition(0, 0, size, size)
-        output.beginRecording().drawRenderNode(source)
+        val materialCanvas = output.beginRecording()
+        if (translucent) {
+          materialCanvas.drawRect(0f, 0f, size.toFloat(), size.toFloat(), Paint().apply { this.shader = shader })
+        } else {
+          materialCanvas.drawRenderNode(source)
+          val optics = RenderEffect.createRuntimeShaderEffect(shader, "backdrop")
+          val effect = if (blurRadius > 0f)
+            RenderEffect.createChainEffect(optics, RenderEffect.createBlurEffect(blurRadius, blurRadius, Shader.TileMode.CLAMP))
+          else optics
+          output.setRenderEffect(effect)
+        }
         output.endRecording()
-        val optics = RenderEffect.createRuntimeShaderEffect(shader, "backdrop")
-        val effect = if (blurRadius > 0f)
-          RenderEffect.createChainEffect(optics, RenderEffect.createBlurEffect(blurRadius, blurRadius, Shader.TileMode.CLAMP))
-        else optics
-        output.setRenderEffect(effect)
         root.setPosition(0, 0, size, size)
         val destination = root.beginRecording()
         if (outputClip != null) destination.clipRect(outputClip)

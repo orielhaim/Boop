@@ -9,6 +9,7 @@ import {
   createContext,
   useContext,
   useId,
+  useMemo,
   useState,
   useSyncExternalStore,
   type ReactNode,
@@ -42,7 +43,7 @@ const moduleName = "LiquidGlassEngine";
 interface OpticsProps extends ViewProps {
   sourceId?: string;
   captureEnabled?: boolean;
-  sampleWindow?: boolean;
+  translucent?: boolean;
   refractContent?: boolean;
   backdropBlurRadius?: number;
   opaqueColor?: number;
@@ -98,17 +99,20 @@ export function getGlassCapabilities() {
       backend: "android-render-node",
       maxShapes: MAX_GLASS_SHAPES,
       customOptics: true,
+      translucent: true,
     } as const;
   if (systemGlass)
     return {
       backend: "ios-system",
       maxShapes: MAX_GLASS_SHAPES,
       customOptics: false,
+      translucent: false,
     } as const;
   return {
     backend: "opaque",
     maxShapes: MAX_GLASS_SHAPES,
     customOptics: false,
+    translucent: false,
   } as const;
 }
 
@@ -150,13 +154,14 @@ export function GlassProvider({
     isForeground,
     isForeground,
   );
+  const scopeId = sourceId ?? id;
+  const scopeActive = active && foreground && (parent?.active ?? true);
+  const scope = useMemo(
+    () => ({ id: scopeId, active: scopeActive }),
+    [scopeId, scopeActive],
+  );
   return (
-    <BackdropContext.Provider
-      value={{
-        id: sourceId ?? id,
-        active: active && foreground && (parent?.active ?? true),
-      }}
-    >
+    <BackdropContext.Provider value={scope}>
       {children}
     </BackdropContext.Provider>
   );
@@ -190,8 +195,8 @@ export interface GlassRendererProps extends Pick<
   material?: GlassMaterialInput;
   opaqueColor?: string;
   enabled?: boolean;
-  /** Window sampling is explicit. Android falls back to the named source where unavailable. */
-  backdrop?: "source" | "window";
+  /** Android rendering strategy. Optical glass samples the surrounding GlassBackdrop. */
+  mode?: GlassRenderingMode;
   /** Android Gaussian prefilter in layout points, applied before the optical field. */
   backdropBlurRadius?: number;
   colorScheme?: "auto" | "light" | "dark";
@@ -199,6 +204,8 @@ export interface GlassRendererProps extends Pick<
   systemTint?: string;
   systemSpacing?: number;
 }
+
+export type GlassRenderingMode = "optical" | "translucent";
 
 export interface GlassContentLensProps extends ViewProps {
   scene: GlassRendererProps["scene"];
@@ -218,7 +225,7 @@ export function GlassContentLens({
 }: GlassContentLensProps) {
   const OpticsView = getAndroidViews()?.OpticsView;
   const active = useGlassSceneEnabled(enabled);
-  const resolved = resolveGlassMaterial(material);
+  const resolved = useMemo(() => resolveGlassMaterial(material), [material]);
   const color = processColor(matteColor);
   const animatedProps = useAnimatedProps(() => {
     const frame = scene.get();
@@ -245,7 +252,7 @@ export function GlassRenderer({
   material: input = "regular",
   opaqueColor = "#202228",
   enabled = true,
-  backdrop = "source",
+  mode = "optical",
   backdropBlurRadius,
   colorScheme = "auto",
   systemStyle = "regular",
@@ -256,7 +263,7 @@ export function GlassRenderer({
   const OpticsView = getAndroidViews()?.OpticsView;
   const source = useContext(BackdropContext);
   const active = enabled && (source?.active ?? true);
-  const material = resolveGlassMaterial(input);
+  const material = useMemo(() => resolveGlassMaterial(input), [input]);
   const animatedProps = useAnimatedProps(() => {
     const frame = scene.get();
     return {
@@ -270,22 +277,22 @@ export function GlassRenderer({
     accessible: false,
     importantForAccessibility: "no-hide-descendants",
   } as const;
-  if (OpticsView && (source || backdrop === "window")) {
+  if (OpticsView && (source || mode === "translucent")) {
     const color = processColor(opaqueColor);
     return (
       <OpticsView
         {...fallback}
-        sourceId={source?.id}
+        sourceId={mode === "optical" ? source?.id : undefined}
         captureEnabled={active}
-        sampleWindow={backdrop === "window"}
-        backdropBlurRadius={backdropBlurRadius}
+        translucent={mode === "translucent"}
+        backdropBlurRadius={mode === "optical" ? backdropBlurRadius : 0}
         opaqueColor={typeof color === "number" ? color : undefined}
         animatedProps={animatedProps}
       />
     );
   }
 
-  const native = systemGlass && active;
+  const native = systemGlass && active && mode === "optical";
   const shapes = Array.from(
     { length: Math.min(MAX_GLASS_SHAPES, shapeCount) },
     (_, index) => (
@@ -371,7 +378,7 @@ export interface GlassSurfaceProps extends ViewProps {
   material?: GlassMaterialInput;
   opaqueColor?: string;
   enabled?: boolean;
-  backdrop?: GlassRendererProps["backdrop"];
+  mode?: GlassRenderingMode;
   colorScheme?: GlassRendererProps["colorScheme"];
   systemStyle?: GlassRendererProps["systemStyle"];
   systemTint?: string;
@@ -382,7 +389,7 @@ export function GlassSurface({
   material,
   opaqueColor,
   enabled,
-  backdrop,
+  mode,
   colorScheme,
   systemStyle,
   systemTint,
@@ -414,7 +421,7 @@ export function GlassSurface({
         material={material}
         opaqueColor={opaqueColor}
         enabled={enabled}
-        backdrop={backdrop}
+        mode={mode}
         colorScheme={colorScheme}
         systemStyle={systemStyle}
         systemTint={systemTint}

@@ -1,6 +1,7 @@
 //! Local Discover ranking over verified, policy-filtered public candidates.
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
+use std::sync::Arc;
 
 use bitcoin_hashes::sha256;
 use nostr::prelude::{Coordinate, Event, Filter, Kind, PublicKey, Timestamp};
@@ -280,14 +281,22 @@ fn hash_fingerprint(normalized: &str) -> Option<Fingerprint> {
 
 pub(crate) struct RankedPost {
     pub(crate) row: (Key, Event),
+    pub(crate) features: RankingFeatures,
+}
+
+#[derive(Clone)]
+pub(crate) struct RankingFeatures {
     pub(crate) fingerprint: Option<Fingerprint>,
+    topics: Arc<[String]>,
+    long_fingerprint: bool,
 }
 
 struct Entry {
     index: usize,
     author: PublicKey,
     fingerprint: Option<Fingerprint>,
-    topics: Vec<String>,
+    long_fingerprint: bool,
+    topics: Arc<[String]>,
     score: f64,
     redundancy: f64,
     selection_count: usize,
@@ -370,12 +379,24 @@ pub(crate) fn rank(
     count: usize,
     operation: &Operation,
 ) -> Result<Vec<(Key, Event)>, SocialError> {
-    Ok(
-        rank_after(read, rows, interests, count, &[], HashSet::new(), operation)?
-            .into_iter()
-            .map(|post| post.row)
-            .collect(),
-    )
+    Ok(rank_after(
+        read,
+        rows,
+        interests,
+        count,
+        RankingHistory::default(),
+        &[],
+        operation,
+    )?
+    .into_iter()
+    .map(|post| post.row)
+    .collect())
+}
+
+#[derive(Default)]
+pub(crate) struct RankingHistory<'a> {
+    pub(crate) recent: &'a [(Key, Event)],
+    pub(crate) duplicates: HashSet<Fingerprint>,
 }
 
 pub(crate) fn rank_after(
@@ -383,8 +404,8 @@ pub(crate) fn rank_after(
     rows: Vec<(Key, Event)>,
     interests: &Personalization,
     count: usize,
-    recent: &[(Key, Event)],
-    duplicates: HashSet<Fingerprint>,
+    history: RankingHistory<'_>,
+    cached_features: &[Option<RankingFeatures>],
     operation: &Operation,
 ) -> Result<Vec<RankedPost>, SocialError> {
     let now = crate::time::to_nostr(crate::time::now()).as_secs();
@@ -398,10 +419,21 @@ pub(crate) fn rank_after(
         if !read.discover_eligible(event, observed) {
             continue;
         }
-        let mut topics = interest_features(event);
-        topics.sort_unstable();
+        let features = cached_features
+            .get(index)
+            .and_then(Option::as_ref)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut topics = interest_features(event);
+                topics.sort_unstable();
+                let normalized = fingerprint(event);
+                RankingFeatures {
+                    long_fingerprint: normalized.chars().count() >= 20,
+                    fingerprint: hash_fingerprint(&normalized),
+                    topics: topics.into(),
+                }
+            });
         let age = now.saturating_sub(event.created_at.as_secs()) as f64 / 3600.0;
-        let fingerprint = fingerprint(event);
         let distance = read.social_distance(event.pubkey);
         let graph = read.relationship_strength(event.pubkey)
             + match distance {
@@ -409,7 +441,9 @@ pub(crate) fn rank_after(
                 Some(2) => 0.55,
                 _ => 0.0,
             };
-        let affinity = interests.affinity(event, &topics, now).clamp(-3.0, 3.0);
+        let affinity = interests
+            .affinity(event, &features.topics, now)
+            .clamp(-3.0, 3.0);
         let activity_age = now.saturating_sub(observed.latest) as f64 / 3600.0;
         let strength = observed.score(interests.enabled());
         let engagement = 3.6 * strength / (1.0 + strength);
@@ -427,17 +461,18 @@ pub(crate) fn rank_after(
             .take(96)
             .filter(|word| word.starts_with("https://") || word.starts_with("http://"))
             .count();
-        let quality = if fingerprint.chars().count() >= 20 {
+        let quality = if features.long_fingerprint {
             0.28
         } else {
             0.12
         } - 0.14 * links.saturating_sub(1) as f64
-            - 0.06 * topics.len().saturating_sub(10) as f64;
+            - 0.06 * features.topics.len().saturating_sub(10) as f64;
         entries.push(Entry {
             index,
             author: event.pubkey,
-            fingerprint: hash_fingerprint(&fingerprint),
-            topics,
+            fingerprint: features.fingerprint,
+            long_fingerprint: features.long_fingerprint,
+            topics: features.topics,
             score: graph + affinity + engagement + active_discussion + freshness + quality,
             redundancy: 0.0,
             selection_count: 0,
@@ -446,7 +481,14 @@ pub(crate) fn rank_after(
         });
     }
 
-    rank_entries(entries, rows, count, recent, duplicates, operation)
+    rank_entries(
+        entries,
+        rows,
+        count,
+        history.recent,
+        history.duplicates,
+        operation,
+    )
 }
 
 fn rank_entries(
@@ -464,9 +506,14 @@ fn rank_entries(
         let mut topics = interest_features(post);
         topics.sort_unstable();
         for entry in &mut entries {
-            entry.redundancy = entry
-                .redundancy
-                .max(topic_similarity(&entry.topics, &topics));
+            // Jaccard similarity is bounded by 1.0, so an entry that already
+            // reached that maximum cannot gain anything from later recent
+            // posts. Avoid rescanning its topic lists for those posts.
+            if entry.redundancy < 1.0 {
+                entry.redundancy = entry
+                    .redundancy
+                    .max(topic_similarity(&entry.topics, &topics));
+            }
         }
     }
     let mut pending = BinaryHeap::from(
@@ -524,7 +571,11 @@ fn rank_entries(
             let entry = &entries[index];
             Some(RankedPost {
                 row: rows[entry.index].take()?,
-                fingerprint: entry.fingerprint,
+                features: RankingFeatures {
+                    fingerprint: entry.fingerprint,
+                    topics: entry.topics.clone(),
+                    long_fingerprint: entry.long_fingerprint,
+                },
             })
         })
         .collect())
@@ -581,6 +632,7 @@ mod ranking_tests {
                     index,
                     author: event.pubkey,
                     fingerprint: (index % 5 != 0).then(|| ((index % 87) as u64).to_le_bytes()),
+                    long_fingerprint: index % 2 == 0,
                     topics: ["art", "astronomy", "news", "sport", "woodwork"]
                         .into_iter()
                         .enumerate()

@@ -15,6 +15,7 @@ import android.graphics.Shader
 import android.os.Build
 import android.os.Trace
 import android.util.Log
+import android.util.LruCache
 import android.view.ViewTreeObserver
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.views.ExpoView
@@ -37,23 +38,29 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   ExpoView(context, modules) {
   var sourceId: String? = null
   var captureEnabled = true
-  var sampleWindow = false
+  var translucent = false
+    set(value) {
+      if (field == value) return
+      field = value
+      effectDirty = true
+      boundsDirty = true
+    }
   var refractContent = false
   private var contentEffectActive = false
   var fallbackColor = Color.rgb(32, 34, 40)
+    set(value) {
+      if (field == value) return
+      field = value
+      effectDirty = true
+    }
 
   private val density = resources.displayMetrics.density
   private var backdropBlurRadius = 0f
   private var backdropBlur: RenderEffect? = null
-  private val effectNode = if (Build.VERSION.SDK_INT >= 33) RenderNode("Glass region") else null
-  private val platformBackdrop = if (Build.VERSION.SDK_INT >= 33) runCatching {
-    RenderNode::class.java.getMethod("setBackdropRenderEffect", RenderEffect::class.java)
-  }.getOrNull() else null
-  private val optics by lazy(LazyThreadSafetyMode.NONE) {
-    runCatching { RuntimeShader(shaderSource(context)) }.onFailure {
-      Log.w(EngineTag, "Unable to compile glass shader", it)
-    }.getOrNull()
-  }
+  private var effectNode: RenderNode? = null
+  private val optics by lazy(LazyThreadSafetyMode.NONE) { loadShader(false) }
+  private val coating by lazy(LazyThreadSafetyMode.NONE) { loadShader(true) }
+  private val coatingPaint = Paint()
   private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
   private val path = Path()
   private val cornerRadii = FloatArray(8)
@@ -75,13 +82,13 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   private var source: GlassBackdropView? = null
   private var effectDirty = true
   private var boundsDirty = true
+  private var sourceTransformDirty = true
   private var lastFallback = 0
-  private var previousWindowMode = false
-  private var useWindow = false
   private var failed = false
   private var scene = FloatArray(SceneHeader)
   private var material = FloatArray(MaterialStride)
   private var observer: ViewTreeObserver? = null
+  private val count get() = (scene.size - SceneHeader) / ShapeStride
 
   init {
     setWillNotDraw(false)
@@ -90,7 +97,9 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   fun setGeometry(value: List<Double>) {
     if (value.size < SceneHeader || value.size > SceneHeader + MaxShapes * ShapeStride ||
         (value.size - SceneHeader) % ShapeStride != 0) return
-    scene = FloatArray(value.size) { value[it].finiteFloat(0f) }
+    if (scene.matches(value)) return
+    if (scene.size != value.size) scene = FloatArray(value.size)
+    for (i in scene.indices) scene[i] = value[i].finiteFloat(0f)
     effectDirty = true
     boundsDirty = true
     invalidate()
@@ -99,7 +108,9 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   fun setOptics(value: List<Double>) {
     if (value.size < MaterialStride || value.size > MaterialStride * (MaxShapes + 1) ||
         value.size % MaterialStride != 0) return
-    material = FloatArray(value.size) { value[it].finiteFloat(0f) }
+    if (material.matches(value)) return
+    if (material.size != value.size) material = FloatArray(value.size)
+    for (i in material.indices) material[i] = value[i].finiteFloat(0f)
     effectDirty = true
     boundsDirty = true
     invalidate()
@@ -110,9 +121,8 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     if (pixels == backdropBlurRadius) return
     backdropBlurRadius = pixels
     boundsDirty = true
-    backdropBlur = if (pixels > 0f) {
-      RenderEffect.createBlurEffect(pixels, pixels, Shader.TileMode.CLAMP)
-    } else null
+    effectDirty = true
+    backdropBlur = null
   }
 
   override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -125,19 +135,18 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     true
   }
 
-  fun sourceRecorded() {
+  fun sourceAvailabilityChanged() {
+    forgetRegion()
     invalidate()
   }
 
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
-    observer = viewTreeObserver
-    observer?.addOnPreDrawListener(preDraw)
+    commit()
   }
 
   override fun onDetachedFromWindow() {
-    observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw)
-    observer = null
+    observeSource(false)
     bindSource(null)
     clearContentEffect()
     forgetRegion()
@@ -147,27 +156,50 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   override fun onWindowVisibilityChanged(visibility: Int) {
     super.onWindowVisibilityChanged(visibility)
     if (visibility != VISIBLE) {
-      useWindow = false
+      observeSource(false)
       clearContentEffect()
       bindSource(null)
       forgetRegion()
     } else {
-      invalidate()
+      commit()
     }
   }
 
+  override fun onVisibilityAggregated(isVisible: Boolean) {
+    super.onVisibilityAggregated(isVisible)
+    if (isAttachedToWindow) commit()
+  }
+
   fun commit() {
-    effectDirty = true
-    updateSource()
+    val needsObservation = isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
+      captureEnabled && count > 0 && !failed && !translucent &&
+      (sourceId != null || refractContent)
+    observeSource(needsObservation)
+    if (!needsObservation) {
+      bindSource(null)
+      clearContentEffect()
+    }
     invalidate()
   }
 
+  private fun observeSource(enabled: Boolean) {
+    if (enabled == (observer != null)) return
+    if (enabled) {
+      observer = viewTreeObserver
+      observer?.addOnPreDrawListener(preDraw)
+    } else {
+      observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw)
+      observer = null
+    }
+  }
+
   private fun forgetRegion() {
-    effectNode?.setRenderEffect(null)
-    if (previousWindowMode) runCatching { platformBackdrop?.invoke(effectNode, null) }
-    effectNode?.discardDisplayList()
-    previousWindowMode = false
+    val node = effectNode ?: return
+    node.setRenderEffect(null)
+    node.discardDisplayList()
+    effectNode = null
     previousBounds.setEmpty()
+    effectDirty = true
   }
 
   private fun bindSource(next: GlassBackdropView?) {
@@ -180,16 +212,17 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   }
 
   private fun updateSource() {
-    val allowed = captureEnabled && effectNode != null && !failed && allowsGlass(modules)
+    val allowed = captureEnabled && !translucent && Build.VERSION.SDK_INT >= 33 && !failed &&
+      count > 0 && allowsGlass(modules)
     if (refractContent) {
       bindSource(null)
-      val count = (scene.size - SceneHeader) / ShapeStride
       val shader = if (allowed) optics else null
       if (shader == null || count == 0) {
         clearContentEffect()
       } else if (effectDirty || !contentEffectActive) {
         try {
-          setRenderEffect(makeEffect(shader, count, 0, 0))
+          updateUniforms(shader, count, 0, 0)
+          setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "backdrop"))
           contentEffectActive = true
           effectDirty = false
         } catch (error: Exception) {
@@ -201,15 +234,8 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
       return
     }
     clearContentEffect()
-    val window = allowed && sampleWindow && platformBackdrop != null
-    if (useWindow != window) {
-      useWindow = window
-      forgetRegion()
-      effectDirty = true
-      invalidate()
-    }
     val id = sourceId
-    if (!allowed || window || id == null) {
+    if (!allowed || id == null) {
       bindSource(null)
       return
     }
@@ -229,7 +255,7 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     nextTransform.postConcat(globalToRenderer)
     if (nextTransform != sourceToRenderer) {
       sourceToRenderer.set(nextTransform)
-      previousBounds.setEmpty()
+      sourceTransformDirty = true
       invalidate()
     }
   }
@@ -243,17 +269,18 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
     if (refractContent) return
-    val count = (scene.size - SceneHeader) / ShapeStride
     if (count == 0) return
 
-    val node = effectNode
+    if (translucent && captureEnabled && canvas.isHardwareAccelerated &&
+        allowsGlass(modules) && drawCoating(canvas)) return
+
     val backdrop = source?.recording
     val ready = backdrop?.hasDisplayList() == true
-    if (node != null && canvas.isHardwareAccelerated && !failed && captureEnabled &&
-        allowsGlass(modules) && (ready || useWindow)) {
-      Trace.beginSection(if (useWindow) "Boop/Glass/windowOptics" else "Boop/Glass/sourceOptics")
+    if (canvas.isHardwareAccelerated && !failed && captureEnabled &&
+        !translucent && ready && allowsGlass(modules)) {
+      Trace.beginSection("Boop/Glass/sourceOptics")
       try {
-        if (drawOptics(canvas, node, backdrop, count)) return
+        if (drawOptics(canvas, backdrop, count)) return
       } finally {
         Trace.endSection()
       }
@@ -262,10 +289,57 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     drawFallback(canvas, count)
   }
 
+  private fun drawCoating(canvas: Canvas): Boolean {
+    val shader = coating ?: return false
+    updateCoatingBounds()
+    if (outputBounds.isEmpty) return true
+    Trace.beginSection("Boop/Glass/translucent")
+    try {
+      if (effectDirty || coatingPaint.shader == null) {
+        updateUniforms(shader, count, 0, 0)
+        coatingPaint.shader = shader
+        effectDirty = false
+      }
+      canvas.drawRect(outputBounds.left.toFloat(), outputBounds.top.toFloat(),
+        outputBounds.right.toFloat(), outputBounds.bottom.toFloat(), coatingPaint)
+    } finally {
+      Trace.endSection()
+    }
+    return true
+  }
+
+  private fun updateCoatingBounds() {
+    if (!boundsDirty) return
+    boundsDirty = false
+    outputBounds.setEmpty()
+    // Each smooth union extends the contour by at most a quarter of its radius.
+    val spread = density * (14f + scene[0].coerceIn(0f, 80f) * (count - 1) * 0.25f) + 2f
+    for (index in 0 until count) {
+      val n = SceneHeader + index * ShapeStride
+      if (scene[n + 9] == 1f) {
+        // Eccentric ellipses use an approximate distance without a Euclidean bound.
+        outputBounds.set(0, 0, width, height)
+        return
+      }
+      val halfWidth = scene[n + 2].coerceAtLeast(0f) * density / 2
+      val halfHeight = scene[n + 3].coerceAtLeast(0f) * density / 2
+      val centerX = scene[n] * density + halfWidth
+      val centerY = scene[n + 1] * density + halfHeight
+      val c = abs(cos(scene[n + 8]))
+      val s = abs(sin(scene[n + 8]))
+      val margin = if (scene[n + 9] == 2f) spread * 1.19f else spread
+      val boundX = c * halfWidth + s * halfHeight + margin
+      val boundY = s * halfWidth + c * halfHeight + margin
+      outputBounds.union(floor(centerX - boundX).toInt(), floor(centerY - boundY).toInt(),
+        ceil(centerX + boundX).toInt(), ceil(centerY + boundY).toInt())
+    }
+    if (!outputBounds.intersect(0, 0, width, height)) outputBounds.setEmpty()
+  }
+
   private fun updateSampleBounds(count: Int) {
     if (!boundsDirty) return
     boundsDirty = false
-    var sampleRadius = 18f
+    var sampleRadius = 0f
     for (i in material.indices step MaterialStride) {
       val radius = material[i].coerceIn(0f, 36f) + abs(material[i + 1]).coerceAtMost(2f) *
         material[i + 3].coerceIn(0f, 36f) * (1 + material[i + 4].coerceIn(0f, 0.6f)) +
@@ -273,11 +347,11 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
       sampleRadius = max(sampleRadius, radius)
     }
     val merge = scene[0].coerceIn(0f, 80f)
-    val padding = density * (sampleRadius + merge * 0.25f) + 3f * backdropBlurRadius
+    val padding = density * (max(18f, sampleRadius) + merge * 0.25f) + 3f * backdropBlurRadius
     // HWUI uses the canvas clip to size the filter output. For settled rounded
     // boxes, this margin contains the shader's shadow and every shifted sample,
     // including antialiasing and interpolation. Blur still has the padded input.
-    val outputPadding = density * sampleRadius + 2f
+    val outputPadding = density * max(14f, sampleRadius) + 2f
     var cropOutput = merge == 0f && outputPadding < padding
     sampleBounds.setEmpty()
     outputBounds.setEmpty()
@@ -309,7 +383,7 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     if (!cropOutput || !outputBounds.intersect(sampleBounds)) outputBounds.setEmpty()
   }
 
-  private fun drawOptics(canvas: Canvas, node: RenderNode, backdrop: RenderNode?, count: Int): Boolean {
+  private fun drawOptics(canvas: Canvas, backdrop: RenderNode?, count: Int): Boolean {
     val shader = optics
     if (shader == null) {
       failed = true
@@ -318,41 +392,41 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     }
     try {
       updateSampleBounds(count)
-      if (sampleBounds.isEmpty) return true
+      if (sampleBounds.isEmpty) {
+        forgetRegion()
+        return true
+      }
+      val node = effectNode ?: RenderNode("Glass region").also { effectNode = it }
 
-      if (sampleBounds != previousBounds || !node.hasDisplayList() || lastFallback != fallbackColor) {
+      if (sampleBounds != previousBounds || sourceTransformDirty ||
+          !node.hasDisplayList() || lastFallback != fallbackColor) {
+        val originChanged = previousBounds.left != sampleBounds.left || previousBounds.top != sampleBounds.top
         node.setPosition(sampleBounds.left, sampleBounds.top, sampleBounds.right, sampleBounds.bottom)
         val recording = node.beginRecording()
         try {
-          if (useWindow) {
-            // A transparent node supplies bounds for the platform backdrop effect.
-            recording.drawColor(Color.TRANSPARENT)
-          } else {
-            recording.drawColor(fallbackColor)
-            recording.translate(-sampleBounds.left.toFloat(), -sampleBounds.top.toFloat())
-            recording.concat(sourceToRenderer)
-            if (backdrop != null) recording.drawRenderNode(backdrop)
-          }
+          recording.drawColor(fallbackColor)
+          recording.translate(-sampleBounds.left.toFloat(), -sampleBounds.top.toFloat())
+          recording.concat(sourceToRenderer)
+          if (backdrop != null) recording.drawRenderNode(backdrop)
         } finally {
           node.endRecording()
         }
         previousBounds.set(sampleBounds)
         lastFallback = fallbackColor
-        effectDirty = true
+        sourceTransformDirty = false
+        effectDirty = effectDirty || originChanged
       }
 
       if (effectDirty) {
-        val opticsEffect = makeEffect(shader, count, sampleBounds.left, sampleBounds.top)
-        val effect = backdropBlur?.let { RenderEffect.createChainEffect(opticsEffect, it) } ?: opticsEffect
-        if (useWindow) {
-          platformBackdrop?.invoke(node, effect)
-          previousWindowMode = true
-        } else {
-          node.setRenderEffect(effect)
+        updateUniforms(shader, count, sampleBounds.left, sampleBounds.top)
+        val opticsEffect = RenderEffect.createRuntimeShaderEffect(shader, "backdrop")
+        if (backdropBlur == null && backdropBlurRadius > 0f) {
+          backdropBlur = gaussianBlur(backdropBlurRadius)
         }
+        node.setRenderEffect(backdropBlur?.let { RenderEffect.createChainEffect(opticsEffect, it) } ?: opticsEffect)
         effectDirty = false
       }
-      if (!useWindow && !outputBounds.isEmpty && outputBounds != sampleBounds) {
+      if (!outputBounds.isEmpty && outputBounds != sampleBounds) {
         val save = canvas.save()
         canvas.clipRect(outputBounds)
         canvas.drawRenderNode(node)
@@ -370,7 +444,7 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     }
   }
 
-  private fun makeEffect(shader: RuntimeShader, count: Int, originX: Int, originY: Int): RenderEffect {
+  private fun updateUniforms(shader: RuntimeShader, count: Int, originX: Int, originY: Int) {
     for (index in 0 until count) {
       val n = SceneHeader + index * ShapeStride
       val halfWidth = scene[n + 2].coerceAtLeast(0f) * density / 2
@@ -400,8 +474,12 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
       scene[2] * density - originY, scene[3].coerceIn(0f, 2f))
     shader.setFloatUniform("lightB", scene[4] * density - originX,
       scene[5] * density - originY, scene[6].coerceIn(0f, 2f))
-    return RenderEffect.createRuntimeShaderEffect(shader, "backdrop")
   }
+
+  private fun loadShader(translucent: Boolean): RuntimeShader? =
+    runCatching { RuntimeShader(shaderSource(context, translucent)) }.onFailure {
+      Log.w(EngineTag, "Unable to compile glass shader", it)
+    }.getOrNull()
 
   private fun applyMaterial(shader: RuntimeShader, count: Int) {
     writeMaterial(0, baseMaterial, 0)
@@ -475,8 +553,19 @@ private fun Float.unit(): Float = coerceIn(0f, 1f)
 
 private val MaterialNames = listOf("optics", "colorControls", "lighting", "finish", "extras", "tint")
 
-private var cachedShader: String? = null
+// These effects contain only a radius and edge mode, never pixels or a source node.
+private val gaussianEffects = LruCache<Float, RenderEffect>(8)
+private fun gaussianBlur(radius: Float): RenderEffect =
+  gaussianEffects.get(radius) ?: RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP)
+    .also { gaussianEffects.put(radius, it) }
 
-private fun shaderSource(context: Context): String =
-  cachedShader ?: context.assets.open("dev.liquidglass.engine.agsl")
-    .bufferedReader().use { it.readText() }.also { cachedShader = it }
+private fun FloatArray.matches(value: List<Double>): Boolean =
+  size == value.size && indices.all { this[it] == value[it].finiteFloat(0f) }
+
+private val shaderSources = HashMap<Boolean, String>()
+
+private fun shaderSource(context: Context, translucent: Boolean): String =
+  shaderSources.getOrPut(translucent) {
+    val asset = if (translucent) "dev.liquidglass.translucent.agsl" else "dev.liquidglass.engine.agsl"
+    context.assets.open(asset).bufferedReader().use { it.readText() }
+  }

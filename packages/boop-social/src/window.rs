@@ -296,11 +296,17 @@ struct DiscoverOrder {
     start: usize,
     end: usize,
     cursor: Option<Key>,
-    ready: Arc<Vec<(Key, Option<crate::recommend::Fingerprint>)>>,
+    ready: Arc<Vec<DiscoverCandidate>>,
     seen_text: Arc<VecDeque<crate::recommend::Fingerprint>>,
     ready_revision: Option<(u64, crate::DiscoverEngagement)>,
     evidence_pending: bool,
     local_more: bool,
+}
+
+#[derive(Clone)]
+struct DiscoverCandidate {
+    key: Key,
+    features: crate::recommend::RankingFeatures,
 }
 
 struct FeedSlice {
@@ -1352,11 +1358,16 @@ impl SocialWindow {
         {
             let mut excluded = hidden.clone();
             excluded.extend(order.keys.iter().map(|key| key.id));
-            let mut candidates = order
-                .ready
-                .iter()
-                .filter_map(|(key, _)| load(*key).transpose())
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut candidates = Vec::new();
+            let mut cached_features = Vec::new();
+            // Event IDs bind immutable content. Reload and revalidate each
+            // row, while reusing its deterministic content-derived features.
+            for candidate in order.ready.iter() {
+                if let Some(row) = load(candidate.key)? {
+                    candidates.push(row);
+                    cached_features.push(Some(candidate.features.clone()));
+                }
+            }
             if order.ready.is_empty() {
                 // Private selectors only run against the verified local cache.
                 let local = interests.discovery_filters(time::now().as_second());
@@ -1405,6 +1416,7 @@ impl SocialWindow {
                 }
                 order.local_more = next_cursor.is_some();
             }
+            cached_features.resize(candidates.len(), None);
             let recent = order
                 .keys
                 .iter()
@@ -1418,14 +1430,20 @@ impl SocialWindow {
                 candidates,
                 interests,
                 count,
-                &recent,
-                order.seen_text.iter().copied().collect(),
+                crate::recommend::RankingHistory {
+                    recent: &recent,
+                    duplicates: order.seen_text.iter().copied().collect(),
+                },
+                &cached_features,
                 operation,
             )?;
             order.ready = Arc::new(
                 ranked
                     .into_iter()
-                    .map(|post| (post.row.0, post.fingerprint))
+                    .map(|post| DiscoverCandidate {
+                        key: post.row.0,
+                        features: post.features,
+                    })
                     .collect(),
             );
             order.ready_revision = Some(ready_revision);
@@ -1434,9 +1452,9 @@ impl SocialWindow {
             let take = state.page.min(order.ready.len());
             let keys = Arc::make_mut(&mut order.keys);
             let fingerprints = Arc::make_mut(&mut order.seen_text);
-            for (key, fingerprint) in Arc::make_mut(&mut order.ready).drain(..take) {
-                keys.push(key);
-                fingerprints.extend(fingerprint);
+            for candidate in Arc::make_mut(&mut order.ready).drain(..take) {
+                keys.push(candidate.key);
+                fingerprints.extend(candidate.features.fingerprint);
             }
             fingerprints.drain(..fingerprints.len().saturating_sub(DISCOVER_ORDER_LIMIT));
         }
@@ -1995,7 +2013,7 @@ async fn observe_store(
                                                             .discover
                                                             .ready
                                                             .iter()
-                                                            .map(|(key, _)| key),
+                                                            .map(|candidate| &candidate.key),
                                                     )
                                                     .any(|key| key.id == post.id)
                                                 && crate::recommend::candidate(&post)

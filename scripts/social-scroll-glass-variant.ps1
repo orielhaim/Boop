@@ -1,5 +1,5 @@
 param(
-  [Parameter(Mandatory)][ValidateSet('WithoutBackdrop', 'WithoutBackdropBlur')][string]$Variant,
+  [Parameter(Mandatory)][ValidateSet('OptimizedOptical', 'Translucent', 'WithoutBackdrop', 'WithoutBackdropBlur')][string]$Variant,
   [Parameter(Mandatory)][string]$OutputDirectory,
   [ValidateSet('x86_64', 'arm64-v8a')][string]$Abi = 'x86_64',
   [string[]]$GradleArguments = @()
@@ -14,7 +14,12 @@ $sourcePath = Join-Path $root 'src/components/glassyui/glass-renderer.tsx'
 $output = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $originalBytes = [IO.File]::ReadAllBytes($sourcePath)
 $source = [IO.File]::ReadAllText($sourcePath)
+$diagnosticSource = $source
 switch ($Variant) {
+  'OptimizedOptical' {
+    $from = 'mode={overSocial && Platform.OS === "android" ? "translucent" : "optical"}'
+    $to = 'mode="optical"'
+  }
   'WithoutBackdrop' {
     $from = 'enabled={enabled && !preferences.reduceTransparency}'
     $to = 'enabled={false}'
@@ -24,8 +29,11 @@ switch ($Variant) {
     $to = 'backdropBlurRadius={undefined}'
   }
 }
-if ([regex]::Matches($source, [regex]::Escape($from)).Count -ne 1) {
-  throw 'Expected one renderer prop to replace. Inspect the current renderer before tracing.'
+if ($Variant -ne 'Translucent') {
+  if ([regex]::Matches($source, [regex]::Escape($from)).Count -ne 1) {
+    throw 'Expected one renderer prop to replace. Inspect the current renderer before tracing.'
+  }
+  $diagnosticSource = $source.Replace($from, $to)
 }
 
 $previousApk = $null
@@ -33,11 +41,12 @@ if (Test-Path -LiteralPath $apk) {
   $previousApk = Join-Path $output.FullName "original-$([guid]::NewGuid().ToString('N')).apk"
   Copy-Item -LiteralPath $apk -Destination $previousApk
 }
-$diagnosticSource = $source.Replace($from, $to)
 $buildLog = Join-Path $output.FullName "$Variant-build.log"
 Push-Location $android
 try {
-  [IO.File]::WriteAllText($sourcePath, $diagnosticSource)
+  if ($diagnosticSource -cne $source) {
+    [IO.File]::WriteAllText($sourcePath, $diagnosticSource)
+  }
   & .\gradlew.bat :app:assembleRelease "-PreactNativeArchitectures=$Abi" @GradleArguments *> $buildLog
   Copy-Item -LiteralPath $apk -Destination (Join-Path $output.FullName "$Variant.apk")
 } finally {

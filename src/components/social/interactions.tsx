@@ -223,6 +223,8 @@ type PostInteractionsProps = {
 };
 
 type PostTray = "repost_menu" | "likes" | "reposts_and_quotes";
+const emptyActions: ReadonlySet<string> = new Set();
+const unsubscribeInactivePost = () => {};
 
 type CountFormats = { full: Intl.NumberFormat; compact: Intl.NumberFormat };
 const countFormatsByLocale = new Map<string | undefined, CountFormats>();
@@ -273,22 +275,20 @@ function PostInteractions({
   const [details, setDetails] = useState<SocialEngagementDetails>();
   const [detailsFailed, setDetailsFailed] = useState(false);
   const [tray, setTray] = useState<PostTray>();
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [selected, setSelected] = useState<ReadonlySet<string>>(emptyActions);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [shareMounted, setShareMounted] = useState(false);
-  const [lockedActions, setLockedActions] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const [optimisticActions, setOptimisticActions] = useState<
-    ReadonlySet<string>
-  >(() => new Set());
+  const [lockedActions, setLockedActions] =
+    useState<ReadonlySet<string>>(emptyActions);
+  const [optimisticActions, setOptimisticActions] =
+    useState<ReadonlySet<string>>(emptyActions);
   const [pendingAction, setPendingAction] = useState<{
     key: string;
     token: string;
     state: SocialPublication["state"];
   }>();
-  const tokens = useRef(new Map<string, string>());
+  const tokens = useRef<Map<string, string>>(undefined);
   const detailCancellation = useRef<AbortController | undefined>(undefined);
   const owner = useRef<AbortController>(undefined);
   const routeActive = useRef(false);
@@ -310,8 +310,11 @@ function PostInteractions({
   const likeKey = post.coordinate ?? post.id;
   const queuedLike = useSyncExternalStore(
     useCallback(
-      (listener) => postLikes.subscribe(likeKey, listener),
-      [postLikes, likeKey],
+      (listener) =>
+        active
+          ? postLikes.subscribe(likeKey, listener)
+          : unsubscribeInactivePost,
+      [active, postLikes, likeKey],
     ),
     useCallback(() => postLikes.get(likeKey), [postLikes, likeKey]),
   );
@@ -377,7 +380,7 @@ function PostInteractions({
         );
         if (controller.signal.aborted) return;
         if (receipt && confirmed(receipt)) {
-          tokens.current.delete(pending.key);
+          tokens.current?.delete(pending.key);
           setPendingAction((current) =>
             current?.token === pending.token ? undefined : current,
           );
@@ -393,7 +396,7 @@ function PostInteractions({
           return;
         }
         if (receipt?.state === "rejected" || receipt?.state === "cancelled") {
-          tokens.current.delete(pending.key);
+          tokens.current?.delete(pending.key);
           setPendingAction((current) =>
             current?.token === pending.token ? undefined : current,
           );
@@ -443,20 +446,21 @@ function PostInteractions({
       pendingAction
     )
       return null;
-    const token = tokens.current.get(key) ?? randomUUID();
-    tokens.current.set(key, token);
+    const postTokens = (tokens.current ??= new Map());
+    const token = postTokens.get(key) ?? randomUUID();
+    postTokens.set(key, token);
     try {
       const receipt = await operation(token);
       if (signal.aborted) return receipt;
       if (receipt === null) {
-        tokens.current.delete(key);
+        postTokens.delete(key);
         return null;
       }
       if (uncertain(receipt)) {
         setLockedActions((current) => new Set(current).add(key));
         setPendingAction({ key, token, state: receipt.state });
       } else {
-        tokens.current.delete(key);
+        postTokens.delete(key);
         if (confirmed(receipt)) {
           setLockedActions((current) => {
             const next = new Set(current);
@@ -481,7 +485,7 @@ function PostInteractions({
     } catch (error) {
       if (signal.aborted) return null;
       if (definitiveFailure(error)) {
-        tokens.current.delete(key);
+        postTokens.delete(key);
         throw error;
       }
       setLockedActions((current) => new Set(current).add(key));

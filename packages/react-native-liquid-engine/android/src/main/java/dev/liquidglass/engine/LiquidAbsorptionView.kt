@@ -23,15 +23,14 @@ internal fun absorptionShader(context: Context): RuntimeShader =
 internal class LiquidAbsorptionView(context: Context, appContext: AppContext) :
   ExpoView(context, appContext) {
   private val density = resources.displayMetrics.density
-  private val shader by lazy(LazyThreadSafetyMode.NONE) { absorptionShader(context) }
+  private var shader: RuntimeShader? = null
+  private var geometry: FloatArray? = null
   private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
   private var observer: ViewTreeObserver? = null
   private var scrollView: ScrollView? = null
   private var scrollTag = View.NO_ID
   private var travelPixels = 1f
   private var progress = -1f
-  private var hasTexture = false
-  private var hasGeometry = false
   private var enabled = false
 
   private val beforeDraw = ViewTreeObserver.OnPreDrawListener {
@@ -47,30 +46,31 @@ internal class LiquidAbsorptionView(context: Context, appContext: AppContext) :
     if (scrollTag != tag) {
       scrollTag = tag
       scrollView = null
-      updateProgress()
+      syncObservation()
     }
   }
 
   fun setDrawEnabled(value: Boolean) {
+    if (enabled == value) return
     enabled = value
-    updateProgress()
+    syncObservation()
   }
 
   fun setGeometry(values: List<Double>) {
     if (values.size != 9 || values.any { !it.isFinite() } ||
       listOf(2, 3, 6, 7, 8).any { values[it] <= 0 }) return
-    val px = FloatArray(8) { values[it].toFloat() * density }
-    shader.setFloatUniform("source", px[0], px[1], px[2], px[3])
-    shader.setFloatUniform("sink", px[4], px[5], px[6], px[7])
-    shader.setFloatUniform("antialias", 0.65f)
+    val positions = FloatArray(8) { values[it].toFloat() * density }
+    geometry = positions
+    shader?.setGeometryUniforms(positions)
     travelPixels = max(1f, values[8].toFloat() * density)
-    hasGeometry = true
-    updateProgress()
+    syncObservation()
     invalidate()
   }
 
   fun setTexture(encoded: String?) {
-    hasTexture = false
+    paint.shader = null
+    val previous = shader
+    shader = null
     if (!encoded.isNullOrEmpty()) {
       val bitmap = runCatching {
         val data = Base64.decode(encoded, Base64.DEFAULT)
@@ -79,26 +79,60 @@ internal class LiquidAbsorptionView(context: Context, appContext: AppContext) :
       if (bitmap != null) {
         val image = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         image.setFilterMode(BitmapShader.FILTER_MODE_LINEAR)
-        shader.setInputShader("image", image)
-        shader.setFloatUniform("textureSize", bitmap.width.toFloat(), bitmap.height.toFloat())
-        paint.shader = shader
-        hasTexture = true
+        val next = previous ?: absorptionShader(context)
+        next.setInputShader("image", image)
+        next.setFloatUniform("textureSize", bitmap.width.toFloat(), bitmap.height.toFloat())
+        geometry?.let { next.setGeometryUniforms(it) }
+        shader = next
+        paint.shader = next
       }
     }
+    syncObservation()
     invalidate()
   }
 
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
-    observer = viewTreeObserver
-    observer?.addOnPreDrawListener(beforeDraw)
+    syncObservation()
   }
 
   override fun onDetachedFromWindow() {
+    stopObserving()
+    super.onDetachedFromWindow()
+  }
+
+  override fun onVisibilityAggregated(isVisible: Boolean) {
+    super.onVisibilityAggregated(isVisible)
+    if (isAttachedToWindow) syncObservation()
+  }
+
+  private fun RuntimeShader.setGeometryUniforms(positions: FloatArray) {
+    setFloatUniform("source", positions[0], positions[1], positions[2], positions[3])
+    setFloatUniform("sink", positions[4], positions[5], positions[6], positions[7])
+    setFloatUniform("antialias", 0.65f)
+  }
+
+  private fun syncObservation() {
+    if (enabled && shader != null && geometry != null && isAttachedToWindow && isShown &&
+        windowVisibility == View.VISIBLE) {
+      if (observer == null) {
+        observer = viewTreeObserver
+        observer?.addOnPreDrawListener(beforeDraw)
+      }
+      updateProgress()
+    } else {
+      stopObserving()
+    }
+  }
+
+  private fun stopObserving() {
     observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(beforeDraw)
     observer = null
     scrollView = null
-    super.onDetachedFromWindow()
+    if (progress >= 0f) {
+      progress = -1f
+      invalidate()
+    }
   }
 
   private fun updateProgress() {
@@ -114,8 +148,9 @@ internal class LiquidAbsorptionView(context: Context, appContext: AppContext) :
 
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
-    if (!canvas.isHardwareAccelerated || !hasGeometry || !hasTexture || progress < 0f || progress >= 1f) return
-    shader.setFloatUniform("progress", progress)
+    val current = shader ?: return
+    if (!canvas.isHardwareAccelerated || geometry == null || progress < 0f || progress >= 1f) return
+    current.setFloatUniform("progress", progress)
     canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
   }
 }

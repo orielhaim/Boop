@@ -71,9 +71,11 @@ function Save-AdbOutput($name, [string[]]$adbArgs) {
 
 $processId = (& $adb -s $Serial shell pidof $package).Trim()
 if (!$processId) { throw 'Open a populated Social feed before capturing.' }
+$renderer = (& $adb -s $Serial shell dumpsys SurfaceFlinger | Select-String '^GLES:' | Select-Object -First 1).Line
 @{
   device = $Serial
   build = & $adb -s $Serial shell getprop ro.build.fingerprint
+  renderer = $renderer
   mode = $Capture
   flings = $Flings
   pattern = $Pattern

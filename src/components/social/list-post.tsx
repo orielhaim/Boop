@@ -63,19 +63,6 @@ export const SocialListPost = memo(function SocialListPost({
     }, []),
     postViewabilityId,
   );
-  const lastReadableKey = useRef<string>(undefined);
-  const [readableKey, setReadableKey] = useState<string>();
-  useViewabilityAmount(
-    useCallback(({ key, percentVisible, percentOfScroller, sizeVisible }) => {
-      const meaningful =
-        sizeVisible > 0 && (percentVisible >= 60 || percentOfScroller >= 45);
-      const next = meaningful ? key : undefined;
-      if (lastReadableKey.current === next) return;
-      lastReadableKey.current = next;
-      setReadableKey(next);
-    }, []),
-  );
-
   const visible = active && visibleKey === itemKey;
   useEffect(() => {
     if (!visible || !onPostVisible) return;
@@ -83,19 +70,48 @@ export const SocialListPost = memo(function SocialListPost({
     return () => onPostVisible(post.id, false);
   }, [onPostVisible, post.id, visible]);
 
-  useSocialPersonalizationDwell(
-    recordReading ? { kind: "post", eventId: post.id } : null,
-    visible && readableKey === itemKey && post.visibility === "visible",
-  );
-
   return (
-    <SocialPostRow
-      {...presentation}
-      post={post}
-      focused={focused}
-      showReplyReference={showReplyReference}
-      active={active}
-      visible={visible}
-    />
+    <>
+      {recordReading && post.visibility === "visible" && (
+        <PostReading itemKey={itemKey} id={post.id} visible={visible} />
+      )}
+      <SocialPostRow
+        {...presentation}
+        post={post}
+        focused={focused}
+        showReplyReference={showReplyReference}
+        active={active}
+        visible={visible}
+      />
+    </>
   );
+});
+
+const PostReading = memo(function PostReading({
+  itemKey,
+  id,
+  visible,
+}: {
+  itemKey: string;
+  id: string;
+  visible: boolean;
+}) {
+  const [readableKey, setReadableKey] = useState<string>();
+  const latestKey = useRef<string>(undefined);
+  useViewabilityAmount(
+    useCallback(({ key, percentVisible, percentOfScroller, sizeVisible }) => {
+      const meaningful =
+        sizeVisible > 0 && (percentVisible >= 60 || percentOfScroller >= 45);
+      const current = latestKey.current;
+      const next = meaningful ? key : current === key ? undefined : current;
+      if (current === next) return;
+      latestKey.current = next;
+      setReadableKey(next);
+    }, []),
+  );
+  useSocialPersonalizationDwell(
+    { kind: "post", eventId: id },
+    visible && readableKey === itemKey,
+  );
+  return null;
 });

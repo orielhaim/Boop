@@ -1,4 +1,4 @@
-import { processColor } from "react-native";
+import { Platform, processColor } from "react-native";
 import {
   useDerivedValue,
   withTiming,
@@ -122,7 +122,7 @@ export function GlassRenderer({
       {...props}
       scene={scene}
       enabled={enabled && !preferences.reduceTransparency}
-      backdrop="window"
+      mode={overSocial && Platform.OS === "android" ? "translucent" : "optical"}
       backdropBlurRadius={lens ? undefined : 8}
       colorScheme={preferences.theme}
       systemStyle={lens ? "clear" : "regular"}

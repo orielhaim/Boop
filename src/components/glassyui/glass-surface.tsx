@@ -5,6 +5,7 @@ import {
   glassMaterials,
   type GlassCorners,
   type GlassMaterial,
+  type GlassRenderingMode,
 } from "react-native-liquid-engine";
 import { useGlassTheme } from "./glass-provider";
 import { glassTint } from "./glass-renderer";
@@ -20,6 +21,7 @@ export type GlassSurfaceProps = ViewProps & {
   preset?: SurfacePreset;
   tint?: string;
   lensTint?: boolean | string;
+  mode?: GlassRenderingMode;
 };
 
 const optics = {

@@ -36,6 +36,7 @@ const defaultLabels = {
   pattern: "Backdrop pattern",
   stress: "Eight shapes",
   backend: "Use Skia scene",
+  translucent: "Translucent material",
   frames: "Sample UI frame rate",
   theme: "Dark background",
   decrease: "Decrease",
@@ -74,6 +75,7 @@ export function GlassPlayground({
   const [moving, setMoving] = useState(false);
   const [stress, setStress] = useState(false);
   const [skia, setSkia] = useState(false);
+  const [translucent, setTranslucent] = useState(false);
   const [sampling, setSampling] = useState(false);
   const [fps, setFps] = useState(0);
   const firstFrame = useSharedValue(0);
@@ -85,6 +87,7 @@ export function GlassPlayground({
   const shapeWidth = Math.min(122, width * 0.42);
   const palette = palettes[dark ? 1 : 0];
   const ink = dark ? "#f8faff" : "#162134";
+  const capabilities = getGlassCapabilities();
 
   useEffect(() => {
     drift.set(
@@ -328,6 +331,7 @@ export function GlassPlayground({
           ) : (
             <GlassRenderer
               scene={scene}
+              mode={translucent ? "translucent" : "optical"}
               shapeCount={stress ? 8 : 2}
               style={StyleSheet.absoluteFill}
               colorScheme={dark ? "dark" : "light"}
@@ -337,7 +341,7 @@ export function GlassPlayground({
         </View>
       </GlassProvider>
       <Text style={{ color: ink }}>
-        {skia && image ? "Skia" : getGlassCapabilities().backend}
+        {skia && image ? "Skia" : capabilities.backend}
         {sampling && fps > 0 ? ` · ${fps} FPS` : ""}
       </Text>
       <View style={styles.actions}>
@@ -345,7 +349,15 @@ export function GlassPlayground({
         {copy(labels.motion, moving, setMoving)}
         {copy(labels.material, frosted, setFrosted)}
         {copy(labels.stress, stress, setStress)}
-        {copy(labels.backend, skia, setSkia)}
+        {copy(labels.backend, skia, (enabled) => {
+          if (enabled) setTranslucent(false);
+          setSkia(enabled);
+        })}
+        {capabilities.translucent &&
+          copy(labels.translucent, translucent, (enabled) => {
+            if (enabled) setSkia(false);
+            setTranslucent(enabled);
+          })}
         {copy(labels.frames, sampling, toggleMonitor)}
         <Pressable
           accessibilityRole="button"

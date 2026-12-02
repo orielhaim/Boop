@@ -972,12 +972,13 @@ function LoadedAudio({
   const restoration = useRef<{ started: boolean; ready: boolean }>(undefined);
   useLayoutEffect(() => {
     if (!positions || index === undefined) return;
+    const savedPositions = positions.current;
     const state = { started: false, ready: false };
     restoration.current = state;
     return () => {
       restoration.current = undefined;
       player.pause();
-      if (state.ready) positions.current.set(index, player.currentTime);
+      if (state.ready) savedPositions.set(index, player.currentTime);
     };
   }, [index, player, positions]);
   useLayoutEffect(() => {

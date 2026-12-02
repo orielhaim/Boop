@@ -289,6 +289,36 @@ type ContentMark = Extract<
   SocialDocument["nodes"][number],
   { kind: "start" }
 >["mark"];
+
+function plainPostText(content: SocialDocument | null): string | null {
+  if (!content || content.format !== "plain_text") return null;
+  let text = "";
+  for (const node of content.nodes) {
+    if (node.kind !== "text") return null;
+    text += node.text;
+  }
+  return text || null;
+}
+
+function plainPostPreview(text: string): { text: string; truncated: boolean } {
+  let remaining = POST_PREVIEW_LENGTH;
+  let end = 0;
+  for (const character of text) {
+    remaining -= character === "\n" ? PREVIEW_LINE_BREAK_COST : 1;
+    if (remaining < 0) break;
+    end += character.length;
+  }
+  if (end === text.length) return { text, truncated: false };
+
+  let preview = text.slice(0, end).trimEnd();
+  if (end > 0 && !/\s/.test(text.charAt(end))) {
+    const lastSpace = preview.search(/\s+\S*$/u);
+    if (lastSpace > 0 && preview.length - lastSpace <= 24)
+      preview = preview.slice(0, lastSpace);
+  }
+  return { text: preview, truncated: true };
+}
+
 const blockMarks: ReadonlySet<ContentMark["kind"]> = new Set([
   "paragraph",
   "heading",
@@ -318,6 +348,53 @@ const PostContent = memo(function PostContent({
   const { t } = useTranslation("social");
   const [expanded, setExpanded] = useRecyclingState(false);
   const expandPreview = () => setExpanded(true);
+  // Native gives plain-text posts the same immutable wire document as rich
+  // posts. Flatten this common case once per document instead of allocating
+  // spans, marks, and callbacks for each text node on every row render.
+  const plainText = useMemo(() => plainPostText(post.content), [post.content]);
+  const preview = useMemo(
+    () =>
+      plainText === null || focused || expanded
+        ? null
+        : plainPostPreview(plainText),
+    [expanded, focused, plainText],
+  );
+
+  if (plainText !== null) {
+    const text = preview?.text ?? plainText;
+    return (
+      <View style={styles.content}>
+        <Ink
+          accessibilityActions={
+            preview?.truncated
+              ? [{ name: "expand", label: t("post.readMore") }]
+              : undefined
+          }
+          onAccessibilityAction={preview?.truncated ? expandPreview : undefined}
+          kind="body"
+          style={focused && styles.detailText}
+        >
+          {text}
+          {preview?.truncated ? (
+            <>
+              {text ? "… " : ""}
+              <Text
+                accessibilityRole="button"
+                onPress={(event) => {
+                  event.stopPropagation();
+                  expandPreview();
+                }}
+                style={styles.readMore}
+              >
+                {t("post.readMore")}
+              </Text>
+            </>
+          ) : null}
+        </Ink>
+      </View>
+    );
+  }
+
   let remaining = focused || expanded ? Infinity : POST_PREVIEW_LENGTH;
   let truncated = false;
   const blocks: ReactNode[] = [];

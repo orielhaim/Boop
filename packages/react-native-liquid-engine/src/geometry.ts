@@ -93,12 +93,16 @@ export function packSceneOptics(
   "worklet";
   const material = scene.material ?? fallback;
   const optics = packMaterial(material);
-  const shapes = scene.shapes.slice(0, MAX_GLASS_SHAPES);
-  if (shapes.some((shape) => shape?.material)) {
-    for (const shape of shapes) {
+  const count = Math.min(scene.shapes.length, MAX_GLASS_SHAPES);
+  for (let index = 0; index < count; index++) {
+    const shape = scene.shapes[index];
+    if (!shape?.material || !hasArea(shape)) continue;
+    for (let slot = 0; slot < count; slot++) {
+      const shape = scene.shapes[slot];
       if (shape && hasArea(shape))
         optics.push(...packMaterial({ ...material, ...shape.material }));
     }
+    break;
   }
   return optics;
 }

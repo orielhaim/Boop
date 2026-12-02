@@ -1201,6 +1201,7 @@ export const en = {
       pattern: "Backdrop pattern",
       stress: "Eight shapes",
       backend: "Use Skia scene",
+      translucent: "Translucent material",
       frames: "Sample UI frame rate",
       theme: "Dark background",
       decrease: "Decrease",

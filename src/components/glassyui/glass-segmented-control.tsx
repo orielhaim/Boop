@@ -25,7 +25,7 @@ import {
 } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useGlassTheme } from "./glass-provider";
-import { GlassSurface } from "./glass-surface";
+import { GlassSurface, type GlassSurfaceProps } from "./glass-surface";
 import { radius } from "@/theme/tokens";
 import { useControllableState } from "./lib/use-controllable-state";
 import { useSelectionIndicator } from "./lib/use-selection-indicator";
@@ -79,6 +79,7 @@ export type GlassSegmentedControlProps = ViewProps & {
   disabled?: boolean;
   /** Present a controlled selection at a different time from the requested value. */
   displayedValue?: string;
+  mode?: GlassSurfaceProps["mode"];
   onValueChange?: (value: string) => void;
   value?: string;
 };
