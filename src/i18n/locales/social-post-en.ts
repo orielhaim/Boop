@@ -134,7 +134,7 @@ export const socialPostEn = {
     sendToChats_one: "Send to {{count}} conversation",
     sendToChats_other: "Send to {{count}} conversations",
     sharePartial:
-      "Sent to {{sent}} conversations; {{failed}} failed. Failed sends can be retried.",
+      "Queued for {{sent}} conversations. Could not queue for {{failed}}.",
     writeReply: "Write a reply",
     play: "Play audio",
     pause: "Pause audio",

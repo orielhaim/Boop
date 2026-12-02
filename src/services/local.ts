@@ -82,10 +82,12 @@ import {
 } from "@/core/calling/trystero";
 import {
   accountDownloadKey,
+  accountOutgoingKey,
   accountSigner,
   clearSelectedAccount,
   copyInstallationPreferences,
   removeBoopAccountData,
+  removeAccountOutgoingFiles,
   selectedAccount,
   selectAccount,
 } from "@/core/identity";
@@ -126,6 +128,22 @@ import {
 import { toNpub } from "@/core/identity/keys";
 import { messagingMetric } from "@/core/messaging/diagnostics";
 import { createConversationCache } from "@/core/marmot/conversations";
+import { createOutgoingQueue } from "@/core/marmot/outgoing-queue";
+import { outgoingReplyId } from "@/core/marmot/outgoing-types";
+import {
+  processOutgoingMedia,
+  stageOutgoingMedia,
+  removeOutgoingMedia,
+  sweepOutgoingMedia,
+} from "@/core/marmot/outgoing-media";
+import {
+  encryptTimeLock,
+  timeLockKind,
+} from "@/core/messaging/special-messages/timelock";
+import {
+  outgoingMessageStore,
+  purgeOutgoingMessages,
+} from "@/db/outgoing-messages";
 import { createGroupCallWindows } from "@/core/marmot/group-call-windows";
 import {
   callHandoffPreference,
@@ -146,7 +164,7 @@ import { loadTranslationEngine } from "@/core/translation/native";
 import { initializeTranslationPreferences } from "@/core/translation/preferences";
 import { createTranslationService } from "@/core/translation/service";
 import { createVoiceTranscription, speechSource } from "@/core/speech/service";
-import { openDatabase } from "@/db";
+import { accountDatabaseExists, openDatabase } from "@/db";
 import {
   callById,
   contactByKey,
@@ -184,6 +202,17 @@ async function start() {
       installation,
       initialRelays,
     );
+    if (account?.unlinked) {
+      if (accountDatabaseExists(account.key)) {
+        const retiredDb = await openDatabase(account.key);
+        try {
+          purgeOutgoingMessages(retiredDb);
+        } finally {
+          retiredDb.$client.closeSync();
+        }
+      }
+      await removeAccountOutgoingFiles(account.key);
+    }
     const setup =
       account && !account.unlinked && account.readiness !== "recovery_required"
         ? await marmotAccounts.onboarding(account.key, { action: "read" })
@@ -335,11 +364,15 @@ async function start() {
       AppState.currentState === "active" &&
       !lock.getState().locked;
     const signer = accountSigner(account.key, active);
-    const downloadKey = await accountDownloadKey(account.key);
+    const [downloadKey, outgoingKey] = await Promise.all([
+      accountDownloadKey(account.key),
+      accountOutgoingKey(account.key),
+    ]);
     const deviceController = createDeviceController({
       account: account.key,
       canAct: active,
       canSynchronize: () => featureEnabled("chats"),
+      canRefresh: () => marmotSession.status() === "ready",
       source: marmotDevices,
       onUnlinked: () => {
         void closeUnlinkedAccount().catch(() => accountRetired.abort());
@@ -351,6 +384,9 @@ async function start() {
       current = false;
       shutdownPromise = (async () => {
         retirement.abort();
+        const retiredOutgoing = outgoingMessages
+          .retire()
+          .finally(() => outgoingKey.fill(0));
         await Promise.resolve()
           .then(() => calling.revoke())
           .catch(() => undefined);
@@ -375,6 +411,7 @@ async function start() {
           speech.beforeAccountClose(),
           downloads.drain(),
           torrents.dispose(),
+          retiredOutgoing,
         ]);
         await marmotSession.stop().catch(() => undefined);
         downloadKey.fill(0);
@@ -383,6 +420,8 @@ async function start() {
     }
     async function closeUnlinkedAccount() {
       await retireRuntime();
+      purgeOutgoingMessages(db);
+      await removeAccountOutgoingFiles(account.key);
       await marmotAccounts.shutdown().catch(() => undefined);
       accountRetired.abort();
     }
@@ -529,6 +568,111 @@ async function start() {
       open: marmot.openConversation,
       canOpen: canReadConversations,
     });
+    const outgoingEligible = () =>
+      active() &&
+      featureEnabled("chats") &&
+      deviceController.getState().connection !== "unlinked";
+    const sendBlocked = (peer?: string, sourcePeer?: string) =>
+      Boolean(
+        (peer && privacy.isBlocked(peer)) ||
+        (sourcePeer && privacy.isBlocked(sourcePeer)),
+      );
+    let outgoingNetworkAvailable: boolean | undefined;
+    const outgoingMessages = createOutgoingQueue({
+      store: outgoingMessageStore(db, account.key, outgoingKey, (size) =>
+        getRandomValues(new Uint8Array(size)),
+      ),
+      canEnqueue: (peer, sourcePeer) =>
+        outgoingEligible() && !sendBlocked(peer, sourcePeer),
+      access({ peer, sourcePeer }) {
+        if (!outgoingEligible() || !messagingAvailable()) return "wait";
+        if (sendBlocked(peer, sourcePeer)) return "blocked";
+        if (!outgoingNetworkAvailable) return "wait";
+        return "ready";
+      },
+      id: randomUUID,
+      stage: (files, token, signal, allowed) =>
+        stageOutgoingMedia({
+          account: account.key,
+          files,
+          token,
+          signal,
+          allowed,
+        }),
+      cleanup: (id) => removeOutgoingMedia(account.key, id),
+      encodeLater: async (text, time, createdAt) =>
+        JSON.stringify(await encryptTimeLock(text, time, createdAt)),
+      status: ({ group, token }) =>
+        marmot.queuedSendStatus(account.key, group, token),
+      async send(row, signal, progress) {
+        const { id, group, token, request, peer, sourcePeer } = row;
+        const reply = outgoingReplyId(request.reply);
+        const allowed = () =>
+          outgoingEligible() &&
+          messagingAvailable() &&
+          !sendBlocked(peer, sourcePeer);
+        signal.throwIfAborted();
+        if (!allowed()) throw new Error("AccountClosed");
+        switch (request.kind) {
+          case "text":
+            return marmot.sendQueuedText(
+              account.key,
+              group,
+              request.text,
+              token,
+              reply,
+            );
+          case "special":
+            return marmot.sendQueuedSpecial(
+              account.key,
+              group,
+              request.eventKind,
+              request.body,
+              reply,
+              token,
+            );
+          case "later":
+            if (!request.body) throw new Error("Missing Open Later ciphertext");
+            return marmot.sendQueuedSpecial(
+              account.key,
+              group,
+              timeLockKind,
+              request.body,
+              reply,
+              token,
+            );
+          case "poll":
+            return marmot.sendQueuedPoll(
+              account.key,
+              group,
+              request.question,
+              request.options,
+              request.multiple,
+              request.expiresAt,
+              token,
+            );
+          case "media":
+          case "draft":
+            return processOutgoingMedia({
+              sdk: mediaSdk,
+              account: account.key,
+              group,
+              source:
+                request.kind === "media"
+                  ? { files: request.files }
+                  : { sizes: request.sizes },
+              caption: request.caption,
+              reply,
+              id,
+              token,
+              signal,
+              allowed,
+              progress,
+            });
+        }
+      },
+    });
+    sweepOutgoingMedia(account.key, outgoingMessages.storedMedia());
     const groupCallWindows = createGroupCallWindows(
       marmot.openGroupCall,
       marmotSession.revision,
@@ -537,6 +681,7 @@ async function start() {
     conversations.setForeground(AppState.currentState === "active");
     function updateConversations() {
       conversations.setAvailable(canReadConversations());
+      outgoingMessages.sync();
     }
     privacy.subscribe(avatars.invalidate);
     messagingMetric("runtime initialized", {
@@ -1339,6 +1484,7 @@ async function start() {
         else if (state === "background" && !lock.getState().authenticating)
           background();
         conversations.setForeground(state === "active");
+        outgoingMessages.sync(state === "active");
         syncPrivacyAndRouting();
         updateBackupConditions();
         if (state === "active") {
@@ -1347,7 +1493,15 @@ async function start() {
             .then((network) => {
               if (revision === networkRevision) updateNetwork(network);
             })
-            .catch(() => undefined);
+            .catch(() => {
+              if (
+                revision === networkRevision &&
+                outgoingNetworkAvailable === undefined
+              ) {
+                outgoingNetworkAvailable = true;
+                outgoingMessages.sync();
+              }
+            });
         }
       };
       let outboundWake = false;
@@ -1360,8 +1514,17 @@ async function start() {
           isConnected !== false,
           type === NetworkStateType.CELLULAR,
         );
-        if (isConnected === undefined) return;
+        if (isConnected === undefined) {
+          if (outgoingNetworkAvailable === undefined) {
+            outgoingNetworkAvailable = type !== NetworkStateType.NONE;
+            outgoingMessages.sync();
+          }
+          return;
+        }
         const connected = isConnected && isInternetReachable !== false;
+        const restored = outgoingNetworkAvailable === false && isConnected;
+        outgoingNetworkAvailable = isConnected;
+        outgoingMessages.sync(restored);
         const previous = lastNetwork;
         if (previous?.connected === connected && previous.type === type) return;
         lastNetwork = { connected, type };
@@ -1550,6 +1713,7 @@ async function start() {
             const next = attachmentOrigin();
             if (next === mediaOrigin) return;
             mediaOrigin = next;
+            outgoingMessages.sync(true);
             connectMessaging();
           }),
         );
@@ -1560,9 +1724,10 @@ async function start() {
             observeRelayLiveness();
             speech.accountReady();
             if (marmotSession.status() === "ready") {
+              deviceController.reconnect();
               downloads.accountReady();
               if (active()) messagingCatchUp.request();
-            }
+            } else deviceController.pauseReads();
             admitDownloadedVoice();
             void speech.reconcile();
             updateBackupConditions();
@@ -1859,6 +2024,7 @@ async function start() {
       acceptSocialTerms,
       marmotSession,
       conversations,
+      outgoingMessages,
       groupCallWindows,
       marmotViewport,
       relays,

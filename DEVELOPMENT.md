@@ -137,6 +137,10 @@ Generate schema changes with `bun run db:generate` and check them with `bunx dri
 
 MarmotKit owns the account keyring, MLS membership, relay declarations, timeline, encrypted drafts, and attachment retention. Build bindings and libraries from the same pinned MDK source and patch in `scripts/fetch-marmotkit.ts`. Preserve MDK client tokens on send retries. Probe new inbox relays before publishing them and keep the expiring handoff for callers with cached routes.
 
+The account SQLite database stores outgoing messages until MDK takes durable ownership. Queue payloads are sealed with a dedicated device-only key. The queue commits text before returning to the composer and commits media after native staging has synced the encrypted files. Account activation removes encrypted stages without a matching queue entry.
+
+Use the same MDK client token across upload retries, restarts, and ambiguous acknowledgments. A durable MDK outbox handoff ends Boop's retry responsibility. MDK's timeline then provides relay delivery status. Only MDK's explicit rejection permits a new token for the same local queue item. Cancel waits for in-flight admission to settle and checks ownership before removing the queue item.
+
 Check attachment origins with signed BUD-06 preflight. Advance to another origin after a confirmed upload-stage failure, and keep uncertain sends tied to the saved draft and token. BUD-04 mirrors hold backup ciphertext. Attachment references keep their primary locator.
 
 The protected session owns the encrypted download queue. Marmot and public Blossom require explicit acquisition and foreground, unlocked admission. Blossom verifies a whole-file SHA-256 before publication. Its checked HTTPS transport caps files at 1 GiB. Pause preserves checkpoints, and Cancel follows the provider's cleanup policy. Remove releases retained files after playback leases retire.

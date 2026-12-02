@@ -1,4 +1,5 @@
 import { createStore } from "zustand/vanilla";
+import { messagingMetric } from "../messaging/diagnostics";
 import { validDeviceLabel, type DeviceSlot } from "./device-contract";
 import type { DeviceEventKind, SignInResponse, marmotDevices } from "./native";
 import { createRecovery } from "./recovery";
@@ -19,6 +20,7 @@ type Projections = {
   closedChats: number;
 };
 type Projection = keyof Projections;
+type ProjectionRead = { pending: Set<Projection>; suspended: boolean };
 type Removal = "requested" | "pending" | "removed" | "failed" | "unavailable";
 type DeviceState = {
   connection:
@@ -76,15 +78,18 @@ export function createDeviceController({
   source,
   canAct,
   canSynchronize = () => true,
+  canRefresh = () => true,
   onUnlinked,
 }: {
   account: string;
   source: Source;
   canAct: () => boolean;
   canSynchronize?: () => boolean;
+  canRefresh?: () => boolean;
   onUnlinked: () => void;
 }) {
   const activePolicy = () => canAct() && canSynchronize();
+  const canRead = () => activePolicy() && canRefresh();
   const { subscribe, getState, setState } = createStore<DeviceState>(
     () => initial,
   );
@@ -106,7 +111,7 @@ export function createDeviceController({
   let signInReadEpoch = 0;
   let active = false;
   let observation: Observation | undefined;
-  let refreshToken: object | undefined;
+  let refreshToken: ProjectionRead | undefined;
   let unlinkProbe: object | undefined;
   const dirty = new Set<Projection>();
   const observeRecovery = createRecovery(connect);
@@ -143,11 +148,17 @@ export function createDeviceController({
     setState({ removals });
   }
 
-  async function readProjection<K extends Projection>(key: K, token: object) {
+  async function readProjection<K extends Projection>(
+    key: K,
+    token: ProjectionRead,
+  ) {
+    const started = performance.now();
+    let received = false;
     const readEpoch = key === "signIns" ? signInReadEpoch : undefined;
     try {
       const result = await read[key]();
-      if (refreshToken !== token || !activePolicy()) return;
+      received = true;
+      if (refreshToken !== token || token.suspended || !canRead()) return;
       if (key === "signIns" && readEpoch !== signInReadEpoch) return;
       // Any event raised across this read must get a subsequent native snapshot.
       setState(({ projections, failed }) => ({
@@ -159,7 +170,7 @@ export function createDeviceController({
         if (roster) updateRoster(roster);
       }
     } catch (error) {
-      if (refreshToken === token) {
+      if (refreshToken === token && !token.suspended) {
         const code = marmotErrorCode(error);
         if (code === "AccountUnlinked") {
           revoke();
@@ -169,12 +180,19 @@ export function createDeviceController({
       }
       if (
         refreshToken === token &&
-        activePolicy() &&
+        !token.suspended &&
+        canRead() &&
         (key !== "signIns" || readEpoch === signInReadEpoch)
       )
         setState(({ failed }) => ({
           failed: Array.from(new Set([...failed, key])),
         }));
+    } finally {
+      token.pending.delete(key);
+      messagingMetric(`device projection ${key}`, {
+        ms: Math.round(performance.now() - started),
+        ok: received,
+      });
     }
   }
 
@@ -182,32 +200,40 @@ export function createDeviceController({
     if (
       refreshToken ||
       getState().connection !== "observing" ||
-      !activePolicy() ||
+      !canRead() ||
       !dirty.size
     )
       return;
-    const token = {};
+    const pending = [...dirty];
+    dirty.clear();
+    const token = { pending: new Set(pending), suspended: false };
     refreshToken = token;
     void (async () => {
       // Limit concurrent native reads and yield between bounded batches.
-      const pending = Array.from(dirty);
-      dirty.clear();
       for (let offset = 0; offset < pending.length; offset += 3) {
-        if (refreshToken !== token || !activePolicy()) return;
+        if (refreshToken !== token || token.suspended || !canRead()) return;
         await Promise.all(
           pending
             .slice(offset, offset + 3)
             .map((key) => readProjection(key, token)),
         );
       }
-      if (refreshToken !== token || !activePolicy()) return;
+      if (refreshToken !== token || token.suspended || !canRead()) return;
       if (getState().failed.length) readRecovery.schedule();
       else readRecovery.reset();
     })().finally(() => {
       if (refreshToken !== token) return;
       refreshToken = undefined;
-      if (dirty.size && activePolicy()) queueMicrotask(refresh);
+      if (dirty.size && canRead()) queueMicrotask(refresh);
     });
+  }
+
+  function pauseReads() {
+    if (refreshToken && !refreshToken.suspended) {
+      refreshToken.suspended = true;
+      for (const key of refreshToken.pending) dirty.add(key);
+    }
+    readRecovery.reset();
   }
 
   function stop() {
@@ -382,17 +408,18 @@ export function createDeviceController({
       connect();
     },
     stop,
+    pauseReads,
     suspend() {
       authorization++;
-      refreshToken = undefined;
-      readRecovery.reset();
+      pauseReads();
     },
     reconnect() {
       if (!active) return;
       observeRecovery.reset();
       if (observation) {
         probeUnlink();
-        invalidate(projectionNames);
+        for (const key of getState().failed) dirty.add(key);
+        refresh();
       } else connect();
     },
     refreshChatAvailability() {

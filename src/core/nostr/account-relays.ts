@@ -4,6 +4,7 @@ import type {
   MarmotRelayLiveness,
   marmotRelays,
 } from "../marmot/native";
+import { createRecovery } from "../marmot/recovery";
 import {
   featureRelayConfiguration,
   featureRelaySchema,
@@ -62,15 +63,21 @@ export function createAccountRelays({
   const store = createStore<
     Preferences & {
       lists?: MarmotRelayLists;
+      startupFailed: boolean;
       liveness: MarmotRelayLiveness[];
       eligible: FeatureRelay[];
     }
   >(() => ({
     ...initial,
+    startupFailed: false,
     liveness: [],
     eligible: [],
   }));
   let pending = Promise.resolve();
+  const startupRecovery = createRecovery(() => {
+    if (eligibility() !== null && !store.getState().lists)
+      void refresh().catch(() => undefined);
+  });
 
   function enqueue<T>(work: (active: () => boolean) => Promise<T>) {
     const epoch = eligibility();
@@ -241,7 +248,8 @@ export function createAccountRelays({
     const relays = preferences.relays ?? migrate(lists, preferences.discovery);
     const eligible = await admit(relays, active);
     if (preferences.relays === undefined) save({ relays });
-    apply({ lists, relays, eligible });
+    startupRecovery.reset();
+    apply({ lists, relays, eligible, startupFailed: false });
     return lists;
   }
 
@@ -314,15 +322,9 @@ export function createAccountRelays({
     }
   }
 
-  return {
-    snapshot: store.getState,
-    subscribe: store.subscribe,
-    configuration,
-    checkAddress,
-    setLiveness: (liveness: MarmotRelayLiveness[]) =>
-      store.setState({ liveness }),
-    refresh: (network = false) =>
-      enqueue(async (active) => {
+  function refresh(network = false) {
+    return enqueue(async (active) => {
+      try {
         const lists = await read(active);
         if (!network) return;
         const state = store.getState();
@@ -341,7 +343,24 @@ export function createAccountRelays({
           .slice(0, 12);
         if (relays.length) await source.refresh(owner, relays);
         await read(active);
-      }),
+      } catch (error) {
+        if (active() && !store.getState().lists) {
+          store.setState({ startupFailed: true });
+          startupRecovery.schedule();
+        }
+        throw error;
+      }
+    });
+  }
+
+  return {
+    snapshot: store.getState,
+    subscribe: store.subscribe,
+    configuration,
+    checkAddress,
+    setLiveness: (liveness: MarmotRelayLiveness[]) =>
+      store.setState({ liveness }),
+    refresh,
     edit: (edit: RelayEdit) =>
       enqueue(async (active) => {
         check(active);

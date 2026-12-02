@@ -1,0 +1,763 @@
+diff --git a/crates/marmot-app/src/client/mod.rs b/crates/marmot-app/src/client/mod.rs
+index 16489ba..5c5e097 100644
+--- a/crates/marmot-app/src/client/mod.rs
++++ b/crates/marmot-app/src/client/mod.rs
+@@ -341,6 +341,15 @@ impl EncryptedMediaUploadHttp {
+                                 stage_control,
+                             )
+                         }
++                        crate::media::file_transfer::FileUploadSources::SealedHost(request) => {
++                            stage_sealed_file_sources(
++                                &stage,
++                                staged.tokens_mut(),
++                                request.attachments,
++                                version,
++                                stage_control,
++                            )
++                        }
+                         crate::media::file_transfer::FileUploadSources::Draft(request) => {
+                             crate::media::outgoing::stage_draft_sources(
+                                 &stage,
+@@ -466,6 +475,54 @@ fn stage_file_sources(
+     Ok(sources)
+ }
+ 
++/// Authenticate and stage app-encrypted files directly into MDK's encrypted
++/// media store. A tag failure aborts the pending store transaction before any
++/// upload worker can open the staged plaintext.
++fn stage_sealed_file_sources(
++    staging: &crate::media::outgoing::SendStaging,
++    tokens: &mut Vec<Vec<u8>>,
++    attachments: Vec<crate::SealedMediaFileUploadAttachmentRequest>,
++    version: EncryptedMediaVersion,
++    control: Arc<crate::MediaFileTransferControl>,
++) -> Result<Vec<crate::media::outgoing::StagedSource>, AppError> {
++    use crate::media::file_transfer::{MAX_FILE_MEDIA_CIPHERTEXT_BYTES, MEDIA_AEAD_TAG_BYTES};
++    let descriptors = attachments
++        .iter()
++        .map(|attachment| {
++            crate::media::outgoing::OutgoingDescriptor::new(
++                attachment.file_name.clone(),
++                &attachment.media_type,
++                attachment.dim.clone(),
++                attachment.thumbhash.clone(),
++                version,
++            )
++        })
++        .collect::<Result<Vec<_>, AppError>>()?;
++    let mut total = 0u64;
++    let mut sources = Vec::with_capacity(attachments.len());
++    for (attachment, descriptor) in attachments.into_iter().zip(descriptors) {
++        control.check()?;
++        let source = crate::media::outgoing_queue::SealedHostSource::open(
++            std::path::Path::new(&attachment.source_path),
++            attachment.expected_size,
++            &*attachment.key,
++            control.clone(),
++        )?;
++        let len = source.len();
++        total = total
++            .checked_add(len + MEDIA_AEAD_TAG_BYTES)
++            .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
++            .ok_or_else(|| {
++                AppError::InvalidEncryptedMedia("file attachments exceed transfer bound".into())
++            })?;
++        let (file, digest) = staging.stage(tokens, len, |media, target| {
++            crate::media::outgoing_queue::stage_sealed_source(media, target, source)
++        })?;
++        sources.push(descriptor.staged(file, len, digest));
++    }
++    Ok(sources)
++}
++
+ pub(crate) struct EncryptedMediaUploadFinish {
+     group_id: GroupId,
+     source_epoch: u64,
+diff --git a/crates/marmot-app/src/lib.rs b/crates/marmot-app/src/lib.rs
+index fcb5f91..84be321 100644
+--- a/crates/marmot-app/src/lib.rs
++++ b/crates/marmot-app/src/lib.rs
+@@ -320,7 +320,7 @@ pub use marmot_observability::{
+ };
+ pub use media::file_transfer::{
+     MAX_FILE_MEDIA_CIPHERTEXT_BYTES, MediaFileTransferControl, MediaFileUploadAttachmentRequest,
+-    MediaFileUploadRequest,
++    MediaFileUploadRequest, SealedMediaFileUploadAttachmentRequest, SealedMediaFileUploadRequest,
+ };
+ pub use media::handoff::AttachmentHandoff;
+ pub use media::{
+diff --git a/crates/marmot-app/src/media/file_transfer.rs b/crates/marmot-app/src/media/file_transfer.rs
+index cbd5b8c..907f55c 100644
+--- a/crates/marmot-app/src/media/file_transfer.rs
++++ b/crates/marmot-app/src/media/file_transfer.rs
+@@ -40,6 +40,83 @@ pub struct MediaFileUploadRequest {
+     pub message_tags: Vec<Vec<String>>,
+ }
+ 
++/// One app-staged encrypted file whose key remains in host-owned durable state.
++#[derive(Clone)]
++pub struct SealedMediaFileUploadAttachmentRequest {
++    pub source_path: String,
++    pub key: Zeroizing<[u8; 32]>,
++    pub expected_size: Option<u64>,
++    pub file_name: String,
++    pub media_type: String,
++    pub dim: Option<String>,
++    pub thumbhash: Option<String>,
++}
++
++impl SealedMediaFileUploadAttachmentRequest {
++    #[allow(clippy::too_many_arguments)]
++    pub fn from_host(
++        source_path: String,
++        key_hex: String,
++        expected_size: Option<u64>,
++        file_name: String,
++        media_type: String,
++        dim: Option<String>,
++        thumbhash: Option<String>,
++    ) -> Result<Self, AppError> {
++        let key_hex = Zeroizing::new(key_hex);
++        let mut key = Zeroizing::new([0u8; 32]);
++        hex::decode_to_slice(&*key_hex, key.as_mut()).map_err(|_| {
++            AppError::InvalidEncryptedMedia("invalid outgoing attachment key".into())
++        })?;
++        Ok(Self {
++            source_path,
++            key,
++            expected_size,
++            file_name,
++            media_type,
++            dim,
++            thumbhash,
++        })
++    }
++}
++
++/// Upload-only inputs for queued media. No composer draft is read or changed.
++#[derive(Clone)]
++pub struct SealedMediaFileUploadRequest {
++    pub attachments: Vec<SealedMediaFileUploadAttachmentRequest>,
++    pub caption: Option<String>,
++    pub blossom_server: Option<String>,
++    pub message_tags: Vec<Vec<String>>,
++}
++
++impl SealedMediaFileUploadRequest {
++    pub(crate) fn validate(&self) -> Result<(), AppError> {
++        if self.attachments.is_empty() || self.attachments.len() > 16 {
++            return Err(AppError::InvalidEncryptedMedia(
++                "invalid file attachment count".into(),
++            ));
++        }
++        let mut total = 0u64;
++        for attachment in &self.attachments {
++            total = total
++                .checked_add(attachment.expected_size.ok_or_else(|| {
++                    AppError::InvalidEncryptedMedia("missing attachment size".into())
++                })?)
++                .and_then(|sum| sum.checked_add(MEDIA_AEAD_TAG_BYTES))
++                .filter(|sum| *sum <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
++                .ok_or_else(|| {
++                    AppError::InvalidEncryptedMedia("file attachments exceed transfer bound".into())
++                })?;
++            if attachment.source_path.is_empty() || attachment.file_name.is_empty() {
++                return Err(AppError::InvalidEncryptedMedia(
++                    "media source unavailable".into(),
++                ));
++            }
++        }
++        Ok(())
++    }
++}
++
+ impl MediaFileUploadRequest {
+     pub(crate) fn validate(&self) -> Result<(), AppError> {
+         if self.attachments.is_empty() || self.attachments.len() > 64 {
+@@ -80,6 +157,7 @@ pub(crate) enum MediaUploadPayload {
+ /// of a composer draft that MDK already holds.
+ pub(crate) enum FileUploadSources {
+     Host(MediaFileUploadRequest),
++    SealedHost(SealedMediaFileUploadRequest),
+     Draft(DraftUploadRequest),
+ }
+ 
+@@ -111,6 +189,7 @@ impl FileUploadSources {
+     pub(crate) fn server(&self) -> &Option<String> {
+         match self {
+             Self::Host(request) => &request.blossom_server,
++            Self::SealedHost(request) => &request.blossom_server,
+             Self::Draft(request) => &request.blossom_server,
+         }
+     }
+@@ -124,6 +203,7 @@ impl MediaUploadPayload {
+                 control.check()?;
+                 match sources {
+                     FileUploadSources::Host(request) => request.validate(),
++                    FileUploadSources::SealedHost(request) => request.validate(),
+                     FileUploadSources::Draft(request) => request.validate(),
+                 }
+             }
+@@ -140,6 +220,7 @@ impl MediaUploadPayload {
+         match self {
+             Self::Bytes(r) => &r.caption,
+             Self::Files(FileUploadSources::Host(r), _) => &r.caption,
++            Self::Files(FileUploadSources::SealedHost(r), _) => &r.caption,
+             Self::Files(FileUploadSources::Draft(_), _) => NONE,
+         }
+     }
+@@ -147,6 +228,7 @@ impl MediaUploadPayload {
+         match self {
+             Self::Bytes(r) => &r.message_tags,
+             Self::Files(FileUploadSources::Host(r), _) => &r.message_tags,
++            Self::Files(FileUploadSources::SealedHost(r), _) => &r.message_tags,
+             Self::Files(FileUploadSources::Draft(_), _) => &[],
+         }
+     }
+@@ -154,6 +236,7 @@ impl MediaUploadPayload {
+         match self {
+             Self::Bytes(r) => r.send,
+             Self::Files(FileUploadSources::Host(r), _) => r.send,
++            Self::Files(FileUploadSources::SealedHost(_), _) => false,
+             Self::Files(FileUploadSources::Draft(_), _) => false,
+         }
+     }
+@@ -483,7 +566,7 @@ pub(crate) struct DecryptingReader<'a> {
+ }
+ 
+ impl<'a> DecryptingReader<'a> {
+-    fn new(
++    pub(crate) fn new(
+         input: Box<dyn Read + 'a>,
+         len: u64,
+         key: &[u8; 32],
+diff --git a/crates/marmot-app/src/media/mod.rs b/crates/marmot-app/src/media/mod.rs
+index fa246e5..7d312e5 100644
+--- a/crates/marmot-app/src/media/mod.rs
++++ b/crates/marmot-app/src/media/mod.rs
+@@ -31,6 +31,7 @@ pub(crate) mod file_transfer;
+ pub(crate) mod handoff;
+ pub(crate) mod legacy_migration;
+ pub(crate) mod outgoing;
++pub(crate) mod outgoing_queue;
+ pub(crate) mod storage_compaction;
+ pub(crate) use crypto::media_hash_from_reference;
+ pub(crate) use crypto::{MediaKey, media_file_key_for_reference};
+diff --git a/crates/marmot-app/src/media/outgoing_queue.rs b/crates/marmot-app/src/media/outgoing_queue.rs
+new file mode 100644
+index 0000000..f1c71cf
+--- /dev/null
++++ b/crates/marmot-app/src/media/outgoing_queue.rs
+@@ -0,0 +1,213 @@
++//! App-owned encrypted staging for outgoing media that has not reached MDK yet.
++//! The host retains the random file key; MDK only opens it to authenticate and
++//! stream plaintext into its existing encrypted upload retention store.
++
++use std::fs::{File, OpenOptions};
++use std::io::{Read, Seek, SeekFrom, Write};
++use std::path::Path;
++use std::sync::Arc;
++
++use rand::RngCore;
++
++use super::file_transfer::{DecryptingReader, MEDIA_AEAD_TAG_BYTES, MediaFileTransferControl};
++use super::outgoing::{EncryptingReader, HostSource};
++use crate::AppError;
++
++const MAGIC: &[u8; 8] = b"BOOPQF01";
++const NONCE_BYTES: usize = 12;
++const HEADER_BYTES: u64 = (MAGIC.len() + NONCE_BYTES) as u64;
++const STAGE_AAD: &[u8] = b"boop-outgoing-attachment-stage-v1";
++pub(crate) const MAX_STAGE_PLAINTEXT_BYTES: u64 =
++    super::file_transfer::MAX_FILE_MEDIA_CIPHERTEXT_BYTES - MEDIA_AEAD_TAG_BYTES;
++
++fn invalid() -> AppError {
++    AppError::InvalidEncryptedMedia("outgoing attachment staging failed".into())
++}
++
++fn stage_aad(path: &Path) -> Vec<u8> {
++    let mut aad = Vec::with_capacity(STAGE_AAD.len() + path.as_os_str().len());
++    aad.extend_from_slice(STAGE_AAD);
++    aad.extend_from_slice(path.to_string_lossy().as_bytes());
++    aad
++}
++
++/// Copy a regular host file into an app-private encrypted file. The temporary
++/// is synced before the atomic no-clobber rename, so a returned size names a
++/// complete authenticated file.
++pub(crate) fn stage_outgoing_file(
++    source_path: &Path,
++    destination: &Path,
++    key: &[u8; 32],
++) -> Result<u64, AppError> {
++    let parent = destination.parent().ok_or_else(invalid)?;
++    let parent_metadata = std::fs::symlink_metadata(parent).map_err(|_| invalid())?;
++    if !parent_metadata.is_dir()
++        || parent_metadata.file_type().is_symlink()
++    {
++        return Err(invalid());
++    }
++
++    match std::fs::symlink_metadata(destination) {
++        Ok(metadata) => {
++            if !metadata.is_file() || metadata.file_type().is_symlink() {
++                return Err(invalid());
++            }
++            let len = metadata
++                .len()
++                .checked_sub(HEADER_BYTES + MEDIA_AEAD_TAG_BYTES)
++                .filter(|len| *len > 0 && *len <= MAX_STAGE_PLAINTEXT_BYTES)
++                .ok_or_else(invalid)?;
++            let control = Arc::new(MediaFileTransferControl::default());
++            let mut source = SealedHostSource::open(destination, Some(len), key, control)?;
++            std::io::copy(&mut source, &mut std::io::sink()).map_err(|_| invalid())?;
++            if !source.unchanged() {
++                return Err(invalid());
++            }
++            return Ok(len);
++        }
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++        Err(_) => return Err(invalid()),
++    }
++
++    let control = Arc::new(MediaFileTransferControl::default());
++    let source = HostSource::open(source_path, None, control.clone())?;
++    let len = source.len();
++    if len == 0 || len > MAX_STAGE_PLAINTEXT_BYTES {
++        return Err(invalid());
++    }
++
++    let mut nonce = [0u8; NONCE_BYTES];
++    rand::rngs::OsRng.fill_bytes(&mut nonce);
++    let watch = source.watch()?;
++    let aad = stage_aad(destination);
++    let mut encrypted = EncryptingReader::new(source, len, key, &nonce, &aad)?;
++    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| invalid())?;
++    temporary.write_all(MAGIC).map_err(|_| invalid())?;
++    temporary.write_all(&nonce).map_err(|_| invalid())?;
++    let written = std::io::copy(&mut encrypted, &mut temporary).map_err(|_| invalid())?;
++    if written != len + MEDIA_AEAD_TAG_BYTES || !watch.unchanged() {
++        return Err(invalid());
++    }
++    temporary.as_file().sync_all().map_err(|_| invalid())?;
++    temporary
++        .persist_noclobber(destination)
++        .map_err(|_| invalid())?;
++    #[cfg(unix)]
++    File::open(parent)
++        .and_then(|directory| directory.sync_all())
++        .map_err(|_| invalid())?;
++    Ok(len)
++}
++
++/// A verified-on-consumption app-stage reader. Authentication completes before
++/// MDK commits its own encrypted media-store staging record; failed tags abandon
++/// that record and no plaintext file is created.
++pub(crate) struct SealedHostSource {
++    reader: DecryptingReader<'static>,
++    watched_file: File,
++    len: u64,
++    initial_modified: Option<std::time::SystemTime>,
++    read: u64,
++    control: Arc<MediaFileTransferControl>,
++}
++
++impl SealedHostSource {
++    pub(crate) fn open(
++        path: &Path,
++        expected_len: Option<u64>,
++        key: &[u8; 32],
++        control: Arc<MediaFileTransferControl>,
++    ) -> Result<Self, AppError> {
++        control.check()?;
++        let before = std::fs::symlink_metadata(path).map_err(|_| invalid())?;
++        if !before.is_file() || before.file_type().is_symlink() {
++            return Err(invalid());
++        }
++        let mut file = OpenOptions::new()
++            .read(true)
++            .open(path)
++            .map_err(|_| invalid())?;
++        let opened = file.metadata().map_err(|_| invalid())?;
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::MetadataExt;
++            if opened.dev() != before.dev() || opened.ino() != before.ino() {
++                return Err(invalid());
++            }
++        }
++        let mut header = [0u8; HEADER_BYTES as usize];
++        file.read_exact(&mut header).map_err(|_| invalid())?;
++        if &header[..MAGIC.len()] != MAGIC {
++            return Err(invalid());
++        }
++        let len = expected_len.ok_or_else(invalid)?;
++        let ciphertext_len = len.checked_add(MEDIA_AEAD_TAG_BYTES).ok_or_else(invalid)?;
++        let total_len = HEADER_BYTES
++            .checked_add(ciphertext_len)
++            .ok_or_else(invalid)?;
++        if len == 0 || len > MAX_STAGE_PLAINTEXT_BYTES || opened.len() != total_len {
++            return Err(invalid());
++        }
++        let nonce: [u8; NONCE_BYTES] = header[MAGIC.len()..].try_into().map_err(|_| invalid())?;
++        let watched_file = file.try_clone().map_err(|_| invalid())?;
++        file.seek(SeekFrom::Start(HEADER_BYTES))
++            .map_err(|_| invalid())?;
++        let aad = stage_aad(path);
++        let reader = DecryptingReader::new(Box::new(file), ciphertext_len, key, &nonce, &aad)?;
++        Ok(Self {
++            reader,
++            watched_file,
++            len,
++            initial_modified: opened.modified().ok(),
++            read: 0,
++            control,
++        })
++    }
++
++    pub(crate) fn len(&self) -> u64 {
++        self.len
++    }
++
++    pub(crate) fn unchanged(&self) -> bool {
++        self.read == self.len
++            && self.watched_file.metadata().is_ok_and(|after| {
++                after.len() == HEADER_BYTES + self.len + MEDIA_AEAD_TAG_BYTES
++                    && after.modified().ok() == self.initial_modified
++            })
++    }
++}
++
++impl Read for SealedHostSource {
++    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
++        if let Err(error) = self.control.check() {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::Interrupted,
++                error.to_string(),
++            ));
++        }
++        let read = self.reader.read(out)?;
++        self.read = self.read.saturating_add(read as u64);
++        self.control.advance(self.read);
++        Ok(read)
++    }
++}
++
++/// Stream the authenticated plaintext into MDK's existing encrypted media store.
++pub(crate) fn stage_sealed_source<C: media_store::MediaCatalog>(
++    media: &media_store::MediaStore<C>,
++    target: &dyn media_store::StageTarget,
++    mut source: SealedHostSource,
++) -> Result<(media_store::FileId, [u8; 32]), AppError> {
++    let len = source.len();
++    let control = source.control.clone();
++    let (file, digest) =
++        super::outgoing::stage_body(media, target, &mut source, len, &|| control.is_cancelled())?;
++    let mut trailing = [0u8; 1];
++    let authenticated_end = matches!(source.read(&mut trailing), Ok(0));
++    if !authenticated_end || !source.unchanged() {
++        let _ = media.release_staged(target, file);
++        return Err(invalid());
++    }
++    control.check()?;
++    Ok((file, digest))
++}
+diff --git a/crates/marmot-app/src/runtime/local_submissions.rs b/crates/marmot-app/src/runtime/local_submissions.rs
+index 053ecc3..9d70517 100644
+--- a/crates/marmot-app/src/runtime/local_submissions.rs
++++ b/crates/marmot-app/src/runtime/local_submissions.rs
+@@ -1,6 +1,16 @@
+ use super::*;
+ use crate::local_submissions::{LocalDraftAdmission, LocalMessageRequest};
++use sha2::{Digest, Sha256};
+ use std::sync::Arc;
++use zeroize::Zeroizing;
++
++fn queued_event_nonce_tag(client_token: &str) -> Vec<String> {
++    let mut digest = Sha256::new();
++    digest.update(b"boop-public-queued-event-nonce-v1\0");
++    digest.update((client_token.len() as u64).to_le_bytes());
++    digest.update(client_token.as_bytes());
++    vec!["boop-send-nonce".into(), hex::encode(digest.finalize())]
++}
+ 
+ /// Reject a malformed token before any upload work, not after the PUT.
+ fn validate_client_token(client_token: &str) -> Result<(), AppError> {
+@@ -68,6 +78,136 @@ fn capture_media_submission(
+ }
+ 
+ impl MarmotAppRuntime {
++    /// Encrypt a host file into an app-owned durable stage without retaining
++    /// plaintext. The returned byte count is the plaintext size.
++    pub async fn stage_outgoing_file(
++        &self,
++        account_ref: &str,
++        source_path: String,
++        destination: String,
++        key_hex: String,
++    ) -> Result<u64, AppError> {
++        let key_hex = Zeroizing::new(key_hex);
++        let mut key = Zeroizing::new([0u8; 32]);
++        hex::decode_to_slice(&*key_hex, key.as_mut()).map_err(|_| {
++            AppError::InvalidEncryptedMedia("invalid outgoing attachment key".into())
++        })?;
++        self.attachment_read_with(account_ref, move |_, _, _, _| {
++            crate::media::outgoing_queue::stage_outgoing_file(
++                std::path::Path::new(&source_path),
++                std::path::Path::new(&destination),
++                &*key,
++            )
++        })
++        .await
++    }
++
++    /// Queue ordinary text from a captured immutable payload, without reading
++    /// or consuming the active composer draft.
++    pub async fn send_queued_text(
++        &self,
++        account: &str,
++        group: &GroupId,
++        text: String,
++        client_token: String,
++        reply_to: Option<String>,
++    ) -> Result<crate::LocalSendAcceptance, AppError> {
++        validate_client_token(&client_token)?;
++        let mut tags = vec![queued_event_nonce_tag(&client_token)];
++        if let Some(target) = reply_to {
++            validate_media_reply_target(&target)?;
++            self.submit_tagged_reply(
++                account,
++                group,
++                target,
++                text,
++                std::mem::take(&mut tags),
++                client_token,
++            )
++            .await
++        } else {
++            self.submit_tagged_text(account, group, text, tags, client_token)
++                .await
++        }
++    }
++
++    /// Queue an app-defined event from its immutable payload, optionally as a
++    /// reply. The nonce is public only as a one-way, domain-separated token hash.
++    pub async fn send_queued_special(
++        &self,
++        account: &str,
++        group: &GroupId,
++        kind: u64,
++        body: String,
++        reply_to: Option<String>,
++        client_token: String,
++    ) -> Result<crate::LocalSendAcceptance, AppError> {
++        validate_client_token(&client_token)?;
++        let mut tags = Vec::with_capacity(2);
++        if let Some(target) = reply_to {
++            validate_media_reply_target(&target)?;
++            tags.push(vec!["e".into(), target, String::new(), "reply".into()]);
++        }
++        tags.push(queued_event_nonce_tag(&client_token));
++        self.submit_custom_event(account, group, kind, tags, body, client_token)
++            .await
++    }
++
++    /// Upload app-staged encrypted files and durably admit the message without
++    /// consulting or mutating the composer draft.
++    pub async fn send_queued_media(
++        &self,
++        account: &str,
++        group: &GroupId,
++        mut request: crate::SealedMediaFileUploadRequest,
++        control: Arc<crate::MediaFileTransferControl>,
++        client_token: String,
++        reply_to: Option<String>,
++    ) -> Result<(MediaUploadResult, crate::LocalSendAcceptance), AppError> {
++        validate_client_token(&client_token)?;
++        request.validate()?;
++        control.check()?;
++        if let Some(target) = reply_to {
++            validate_media_reply_target(&target)?;
++            request
++                .message_tags
++                .push(vec!["e".into(), target, String::new(), "reply".into()]);
++        }
++        request
++            .message_tags
++            .push(queued_event_nonce_tag(&client_token));
++        let submission =
++            capture_media_submission(true, &request.caption, &mut request.message_tags)?
++                .ok_or_else(|| {
++                    AppError::InvalidEncryptedMedia("media send was not requested".into())
++                })?;
++        let upload = self
++            .accounts
++            .upload_file_sources(
++                account,
++                group,
++                crate::media::file_transfer::FileUploadSources::SealedHost(request),
++                control.clone(),
++            )
++            .await?;
++        let (upload, acceptance) = self
++            .admit_uploaded_media(
++                account,
++                group,
++                upload,
++                Some(submission),
++                client_token,
++                Some(control),
++            )
++            .await?;
++        Ok((
++            upload,
++            acceptance.ok_or_else(|| {
++                AppError::InvalidEncryptedMedia("media message was not admitted".into())
++            })?,
++        ))
++    }
++
+     /// Upload first, then durably admit the resulting message when `send` is set.
+     /// Cancellation does not abandon an upload already handed to this task.
+     pub async fn upload_media_with_client_token(
+diff --git a/crates/marmot-uniffi/src/commands/local_submissions.rs b/crates/marmot-uniffi/src/commands/local_submissions.rs
+index ac6a963..c443b67 100644
+--- a/crates/marmot-uniffi/src/commands/local_submissions.rs
++++ b/crates/marmot-uniffi/src/commands/local_submissions.rs
+@@ -30,9 +30,136 @@ pub struct MediaUploadSubmissionFfi {
+     pub acceptance: Option<LocalSendAcceptanceFfi>,
+ }
+ 
++#[derive(Clone, uniffi::Record)]
++pub struct SealedMediaFileUploadAttachmentRequestFfi {
++    pub source_path: String,
++    pub key_hex: String,
++    pub expected_size: Option<u64>,
++    pub file_name: String,
++    pub media_type: String,
++    pub dim: Option<String>,
++    pub thumbhash: Option<String>,
++}
++
+ #[marmot_uniffi_macros::on_tokio_runtime]
+ #[uniffi::export]
+ impl Marmot {
++    /// Encrypt a host file into app-owned storage without putting plaintext in
++    /// the JS heap. The returned value is the input plaintext byte count.
++    pub async fn stage_outgoing_file(
++        &self,
++        account_ref: String,
++        source_path: String,
++        destination: String,
++        key_hex: String,
++    ) -> Result<u64, MarmotKitError> {
++        Ok(self
++            .runtime
++            .stage_outgoing_file(&account_ref, source_path, destination, key_hex)
++            .await?)
++    }
++
++    /// Queue immutable text directly, preserving the caller's token and the
++    /// captured reply target without editing the active composer draft.
++    pub async fn send_queued_text(
++        &self,
++        account_ref: String,
++        group_id_hex: String,
++        text: String,
++        client_token: String,
++        reply_to: Option<String>,
++    ) -> Result<LocalSendAcceptanceFfi, MarmotKitError> {
++        Ok(self
++            .runtime
++            .send_queued_text(
++                &account_ref,
++                &group_id_from_hex(&group_id_hex)?,
++                text,
++                client_token,
++                reply_to,
++            )
++            .await?
++            .into())
++    }
++
++    /// Queue an immutable app-defined event and optional reply target.
++    pub async fn send_queued_special(
++        &self,
++        account_ref: String,
++        group_id_hex: String,
++        kind: u64,
++        content: String,
++        reply_to: Option<String>,
++        client_token: String,
++    ) -> Result<LocalSendAcceptanceFfi, MarmotKitError> {
++        Ok(self
++            .runtime
++            .send_queued_special(
++                &account_ref,
++                &group_id_from_hex(&group_id_hex)?,
++                kind,
++                content,
++                reply_to,
++                client_token,
++            )
++            .await?
++            .into())
++    }
++
++    /// Upload encrypted app-staged files and durably admit one media message.
++    /// Input files are authenticated while streaming into MDK's own encrypted
++    /// retention store; no composer draft is read or replaced.
++    pub async fn send_queued_media(
++        &self,
++        account_ref: String,
++        group_id_hex: String,
++        attachments: Vec<SealedMediaFileUploadAttachmentRequestFfi>,
++        caption: Option<String>,
++        blossom_server: Option<String>,
++        message_tags: Vec<Vec<String>>,
++        reply_to: Option<String>,
++        control: Arc<MediaFileTransferControlFfi>,
++        client_token: String,
++    ) -> Result<MediaUploadSubmissionFfi, MarmotKitError> {
++        let attachments = attachments
++            .into_iter()
++            .map(|attachment| {
++                Ok(
++                    marmot_app::SealedMediaFileUploadAttachmentRequest::from_host(
++                        attachment.source_path,
++                        attachment.key_hex,
++                        attachment.expected_size,
++                        attachment.file_name,
++                        attachment.media_type,
++                        attachment.dim,
++                        attachment.thumbhash,
++                    )?,
++                )
++            })
++            .collect::<Result<Vec<_>, MarmotKitError>>()?;
++        let request = marmot_app::SealedMediaFileUploadRequest {
++            attachments,
++            caption,
++            blossom_server,
++            message_tags,
++        };
++        let (upload, acceptance) = self
++            .runtime
++            .send_queued_media(
++                &account_ref,
++                &group_id_from_hex(&group_id_hex)?,
++                request,
++                control.inner.clone(),
++                client_token,
++                reply_to,
++            )
++            .await?;
++        Ok(MediaUploadSubmissionFfi {
++            upload: upload.try_into()?,
++            acceptance: Some(acceptance.into()),
++        })
++    }
++
+     /// Durably admit an app-defined event with caller correlation and retry identity.
+     pub async fn submit_custom_event_with_client_token(
+         &self,

@@ -370,6 +370,7 @@ private func project(_ snapshot: ConversationWindowSnapshotFfi) -> Document {
     "memberCount": bridgeValue(snapshot.header.memberCount.map(Double.init)),
     "invited": snapshot.pendingConfirmation,
     "authorityReady": snapshot.header.epoch != nil,
+    "participating": snapshot.header.capabilities.participation == .active,
     "canSend": snapshot.header.capabilities.canSend,
     "firstUnread": bridgeValue(snapshot.readState.firstUnreadMessageIdHex),
     "atTail": snapshot.anchor.kind == .latest || snapshot.anchor.kind == .empty,

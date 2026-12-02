@@ -15,12 +15,14 @@ import { namespaces } from "@/i18n";
 
 export default function ChatRoute() {
   const { t } = useTranslation(namespaces);
-  const { key, view, messageTarget, profileMorph } = useLocalSearchParams<{
-    key?: string;
-    view?: string;
-    messageTarget?: string;
-    profileMorph?: string;
-  }>();
+  const { key, view, messageTarget, profileMorph, openingPeer } =
+    useLocalSearchParams<{
+      key?: string;
+      view?: string;
+      messageTarget?: string;
+      profileMorph?: string;
+      openingPeer?: string;
+    }>();
   if (key === "new-group") return <NewMarmotGroup />;
   if (typeof key === "string") {
     const group = /^marmot-([a-f0-9]{2,512})$/u.exec(key)?.[1];
@@ -40,6 +42,11 @@ export default function ChatRoute() {
         <MarmotConversationScreen
           key={messageTarget ? `${group}:${messageTarget}` : group}
           id={group}
+          openingPeer={
+            typeof openingPeer === "string"
+              ? (parsePublicKey(openingPeer) ?? undefined)
+              : undefined
+          }
           messageTarget={messageTarget}
           initialPanel={view === "search" ? view : undefined}
         />

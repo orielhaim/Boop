@@ -1,6 +1,5 @@
-import { randomUUID } from "expo-crypto";
 import { naddrEncode, neventEncode } from "nostr-tools/nip19";
-import { useRef, useState, useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -17,7 +16,6 @@ import {
   GlassSheetTitle,
 } from "@/components/glassyui/glass-sheet";
 import { Action, Avatar, Icon, Ink } from "@/components/ui/kit";
-import { marmot } from "@/core/marmot/native";
 import type { SocialPost } from "@/core/social/native";
 import { toNpub } from "@/core/identity/keys";
 import { useMarmotChatLists } from "@/components/messages/marmot-chat-lists";
@@ -61,7 +59,7 @@ export function ShareToChat({
 }) {
   const { t } = useTranslation("social");
   const { inbox } = useMarmotChatLists();
-  const { privacy, lock, features, marmotSession } = useLocal();
+  const { privacy, lock, features, outgoingMessages } = useLocal();
   const chatsEnabled = useChatsEnabled();
   const dialog = useDialog();
   const snapshot = inbox.snapshot;
@@ -71,7 +69,6 @@ export function ShareToChat({
   );
   const [sending, setSending] = useState(false);
   const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
-  const tokens = useRef(new Map<string, string>());
   useSyncExternalStore(privacy.subscribe, privacy.revision);
   const locked = useSyncExternalStore(
     lock.subscribe,
@@ -119,7 +116,6 @@ export function ShareToChat({
         if (
           !chatsEnabled ||
           lock.getState().locked ||
-          marmotSession.status() !== "ready" ||
           features.getSnapshot().enabled.chats !== true ||
           !row ||
           row.archived ||
@@ -130,11 +126,13 @@ export function ShareToChat({
           failedGroups.add(group);
           continue;
         }
-        const token = tokens.current.get(group) ?? randomUUID();
-        tokens.current.set(group, token);
         try {
-          await marmot.sendText(group, postReference(post), token, null);
-          tokens.current.delete(group);
+          await outgoingMessages.enqueue(group, {
+            kind: "text",
+            text: postReference(post),
+            reply: null,
+            peer: row.peer ?? undefined,
+          });
           sentGroups.add(group);
         } catch {
           failedGroups.add(group);
@@ -147,7 +145,6 @@ export function ShareToChat({
       if (failedGroups.size === 0) {
         onOpenChange(false);
         setQuery("");
-        tokens.current.clear();
       } else if (sentGroups.size > 0) {
         await dialog.show({
           title: t("media.sharePartial", {

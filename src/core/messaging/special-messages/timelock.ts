@@ -154,10 +154,14 @@ function validBody(body: string) {
   return Boolean(body.trim() && body.length <= maxTextLength);
 }
 
-export async function encryptTimeLock(body: string, requestedAt: number) {
+export async function encryptTimeLock(
+  body: string,
+  requestedAt: number,
+  composedAt = Date.now(),
+) {
   if (!validBody(body)) throw new Error("invalid-message");
   const schedule = scheduleUnlock(requestedAt);
-  if (requestedAt <= Date.now()) throw new Error("unlock-time");
+  if (requestedAt <= composedAt) throw new Error("unlock-time");
   const bytes = textEncoder.encode(body);
   if (textDecoder.decode(bytes) !== body) throw new Error("invalid-message");
   const ciphertext = encrypt(bytes, {

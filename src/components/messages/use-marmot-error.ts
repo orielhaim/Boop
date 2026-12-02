@@ -6,6 +6,9 @@ export function useMarmotError() {
   const { t } = useTranslation(namespaces);
   return (error: unknown) => {
     const code = marmotErrorCode(error);
+    if (code === "AccountClosed") return t("messages:marmot.accountError");
+    if (code === "BlockListUnavailable")
+      return t("security:blockedUnavailable");
     if (code === "GroupCommitPending")
       return t("messages:marmot.pendingCommit");
     if (code === "NoUsableRelay" || code === "Publish")

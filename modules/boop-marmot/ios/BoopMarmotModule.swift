@@ -3,6 +3,7 @@ import BoopSocial
 import ExpoModulesCore
 import Darwin
 import Foundation
+import CryptoKit
 import ImageIO
 import UIKit
 
@@ -22,7 +23,6 @@ public final class BoopMarmotModule: Module {
   private let socialBridge = SocialBridge()
   private let socialOwnerLock = NSLock()
   private var storedSocialOwner: SocialNativeOwner?
-  private var draftStages: Set<String> = [] // Guarded by uploadLock.
   private let uploadLock = NSLock()
   private let attachmentLock = NSLock()
   private let directoryLock = NSLock()
@@ -808,8 +808,11 @@ public final class BoopMarmotModule: Module {
       }
     }
 
-    AsyncFunction("startDirect") { (peer: String) async throws -> String in
-      try await self.withAccount { try await $0.startDirectConversation(accountRef: $1, peerAccountId: peer) }
+    AsyncFunction("startDirect") { (expectedAccount: String, peer: String) async throws -> String in
+      try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        return try await kit.startDirectConversation(accountRef: account, peerAccountId: peer)
+      }
     }
     AsyncFunction("prewarmInvitees") { (members: [String]) async throws in
       try await self.withAccount { _ = try await $0.prewarmGroupMemberKeyPackages(accountRef: $1, memberRefs: members) }
@@ -965,41 +968,118 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("sendText") { (group: String, text: String, token: String, reply: String?) async throws -> String in
+    AsyncFunction("queuedSendStatus") { (expectedAccount: String, group: String, token: String) async throws -> String in
       try await self.withAccount { kit, account in
-        if let reply {
-          return try await kit.replyToMessageWithClientToken(accountRef: account, groupIdHex: group,
-            targetMessageId: reply, text: text, clientToken: token).messageIdHex
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        switch try kit.localSendStatus(accountRef: account, groupIdHex: group, clientToken: token) {
+        case nil: return "absent"
+        case .queued: return "admitted"
+        case .engineOwned, .completed: return "owned"
+        case .rejected: return "rejected"
         }
-        return try await kit.sendTextWithClientToken(accountRef: account, groupIdHex: group,
-          text: text, clientToken: token).messageIdHex
       }
     }
-    AsyncFunction("sendDraftText") { (group: String, text: String, token: String, reply: String?) async throws -> String in
+    AsyncFunction("sendQueuedText") { (expectedAccount: String, group: String, text: String, token: String, reply: String?) async throws -> String in
       try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        return try await kit.sendQueuedText(accountRef: account, groupIdHex: group,
+          text: text, clientToken: token, replyTo: reply).messageIdHex
+      }
+    }
+    AsyncFunction("sendQueuedSpecial") { (expectedAccount: String, group: String, kind: UInt64, body: String, reply: String?, token: String) async throws -> String in
+      try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        guard kind == 24881 || kind == 24883 else { throw problem("InvalidApplicationEvent") }
+        return try await kit.sendQueuedSpecial(accountRef: account, groupIdHex: group,
+          kind: kind, content: body, replyTo: reply, clientToken: token).messageIdHex
+      }
+    }
+    AsyncFunction("stageOutgoingFile") { (expectedAccount: String, source: String, destination: String, keyHex: String) async throws -> Double in
+      try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path + "/"
+        let sourceURL = URL(fileURLWithPath: source).standardizedFileURL
+        let destinationURL = URL(fileURLWithPath: destination)
+        let parentURL = destinationURL.deletingLastPathComponent().resolvingSymlinksInPath()
+        guard parentURL.path.hasPrefix(home) else {
+          throw problem("InvalidMediaPath")
+        }
+        let target = parentURL.appendingPathComponent(destinationURL.lastPathComponent)
+        try self.requireOutgoingStagePath(account, target)
+        let exists = FileManager.default.fileExists(atPath: target.path)
+        if exists {
+          let existing = try target.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+          guard existing.isSymbolicLink != true, existing.isRegularFile == true else {
+            throw problem("InvalidMediaPath")
+          }
+        } else {
+          let resolvedSource = sourceURL.resolvingSymlinksInPath()
+          let sourceValues = try sourceURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+          guard resolvedSource.path.hasPrefix(home), sourceValues.isSymbolicLink != true,
+                sourceValues.isRegularFile == true else { throw problem("InvalidMediaPath") }
+        }
+        return Double(try await kit.stageOutgoingFile(accountRef: account, sourcePath: sourceURL.path,
+          destination: target.path, keyHex: keyHex))
+      }
+    }
+    AsyncFunction("sendQueuedMedia") { (expectedAccount: String, group: String, files: [[String: String]], caption: String?, token: String, server: String?, reply: String?) async throws -> Document in
+      try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
         switch try kit.localSendStatus(accountRef: account, groupIdHex: group, clientToken: token) {
-        case .completed(let summary): return summary.messageIds.first ?? ""
-        case .queued, .engineOwned: return ""
-        case .rejected: throw problem("MessageSendNotAccepted")
+        case .queued, .engineOwned, .completed: return ["id": "", "blobs": []]
+        case .rejected: throw problem("MediaSendNotAccepted")
         case nil: break
         }
-        for attempt in 0..<3 {
-          do {
-            let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
-            guard selected.draft?.mediaAttachments.isEmpty != false else { throw problem("MediaDraftPending") }
-            let draft = try kit.saveMessageDraftInputsIfRevision(accountRef: account, revision: selected.revision,
-              content: text, replyToMessageIdHex: reply, mediaAttachments: [])
-            return try await kit.sendMessageDraftWithClientToken(accountRef: account, revision: draft.revision,
-              attachments: [], tags: [], clientToken: token).messageIdHex
-          } catch MarmotKitError.MessageDraftRevisionConflict where attempt < 2 {
-            continue
+        let state = try await kit.groupDetails(accountRef: account, groupIdHex: group)
+        guard state.group.encryptedMedia.version == .v2 else { throw problem("MediaNotConfigured") }
+        let inputs = try self.sealedUploadInputs(account, files)
+        let tags = try inputs.enumerated().map { index, input in
+          let file = files[index]
+          guard let size = input.expectedSize else { throw problem("InvalidMediaPath") }
+          return mediaMetadata(index, size, mediaDuration(file["duration"]),
+            mediaWaveform(file["waveform"]), mediaPresentation(file["presentation"], input.mediaType))
+        }
+        let control = MediaFileTransferControlFfi()
+        let registered = self.uploadLock.withLock {
+          guard self.uploads[token] == nil else { return false }
+          self.uploads[token] = control
+          return true
+        }
+        guard registered else { throw problem("TransferInProgress") }
+        let total = inputs.reduce(0.0) { $0 + Double($1.expectedSize ?? 0) } * 3
+        let progress = Task { [weak self] in
+          while !Task.isCancelled {
+            self?.sendEvent("attachmentProgress", ["transfer": token, "received": Double(control.processedBytes()),
+              "total": total, "state": "uploading"])
+            try await Task.sleep(for: .milliseconds(250))
           }
         }
-        throw problem("MessageDraftRevisionConflict")
+        defer {
+          progress.cancel()
+          _ = self.uploadLock.withLock { self.uploads.removeValue(forKey: token) }
+        }
+        do {
+          let result = try await kit.sendQueuedMedia(accountRef: account, groupIdHex: group,
+            attachments: inputs, caption: caption, blossomServer: server, messageTags: tags,
+            replyTo: reply, control: control, clientToken: token)
+          guard let acceptance = result.acceptance else { throw problem("MediaSendNotAccepted") }
+          return ["id": acceptance.messageIdHex, "blobs": result.upload.attachments.compactMap { item -> Document? in
+            guard let locator = item.reference.locators.first else { return nil }
+            return ["url": locator.value, "hash": item.reference.ciphertextSha256,
+              "size": Double(item.encryptedSizeBytes)]
+          }]
+        } catch MarmotKitError.Runtime(let details) {
+          if control.isCancelled() { throw problem("MediaCancelled") }
+          if details == "media upload timed out" || details.hasPrefix("blob store request failed: upload failed for all Blossom servers:") {
+            throw problem("UploadEndpointFailed")
+          }
+          throw MarmotKitError.Runtime(details: details)
+        }
       }
     }
-    AsyncFunction("saveDraft") { (group: String, text: String, reply: String?) async throws in
+    AsyncFunction("saveDraft") { (expectedAccount: String, group: String, text: String, reply: String?) async throws in
       try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
         try retryDraftEdit {
           let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
           if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1012,54 +1092,16 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("sendSpecial") { (group: String, kind: UInt64, body: String, reply: String?, token: String) async throws -> String in
-      guard [24881, 24883, 24884].contains(kind) else { throw problem("InvalidApplicationEvent") }
+    AsyncFunction("sendSpecial") { (group: String, kind: UInt64, body: String, reply: String?, _: String) async throws -> String in
+      guard kind == 24884 else { throw problem("InvalidApplicationEvent") }
       return try await self.withAccount { kit, account in
         let tags = reply.map { [["e", $0, "", "reply"]] } ?? []
-        if kind == 24884 {
-          _ = try await kit.sendCustomEvent(accountRef: account, groupIdHex: group,
-            kind: kind, tags: tags, content: body)
-          return ""
-        }
-        return try await kit.submitCustomEventWithClientToken(accountRef: account, groupIdHex: group,
-          kind: kind, tags: tags, content: body, clientToken: token).messageIdHex
-      }
-    }
-    AsyncFunction("stageMediaDraft") { (group: String, files: [[String: String]], caption: String, token: String, reply: String?) async throws in
-      try await self.withAccount { kit, account in
-        let inputs = try self.uploadInputs(files)
-        let control = MediaFileTransferControlFfi()
-        let registered = self.uploadLock.withLock {
-          guard self.uploads[token] == nil, self.draftStages.insert(group).inserted else { return false }
-          self.uploads[token] = control
-          return true
-        }
-        guard registered else { throw problem("TransferInProgress") }
-        defer {
-          self.uploadLock.withLock {
-            self.uploads.removeValue(forKey: token)
-            self.draftStages.remove(group)
-          }
-        }
-        var draft = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
-        guard draft.draft?.mediaAttachments.isEmpty != false else { throw problem("MediaDraftPending") }
-        draft = try kit.saveMessageDraftInputsIfRevision(accountRef: account, revision: draft.revision,
-          content: caption, replyToMessageIdHex: reply, mediaAttachments: [])
-        self.sendEvent("attachmentProgress", ["transfer": token, "received": 0.0, "state": "preparing"])
-        for (index, input) in inputs.enumerated() {
-          let file = files[index]
-          let presentation = mediaPresentation(file["presentation"], input.mediaType)
-          let request = MessageDraftAttachmentFileRequestFfi(id: "\(token):\(inputs.count):\(index):\(presentation)",
-            sourcePath: input.sourcePath, expectedSize: input.expectedSize, fileName: input.fileName,
-            mediaType: input.mediaType, dim: input.dim, thumbhash: input.thumbhash,
-            durationSeconds: mediaDuration(file["duration"]), waveformSamples: mediaWaveform(file["waveform"]))
-          draft = try await kit.stageMessageDraftAttachmentFile(accountRef: account, revision: draft.revision, request: request, control: control)
-        }
+        _ = try await kit.sendCustomEvent(accountRef: account, groupIdHex: group, kind: kind, tags: tags, content: body)
+        return ""
       }
     }
     AsyncFunction("discardMediaDraft") { (group: String) async throws in
       try await self.withAccount { kit, account in
-        if self.uploadLock.withLock({ self.draftStages.contains(group) }) { throw problem("TransferInProgress") }
         var idsToRemove: Set<String>?
         try retryDraftEdit {
           let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
@@ -1075,8 +1117,9 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("sendMedia") { (group: String, files: [[String: String]], caption: String?, token: String, server: String?, reply: String?) async throws -> Document in
+    AsyncFunction("sendLegacyMediaDraft") { (expectedAccount: String, group: String, draftToken: String, token: String, server: String) async throws -> Document in
       try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
         switch try kit.localSendStatus(accountRef: account, groupIdHex: group, clientToken: token) {
         case .completed(let summary): return ["id": summary.messageIds.first ?? "", "blobs": []]
         case .queued, .engineOwned: return ["id": "", "blobs": []]
@@ -1085,14 +1128,11 @@ public final class BoopMarmotModule: Module {
         }
         let state = try await kit.groupDetails(accountRef: account, groupIdHex: group)
         guard state.group.encryptedMedia.version == .v2 else { throw problem("MediaNotConfigured") }
-        let inputs = files.isEmpty ? [] : try self.uploadInputs(files)
-        let selected = files.isEmpty ? try kit.selectedMessageDraft(accountRef: account, groupIdHex: group) : nil
-        let draftFiles = selected?.draft?.mediaAttachments ?? []
-        if selected != nil {
-          guard !draftFiles.isEmpty, draftFiles.enumerated().allSatisfy({ index, item in
-            item.fileBacked && item.id.hasPrefix("\(token):\(draftFiles.count):\(index):")
-          }) else { throw problem("MediaDraftPending") }
-        }
+        let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
+        let draftFiles = selected.draft?.mediaAttachments ?? []
+        guard !draftFiles.isEmpty, draftFiles.enumerated().allSatisfy({ index, item in
+          item.fileBacked && item.id.hasPrefix("\(draftToken):\(draftFiles.count):\(index):")
+        }) else { throw problem("MediaDraftPending") }
         let control = MediaFileTransferControlFfi()
         let registered = self.uploadLock.withLock {
           guard self.uploads[token] == nil else { return false }
@@ -1100,7 +1140,7 @@ public final class BoopMarmotModule: Module {
           return true
         }
         guard registered else { throw problem("TransferInProgress") }
-        let total = (inputs.reduce(0.0) { $0 + Double($1.expectedSize ?? 0) } + draftFiles.reduce(0.0) { $0 + Double($1.plaintextSize) }) * 3
+        let total = draftFiles.reduce(0.0) { $0 + Double($1.plaintextSize) } * 3
         let progress = Task { [weak self] in
           while !Task.isCancelled {
             self?.sendEvent("attachmentProgress", ["transfer": token, "received": Double(control.processedBytes()),
@@ -1112,32 +1152,17 @@ public final class BoopMarmotModule: Module {
           progress.cancel()
           _ = self.uploadLock.withLock { self.uploads.removeValue(forKey: token) }
         }
-        let tags = try inputs.enumerated().map { index, input in
-          let file = files[index]
-          guard let size = input.expectedSize else { throw problem("InvalidMediaPath") }
-          return mediaMetadata(index, size, mediaDuration(file["duration"]),
-            mediaWaveform(file["waveform"]), mediaPresentation(file["presentation"], input.mediaType))
-        } + (reply.map { [["e", $0, "", "reply"]] } ?? [])
-        let request = MediaFileUploadRequestFfi(attachments: inputs, caption: caption, send: true, blossomServer: server, messageTags: tags)
         do {
-          let uploaded: MediaUploadResultFfi
-          let id: String
-          if let selected {
-            uploaded = try await kit.uploadMessageDraftAttachments(accountRef: account, revision: selected.revision, attachmentIds: draftFiles.map(\.id), blossomServer: server, control: control)
-            if control.isCancelled() { throw problem("MediaCancelled") }
-            let metadata = draftFiles.enumerated().map { index, item in
-              mediaMetadata(index, item.plaintextSize, item.durationSeconds, item.waveformSamples,
-                item.id.split(separator: ":").last.map(String.init) ?? "file")
-            }
-            let accepted = try await kit.sendMessageDraftWithClientToken(accountRef: account, revision: selected.revision,
-              attachments: uploaded.attachments.map(\.reference), tags: metadata, clientToken: token)
-            id = accepted.messageIdHex
-          } else {
-            let result = try await kit.uploadMediaFilesWithClientToken(accountRef: account, groupIdHex: group, request: request, control: control, clientToken: token)
-            guard let accepted = result.acceptance else { throw problem("MediaSendNotAccepted") }
-            id = accepted.messageIdHex
-            uploaded = result.upload
+          let uploaded = try await kit.uploadMessageDraftAttachments(
+            accountRef: account, revision: selected.revision, attachmentIds: draftFiles.map(\.id),
+            blossomServer: server, control: control)
+          if control.isCancelled() { throw problem("MediaCancelled") }
+          let metadata = draftFiles.enumerated().map { index, item in
+            mediaMetadata(index, item.plaintextSize, item.durationSeconds, item.waveformSamples,
+              item.id.split(separator: ":").last.map(String.init) ?? "file")
           }
+          let id = try await kit.sendMessageDraftWithClientToken(accountRef: account, revision: selected.revision,
+            attachments: uploaded.attachments.map(\.reference), tags: metadata, clientToken: token).messageIdHex
           return ["id": id, "blobs": uploaded.attachments.compactMap { item -> Document? in
             guard let locator = item.reference.locators.first else { return nil }
             return ["url": locator.value, "hash": item.reference.ciphertextSha256, "size": Double(item.encryptedSizeBytes)]
@@ -1692,10 +1717,11 @@ public final class BoopMarmotModule: Module {
     AsyncFunction("retryConversation") { (group: String) async throws in
       try await self.withAccount { _ = try await $0.retryGroupConvergence(accountRef: $1, groupIdHex: group) }
     }
-    AsyncFunction("createPoll") { (group: String, question: String, options: [String], multiple: Bool, expiresAt: UInt64?) async throws in
+    AsyncFunction("sendQueuedPoll") { (expectedAccount: String, group: String, question: String, options: [String], multiple: Bool, expiresAt: UInt64?, token: String) async throws -> String in
       try await self.withAccount { kit, account in
-        _ = try await kit.createPoll(accountRef: account, groupIdHex: group, question: question, options: options,
-          pollType: multiple ? .multipleChoice : .singleChoice, endsAt: expiresAt)
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        return try await kit.createPollWithClientToken(accountRef: account, groupIdHex: group, question: question,
+          options: options, multiple: multiple, endsAt: expiresAt, clientToken: token).messageIdHex
       }
     }
     AsyncFunction("vote") { (group: String, message: String, selected: [String]) async throws in
@@ -1895,17 +1921,55 @@ public final class BoopMarmotModule: Module {
     }
   }
 
-  private func uploadInputs(_ files: [[String: String]]) throws -> [MediaFileUploadAttachmentRequestFfi] {
+  private func sealedUploadInputs(_ account: String, _ files: [[String: String]]) throws -> [SealedMediaFileUploadAttachmentRequestFfi] {
     let base = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path + "/"
     guard !files.isEmpty, files.count <= 16 else { throw problem("InvalidMedia") }
     return try files.map { file in
-      guard let raw = file["path"], let name = file["name"], let type = file["type"] else { throw problem("InvalidMedia") }
-      let path = URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
-      guard path.hasPrefix(base) else { throw problem("InvalidMediaPath") }
+      guard let raw = file["path"], let name = file["name"], let type = file["type"],
+            let rawSize = file["size"], let size = UInt64(rawSize),
+            let keyHex = file["keyHex"], keyHex.range(of: "^[0-9a-fA-F]{64}$", options: .regularExpression) != nil else {
+        throw problem("InvalidMedia")
+      }
+      let inputURL = URL(fileURLWithPath: raw)
+      let path = inputURL.resolvingSymlinksInPath().path
+      let resource = try inputURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+      guard path.hasPrefix(base), resource.isSymbolicLink != true, resource.isRegularFile == true else {
+        throw problem("InvalidMediaPath")
+      }
       let attributes = try FileManager.default.attributesOfItem(atPath: path)
-      guard let size = attributes[.size] as? NSNumber, attributes[.type] as? FileAttributeType == .typeRegular else { throw problem("InvalidMediaPath") }
-      return MediaFileUploadAttachmentRequestFfi(sourcePath: path, expectedSize: size.uint64Value, fileName: name,
-        mediaType: type, dim: file["dimensions"], thumbhash: file["thumbhash"])
+      guard size <= 900 * 1024 * 1024 - 16, let storedSize = attributes[.size] as? NSNumber,
+            storedSize.uint64Value == size + 36 else { throw problem("InvalidMediaPath") }
+      try requireOutgoingStagePath(account, URL(fileURLWithPath: path))
+      return SealedMediaFileUploadAttachmentRequestFfi(sourcePath: path, keyHex: keyHex,
+        expectedSize: size, fileName: name, mediaType: type,
+        dim: file["dimensions"], thumbhash: file["thumbhash"])
+    }
+  }
+
+  private func requireOutgoingStagePath(_ account: String, _ file: URL) throws {
+    guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+      throw problem("InvalidMediaPath")
+    }
+    let accountHash = SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
+    let rootPath = documents.appendingPathComponent("outgoing-media", isDirectory: true)
+    let rootValues = try rootPath.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+    let root = rootPath.resolvingSymlinksInPath()
+    guard rootValues.isSymbolicLink != true, rootValues.isDirectory == true,
+          root.deletingLastPathComponent().path == documents.path else { throw problem("InvalidMediaPath") }
+    let accountPath = root.appendingPathComponent(accountHash, isDirectory: true)
+    let accountValues = try accountPath.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+    let accountDirectory = accountPath.resolvingSymlinksInPath()
+    guard accountValues.isSymbolicLink != true, accountValues.isDirectory == true,
+          accountDirectory.deletingLastPathComponent().path == root.path else { throw problem("InvalidMediaPath") }
+    let parent = file.deletingLastPathComponent().resolvingSymlinksInPath()
+    let operationValues = try parent.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+    let operation = parent.lastPathComponent
+    let parentAccount = parent.deletingLastPathComponent().standardizedFileURL
+    let validOperation = UUID(uuidString: operation).map { $0.uuidString.lowercased() == operation.lowercased() } == true
+    guard operationValues.isSymbolicLink != true, operationValues.isDirectory == true,
+          parentAccount.path == accountDirectory.path, validOperation,
+          file.lastPathComponent.range(of: "^[0-9]+\\.stage$", options: .regularExpression) != nil else {
+      throw problem("InvalidMediaPath")
     }
   }
 

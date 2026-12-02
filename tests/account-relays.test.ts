@@ -22,6 +22,7 @@ function fixture(saved?: string) {
   const publications: { list: "general" | "inbox"; urls: string[] }[] = [];
   let hold: Promise<void> | undefined;
   let publishError = false;
+  let initialReadFailure = false;
   let probe: Promise<boolean> = Promise.resolve(true);
   const policies = new Map<string, "allowed" | "retired" | "unsafe">();
   const probeStarted = Promise.withResolvers<void>();
@@ -36,6 +37,10 @@ function fixture(saved?: string) {
     owner: "fixture",
     source: {
       async read() {
+        if (initialReadFailure) {
+          initialReadFailure = false;
+          throw Error("temporary relay storage failure");
+        }
         return lists;
       },
       async refresh() {},
@@ -77,6 +82,9 @@ function fixture(saved?: string) {
     publications,
     persisted: () => persisted,
     configurations,
+    failNextRead: () => {
+      initialReadFailure = true;
+    },
     probeStarted: probeStarted.promise,
     replaceObserved: (observed: MarmotRelayLists) => {
       lists = observed;
@@ -99,6 +107,26 @@ function fixture(saved?: string) {
     released: () => releases,
   };
 }
+
+test("a failed startup read recovers while the app remains foregrounded", async () => {
+  const { relays, failNextRead } = fixture();
+  const recovered = Promise.withResolvers<void>();
+  const unsubscribe = relays.subscribe((state) => {
+    if (state.lists) recovered.resolve();
+  });
+  try {
+    failNextRead();
+    await expect(relays.refresh()).rejects.toThrow(
+      "temporary relay storage failure",
+    );
+    expect(relays.snapshot().startupFailed).toBe(true);
+    await recovered.promise;
+    expect(relays.snapshot().startupFailed).toBe(false);
+    expect(relays.snapshot().lists?.inbox).toEqual([old]);
+  } finally {
+    unsubscribe();
+  }
+});
 
 test("refresh consumes imported and changed declarations without publishing either", async () => {
   const { relays, publications, replaceObserved } = fixture();

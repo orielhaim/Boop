@@ -201,7 +201,11 @@ export function createMarmotSession({
     async ready() {
       if (!canOpen()) throw new Error("AccountClosed");
       await Promise.resolve();
-      await transition;
+      let pending: typeof transition;
+      do {
+        pending = transition;
+        await pending;
+      } while (pending !== transition && canOpen());
       if (!canOpen()) throw new Error("AccountClosed");
       const { state } = getState();
       if (state.status === "failed") throw state.cause;

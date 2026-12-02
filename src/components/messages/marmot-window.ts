@@ -8,12 +8,38 @@ const unsubscribe = () => {};
 const subscribeEmpty = () => unsubscribe;
 const empty = () => null;
 
+export function useMessagingStartup() {
+  const { marmotSession, accountRelays } = useLocal();
+  const status = useSyncExternalStore(
+    marmotSession.subscribe,
+    marmotSession.status,
+  );
+  const relayStartupFailed = useSyncExternalStore(
+    accountRelays.subscribe,
+    () => accountRelays.snapshot().startupFailed,
+  );
+  return {
+    status,
+    failed: status === "failed" || relayStartupFailed,
+    retry() {
+      if (relayStartupFailed)
+        void accountRelays.refresh().catch(() => undefined);
+      else void marmotSession.retry();
+    },
+  };
+}
+
 export function useConversationWindow(
   group: string,
   target: string | undefined,
   active: boolean,
 ) {
-  const { conversations, marmotSession } = useLocal();
+  const { conversations, privacy } = useLocal();
+  const startup = useMessagingStartup();
+  const blocks = useSyncExternalStore(
+    privacy.blocks.subscribe,
+    privacy.blocks.snapshot,
+  );
   const ready = useSyncExternalStore(
     conversations.subscribe,
     conversations.ready,
@@ -25,10 +51,6 @@ export function useConversationWindow(
   const view = useSyncExternalStore(conversations.subscribe, () =>
     conversations.get(group, target),
   );
-  const status = useSyncExternalStore(
-    marmotSession.subscribe,
-    marmotSession.status,
-  );
   useEffect(() => {
     if (active && ready) return conversations.acquire(group, target);
   }, [active, conversations, group, ready, revision, target]);
@@ -36,9 +58,16 @@ export function useConversationWindow(
   return {
     snapshot: view?.snapshot,
     window: view?.window,
-    error: view?.error ?? (status === "failed" ? "AccountClosed" : undefined),
+    error:
+      view?.error ??
+      (startup.failed
+        ? "AccountClosed"
+        : blocks.status === "unavailable"
+          ? "BlockListUnavailable"
+          : undefined),
     retry() {
-      if (status === "failed") void marmotSession.retry();
+      if (startup.failed) startup.retry();
+      else if (blocks.status === "unavailable") privacy.blocks.retry();
       else conversations.retry(group, target);
     },
   };
@@ -76,6 +105,7 @@ export function useAccountMarmotWindow<Snapshot, Direction>(
   peek?: () => MarmotWindow<Snapshot, Direction> | undefined,
 ) {
   const { marmotSession, lock } = useLocal();
+  const startup = useMessagingStartup();
   const accountRevision = useSyncExternalStore(
     marmotSession.subscribe,
     marmotSession.revision,
@@ -153,10 +183,14 @@ export function useAccountMarmotWindow<Snapshot, Direction>(
   return {
     window,
     snapshot: state?.status === "ready" ? state.snapshot : undefined,
-    error: state?.status === "closed" ? state.code : current?.error,
+    error:
+      state?.status === "closed"
+        ? state.code
+        : (current?.error ??
+          (enabled && !locked && startup.failed ? "AccountClosed" : undefined)),
     retry() {
-      if (marmotSession.status() === "failed") {
-        void marmotSession.retry();
+      if (startup.failed) {
+        startup.retry();
         return;
       }
       setLoaded(undefined);

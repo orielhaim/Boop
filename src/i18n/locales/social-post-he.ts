@@ -139,7 +139,7 @@ export const socialPostHe = {
     sendToChats_two: "שליחה לשתי שיחות",
     sendToChats_other: "שליחה אל {{count}} שיחות",
     sharePartial:
-      "נשלח אל {{sent}} שיחות; {{failed}} נכשלו. אפשר לנסות שוב לשלוח את ההודעות שנכשלו.",
+      "נוסף לתור עבור {{sent}} שיחות. לא ניתן היה להוסיף לתור עבור {{failed}} שיחות.",
     writeReply: "כתיבת תגובה",
     play: "השמעת שמע",
     pause: "השהיית שמע",

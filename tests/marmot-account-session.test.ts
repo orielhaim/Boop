@@ -6,6 +6,47 @@ import {
 
 const discovery: string[] = [];
 
+test("readiness joins the current account transition when configuration changes mid-wait", async () => {
+  const first = Promise.withResolvers<"local_ready">();
+  const second = Promise.withResolvers<"local_ready">();
+  const firstStarted = Promise.withResolvers<void>();
+  const secondStarted = Promise.withResolvers<void>();
+  const session = createMarmotSession({
+    open(_discovery, origin) {
+      if (origin === "first") {
+        firstStarted.resolve();
+        return first.promise;
+      }
+      secondStarted.resolve();
+      return second.promise;
+    },
+    async close() {},
+    beforeClose: () => undefined,
+  });
+  void session.start(discovery, "first");
+  await firstStarted.promise;
+  let outcome: string | undefined;
+  const ready = session.ready().then(
+    () => {
+      outcome = "ready";
+    },
+    () => {
+      outcome = "failed";
+    },
+  );
+  await Promise.resolve();
+  void session.start(discovery, "second");
+  first.resolve("local_ready");
+  await secondStarted.promise;
+  await Promise.resolve();
+  const duringReplacement = outcome;
+  second.resolve("local_ready");
+  await ready;
+  await session.stop();
+  expect(duringReplacement).toBeUndefined();
+  expect(outcome).toBe("ready");
+});
+
 test("returning to the app during an earlier sync schedules another catch-up", async () => {
   const initial = Promise.withResolvers<void>();
   const resumed = Promise.withResolvers<void>();
