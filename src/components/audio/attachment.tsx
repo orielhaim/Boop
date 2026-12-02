@@ -100,12 +100,14 @@ export function VoiceUploadAttachment({
   duration,
   waveform,
   progress,
+  label,
   retry,
 }: {
   message: IMessage;
   duration?: number;
   waveform?: number[];
   progress: number;
+  label?: string;
   retry?: () => void;
 }) {
   const { t } = useTranslation(["messages", "common"]);
@@ -122,7 +124,7 @@ export function VoiceUploadAttachment({
           />
         ) : (
           <AttachmentProgress
-            label={t("messages:voiceUpload_uploading")}
+            label={label ?? t("messages:voiceUpload_uploading")}
             outgoing
             progress={progress}
           />

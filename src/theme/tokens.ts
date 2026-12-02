@@ -40,6 +40,7 @@ const lightColors = {
   heroStart: "#E2E9F5",
   heroEnd: "#F3F5F8",
   danger: "#B52B47",
+  liked: "#B52B47",
   onDanger: "#FFFFFF",
   outgoing: "#3556B9",
   outgoingInk: "#FFFFFF",
@@ -64,6 +65,7 @@ const darkColors: typeof lightColors = {
   heroStart: "#26334E",
   heroEnd: "#171D29",
   danger: "#FF9AAF",
+  liked: "#FF626C",
   onDanger: "#340C17",
   outgoing: "#3B56AD",
   outgoingInk: "#FFFFFF",
@@ -146,6 +148,7 @@ export const callMaterial = {
 export const mediaMaterial = {
   canvas: "#07080C",
   ink: "#F8FAFF",
+  liked: "#FF626C",
   secondary: "#CBD4E6",
   accent: "#CAE0FF",
   opaque: "#1B2130",
@@ -198,12 +201,14 @@ function buildTheme(name: ThemeName, colors: typeof lightColors) {
     glass: {
       dock: dark
         ? {
-            tint: "rgba(29, 29, 34, 0.38)",
+            tint: "rgba(29, 29, 34, 0.32)",
+            socialTint: "rgba(29, 29, 34, 0.58)",
             rim: "rgba(255, 255, 255, 0.20)",
             opaque: "#26262B",
           }
         : {
-            tint: "rgba(255, 255, 255, 0.32)",
+            tint: "rgba(255, 255, 255, 0.26)",
+            socialTint: "rgba(255, 255, 255, 0.54)",
             rim: "rgba(255, 255, 255, 0.72)",
             opaque: "#F5F5F7",
           },

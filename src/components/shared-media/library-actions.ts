@@ -50,6 +50,7 @@ export function useLibraryActions({
   const { t } = useTranslation(["messages", "common", "audio"]);
   const {
     chatPreferences,
+    features,
     downloads,
     identity,
     lock,
@@ -80,7 +81,7 @@ export function useLibraryActions({
       AppState.currentState === "active" &&
       !lock.getState().locked &&
       marmotSession.revision() === revision &&
-      chatPreferences.enabled() &&
+      features.getSnapshot().enabled.chats &&
       !privacy.isBlocked(row.sender) &&
       !chatPreferences.hidden(row.group).includes(row.message) &&
       (row.expiresAt == null || row.expiresAt * 1000 > Date.now());
@@ -94,6 +95,7 @@ export function useLibraryActions({
     };
     const unfocus = navigation.addListener("blur", invalidate);
     const unlock = lock.subscribe(invalidate);
+    const unfeature = features.subscribe(invalidate);
     const unaccount = marmotSession.subscribe(invalidate);
     const foreground = AppState.addEventListener("change", invalidate);
     try {
@@ -112,6 +114,7 @@ export function useLibraryActions({
     } finally {
       unfocus();
       unlock();
+      unfeature();
       unaccount();
       foreground.remove();
       await window.close();

@@ -27,7 +27,7 @@ pub struct ThreadView {
     pub context: ThreadContext,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct ThreadContext {
     pub focus: ContentTarget,
     pub focus_id: Option<String>,
@@ -41,7 +41,7 @@ pub struct ThreadContext {
     pub limited: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct ThreadReply {
     pub post_id: String,
     pub parent: ContentTarget,

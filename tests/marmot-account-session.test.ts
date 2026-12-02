@@ -6,6 +6,47 @@ import {
 
 const discovery: string[] = [];
 
+test("readiness joins the current account transition when configuration changes mid-wait", async () => {
+  const first = Promise.withResolvers<"local_ready">();
+  const second = Promise.withResolvers<"local_ready">();
+  const firstStarted = Promise.withResolvers<void>();
+  const secondStarted = Promise.withResolvers<void>();
+  const session = createMarmotSession({
+    open(_discovery, origin) {
+      if (origin === "first") {
+        firstStarted.resolve();
+        return first.promise;
+      }
+      secondStarted.resolve();
+      return second.promise;
+    },
+    async close() {},
+    beforeClose: () => undefined,
+  });
+  void session.start(discovery, "first");
+  await firstStarted.promise;
+  let outcome: string | undefined;
+  const ready = session.ready().then(
+    () => {
+      outcome = "ready";
+    },
+    () => {
+      outcome = "failed";
+    },
+  );
+  await Promise.resolve();
+  void session.start(discovery, "second");
+  first.resolve("local_ready");
+  await secondStarted.promise;
+  await Promise.resolve();
+  const duringReplacement = outcome;
+  second.resolve("local_ready");
+  await ready;
+  await session.stop();
+  expect(duringReplacement).toBeUndefined();
+  expect(outcome).toBe("ready");
+});
+
 test("returning to the app during an earlier sync schedules another catch-up", async () => {
   const initial = Promise.withResolvers<void>();
   const resumed = Promise.withResolvers<void>();
@@ -155,6 +196,60 @@ test("configuration changes drain the previous session before opening its replac
     "https://media.example.com",
   ]);
   await session.stop();
+});
+
+test("changing the local Chats relay policy pauses the previous native transport", async () => {
+  const events: unknown[] = [];
+  const session = createMarmotSession({
+    async open(indexers, _mediaOrigin, routes) {
+      events.push({ indexers, routes });
+      return "local_ready";
+    },
+    async close(pause) {
+      events.push(pause);
+    },
+    beforeClose: () => undefined,
+  });
+  const first = {
+    general: ["wss://chats.example.com/"],
+    read: ["wss://chats.example.com/"],
+  };
+  const empty = { general: [], read: [] };
+  await session.start(discovery, null, first);
+  await session.start([], null, empty);
+  expect(events).toEqual([
+    { indexers: discovery, routes: first },
+    true,
+    { indexers: [], routes: empty },
+  ]);
+  await session.stop();
+});
+
+test("a rapid Chats re-enable still pauses the previous native messaging generation", async () => {
+  let enabled = true;
+  const events: string[] = [];
+  const session = createMarmotSession({
+    canOpen: () => enabled,
+    async open() {
+      events.push("open");
+      return "local_ready";
+    },
+    async close(pauseMessaging) {
+      events.push(pauseMessaging ? "pause" : "close");
+    },
+    beforeClose() {
+      events.push("drain");
+      return undefined;
+    },
+  });
+  await session.start(discovery, null);
+  enabled = false;
+  await expect(session.ready()).rejects.toThrow("AccountClosed");
+  const stopped = session.stop(true);
+  enabled = true;
+  await Promise.all([stopped, session.start(discovery, null)]);
+  await session.ready();
+  expect(events).toEqual(["open", "drain", "pause", "open"]);
 });
 
 test("a signed-out account stays unavailable when connectivity returns", async () => {

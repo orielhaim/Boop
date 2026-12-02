@@ -18,7 +18,8 @@ use crate::{
 
 const MAX_WITHDRAWAL_BYTES: i64 = 2 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ListKind {
     Mutes,
     Pins,
@@ -186,7 +187,7 @@ fn select_retained_head(
     .transpose()
 }
 
-fn retained_heads(
+pub(crate) fn retained_heads(
     db: &Connection,
     owner: PublicKey,
     kind: Kind,
@@ -273,7 +274,7 @@ pub(crate) fn retain_identity_event(
     Ok(false)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct ListAddress {
     pub kind: ListKind,
     pub identifier: Option<String>,
@@ -297,13 +298,30 @@ impl ListAddress {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ListEntry {
-    Author { public_key: String },
-    Event { event_id: String },
-    Address { coordinate: String },
-    Hashtag { hashtag: String },
-    Word { word: String },
+    #[serde(rename = "public_key")]
+    Author {
+        #[serde(rename = "value")]
+        public_key: String,
+    },
+    Event {
+        #[serde(rename = "value")]
+        event_id: String,
+    },
+    Address {
+        #[serde(rename = "value")]
+        coordinate: String,
+    },
+    Hashtag {
+        #[serde(rename = "value")]
+        hashtag: String,
+    },
+    Word {
+        #[serde(rename = "value")]
+        word: String,
+    },
 }
 
 impl ListEntry {
@@ -386,25 +404,27 @@ impl ListEntry {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ListPrivacy {
     Public,
     Private,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ListChange {
+    #[serde(rename = "entry")]
     SetEntry {
         privacy: ListPrivacy,
         entry: ListEntry,
         present: bool,
     },
-    SetTitle {
-        title: Option<String>,
-    },
+    #[serde(rename = "metadata")]
+    SetTitle { title: Option<String> },
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct SocialList {
     pub event_id: String,
     pub owner: String,
@@ -425,6 +445,136 @@ pub struct SocialListSummary {
 pub struct SocialListInventory {
     pub lists: Vec<SocialListSummary>,
     pub scan_limited: bool,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct BrowsingLists {
+    lists: Vec<BrowsingList>,
+    limited: bool,
+}
+
+#[derive(serde::Serialize)]
+struct BrowsingList {
+    id: String,
+    owner: String,
+    title: Option<String>,
+    identifier: String,
+    coordinate: String,
+    kind: &'static str,
+}
+
+impl SocialSession {
+    pub(crate) async fn browsing_lists(
+        self: Arc<Self>,
+        refresh: bool,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<BrowsingLists, SocialError> {
+        let owner = self.account();
+        let bookmarks = self
+            .clone()
+            .list_inventory(
+                owner.clone(),
+                ListKind::BookmarkSet,
+                32,
+                cancellation.clone(),
+            )
+            .await?;
+        let viewer = parse_account(&owner)?;
+        self.run(cancellation, move |session, op, network| async move {
+            session.ensure_blocks(&op).await?;
+            let follow_set = Filter::new().kind(ListKind::FollowSet.kind());
+            let mut limited = !refresh || bookmarks.scan_limited;
+            if refresh {
+                let targets = session
+                    .with_store(&op, |store| {
+                        let routing = crate::routing::Routing::load(store, &[])?;
+                        Ok(routing
+                            .configured()
+                            .iter()
+                            .filter(|relay| relay.read)
+                            .map(|relay| relay.url.clone())
+                            .collect::<Vec<_>>())
+                    })
+                    .await?;
+                let coverage = crate::sync::read_interactive(
+                    &session,
+                    &network,
+                    targets.iter().cloned(),
+                    &[follow_set.clone().limit(96)],
+                    &op,
+                )
+                .await;
+                limited |= coverage.is_empty()
+                    || coverage.len() != targets.len()
+                    || coverage
+                        .iter()
+                        .any(|scope| scope.state != crate::CoverageState::Complete);
+            }
+            session
+                .with_store(&op, |store| {
+                    if !store.moderation.ready() {
+                        return Err(SocialError::ModerationUnavailable);
+                    }
+                    let read = store.read_view()?;
+                    let (events, scan_limited) = read.read_related(&[follow_set], 256)?;
+                    let mut heads = BTreeMap::<Coordinate, Event>::new();
+                    for event in events {
+                        op.check()?;
+                        if store.moderation.author_muted(event.pubkey)
+                            || store
+                                .moderation
+                                .blocks
+                                .as_ref()
+                                .is_some_and(|keys| keys.contains(&event.pubkey))
+                        {
+                            continue;
+                        }
+                        if let Some(coordinate) = crate::protocol::coordinate(&event)
+                            && safe_text(&coordinate.identifier, 180)
+                            && heads
+                                .get(&coordinate)
+                                .is_none_or(|current| crate::protocol::wins(&event, current))
+                        {
+                            heads.insert(coordinate, event);
+                        }
+                    }
+                    let withdrawn = read.withdrawals(&heads.values().collect::<Vec<_>>())?;
+                    let mut public: Vec<_> = heads
+                        .into_iter()
+                        .filter(|(_, event)| !event.is_expired() && !withdrawn.contains(&event.id))
+                        .collect();
+                    public.sort_unstable_by_key(|(_, event)| {
+                        (std::cmp::Reverse(event.created_at), event.id)
+                    });
+                    limited |= scan_limited || public.len() > 48;
+                    let mut lists = Vec::new();
+                    for list in bookmarks.lists {
+                        let coordinate = list.address.coordinate(viewer)?;
+                        lists.push(BrowsingList {
+                            id: list.event_id,
+                            owner: owner.clone(),
+                            title: list.title,
+                            coordinate: coordinate.to_string(),
+                            identifier: coordinate.identifier,
+                            kind: "bookmark_set",
+                        });
+                    }
+                    lists.extend(public.into_iter().take(48).map(|(coordinate, event)| {
+                        BrowsingList {
+                            id: event.id.to_hex(),
+                            owner: event.pubkey.to_hex(),
+                            title: title(&event),
+                            coordinate: coordinate.to_string(),
+                            identifier: coordinate.identifier,
+                            kind: "follow_set",
+                        }
+                    }));
+                    Ok(BrowsingLists { lists, limited })
+                })
+                .await
+        })
+        .await
+    }
 }
 
 #[derive(Default)]
@@ -993,6 +1143,15 @@ impl SocialSession {
                 {
                     return Ok(IdentityMutationOutcome::Queued(existing));
                 }
+                session
+                    .with_store(&operation, |store| {
+                        crate::publication::check_identity_publication(
+                            &store.private,
+                            &coordinate.to_string(),
+                            None,
+                        )
+                    })
+                    .await?;
                 let latest = session
                     .read_relay_identity(&network, &coordinate, &operation)
                     .await?;

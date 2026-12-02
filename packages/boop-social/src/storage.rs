@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -350,10 +350,13 @@ pub(crate) fn private_error(error: rusqlite::Error) -> SocialError {
 
 pub(crate) struct AccountStore {
     pub(crate) viewer: PublicKey,
+    pub(crate) restrict_relays: bool,
     pub(crate) graph: crate::graph::GraphCache,
     pub(crate) public: Option<PublicStore>,
     pub(crate) private: Connection,
     pub(crate) directory: PathBuf,
+    pub(crate) cache_pressure_due: Option<tokio::time::Instant>,
+    pub(crate) media_leases: HashMap<String, Weak<()>>,
     pub(crate) changes: watch::Sender<u64>,
     view_revision: AtomicU64,
     commit_sequence: u64,
@@ -370,6 +373,10 @@ pub(crate) struct AccountStore {
     pub(crate) lists: crate::lists::ListCache,
     pub(crate) private_list_revision: Arc<AtomicU64>,
     pub(crate) notification_revision: watch::Sender<u64>,
+    pub(crate) notification_delivery: watch::Sender<bool>,
+    pub(crate) personalization_revision: Arc<AtomicU64>,
+    pub(crate) personalization_changes: watch::Sender<u64>,
+    pub(crate) discover_engagement: watch::Sender<crate::DiscoverEngagementStatus>,
 }
 
 #[derive(Default)]
@@ -664,8 +671,8 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        const SCHEMA_VERSION: u32 = 10;
-        if !matches!(version, 0 | 9 | SCHEMA_VERSION) {
+        const SCHEMA_VERSION: u32 = 15;
+        if !matches!(version, 0 | 9..=SCHEMA_VERSION) {
             return Err(SocialError::UnsupportedSchema);
         }
         private
@@ -685,15 +692,33 @@ impl AccountStore {
                 crate::notifications::migrate(&schema)?;
                 crate::lists::migrate(&schema)?;
                 crate::compose::migrate(&schema)?;
-            } else {
+            } else if version == 9 {
                 crate::sync::migrate_retention(&schema)?;
             }
+            if version < 11 {
+                crate::personalization::migrate(&schema)?;
+            }
+            if version < 12 {
+                crate::media_cache::migrate(&schema)?;
+            }
+            if version < 13 {
+                crate::notifications::migrate_delivery(&schema)?;
+            }
+            if version < 14 {
+                crate::settings::migrate(&schema)?;
+            }
+            crate::personalization::migrate_recent_affinity(&schema)?;
             schema
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(private_error)?;
             schema.commit().map_err(private_error)?;
         }
         let moderation = crate::moderation::Moderation::load(&private)?;
+        let discover_engagement = watch::channel(crate::DiscoverEngagementStatus {
+            level: crate::settings::load(&private)?,
+            revision: 0,
+        })
+        .0;
         // SQLite may retain a larger existing file until its free pages are reclaimed.
         private
             .pragma_update(None, "max_page_count", 16_384)
@@ -713,6 +738,9 @@ impl AccountStore {
         }
         let changes = watch::channel(0).0;
         let notification_revision = watch::channel(0).0;
+        let notification_delivery =
+            watch::channel(crate::notifications::delivery_enabled(&private)?).0;
+        let personalization_changes = watch::channel(0).0;
         let signals = StoreSignals {
             changes: changes.clone(),
             notifications: notification_revision.clone(),
@@ -733,12 +761,16 @@ impl AccountStore {
         crate::publication::maintain(&private)?;
         remove_directory(&backup)?;
         crate::media::reset_downloads(&directory)?;
+        crate::media_cache::recover(&directory, &private)?;
         Ok(Self {
             viewer,
+            restrict_relays: false,
             graph: crate::graph::GraphCache::new(account),
             public: Some(public),
             private,
             directory,
+            cache_pressure_due: None,
+            media_leases: HashMap::new(),
             changes,
             view_revision: AtomicU64::new(0),
             commit_sequence: 0,
@@ -755,6 +787,10 @@ impl AccountStore {
             lists: Default::default(),
             private_list_revision: Arc::default(),
             notification_revision,
+            notification_delivery,
+            personalization_revision: Arc::default(),
+            personalization_changes,
+            discover_engagement,
         })
     }
 
@@ -873,6 +909,7 @@ impl AccountStore {
     }
 
     pub(crate) fn reset_cache(&mut self, cache_mib: u32) -> Result<(), SocialError> {
+        crate::media_cache::clear(self)?;
         crate::sync::clear_coverage(&self.private)?;
         crate::routing::clear_discovery(&self.private)?;
         self.invalidate_cache()?;
@@ -893,6 +930,49 @@ impl AccountStore {
         cache_mib: u32,
         operation: &crate::runtime::Operation,
     ) -> Result<(), SocialError> {
+        self.compact_cache_retaining(cache_mib, &[crate::notifications::RETAIN], operation)
+    }
+
+    pub(crate) fn public_cache_under_pressure(&self, cache_mib: u32) -> Option<bool> {
+        Self::allocated_public_bytes(&self.directory.join(PUBLIC))
+            .map(|bytes| bytes >= u64::from(cache_mib) * 1024 * 1024 * 7 / 8)
+    }
+
+    fn allocated_public_bytes(directory: &Path) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(directory.join("data.mdb"))
+                .ok()
+                .map(|file| file.blocks().saturating_mul(512))
+        }
+        #[cfg(not(unix))]
+        {
+            // The mapped file's logical length can be preallocated. On these
+            // platforms maintenance is triggered by an unconfirmed write.
+            let _ = directory;
+            None
+        }
+    }
+
+    pub(crate) fn compact_cache_under_pressure(
+        &mut self,
+        cache_mib: u32,
+        operation: &crate::runtime::Operation,
+    ) -> Result<(), SocialError> {
+        self.compact_cache_retaining(
+            cache_mib,
+            &[48, 24, 6, 1].map(jiff::SignedDuration::from_hours),
+            operation,
+        )
+    }
+
+    fn compact_cache_retaining(
+        &mut self,
+        cache_mib: u32,
+        retention: &[jiff::SignedDuration],
+        operation: &crate::runtime::Operation,
+    ) -> Result<(), SocialError> {
         self.public()?;
         let viewer = self.viewer;
         let active = self.directory.join(PUBLIC);
@@ -903,11 +983,10 @@ impl AccountStore {
         let own_contacts = self
             .read_view()?
             .latest(&Coordinate::new(Kind::ContactList, viewer))?;
-        let retain_since = crate::time::shift(crate::time::now(), -crate::notifications::RETAIN);
-        let cutoff = crate::time::to_nostr(retain_since).as_secs();
+        let now = crate::time::now();
+        let mut retain_since = now;
         let mut keep = vec![
             Filter::new().authors([viewer.as_bytes()]).build(),
-            Filter::new().since(cutoff).build(),
             Filter::new().kinds([5]).build(),
         ];
         if let Some(contacts) = own_contacts
@@ -933,10 +1012,25 @@ impl AccountStore {
         }
         let copy = (|| {
             let source = &self.public()?.db;
-            source
-                .prune(pruned.to_str().ok_or(SocialError::Filesystem)?, &keep)
-                .map_err(public_error)?;
-            operation.check()?;
+            let mut retention = retention.iter().peekable();
+            while let Some(span) = retention.next() {
+                retain_since = crate::time::shift(now, -*span);
+                let cutoff = crate::time::to_nostr(retain_since).as_secs();
+                keep.push(Filter::new().since(cutoff).build());
+                source
+                    .prune(pruned.to_str().ok_or(SocialError::Filesystem)?, &keep)
+                    .map_err(public_error)?;
+                operation.check()?;
+                let target_bytes = u64::from(cache_mib) * 1024 * 1024 * 3 / 4;
+                if retention.peek().is_none()
+                    || Self::allocated_public_bytes(&pruned)
+                        .is_some_and(|bytes| bytes <= target_bytes)
+                {
+                    break;
+                }
+                keep.pop();
+                remove_directory(&pruned)?;
+            }
             let target = PublicStore::open(&pruned, cache_mib, None)?;
             let before = Transaction::new(source).map_err(public_error)?;
             let after = Transaction::new(&target.db).map_err(public_error)?;
@@ -1186,7 +1280,7 @@ impl AccountStore {
     }
 }
 
-fn ensure_directory(path: &Path) -> Result<(), SocialError> {
+pub(crate) fn ensure_directory(path: &Path) -> Result<(), SocialError> {
     match path.symlink_metadata() {
         Ok(meta) if meta.file_type().is_dir() => Ok(()),
         Ok(_) => Err(SocialError::Filesystem),
@@ -1245,6 +1339,138 @@ mod tests {
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 
     use super::*;
+
+    #[test]
+    fn migrations_preserve_existing_encrypted_account_state() {
+        for version in [9, 10, 11, 12, 13, 14] {
+            let dir = tempfile::tempdir().unwrap();
+            let keys = Keys::generate();
+            let account = keys.public_key().to_hex();
+            let open =
+                || AccountStore::open(dir.path(), &account, Zeroizing::new(vec![42; 32]), 16);
+            let store = open().unwrap();
+            let draft_id = "00000000000000000000000000000001";
+            let draft = r#"{"Post":{"post":{"text":"Retained pre-upgrade draft","hashtags":[],"mentioned_authors":[],"sensitive":false}}}"#;
+            store
+                .private
+                .execute(
+                    "INSERT INTO social_drafts(id,updated_at,content) VALUES (?1,100,?2)",
+                    rusqlite::params![draft_id, draft],
+                )
+                .unwrap();
+            if version < 14 {
+                store
+                    .private
+                    .execute_batch("DROP TABLE discover_engagement;")
+                    .unwrap();
+            }
+            if version < 13 {
+                store
+                    .private
+                    .execute_batch("DROP TABLE social_notification_preferences;")
+                    .unwrap();
+            }
+            if version < 12 {
+                store
+                    .private
+                    .execute_batch("DROP TABLE public_media_cache;")
+                    .unwrap();
+            }
+            if version < 11 {
+                store
+                    .private
+                    .execute_batch(
+                        "DROP TABLE personalization_settings;
+                 DROP TABLE personalization_affinity;
+                 DROP TABLE personalization_hidden;
+                 DROP TABLE personalization_mutations;",
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .private
+                    .execute_batch(
+                        "INSERT INTO personalization_affinity VALUES(1,'ceramics',2.5,100,1.0);
+                         ALTER TABLE personalization_affinity DROP COLUMN recent;",
+                    )
+                    .unwrap();
+            }
+            if version == 9 {
+                store
+                    .private
+                    .execute_batch(
+                        "DROP INDEX relay_coverage_lru;
+                     ALTER TABLE relay_coverage DROP COLUMN last_used;",
+                    )
+                    .unwrap();
+            }
+            store
+                .private
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            drop(store);
+
+            let upgraded = open().unwrap();
+            if version >= 11 {
+                let weights: (f64, f64) = upgraded
+                    .private
+                    .query_row(
+                        "SELECT score,recent FROM personalization_affinity WHERE feature='ceramics'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(weights, (2.5, 2.5));
+            }
+            let retained: String = upgraded
+                .private
+                .query_row(
+                    "SELECT content FROM social_drafts WHERE id=?1",
+                    [draft_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(retained, draft);
+            assert!(!*upgraded.notification_delivery.borrow());
+            assert_eq!(
+                upgraded.discover_engagement.borrow().level,
+                crate::DiscoverEngagement::Low
+            );
+            assert!(
+                upgraded
+                    .private
+                    .prepare("SELECT key FROM public_media_cache")
+                    .is_ok()
+            );
+            assert!(
+                crate::personalization::Personalization::load(&upgraded.private, 0)
+                    .unwrap()
+                    .enabled()
+            );
+        }
+    }
+
+    #[test]
+    fn media_cache_reset_failure_keeps_public_store_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::generate();
+        let mut store = AccountStore::open(
+            dir.path(),
+            &keys.public_key().to_hex(),
+            Zeroizing::new(vec![42; 32]),
+            16,
+        )
+        .unwrap();
+        let epoch = store.cache_epoch();
+        store
+            .private
+            .execute("DROP TABLE public_media_cache", [])
+            .unwrap();
+
+        assert!(store.reset_cache(16).is_err());
+        assert_eq!(store.cache_epoch(), epoch);
+        assert!(store.read_view().is_ok());
+    }
 
     #[tokio::test]
     async fn graph_commit_wakes_notification_observers_without_a_new_notification() {

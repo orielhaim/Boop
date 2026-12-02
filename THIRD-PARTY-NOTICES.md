@@ -28,3 +28,7 @@ Boop adapts source from [Reacticx](https://reacticx.com/docs/license) and [Kinet
 ## librqbit
 
 Boop's optional Torrents feature uses modified [rqbit 9.1.0](https://github.com/ikatson/rqbit), copyright 2021 Igor Katson. See the [Apache License 2.0](extensions/torrents/rust/LICENSE.librqbit).
+
+## Boop Social
+
+The [Boop Social SDK](packages/boop-social) is [Apache-2.0](packages/boop-social/LICENSE). Its native dependencies include [NostrDB](https://github.com/orielhaim/nostrdb-rs/tree/edb2835eb6f2ab3a609000007b730f4cbfee7983) and [UniFFI](https://github.com/mozilla/uniffi-rs) under MPL-2.0. NostrDB's pinned crate manifest declares GPL-3.0-or-later and the repository includes an MIT license. Treat binaries linked against that revision as GPL-covered pending upstream clarification. See [SDK redistribution](packages/boop-social/docs.md#redistribution) for corresponding-source and notice requirements.

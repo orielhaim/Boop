@@ -23,7 +23,9 @@ import { Platform, Pressable, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useBlankStackStore } from "react-native-screen-transitions";
 import { Action, Icon, IconButton, Ink, Screen } from "@/components/ui/kit";
+import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { QuietState } from "@/components/ui/messenger-ui";
+import { RelayConfigurationNotice } from "@/components/ui/relay-configuration-notice";
 import { useTabFabVisibility } from "@/components/navigation/tab-fab-visibility";
 import { useIdentitySheet } from "@/components/people/identity-sheet";
 import { usePresentedPerson } from "@/components/people/use-person";
@@ -151,10 +153,16 @@ export function MarmotInbox({
   );
   const kit = useChatAppearance();
   const onScroll = useMinimizeOnScroll();
+  const dockClearance = useTabBarClearance();
   const [archived, setArchived] = useState(false);
   const [search, setSearch] = useState<string | null>(null);
   const term = useDeferredValue(search)?.trim();
-  const { inbox, archive, invitations: pending } = useMarmotChatLists();
+  const {
+    inbox,
+    inboxEmpty,
+    archive,
+    invitations: pending,
+  } = useMarmotChatLists();
   const openSearch = useCallback(
     () =>
       marmot.openChatList(archived ? "archived" : "chats", { search: term }),
@@ -272,20 +280,13 @@ export function MarmotInbox({
         emptyPreview,
       );
     });
-  const showEmptyInbox = Boolean(
-    snapshot &&
-    !snapshot.hasMoreAfter &&
-    !search &&
-    !term &&
-    !archived &&
-    !invitations &&
-    chats.every((chat) => chat.isArchived),
-  );
+  const showEmptyInbox =
+    inboxEmpty && !search && !term && !archived && !invitations;
   const updateFab = useCallback(
     (visible: boolean) => {
-      setChatsFabVisible?.(visible && !showEmptyInbox);
+      setChatsFabVisible?.(visible);
     },
-    [setChatsFabVisible, showEmptyInbox],
+    [setChatsFabVisible],
   );
   const emptyInbox = showEmptyInbox ? (
     <EmptyInbox
@@ -391,6 +392,7 @@ export function MarmotInbox({
         ) : undefined
       }
     >
+      {!invitations && <RelayConfigurationNotice feature="chats" />}
       <ChatList<ChatRow>
         {...kit}
         labels={{
@@ -528,7 +530,10 @@ export function MarmotInbox({
           onViewableItemsChanged,
           contentContainerStyle: invitations
             ? undefined
-            : [styles.listWithFab, showEmptyInbox && styles.grow],
+            : [
+                { paddingBottom: 88 + dockClearance },
+                showEmptyInbox && styles.grow,
+              ],
           // Chat Kit inserts a synthetic Archive row when only archived chats exist.
           ListFooterComponent: chats.length > 0 ? emptyInbox : undefined,
           ListFooterComponentStyle:
@@ -672,7 +677,6 @@ function MarmotChatCell({
 
 const styles = StyleSheet.create({
   previewIcon: { marginEnd: space.xs },
-  listWithFab: { paddingBottom: 88 },
   grow: { flexGrow: 1 },
   empty: { padding: space.xl },
   syncStatus: {

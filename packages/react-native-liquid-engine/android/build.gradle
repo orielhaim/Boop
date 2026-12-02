@@ -19,20 +19,39 @@ abstract class GenerateGlassShader extends DefaultTask {
   @InputFile
   abstract RegularFileProperty getShaderSource()
 
+  @InputFile
+  abstract RegularFileProperty getAbsorptionSource()
+
   @OutputDirectory
   abstract DirectoryProperty getOutputDirectory()
 
   @TaskAction
   void generate() {
-    def source = shaderSource.get().asFile.getText('UTF-8')
-    def shader = outputDirectory.get().file('dev.liquidglass.engine.agsl').asFile
+    def glass = shaderSource.get().asFile.getText('UTF-8')
+    def contours = template(glass, 'liquidContours')
+    def absorption = absorptionSource.get().asFile.getText('UTF-8')
+    writeShader('dev.liquidglass.engine.agsl', template(glass, 'glassShader'), contours)
+    writeShader('dev.liquidglass.absorption.agsl', template(absorption, 'absorptionShader'), contours)
+  }
+
+  private static String template(String source, String name) {
+    def opening = "export const ${name} = " + '`'
+    int start = source.indexOf(opening)
+    if (start < 0) throw new GradleException("Missing shader template ${name}")
+    start += opening.length()
+    return source.substring(start, source.indexOf('`', start))
+  }
+
+  private void writeShader(String name, String source, String contours) {
+    def shader = outputDirectory.get().file(name).asFile
     shader.parentFile.mkdirs()
-    shader.setText(source.substring(source.indexOf('`') + 1, source.lastIndexOf('`')), 'UTF-8')
+    shader.setText(source.replace('${liquidContours}', contours), 'UTF-8')
   }
 }
 
 def generateGlassShader = tasks.register('generateGlassShader', GenerateGlassShader) {
   shaderSource.set(layout.projectDirectory.file('../src/shader.ts'))
+  absorptionSource.set(layout.projectDirectory.file('../src/absorption.ts'))
   outputDirectory.set(layout.buildDirectory.dir('generated/glass-assets'))
 }
 androidComponents {

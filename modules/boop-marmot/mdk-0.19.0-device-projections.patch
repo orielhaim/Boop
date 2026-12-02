@@ -1,0 +1,420 @@
+--- a/crates/marmot-app/src/client/read_state.rs
++++ b/crates/marmot-app/src/client/read_state.rs
+@@ -72,7 +72,7 @@
+     AccountRecoveryStatus, AppError, AppGroupMemberIds, AppGroupMemberRecord, AppGroupMlsState,
+     AppGroupRecord, AppPreparedGroupImageUpload, AppPreparedGroupImageUploadState,
+     AppQuarantinedGroup, BackupRestoreStatus, BackupRestoreWatch, ChatHistoryImport,
+-    GroupCommitDelivery, GroupRecoveryStatus, HistoryNotice,
++    CompromiseWarningItem, GroupCommitDelivery, GroupRecoveryStatus, HistoryNotice,
+ };
+ 
+ const TRACE_TARGET: &str = "marmot_app::read_state";
+@@ -83,12 +83,22 @@
+ /// The in-flight prepared group image uploads, shared with the worker's media
+ /// context; their statuses read `Uploading`.
+ pub(crate) type UploadsInFlight = Arc<Mutex<HashSet<String>>>;
++
++/// The local device answers at a committed network-drain checkpoint.
++#[derive(Debug)]
++pub(crate) struct DeviceSecurityProjection {
++    pub(crate) warnings: ReadAnswer<Vec<CompromiseWarningItem>>,
++    pub(crate) key_health: ReadAnswer<bool>,
++    pub(crate) leftover_chats: ReadAnswer<u32>,
++    pub(crate) closed_chats: ReadAnswer<u32>,
++}
+ 
+ /// One published version of A.
+ #[derive(Debug)]
+ pub(crate) struct ReadState {
+     /// Moves with every published change; never reused.
+     pub(crate) version: u64,
++    pub(crate) device_security: Option<Arc<DeviceSecurityProjection>>,
+     /// The earliest time an answer in this version can change with no
+     /// write: a commit-delivery deadline (on the account's wall clock) or an
+     /// owned KeyPackage's lifetime bound (on the system clock OpenMLS checks
+@@ -716,6 +726,7 @@
+     }
+     match error {
+         AppError::UnknownGroup(group) => Some(AppError::UnknownGroup(group.clone())),
++        AppError::DeviceGroupRefused(reason) => Some(AppError::DeviceGroupRefused(reason)),
+         AppError::Storage(storage) => Some(AppError::Storage(storage.clone())),
+         AppError::InvalidEncryptedMedia(message) => {
+             Some(AppError::InvalidEncryptedMedia(message.clone()))
+@@ -757,6 +768,7 @@
+     let (sender, receiver) = watch::channel(Arc::new(ReadState {
+         version: 0,
+         valid_until: None,
++        device_security: None,
+         account: Arc::new(empty_account_answers()),
+         groups: Arc::new(HashMap::new()),
+     }));
+@@ -792,6 +804,7 @@
+         self.0.send_replace(Arc::new(ReadState {
+             version,
+             valid_until: None,
++            device_security: None,
+             account: Arc::new(account),
+             groups: Arc::default(),
+         }));
+@@ -1160,6 +1173,7 @@
+ pub(crate) struct ReadStatePublisher {
+     sender: watch::Sender<Arc<ReadState>>,
+     uploads_in_flight: UploadsInFlight,
++    device_security: Option<Arc<DeviceSecurityProjection>>,
+     /// The owned KeyPackage list the last publish read or reused.
+     key_packages: Option<(ReadAnswer<Vec<KeyPackage>>, KeyPackagesValidity)>,
+     entries: HashMap<GroupId, EntryValidity>,
+@@ -1220,6 +1234,7 @@
+         Self {
+             sender,
+             uploads_in_flight,
++            device_security: None,
+             key_packages: None,
+             entries: HashMap::new(),
+             recovery: None,
+@@ -1469,6 +1484,11 @@
+             && changed == 0
+             && !dropped
+             && valid_until == current.valid_until
++            && match (&self.device_security, &current.device_security) {
++                (Some(next), Some(previous)) => Arc::ptr_eq(next, previous),
++                (None, None) => true,
++                _ => false,
++            }
+         {
+             return false;
+         }
+@@ -1478,6 +1498,7 @@
+             version,
+             valid_until,
+             account,
++            device_security: self.device_security.clone(),
+             groups: Arc::new(groups),
+         }));
+         let elapsed = started.elapsed();
+@@ -1708,6 +1729,29 @@
+             .deadline(self.runtime.wall_clock_now(), system_clock_now())
+     }
+ 
++    /// Capture the same trusted projections as live device reads before the
++    /// worker lends its client to network sync. A failed read remains a failure.
++    pub(crate) fn capture_device_security_projection(&mut self) {
++        if self.read_state.is_none() {
++            return;
++        }
++        let projection = if self.device_unlinked() {
++            None
++        } else {
++            Some(Arc::new(DeviceSecurityProjection {
++                warnings: arc_err(self.compromise_warning()),
++                key_health: arc_err(self.key_package_refresh_overdue()),
++                leftover_chats: arc_err(self.removed_device_leftover_chats()),
++                closed_chats: arc_err(self.chats_closed_to_linked_devices()),
++            }))
++        };
++        if let Some(slot) = &self.read_state {
++            slot.lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner())
++                .device_security = projection;
++        }
++    }
++
+     /// Publish A at a quiescent point: the end of a unit, before a reply or
+     /// a host event, and on a catch-up drain turn. A no-op without a
+     /// publisher, and when nothing changed since the last publish.
+@@ -2762,6 +2806,7 @@
+             *state = Arc::new(ReadState {
+                 version: state.version,
+                 valid_until: state.valid_until,
++                device_security: state.device_security.clone(),
+                 account: Arc::clone(&state.account),
+                 groups: Arc::new(groups),
+             });
+@@ -2820,6 +2865,7 @@
+             Arc::new(ReadState {
+                 version: 1,
+                 valid_until: None,
++                device_security: None,
+                 account: Arc::clone(&empty.account),
+                 groups: Arc::clone(&empty.groups),
+             })
+@@ -2851,6 +2897,7 @@
+         let state = ReadState {
+             version: 1,
+             valid_until: None,
++            device_security: None,
+             account: Arc::new(AccountAnswers {
+                 backup_restore_status: published.clone(),
+                 backup_restore_updates: updates.subscribe(),
+@@ -2883,6 +2930,7 @@
+         let state = ReadState {
+             version: 2,
+             valid_until: None,
++            device_security: None,
+             account: Arc::new(AccountAnswers {
+                 backup_restore_status: announced.clone(),
+                 backup_restore_updates: updates.subscribe(),
+--- a/crates/marmot-app/src/client/sync.rs
++++ b/crates/marmot-app/src/client/sync.rs
+@@ -2741,6 +2741,7 @@
+         // the ingested `created_at`s.
+         let drain_started = std::time::Instant::now();
+         let mut drain_published_at = drain_started;
++        let mut security_delivery_prefix = 0;
+         let cursor_before_secs = self.state.last_transport_timestamp;
+         let mut routes_dirty = false;
+         let overflowed = loop {
+@@ -2771,6 +2772,10 @@
+             // per bound, so reads follow a long catch-up without the
+             // per-delivery path paying for it (mdk#3273).
+             if drain_published_at.elapsed() >= DRAIN_READ_STATE_PUBLISH_INTERVAL {
++                if counts.deliveries != security_delivery_prefix || self.device_unlinked() {
++                    self.capture_device_security_projection();
++                    security_delivery_prefix = counts.deliveries;
++                }
+                 self.publish_read_state();
+                 drain_published_at = std::time::Instant::now();
+             }
+--- a/crates/marmot-app/src/runtime/account_worker/read_queue.rs
++++ b/crates/marmot-app/src/runtime/account_worker/read_queue.rs
+@@ -651,6 +651,13 @@
+         }
+     }
+ 
++    pub(crate) fn reading_during_network_sync(&self) -> bool {
++        matches!(
++            self.unit.current(),
++            Some(WorkerUnit::StartupSync | WorkerUnit::CatchUp | WorkerUnit::Convergence)
++        )
++    }
++
+     /// The reply half of one host read of `class` on this lane, whose wait
+     /// starts now. Create it just before sending the read.
+     pub(crate) fn read_reply<T>(
+--- a/crates/marmot-app/src/runtime/account_worker/tests/read_queue_tests.rs
++++ b/crates/marmot-app/src/runtime/account_worker/tests/read_queue_tests.rs
+@@ -162,6 +162,7 @@
+             RuntimeOp::ReadQueueR2,
+             RuntimeOp::ReadQueueR3,
+             RuntimeOp::ReadQueueR4,
++            RuntimeOp::ReadQueueR6,
+             RuntimeOp::ReadQueueR7,
+             RuntimeOp::ReadQueueR9,
+         ]
+@@ -177,6 +178,41 @@
+         };
+     }
+     answers!("quarantined_groups", accounts.quarantined_groups(account)).unwrap();
++    if matches!(
++        behind,
++        RuntimeOp::ReadQueueBehindStartupSync
++            | RuntimeOp::ReadQueueBehindCatchUp
++            | RuntimeOp::ReadQueueBehindConvergence
++    ) {
++        assert!(
++            answers!("compromise_warning", accounts.compromise_warning(account))
++                .unwrap()
++                .is_empty()
++        );
++        assert!(
++            !answers!(
++                "key_package_refresh_overdue",
++                accounts.key_package_refresh_overdue(account)
++            )
++            .unwrap()
++        );
++        assert_eq!(
++            answers!(
++                "removed_device_leftover_chats",
++                accounts.removed_device_leftover_chats(account)
++            )
++            .unwrap(),
++            0
++        );
++        assert_eq!(
++            answers!(
++                "chats_closed_to_linked_devices",
++                accounts.chats_closed_to_linked_devices(account)
++            )
++            .unwrap(),
++            0
++        );
++    }
+     answers!(
+         "group_commit_delivery",
+         accounts.group_commit_delivery(account, group)
+--- a/crates/marmot-app/src/runtime/account_worker.rs
++++ b/crates/marmot-app/src/runtime/account_worker.rs
+@@ -1401,6 +1401,7 @@
+     // Group reads answer from A while the initial sync holds `&mut client`
+     // (mdk#3273 PR 4): publish what they will see, and keep a receiver for
+     // the hydration requests the sync acknowledges without hydrating.
++    client.capture_device_security_projection();
+     client.publish_read_state();
+     let published = client.subscribe_read_state();
+ 
+@@ -2473,11 +2474,12 @@
+                     }
+                 };
+                 let phase = shared.observer.performance().observe(RuntimeOp::WorkerConvergence);
++                // Recovery owns the live client while its relay I/O waits;
++                // local projections answer from A, and mutations retain
++                // worker FIFO order.
++                client.capture_device_security_projection();
++                let published = publish_before_unit(&client);
+                 let _unit = unit.enter(WorkerUnit::Convergence);
+-                // Recovery owns the live client while its relay I/O waits;
+-                // group reads answer from A, and mutations retain worker FIFO
+-                // order.
+-                let published = publish_before_unit(&client);
+                 Box::pin(defer_commands_until(
+                     published,
+                     async {
+@@ -2500,6 +2502,8 @@
+                                 let result = client.advance_convergence_with_projection_progress_and_yield(
+                                     &group_id, Some(on_publication), secondary_retry_yield,
+                                 ).await;
++                                client.capture_device_security_projection();
++                                client.publish_read_state();
+                                 record_runtime_publication(
+                                     &client,
+                                     marmot_forensics::v5::RuntimePublicationCategory::ProjectionUpdate,
+@@ -4144,12 +4148,11 @@
+     pending: &mut VecDeque<QueuedCommand>,
+     context: AccountWorkerCatchUpContext<'_>,
+ ) {
++    client.capture_device_security_projection();
++    client.publish_read_state();
+     let _unit = context.unit.enter(WorkerUnit::CatchUp);
+     let telemetry = context.shared.observer.performance().clone();
+     let catch_up_observation = telemetry.observe(RuntimeOp::WorkerCatchUp);
+-    // Group reads answer from A while the sync holds the client (mdk#3273
+-    // PR 4): publish what they will see first.
+-    client.publish_read_state();
+     let published = client.subscribe_read_state();
+     let mut catch_up_responders = vec![respond];
+     let mut deferred = VecDeque::new();
+@@ -4245,6 +4248,8 @@
+             deferred.push_back(command);
+         }
+     };
++    client.capture_device_security_projection();
++    client.publish_read_state();
+     let result = match sync_result {
+         Ok(summary) => {
+             publish_app_runtime_summary_with_v5(
+@@ -7862,8 +7867,12 @@
+             true
+         }),
+         AccountWorkerCommand::RetryGroupConvergence { group_id, respond } => Box::pin(async move {
++            client.capture_device_security_projection();
++            client.publish_read_state();
+             let _unit = unit.enter(WorkerUnit::Convergence);
+             let result = client.retry_group_convergence(&group_id).await;
++            client.capture_device_security_projection();
++            client.publish_read_state();
+             if result.is_ok() {
+                 publish_client_pending_projection_updates(
+                     client,
+--- a/crates/marmot-app/src/runtime/commands.rs
++++ b/crates/marmot-app/src/runtime/commands.rs
+@@ -152,6 +152,27 @@
+             Err(error) => Err(error),
+         };
+         Some(self.counted(read, result))
++    }
++
++    /// Read the last committed device projection while relay sync holds
++    /// the mutable client. Outside network sync the live worker answers.
++    async fn read_device_projection<T>(
++        &self,
++        account_ref: &str,
++        answer: impl FnOnce(&crate::client::read_state::DeviceSecurityProjection) -> ReadAnswer<T>,
++        command: impl FnOnce(ReadReply<Result<T, AppError>>) -> AccountWorkerCommand,
++    ) -> Result<T, AppError> {
++        let lane = self.worker_lane(account_ref).await?;
++        let read = StateRead::DiagnosedLocal;
++        if lane.reading_during_network_sync()
++            && let Some(result) = self.answer_from_state(&lane, read, |state| {
++                state.device_security.as_deref().map(answer)
++            })
++        {
++            return result;
++        }
++        self.ask_worker(&lane, ReadClass::R6, read, Admission::Queue, command)
++            .await
+     }
+ 
+     /// One group read answered from A (mdk#3273 PR 4), as
+@@ -1624,12 +1645,12 @@
+     }
+ 
+     pub async fn key_package_refresh_overdue(&self, account_ref: &str) -> Result<bool, AppError> {
+-        let (command, respond, response) = self.read_command(account_ref, ReadClass::R6).await?;
+-        command
+-            .send(AccountWorkerCommand::KeyPackageRefreshOverdue { respond })
+-            .await
+-            .map_err(|_| AppError::TransportClosed)?;
+-        local_account_worker_response(response).await
++        self.read_device_projection(
++            account_ref,
++            |projection| projection.key_health.clone(),
++            |respond| AccountWorkerCommand::KeyPackageRefreshOverdue { respond },
++        )
++        .await
+     }
+ 
+     pub async fn unrecognized_sign_ins(
+@@ -1701,12 +1722,12 @@
+         &self,
+         account_ref: &str,
+     ) -> Result<Vec<crate::CompromiseWarningItem>, AppError> {
+-        let (command, respond, response) = self.read_command(account_ref, ReadClass::R6).await?;
+-        command
+-            .send(AccountWorkerCommand::CompromiseWarning { respond })
+-            .await
+-            .map_err(|_| AppError::TransportClosed)?;
+-        local_account_worker_response(response).await
++        self.read_device_projection(
++            account_ref,
++            |projection| projection.warnings.clone(),
++            |respond| AccountWorkerCommand::CompromiseWarning { respond },
++        )
++        .await
+     }
+ 
+     pub async fn dismiss_compromise_warning(&self, account_ref: &str) -> Result<(), AppError> {
+@@ -1812,21 +1833,21 @@
+     }
+ 
+     pub async fn removed_device_leftover_chats(&self, account_ref: &str) -> Result<u32, AppError> {
+-        let (command, respond, response) = self.read_command(account_ref, ReadClass::R6).await?;
+-        command
+-            .send(AccountWorkerCommand::RemovedDeviceLeftoverChats { respond })
+-            .await
+-            .map_err(|_| AppError::TransportClosed)?;
+-        local_account_worker_response(response).await
++        self.read_device_projection(
++            account_ref,
++            |projection| projection.leftover_chats.clone(),
++            |respond| AccountWorkerCommand::RemovedDeviceLeftoverChats { respond },
++        )
++        .await
+     }
+ 
+     pub async fn chats_closed_to_linked_devices(&self, account_ref: &str) -> Result<u32, AppError> {
+-        let (command, respond, response) = self.read_command(account_ref, ReadClass::R6).await?;
+-        command
+-            .send(AccountWorkerCommand::ChatsClosedToLinkedDevices { respond })
+-            .await
+-            .map_err(|_| AppError::TransportClosed)?;
+-        local_account_worker_response(response).await
++        self.read_device_projection(
++            account_ref,
++            |projection| projection.closed_chats.clone(),
++            |respond| AccountWorkerCommand::ChatsClosedToLinkedDevices { respond },
++        )
++        .await
+     }
+ 
+     pub async fn begin_recovery_words(

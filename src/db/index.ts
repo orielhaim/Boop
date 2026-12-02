@@ -20,10 +20,13 @@ export class IncompatibleDatabaseError extends Error {
 const databaseName = (account?: string) =>
   account ? `boop-account-${account}.db` : "boop-installation.db";
 
+export function accountDatabaseExists(account: string) {
+  return new File(defaultDatabaseDirectory, databaseName(account)).exists;
+}
+
 export async function removeAccountDatabase(account: string) {
   const name = databaseName(account);
-  if (new File(defaultDatabaseDirectory, name).exists)
-    await deleteDatabaseAsync(name);
+  if (accountDatabaseExists(account)) await deleteDatabaseAsync(name);
 }
 
 export async function openDatabase(account?: string) {
@@ -37,6 +40,7 @@ export async function openDatabase(account?: string) {
     );
     if (
       version?.user_version !== 5 &&
+      version?.user_version !== 6 &&
       sqlite.getFirstSync(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1",
       )

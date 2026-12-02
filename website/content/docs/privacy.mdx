@@ -21,6 +21,14 @@ Open Later fetches and verifies public drand beacons. Beacon requests expose con
 
 If you enable Torrents, resolving a magnet can disclose your IP address and torrent interest to trackers, DHT nodes, and peers. Boop downloads torrent files only after you request them. Metadata resolution follows your plugin settings.
 
+## Optional Social feature
+
+Posts, replies, reactions, follows, public lists, public reports, and public media uploads are associated with your Nostr identity and sent to independent relays or media hosts. Operators and other clients can retain copies. Private list entries, including private bookmarks, can sync to Nostr as encrypted data. Drafts, local mutes, and inferred recommendation interests stay in protected account storage. Boop does not use private conversations, contacts, or call records to infer Social interests.
+
+When you share a public post in a chat, Boop sends its Nostr reference through the encrypted conversation. Automatic chat previews use the existing local public cache. Opening a reference can request the post from public relays, and choosing to load its media can contact public media hosts. Those requests contain no conversation identifier or membership.
+
+The Social inbox reconciles while Boop is open, unlocked, and Social is enabled. Optional device alerts show a generic message. Boop publishes reports only as public NIP-56 events, signed by your Nostr identity. Anyone who sees a report can read its target and reason. [Social community rules](/social-policy)
+
 ## Permissions and optional processing
 
 - **Microphone and camera.** Used for calls, recording media you choose to send, and scanning address QR codes. An ongoing call may use its active microphone or camera in the background where the operating system permits it.

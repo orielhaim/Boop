@@ -7,6 +7,10 @@ import { createRecovery } from "./recovery";
 type Configuration = {
   discovery: readonly string[];
   mediaOrigin: string | null;
+  routes?: {
+    general: readonly string[];
+    read: readonly string[];
+  };
 };
 type State =
   { status: "pending" | "ready" } | { status: "failed"; cause: unknown };
@@ -15,6 +19,16 @@ const terminal = new Set([
   "AccountSignedOut",
   "SecretNotFound",
 ]);
+
+function sameRoutes(a: Configuration, b: Configuration) {
+  return (
+    sameRelays(a.discovery, b.discovery) &&
+    (a.routes && b.routes
+      ? sameRelays(a.routes.read, b.routes.read) &&
+        sameRelays(a.routes.general, b.routes.general)
+      : a.routes === b.routes)
+  );
+}
 
 export function createMarmotCatchUp({
   allowed,
@@ -72,14 +86,17 @@ export function createMarmotSession({
   open,
   close,
   beforeClose,
+  canOpen = () => true,
   canRetry = () => true,
 }: {
   open: (
     discovery: readonly string[],
     mediaOrigin: string | null,
+    routes?: Configuration["routes"],
   ) => Promise<MarmotReadiness>;
   close: (pauseMessaging: boolean) => Promise<void>;
   beforeClose: () => Promise<void> | undefined;
+  canOpen?: () => boolean;
   canRetry?: () => boolean;
 }) {
   let desired: Configuration | null = null;
@@ -99,6 +116,7 @@ export function createMarmotSession({
     const { state } = getState();
     if (
       desired &&
+      canOpen() &&
       canRetry() &&
       state.status === "failed" &&
       !terminal.has(marmotErrorCode(state.cause))
@@ -114,16 +132,19 @@ export function createMarmotSession({
     recovery.cancel();
     const next = desired;
     transition = transition.then(async () => {
-      if (next !== desired) return;
+      if (next !== desired && !pauseMessaging) return;
       try {
         if ((active && active !== next) || pauseMessaging) {
           if (active) await beforeClose();
-          await close(pauseMessaging);
+          const routesChanged =
+            active && next && next.routes && !sameRoutes(active, next);
+          await close(pauseMessaging || Boolean(routesChanged));
           active = null;
         }
         if (next !== desired) return;
         if (next && active !== next) {
-          await open(next.discovery, next.mediaOrigin);
+          if (!canOpen()) throw new Error("AccountClosed");
+          await open(next.discovery, next.mediaOrigin, next.routes);
           active = next;
         }
         if (next === desired) {
@@ -146,13 +167,15 @@ export function createMarmotSession({
   }
 
   return {
-    start(discovery: readonly string[], mediaOrigin: string | null) {
-      if (
-        desired?.mediaOrigin === mediaOrigin &&
-        sameRelays(discovery, desired.discovery)
-      )
+    start(
+      discovery: readonly string[],
+      mediaOrigin: string | null,
+      routes?: Configuration["routes"],
+    ) {
+      if (!canOpen()) return transition;
+      const next = { discovery, mediaOrigin, routes };
+      if (desired?.mediaOrigin === mediaOrigin && sameRoutes(next, desired))
         return transition;
-      const next = { discovery, mediaOrigin };
       recovery.reset();
       desired = next;
       return reconcile();
@@ -176,8 +199,14 @@ export function createMarmotSession({
     revision: () => getState().revision,
     subscribe,
     async ready() {
+      if (!canOpen()) throw new Error("AccountClosed");
       await Promise.resolve();
-      await transition;
+      let pending: typeof transition;
+      do {
+        pending = transition;
+        await pending;
+      } while (pending !== transition && canOpen());
+      if (!canOpen()) throw new Error("AccountClosed");
       const { state } = getState();
       if (state.status === "failed") throw state.cause;
       if (state.status !== "ready") throw new Error("AccountClosed");

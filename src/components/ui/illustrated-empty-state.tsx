@@ -9,10 +9,12 @@ export function IllustratedEmptyState({
   detail,
   style,
   onLayout,
+  children,
 }: Pick<ViewProps, "style" | "onLayout"> & {
   artwork: ReactNode;
   title: string;
   detail: string;
+  children?: ReactNode;
 }) {
   return (
     <View onLayout={onLayout} style={[styles.container, style]}>
@@ -32,6 +34,7 @@ export function IllustratedEmptyState({
           {detail}
         </Ink>
       </View>
+      {children}
     </View>
   );
 }

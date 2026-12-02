@@ -1,4 +1,5 @@
 import {
+  Redirect,
   router,
   useFocusEffect,
   useLocalSearchParams,
@@ -13,9 +14,21 @@ import { Empty, Screen } from "@/components/ui/kit";
 import { parsePublicKey } from "@/core/identity/keys";
 import { usePerson } from "@/components/people/use-person";
 import { namespaces } from "@/i18n";
-import { useLocal } from "@/services/local-context";
+import {
+  useChatsEnabled,
+  useFeatureNavigation,
+  useLocal,
+} from "@/services/local-context";
 
 export default function CallRoute() {
+  const { group } = useLocalSearchParams<{ group?: string }>();
+  const chatsEnabled = useChatsEnabled();
+  const { launchHref } = useFeatureNavigation();
+  if (group && !chatsEnabled) return <Redirect href={launchHref} />;
+  return <CallDestination />;
+}
+
+function CallDestination() {
   const { t } = useTranslation(namespaces);
   const { key, callId, group } = useLocalSearchParams<{
     key: string;

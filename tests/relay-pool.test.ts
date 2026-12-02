@@ -8,6 +8,17 @@ import {
 import { finalizeEvent } from "nostr-tools/pure";
 import { createNostrRelays } from "../src/core/nostr/relays-transport";
 
+test("an inbox hint cannot reintroduce a locally disabled relay", () => {
+  const transport = createNostrRelays(new NDKPrivateKeySigner("01".repeat(32)));
+  const url = "wss://relay.damus.io/";
+  const tags = [["relay", "wss://relay.damus.io"]];
+  expect(transport.safeTargets(tags, "inbox")).toEqual([url]);
+  transport.setDisabledUrls([url]);
+  expect(transport.safeTargets(tags, "inbox")).toEqual([]);
+  transport.setDisabledUrls([]);
+  expect(transport.safeTargets(tags, "inbox")).toEqual([url]);
+});
+
 test("removed relay callbacks cannot affect a replacement connection", () => {
   const error = spyOn(console, "error").mockImplementation(() => {});
   try {

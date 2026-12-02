@@ -29,6 +29,13 @@ import {
 } from "./material";
 import { glassShader } from "./shader";
 
+export { absorptionEase, type LiquidBounds } from "./absorption";
+export {
+  makeLiquidAbsorptionEffect,
+  SkiaLiquidAbsorption,
+  supportsDirectLiquidAbsorption,
+} from "./skia-absorption";
+
 const clamp = (n: number, low: number, high: number) => {
   "worklet";
   return Number.isFinite(n) ? Math.max(low, Math.min(high, n)) : low;

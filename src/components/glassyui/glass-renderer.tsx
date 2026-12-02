@@ -1,5 +1,9 @@
 import { processColor } from "react-native";
-import { useDerivedValue, type SharedValue } from "react-native-reanimated";
+import {
+  useDerivedValue,
+  withTiming,
+  type SharedValue,
+} from "react-native-reanimated";
 import {
   GlassContentLens as EngineContentLens,
   GlassRenderer as EngineRenderer,
@@ -62,17 +66,23 @@ type GlassRendererProps = Pick<
   "scene" | "shapeCount" | "style" | "testID" | "enabled"
 > & {
   preset: "dock" | "lens";
+  overSocial?: boolean;
 };
 
 export function GlassRenderer({
   preset,
+  overSocial = false,
   enabled = true,
   ...props
 }: GlassRendererProps) {
   const { colors, preferences } = useGlassTheme();
   const lens = preset === "lens";
   const dark = preferences.theme === "dark";
-  const [r, g, b, alpha] = glassTint(colors.dock.tint);
+  const tint = overSocial ? colors.dock.socialTint : colors.dock.tint;
+  const [r, g, b, alpha] = glassTint(tint);
+  const tintOpacity = useDerivedValue(() =>
+    preferences.reduceMotion ? alpha : withTiming(alpha, { duration: 140 }),
+  );
   const material = lens
     ? {
         ...glassMaterials.lens,
@@ -83,7 +93,8 @@ export function GlassRenderer({
       }
     : {
         ...glassMaterials.liquid,
-        blurRadius: 6,
+        blurRadius: 0,
+        refractionStrength: 0.8,
         refractionDepth: 13,
         thickness: 7,
         fresnelStrength: dark ? 0.6 : 0.25,
@@ -101,7 +112,7 @@ export function GlassRenderer({
       ...frame,
       material: {
         ...material,
-        blurRadius: material.blurRadius + pulse * 4,
+        tint: lens ? material.tint : ([r, g, b, tintOpacity.get()] as const),
         thickness: material.thickness + pulse * 2,
       },
     };
@@ -112,11 +123,12 @@ export function GlassRenderer({
       scene={scene}
       enabled={enabled && !preferences.reduceTransparency}
       backdrop="window"
+      backdropBlurRadius={lens ? undefined : 8}
       colorScheme={preferences.theme}
       systemStyle={lens ? "clear" : "regular"}
       systemSpacing={6}
       opaqueColor={lens ? colors.focusedSurface : colors.dock.opaque}
-      systemTint={colors.dock.tint}
+      systemTint={tint}
     />
   );
 }

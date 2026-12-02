@@ -1,7 +1,9 @@
 import AVFoundation
 import BoopSocial
 import ExpoModulesCore
+import Darwin
 import Foundation
+import CryptoKit
 import ImageIO
 import UIKit
 
@@ -18,9 +20,9 @@ enum AccountTransitionOperation {
 public final class BoopMarmotModule: Module {
   private let runtime = Runtime()
   private let socialLifecycleGate = SocialTransitionGate()
+  private let socialBridge = SocialBridge()
   private let socialOwnerLock = NSLock()
   private var storedSocialOwner: SocialNativeOwner?
-  private var draftStages: Set<String> = [] // Guarded by uploadLock.
   private let uploadLock = NSLock()
   private let attachmentLock = NSLock()
   private let directoryLock = NSLock()
@@ -89,9 +91,297 @@ public final class BoopMarmotModule: Module {
 
   private var uploads: [String: MediaFileTransferControlFfi] = [:]
 
+  private func retireSocialOwner(_ account: String) async throws {
+    try await existingSocialHost()?.retire(account: account)
+    await socialBridge.retire(account: account)
+  }
+
   public func definition() -> ModuleDefinition {
     Name("BoopMarmot")
     Events("windowChanged", "windowClosed", "attachmentProgress", "directorySearchResults", "relayLiveness", "blockedUsers", "backupRestore", "accountSecurityEvent")
+    AsyncFunction("socialActivate") { (account: String) async throws -> String in
+      return try await socialProtocolCall {
+        guard account.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+          throw problem("SocialInvalidArgument")
+        }
+        let session = try await self.activateSocialForNativeOwner(account: account)
+        await self.socialBridge.install(session)
+        return String(session.generation())
+      }
+    }
+    AsyncFunction("socialSetAuthorization") { (generation: String, enabled: Bool, unlocked: Bool) async throws in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        try await self.setSocialAuthorizationForNativeOwner(current: session, enabled: enabled, unlocked: unlocked)
+        if !enabled || !unlocked { await self.socialBridge.revokeMedia(generation) }
+      }
+    }
+    AsyncFunction("socialRequestNotificationPermission") { (generation: String) async throws -> Bool in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        _ = try await session.actionJson(
+          requestJson: "{\"kind\":\"notification_device_alerts\"}",
+          cancellation: SocialCancellation()
+        )
+        return try await requestSocialNotificationAuthorization()
+      }
+    }
+    AsyncFunction("socialConfigureRelays") { (generation: String, relays: [[String: Any]]) async throws in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        let config = try relays.map { relay -> RelayConfig in
+          guard let url = relay["url"] as? String,
+            let read = relay["read"] as? Bool,
+            let write = relay["write"] as? Bool,
+            let discovery = relay["discovery"] as? Bool else { throw problem("SocialInvalidArgument") }
+          return RelayConfig(url: url, read: read, write: write, discovery: discovery)
+        }
+        try await session.configureRelays(relays: config)
+        try await session.configureNotificationRelays(relays: Array(config.lazy.filter(\.read).map(\.url).prefix(2)))
+      }
+    }
+    AsyncFunction("socialRelayConnectionStatuses") { (generation: String) async throws -> [[String: Any]] in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        return try await session.relayConnectionStatuses().map {
+          ["url": $0.url, "connected": $0.connected]
+        }
+      }
+    }
+    AsyncFunction("socialReconnectRelay") { (generation: String, url: String) async throws in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        try await session.socialReconnectRelay(url: url)
+      }
+    }
+    AsyncFunction("relayCheckHealth") { (account: String, url: String, cancellationId: String) async throws -> [String: Any] in
+      try await socialProtocolCall {
+        guard account.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+          throw problem("SocialInvalidArgument")
+        }
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        try await self.socialBridge.validateCancellation(cancellationId, token: token)
+        try await self.withSigner(account) { _ in () }
+        try await self.socialBridge.validateCancellation(cancellationId, token: token)
+        let health = try await relayCheckHealth(url: url, cancellation: token)
+        try await self.socialBridge.validateCancellation(cancellationId, token: token)
+        var result: [String: Any] = [
+          "connectivity": health.connectivity,
+          "protocol": health.protocol,
+        ]
+        result["latencyMs"] = health.latencyMs.map { NSNumber(value: $0) as Any } ?? NSNull()
+        return result
+      }
+    }
+    AsyncFunction("socialRetire") { (generation: String) async throws in
+      try await socialProtocolCall {
+        let session = try await self.socialBridge.session(generation)
+        session.invalidate()
+        await self.socialBridge.retire(generation)
+        try await self.existingSocialHost()?.retire(account: session.account())
+      }
+    }
+    AsyncFunction("socialOpenFeed") { (generation: String, sourceJson: String, size: Int, cancellationId: String) async throws -> Document in
+      return try await socialProtocolCall {
+        guard (1...40).contains(size), sourceJson.utf8.count <= 32_768, sourceJson.first == "{" else {
+          throw problem("SocialInvalidArgument")
+        }
+        let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let window = try await session.openBrowsingFeed(sourceJson: sourceJson, size: UInt32(size), cancellation: token)
+        return try await self.socialBridge.opened(
+          generation, window: window, epoch: accessEpoch, cancellationId: cancellationId, token: token
+        )
+      }
+    }
+    AsyncFunction("socialOpenThread") { (generation: String, targetJson: String, size: Int, cancellationId: String) async throws -> Document in
+      return try await socialProtocolCall {
+        guard (1...80).contains(size), targetJson.utf8.count <= 32_768, targetJson.first == "{" else {
+          throw problem("SocialInvalidArgument")
+        }
+        let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let window = try await session.openBrowsingThread(targetJson: targetJson, size: UInt32(size), cancellation: token)
+        return try await self.socialBridge.opened(
+          generation, window: window, epoch: accessEpoch, cancellationId: cancellationId, token: token
+        )
+      }
+    }
+    AsyncFunction("socialWindowSnapshot") { (generation: String, id: String) async throws -> String in
+      return try await socialProtocolCall {
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let window = try await self.socialBridge.window(generation, id: id)
+        let snapshot = try window.snapshotJson()
+        _ = try await self.socialBridge.window(generation, id: id)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch)
+        return snapshot
+      }
+    }
+    AsyncFunction("socialWindowObserve") { (generation: String, id: String, revisionGeneration: String, sequence: String, cancellationId: String) async throws -> String in
+      return try await socialProtocolCall {
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let window = try await self.socialBridge.window(generation, id: id)
+        let revision = try socialRevision(revisionGeneration, sequence)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let update = try await window.observeJson(after: revision, cancellation: token)
+        _ = try await self.socialBridge.window(generation, id: id)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        return update
+      }
+    }
+    AsyncFunction("socialWindowCommand") { (generation: String, id: String, command: String, revisionGeneration: String, sequence: String, target: String?) async throws -> Document in
+      return try await socialProtocolCall {
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let window = try await self.socialBridge.window(generation, id: id)
+        let revision = try socialRevision(revisionGeneration, sequence)
+        let result: Document
+        switch command {
+        case "next": result = ["revision": socialRevisionDocument(try await window.loadNext(revision: revision)), "target": NSNull()]
+        case "previous": result = ["revision": socialRevisionDocument(try await window.loadPrevious(revision: revision)), "target": NSNull()]
+        case "refresh": result = ["revision": socialRevisionDocument(try await window.refresh(revision: revision)), "target": NSNull()]
+        case "anchor":
+          guard let target else { throw problem("SocialInvalidArgument") }
+          result = ["revision": socialRevisionDocument(try await window.setAnchor(revision: revision, id: target)), "target": NSNull()]
+        case "reveal":
+          guard let target else { throw problem("SocialInvalidArgument") }
+          let navigation = try await window.revealReply(revision: revision, eventId: target)
+          result = ["revision": socialRevisionDocument(navigation.revision), "target": socialNullable(navigation.target)]
+        case "jump":
+          let navigation = try await window.jumpToStart(revision: revision)
+          result = ["revision": socialRevisionDocument(navigation.revision), "target": socialNullable(navigation.target)]
+        default: throw problem("SocialInvalidArgument")
+        }
+        _ = try await self.socialBridge.window(generation, id: id)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch)
+        return result
+      }
+    }
+    AsyncFunction("socialBrowse") { (generation: String, requestJson: String, cancellationId: String) async throws -> String in
+      return try await socialProtocolCall {
+        guard requestJson.utf8.count <= 65_536, requestJson.first == "{" else { throw problem("SocialInvalidArgument") }
+        let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let result = try await session.browseJson(requestJson: requestJson, cancellation: token)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        return result
+      }
+    }
+    AsyncFunction("socialAction") { (generation: String, requestJson: String, cancellationId: String) async throws -> String in
+      return try await socialProtocolCall {
+        guard requestJson.utf8.count <= 65_536, requestJson.first == "{" else { throw problem("SocialInvalidArgument") }
+        let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let result = try await session.actionJson(requestJson: requestJson, cancellation: token)
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        return result
+      }
+    }
+    AsyncFunction("socialUploadAttachment") { (generation: String, uri: String, mime: String, server: String, cancellationId: String) async throws -> String in
+      return try await socialProtocolCall {
+        guard uri.utf8.count <= 4_096, (1...256).contains(mime.utf8.count),
+          (1...2_048).contains(server.utf8.count) else { throw problem("SocialInvalidArgument") }
+        let session = try await self.socialBridge.session(generation)
+        let accessEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+
+        let file = try socialPickerFile(uri)
+        let descriptor = file.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW) }
+        guard descriptor >= 0 else { throw problem("SocialUnsafeMedia") }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0,
+          (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+          metadata.st_size > 0 else {
+          close(descriptor)
+          throw problem("SocialInvalidMedia")
+        }
+        let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? input.close() }
+        guard metadata.st_size <= 32 * 1024 * 1024 else { throw problem("SocialMediaTooLarge") }
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        let source = try await session.beginPublicMediaUpload(cancellation: token)
+        defer { source.release() }
+
+        var uploaded = 0
+        var offset: UInt64 = 0
+        while true {
+          let chunk = try input.read(upToCount: 1024 * 1024) ?? Data()
+          if chunk.isEmpty { break }
+          uploaded += chunk.count
+          guard uploaded <= 32 * 1024 * 1024 else { throw problem("SocialMediaTooLarge") }
+          try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+          let nextOffset = try await session.appendPublicMedia(
+            source: source, offset: offset, bytes: Array(chunk), cancellation: token
+          )
+          guard nextOffset == UInt64(uploaded) else { throw problem("SocialNativeFailure") }
+          offset = nextOffset
+        }
+        guard uploaded > 0 else { throw problem("SocialInvalidMedia") }
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        let result = try await session.uploadAttachmentJson(
+          source: source, server: server, mime: mime, cancellation: token
+        )
+        try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
+        return result
+      }
+    }
+    AsyncFunction("socialOpenMedia") { (generation: String, attachmentJson: String, cancellationId: String) async throws -> Document in
+      return try await socialProtocolCall {
+        guard attachmentJson.utf8.count <= 32_768, attachmentJson.first == "{" else { throw problem("SocialInvalidArgument") }
+        let session = try await self.socialBridge.session(generation)
+        let mediaEpoch = try await self.socialBridge.mediaEpoch(for: generation)
+        let token = try await self.socialBridge.begin(cancellationId)
+        defer { Task { await self.socialBridge.end(cancellationId) } }
+        let download = try await session.downloadBrowsingMedia(attachmentJson: attachmentJson, cancellation: token)
+        do {
+          _ = try await self.socialBridge.session(generation)
+          return try await self.socialBridge.registerMedia(
+            generation, epoch: mediaEpoch, download: download,
+            cancellationId: cancellationId, token: token
+          )
+        } catch {
+          download.release()
+          throw error
+        }
+      }
+    }
+    AsyncFunction("socialCloseMedia") { (generation: String, id: String) async throws in
+      try await socialProtocolCall { try await self.socialBridge.closeMedia(generation, id: id) }
+    }
+    AsyncFunction("socialWindowActivity") { (generation: String, id: String, activity: String, visibleIds: [String]) async throws in
+      try await socialProtocolCall {
+        let window = try await self.socialBridge.window(generation, id: id)
+        let mode: WindowActivity
+        switch activity {
+        case "suspended": mode = .suspended
+        case "preparing": mode = .preparing
+        case "visible": mode = .visible
+        case "focused": mode = .focused
+        default: throw problem("SocialInvalidArgument")
+        }
+        try window.setActivity(activity: mode, visiblePostIds: visibleIds)
+      }
+    }
+    AsyncFunction("socialCloseWindow") { (generation: String, id: String) async throws in
+      try await socialProtocolCall {
+        try await self.socialBridge.close(generation, id: id)
+      }
+    }
+    AsyncFunction("socialCancel") { (cancellationId: String) async throws in
+      try await socialProtocolCall {
+        await self.socialBridge.cancel(cancellationId)
+      }
+    }
     OnAppEntersBackground {
       self.directoryLock.withLock { self.observations.values.filter { !$0.accountScoped }.forEach { $0.task?.cancel() } }
       let (pending, generation) = self.attachmentLock.withLock { () -> ([AttachmentCancellation], UInt64) in
@@ -99,7 +389,10 @@ public final class BoopMarmotModule: Module {
         self.foregroundGeneration &+= 1
         return (Array(self.attachmentAdmissions.values), self.foregroundGeneration)
       }
-      Task { try? await self.existingSocialHost()?.setForeground(false, generation: generation) }
+      Task {
+        try? await self.existingSocialHost()?.setForeground(false, generation: generation)
+        await self.socialBridge.revokeCurrentMedia()
+      }
       Task {
         await self.runtime.discardImport()
         for attempt in pending { await attempt.cancel() }
@@ -236,7 +529,7 @@ public final class BoopMarmotModule: Module {
           try await self.runtime.beginAccountTransition(key, operation: .remove)
           do {
             try self.markPendingSocialCleanup(key)
-            try await self.existingSocialHost()?.retire(account: key)
+            try await self.retireSocialOwner(key)
             try await self.runtime.remove(key)
             try await self.cleanupSocialAccount(key)
             await self.runtime.endAccountTransition(key)
@@ -266,7 +559,7 @@ public final class BoopMarmotModule: Module {
         try await protocolCall {
           try await self.runtime.beginAccountTransition(key, operation: .signOut)
           do {
-            try await self.existingSocialHost()?.retire(account: key)
+            try await self.retireSocialOwner(key)
             let outcome = try await self.runtime.signOut(key, deleteKeyPackages: deleteKeyPackages)
             await self.stopAccountSecurityEvents(for: key)
             await self.runtime.endAccountTransition(key)
@@ -284,7 +577,7 @@ public final class BoopMarmotModule: Module {
           try await self.runtime.beginAccountTransition(key, operation: .wipe)
           do {
             try self.markPendingSocialCleanup(key)
-            try await self.existingSocialHost()?.retire(account: key)
+            try await self.retireSocialOwner(key)
             let outcome = try await self.runtime.signOutAndWipe(key)
             let socialCleanup: Document
             if outcome.localCleanup.completed {
@@ -320,7 +613,7 @@ public final class BoopMarmotModule: Module {
         try await protocolCall {
           try await self.runtime.beginAccountTransition(key, operation: .release)
           do {
-            try await self.existingSocialHost()?.retire(account: key)
+            try await self.retireSocialOwner(key)
             try await self.runtime.releaseSigner(key)
             await self.runtime.endAccountTransition(key)
           } catch {
@@ -330,9 +623,9 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("openAccount") { (key: String, general: [String], discovery: [String], mediaOrigin: String?) async throws -> String in
+    AsyncFunction("openAccount") { (key: String, general: [String], discovery: [String], mediaOrigin: String?, chatRead: [String]?) async throws -> String in
       try await self.socialLifecycleGate.withLock {
-        try await protocolCall { try await self.runtime.open(key: key, general: general, discovery: discovery, mediaOrigin: mediaOrigin) }
+        try await protocolCall { try await self.runtime.open(key: key, general: general, discovery: discovery, mediaOrigin: mediaOrigin, chatRead: chatRead) }
       }
     }
     AsyncFunction("signNostrEvent") { (key: String, event: String) async throws -> String in
@@ -515,8 +808,11 @@ public final class BoopMarmotModule: Module {
       }
     }
 
-    AsyncFunction("startDirect") { (peer: String) async throws -> String in
-      try await self.withAccount { try await $0.startDirectConversation(accountRef: $1, peerAccountId: peer) }
+    AsyncFunction("startDirect") { (expectedAccount: String, peer: String) async throws -> String in
+      try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        return try await kit.startDirectConversation(accountRef: account, peerAccountId: peer)
+      }
     }
     AsyncFunction("prewarmInvitees") { (members: [String]) async throws in
       try await self.withAccount { _ = try await $0.prewarmGroupMemberKeyPackages(accountRef: $1, memberRefs: members) }
@@ -672,41 +968,118 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("sendText") { (group: String, text: String, token: String, reply: String?) async throws -> String in
+    AsyncFunction("queuedSendStatus") { (expectedAccount: String, group: String, token: String) async throws -> String in
       try await self.withAccount { kit, account in
-        if let reply {
-          return try await kit.replyToMessageWithClientToken(accountRef: account, groupIdHex: group,
-            targetMessageId: reply, text: text, clientToken: token).messageIdHex
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        switch try kit.localSendStatus(accountRef: account, groupIdHex: group, clientToken: token) {
+        case nil: return "absent"
+        case .queued: return "admitted"
+        case .engineOwned, .completed: return "owned"
+        case .rejected: return "rejected"
         }
-        return try await kit.sendTextWithClientToken(accountRef: account, groupIdHex: group,
-          text: text, clientToken: token).messageIdHex
       }
     }
-    AsyncFunction("sendDraftText") { (group: String, text: String, token: String, reply: String?) async throws -> String in
+    AsyncFunction("sendQueuedText") { (expectedAccount: String, group: String, text: String, token: String, reply: String?) async throws -> String in
       try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        return try await kit.sendQueuedText(accountRef: account, groupIdHex: group,
+          text: text, clientToken: token, replyTo: reply).messageIdHex
+      }
+    }
+    AsyncFunction("sendQueuedSpecial") { (expectedAccount: String, group: String, kind: UInt64, body: String, reply: String?, token: String) async throws -> String in
+      try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        guard kind == 24881 || kind == 24883 else { throw problem("InvalidApplicationEvent") }
+        return try await kit.sendQueuedSpecial(accountRef: account, groupIdHex: group,
+          kind: kind, content: body, replyTo: reply, clientToken: token).messageIdHex
+      }
+    }
+    AsyncFunction("stageOutgoingFile") { (expectedAccount: String, source: String, destination: String, keyHex: String) async throws -> Double in
+      try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path + "/"
+        let sourceURL = URL(fileURLWithPath: source).standardizedFileURL
+        let destinationURL = URL(fileURLWithPath: destination)
+        let parentURL = destinationURL.deletingLastPathComponent().resolvingSymlinksInPath()
+        guard parentURL.path.hasPrefix(home) else {
+          throw problem("InvalidMediaPath")
+        }
+        let target = parentURL.appendingPathComponent(destinationURL.lastPathComponent)
+        try self.requireOutgoingStagePath(account, target)
+        let exists = FileManager.default.fileExists(atPath: target.path)
+        if exists {
+          let existing = try target.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+          guard existing.isSymbolicLink != true, existing.isRegularFile == true else {
+            throw problem("InvalidMediaPath")
+          }
+        } else {
+          let resolvedSource = sourceURL.resolvingSymlinksInPath()
+          let sourceValues = try sourceURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+          guard resolvedSource.path.hasPrefix(home), sourceValues.isSymbolicLink != true,
+                sourceValues.isRegularFile == true else { throw problem("InvalidMediaPath") }
+        }
+        return Double(try await kit.stageOutgoingFile(accountRef: account, sourcePath: sourceURL.path,
+          destination: target.path, keyHex: keyHex))
+      }
+    }
+    AsyncFunction("sendQueuedMedia") { (expectedAccount: String, group: String, files: [[String: String]], caption: String?, token: String, server: String?, reply: String?) async throws -> Document in
+      try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
         switch try kit.localSendStatus(accountRef: account, groupIdHex: group, clientToken: token) {
-        case .completed(let summary): return summary.messageIds.first ?? ""
-        case .queued, .engineOwned: return ""
-        case .rejected: throw problem("MessageSendNotAccepted")
+        case .queued, .engineOwned, .completed: return ["id": "", "blobs": []]
+        case .rejected: throw problem("MediaSendNotAccepted")
         case nil: break
         }
-        for attempt in 0..<3 {
-          do {
-            let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
-            guard selected.draft?.mediaAttachments.isEmpty != false else { throw problem("MediaDraftPending") }
-            let draft = try kit.saveMessageDraftInputsIfRevision(accountRef: account, revision: selected.revision,
-              content: text, replyToMessageIdHex: reply, mediaAttachments: [])
-            return try await kit.sendMessageDraftWithClientToken(accountRef: account, revision: draft.revision,
-              attachments: [], tags: [], clientToken: token).messageIdHex
-          } catch MarmotKitError.MessageDraftRevisionConflict where attempt < 2 {
-            continue
+        let state = try await kit.groupDetails(accountRef: account, groupIdHex: group)
+        guard state.group.encryptedMedia.version == .v2 else { throw problem("MediaNotConfigured") }
+        let inputs = try self.sealedUploadInputs(account, files)
+        let tags = try inputs.enumerated().map { index, input in
+          let file = files[index]
+          guard let size = input.expectedSize else { throw problem("InvalidMediaPath") }
+          return mediaMetadata(index, size, mediaDuration(file["duration"]),
+            mediaWaveform(file["waveform"]), mediaPresentation(file["presentation"], input.mediaType))
+        }
+        let control = MediaFileTransferControlFfi()
+        let registered = self.uploadLock.withLock {
+          guard self.uploads[token] == nil else { return false }
+          self.uploads[token] = control
+          return true
+        }
+        guard registered else { throw problem("TransferInProgress") }
+        let total = inputs.reduce(0.0) { $0 + Double($1.expectedSize ?? 0) } * 3
+        let progress = Task { [weak self] in
+          while !Task.isCancelled {
+            self?.sendEvent("attachmentProgress", ["transfer": token, "received": Double(control.processedBytes()),
+              "total": total, "state": "uploading"])
+            try await Task.sleep(for: .milliseconds(250))
           }
         }
-        throw problem("MessageDraftRevisionConflict")
+        defer {
+          progress.cancel()
+          _ = self.uploadLock.withLock { self.uploads.removeValue(forKey: token) }
+        }
+        do {
+          let result = try await kit.sendQueuedMedia(accountRef: account, groupIdHex: group,
+            attachments: inputs, caption: caption, blossomServer: server, messageTags: tags,
+            replyTo: reply, control: control, clientToken: token)
+          guard let acceptance = result.acceptance else { throw problem("MediaSendNotAccepted") }
+          return ["id": acceptance.messageIdHex, "blobs": result.upload.attachments.compactMap { item -> Document? in
+            guard let locator = item.reference.locators.first else { return nil }
+            return ["url": locator.value, "hash": item.reference.ciphertextSha256,
+              "size": Double(item.encryptedSizeBytes)]
+          }]
+        } catch MarmotKitError.Runtime(let details) {
+          if control.isCancelled() { throw problem("MediaCancelled") }
+          if details == "media upload timed out" || details.hasPrefix("blob store request failed: upload failed for all Blossom servers:") {
+            throw problem("UploadEndpointFailed")
+          }
+          throw MarmotKitError.Runtime(details: details)
+        }
       }
     }
-    AsyncFunction("saveDraft") { (group: String, text: String, reply: String?) async throws in
+    AsyncFunction("saveDraft") { (expectedAccount: String, group: String, text: String, reply: String?) async throws in
       try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
         try retryDraftEdit {
           let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
           if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -719,54 +1092,16 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("sendSpecial") { (group: String, kind: UInt64, body: String, reply: String?, token: String) async throws -> String in
-      guard [24881, 24883, 24884].contains(kind) else { throw problem("InvalidApplicationEvent") }
+    AsyncFunction("sendSpecial") { (group: String, kind: UInt64, body: String, reply: String?, _: String) async throws -> String in
+      guard kind == 24884 else { throw problem("InvalidApplicationEvent") }
       return try await self.withAccount { kit, account in
         let tags = reply.map { [["e", $0, "", "reply"]] } ?? []
-        if kind == 24884 {
-          _ = try await kit.sendCustomEvent(accountRef: account, groupIdHex: group,
-            kind: kind, tags: tags, content: body)
-          return ""
-        }
-        return try await kit.submitCustomEventWithClientToken(accountRef: account, groupIdHex: group,
-          kind: kind, tags: tags, content: body, clientToken: token).messageIdHex
-      }
-    }
-    AsyncFunction("stageMediaDraft") { (group: String, files: [[String: String]], caption: String, token: String, reply: String?) async throws in
-      try await self.withAccount { kit, account in
-        let inputs = try self.uploadInputs(files)
-        let control = MediaFileTransferControlFfi()
-        let registered = self.uploadLock.withLock {
-          guard self.uploads[token] == nil, self.draftStages.insert(group).inserted else { return false }
-          self.uploads[token] = control
-          return true
-        }
-        guard registered else { throw problem("TransferInProgress") }
-        defer {
-          self.uploadLock.withLock {
-            self.uploads.removeValue(forKey: token)
-            self.draftStages.remove(group)
-          }
-        }
-        var draft = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
-        guard draft.draft?.mediaAttachments.isEmpty != false else { throw problem("MediaDraftPending") }
-        draft = try kit.saveMessageDraftInputsIfRevision(accountRef: account, revision: draft.revision,
-          content: caption, replyToMessageIdHex: reply, mediaAttachments: [])
-        self.sendEvent("attachmentProgress", ["transfer": token, "received": 0.0, "state": "preparing"])
-        for (index, input) in inputs.enumerated() {
-          let file = files[index]
-          let presentation = mediaPresentation(file["presentation"], input.mediaType)
-          let request = MessageDraftAttachmentFileRequestFfi(id: "\(token):\(inputs.count):\(index):\(presentation)",
-            sourcePath: input.sourcePath, expectedSize: input.expectedSize, fileName: input.fileName,
-            mediaType: input.mediaType, dim: input.dim, thumbhash: input.thumbhash,
-            durationSeconds: mediaDuration(file["duration"]), waveformSamples: mediaWaveform(file["waveform"]))
-          draft = try await kit.stageMessageDraftAttachmentFile(accountRef: account, revision: draft.revision, request: request, control: control)
-        }
+        _ = try await kit.sendCustomEvent(accountRef: account, groupIdHex: group, kind: kind, tags: tags, content: body)
+        return ""
       }
     }
     AsyncFunction("discardMediaDraft") { (group: String) async throws in
       try await self.withAccount { kit, account in
-        if self.uploadLock.withLock({ self.draftStages.contains(group) }) { throw problem("TransferInProgress") }
         var idsToRemove: Set<String>?
         try retryDraftEdit {
           let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
@@ -782,8 +1117,9 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("sendMedia") { (group: String, files: [[String: String]], caption: String?, token: String, server: String?, reply: String?) async throws -> Document in
+    AsyncFunction("sendLegacyMediaDraft") { (expectedAccount: String, group: String, draftToken: String, token: String, server: String) async throws -> Document in
       try await self.withAccount { kit, account in
+        guard account == expectedAccount else { throw problem("AccountClosed") }
         switch try kit.localSendStatus(accountRef: account, groupIdHex: group, clientToken: token) {
         case .completed(let summary): return ["id": summary.messageIds.first ?? "", "blobs": []]
         case .queued, .engineOwned: return ["id": "", "blobs": []]
@@ -792,14 +1128,11 @@ public final class BoopMarmotModule: Module {
         }
         let state = try await kit.groupDetails(accountRef: account, groupIdHex: group)
         guard state.group.encryptedMedia.version == .v2 else { throw problem("MediaNotConfigured") }
-        let inputs = files.isEmpty ? [] : try self.uploadInputs(files)
-        let selected = files.isEmpty ? try kit.selectedMessageDraft(accountRef: account, groupIdHex: group) : nil
-        let draftFiles = selected?.draft?.mediaAttachments ?? []
-        if selected != nil {
-          guard !draftFiles.isEmpty, draftFiles.enumerated().allSatisfy({ index, item in
-            item.fileBacked && item.id.hasPrefix("\(token):\(draftFiles.count):\(index):")
-          }) else { throw problem("MediaDraftPending") }
-        }
+        let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
+        let draftFiles = selected.draft?.mediaAttachments ?? []
+        guard !draftFiles.isEmpty, draftFiles.enumerated().allSatisfy({ index, item in
+          item.fileBacked && item.id.hasPrefix("\(draftToken):\(draftFiles.count):\(index):")
+        }) else { throw problem("MediaDraftPending") }
         let control = MediaFileTransferControlFfi()
         let registered = self.uploadLock.withLock {
           guard self.uploads[token] == nil else { return false }
@@ -807,7 +1140,7 @@ public final class BoopMarmotModule: Module {
           return true
         }
         guard registered else { throw problem("TransferInProgress") }
-        let total = (inputs.reduce(0.0) { $0 + Double($1.expectedSize ?? 0) } + draftFiles.reduce(0.0) { $0 + Double($1.plaintextSize) }) * 3
+        let total = draftFiles.reduce(0.0) { $0 + Double($1.plaintextSize) } * 3
         let progress = Task { [weak self] in
           while !Task.isCancelled {
             self?.sendEvent("attachmentProgress", ["transfer": token, "received": Double(control.processedBytes()),
@@ -819,32 +1152,17 @@ public final class BoopMarmotModule: Module {
           progress.cancel()
           _ = self.uploadLock.withLock { self.uploads.removeValue(forKey: token) }
         }
-        let tags = try inputs.enumerated().map { index, input in
-          let file = files[index]
-          guard let size = input.expectedSize else { throw problem("InvalidMediaPath") }
-          return mediaMetadata(index, size, mediaDuration(file["duration"]),
-            mediaWaveform(file["waveform"]), mediaPresentation(file["presentation"], input.mediaType))
-        } + (reply.map { [["e", $0, "", "reply"]] } ?? [])
-        let request = MediaFileUploadRequestFfi(attachments: inputs, caption: caption, send: true, blossomServer: server, messageTags: tags)
         do {
-          let uploaded: MediaUploadResultFfi
-          let id: String
-          if let selected {
-            uploaded = try await kit.uploadMessageDraftAttachments(accountRef: account, revision: selected.revision, attachmentIds: draftFiles.map(\.id), blossomServer: server, control: control)
-            if control.isCancelled() { throw problem("MediaCancelled") }
-            let metadata = draftFiles.enumerated().map { index, item in
-              mediaMetadata(index, item.plaintextSize, item.durationSeconds, item.waveformSamples,
-                item.id.split(separator: ":").last.map(String.init) ?? "file")
-            }
-            let accepted = try await kit.sendMessageDraftWithClientToken(accountRef: account, revision: selected.revision,
-              attachments: uploaded.attachments.map(\.reference), tags: metadata, clientToken: token)
-            id = accepted.messageIdHex
-          } else {
-            let result = try await kit.uploadMediaFilesWithClientToken(accountRef: account, groupIdHex: group, request: request, control: control, clientToken: token)
-            guard let accepted = result.acceptance else { throw problem("MediaSendNotAccepted") }
-            id = accepted.messageIdHex
-            uploaded = result.upload
+          let uploaded = try await kit.uploadMessageDraftAttachments(
+            accountRef: account, revision: selected.revision, attachmentIds: draftFiles.map(\.id),
+            blossomServer: server, control: control)
+          if control.isCancelled() { throw problem("MediaCancelled") }
+          let metadata = draftFiles.enumerated().map { index, item in
+            mediaMetadata(index, item.plaintextSize, item.durationSeconds, item.waveformSamples,
+              item.id.split(separator: ":").last.map(String.init) ?? "file")
           }
+          let id = try await kit.sendMessageDraftWithClientToken(accountRef: account, revision: selected.revision,
+            attachments: uploaded.attachments.map(\.reference), tags: metadata, clientToken: token).messageIdHex
           return ["id": id, "blobs": uploaded.attachments.compactMap { item -> Document? in
             guard let locator = item.reference.locators.first else { return nil }
             return ["url": locator.value, "hash": item.reference.ciphertextSha256, "size": Double(item.encryptedSizeBytes)]
@@ -1399,10 +1717,11 @@ public final class BoopMarmotModule: Module {
     AsyncFunction("retryConversation") { (group: String) async throws in
       try await self.withAccount { _ = try await $0.retryGroupConvergence(accountRef: $1, groupIdHex: group) }
     }
-    AsyncFunction("createPoll") { (group: String, question: String, options: [String], multiple: Bool, expiresAt: UInt64?) async throws in
+    AsyncFunction("sendQueuedPoll") { (expectedAccount: String, group: String, question: String, options: [String], multiple: Bool, expiresAt: UInt64?, token: String) async throws -> String in
       try await self.withAccount { kit, account in
-        _ = try await kit.createPoll(accountRef: account, groupIdHex: group, question: question, options: options,
-          pollType: multiple ? .multipleChoice : .singleChoice, endsAt: expiresAt)
+        guard account == expectedAccount else { throw problem("AccountClosed") }
+        return try await kit.createPollWithClientToken(accountRef: account, groupIdHex: group, question: question,
+          options: options, multiple: multiple, endsAt: expiresAt, clientToken: token).messageIdHex
       }
     }
     AsyncFunction("vote") { (group: String, message: String, selected: [String]) async throws in
@@ -1602,17 +1921,55 @@ public final class BoopMarmotModule: Module {
     }
   }
 
-  private func uploadInputs(_ files: [[String: String]]) throws -> [MediaFileUploadAttachmentRequestFfi] {
+  private func sealedUploadInputs(_ account: String, _ files: [[String: String]]) throws -> [SealedMediaFileUploadAttachmentRequestFfi] {
     let base = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path + "/"
     guard !files.isEmpty, files.count <= 16 else { throw problem("InvalidMedia") }
     return try files.map { file in
-      guard let raw = file["path"], let name = file["name"], let type = file["type"] else { throw problem("InvalidMedia") }
-      let path = URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
-      guard path.hasPrefix(base) else { throw problem("InvalidMediaPath") }
+      guard let raw = file["path"], let name = file["name"], let type = file["type"],
+            let rawSize = file["size"], let size = UInt64(rawSize),
+            let keyHex = file["keyHex"], keyHex.range(of: "^[0-9a-fA-F]{64}$", options: .regularExpression) != nil else {
+        throw problem("InvalidMedia")
+      }
+      let inputURL = URL(fileURLWithPath: raw)
+      let path = inputURL.resolvingSymlinksInPath().path
+      let resource = try inputURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+      guard path.hasPrefix(base), resource.isSymbolicLink != true, resource.isRegularFile == true else {
+        throw problem("InvalidMediaPath")
+      }
       let attributes = try FileManager.default.attributesOfItem(atPath: path)
-      guard let size = attributes[.size] as? NSNumber, attributes[.type] as? FileAttributeType == .typeRegular else { throw problem("InvalidMediaPath") }
-      return MediaFileUploadAttachmentRequestFfi(sourcePath: path, expectedSize: size.uint64Value, fileName: name,
-        mediaType: type, dim: file["dimensions"], thumbhash: file["thumbhash"])
+      guard size <= 900 * 1024 * 1024 - 16, let storedSize = attributes[.size] as? NSNumber,
+            storedSize.uint64Value == size + 36 else { throw problem("InvalidMediaPath") }
+      try requireOutgoingStagePath(account, URL(fileURLWithPath: path))
+      return SealedMediaFileUploadAttachmentRequestFfi(sourcePath: path, keyHex: keyHex,
+        expectedSize: size, fileName: name, mediaType: type,
+        dim: file["dimensions"], thumbhash: file["thumbhash"])
+    }
+  }
+
+  private func requireOutgoingStagePath(_ account: String, _ file: URL) throws {
+    guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+      throw problem("InvalidMediaPath")
+    }
+    let accountHash = SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
+    let rootPath = documents.appendingPathComponent("outgoing-media", isDirectory: true)
+    let rootValues = try rootPath.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+    let root = rootPath.resolvingSymlinksInPath()
+    guard rootValues.isSymbolicLink != true, rootValues.isDirectory == true,
+          root.deletingLastPathComponent().path == documents.path else { throw problem("InvalidMediaPath") }
+    let accountPath = root.appendingPathComponent(accountHash, isDirectory: true)
+    let accountValues = try accountPath.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+    let accountDirectory = accountPath.resolvingSymlinksInPath()
+    guard accountValues.isSymbolicLink != true, accountValues.isDirectory == true,
+          accountDirectory.deletingLastPathComponent().path == root.path else { throw problem("InvalidMediaPath") }
+    let parent = file.deletingLastPathComponent().resolvingSymlinksInPath()
+    let operationValues = try parent.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+    let operation = parent.lastPathComponent
+    let parentAccount = parent.deletingLastPathComponent().standardizedFileURL
+    let validOperation = UUID(uuidString: operation).map { $0.uuidString.lowercased() == operation.lowercased() } == true
+    guard operationValues.isSymbolicLink != true, operationValues.isDirectory == true,
+          parentAccount.path == accountDirectory.path, validOperation,
+          file.lastPathComponent.range(of: "^[0-9]+\\.stage$", options: .regularExpression) != nil else {
+      throw problem("InvalidMediaPath")
     }
   }
 
@@ -1782,7 +2139,7 @@ public final class BoopMarmotModule: Module {
             guard !Task.isCancelled, let module = self else { break }
             guard let (eventAccount, kind) = module.securityEvent(event), eventAccount == account else { continue }
             if kind == "deviceUnlinked" {
-              try? await module.existingSocialHost()?.retire(account: account)
+              try? await module.retireSocialOwner(account)
             }
             module.sendEvent("accountSecurityEvent", ["account": account, "subscriptionId": id, "kind": kind])
           }
@@ -1802,7 +2159,7 @@ public final class BoopMarmotModule: Module {
     // Subscription is established before the persisted-state read in Runtime;
     // queued events cover an unlink racing this initial snapshot.
     if unlinked {
-      try? await existingSocialHost()?.retire(account: account)
+      try? await retireSocialOwner(account)
       sendEvent("accountSecurityEvent", ["account": account, "subscriptionId": id, "kind": "deviceUnlinked"])
     }
   }
@@ -1980,6 +2337,28 @@ private actor AttachmentCancellation {
 
 private let maxGroupImage = 4 * 1024 * 1024
 
+private func socialPickerFile(_ value: String) throws -> URL {
+  guard value.utf8.count <= 4_096, let input = URL(string: value), input.isFileURL,
+    input.host == nil || input.host?.isEmpty == true,
+    input.query == nil, input.fragment == nil else { throw problem("SocialUnsafeMedia") }
+  let file = input.resolvingSymlinksInPath().standardizedFileURL
+  guard file.isFileURL else { throw problem("SocialUnsafeMedia") }
+  let manager = FileManager.default
+  guard let caches = manager.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+    throw problem("SocialUnsafeMedia")
+  }
+  let cacheRoot = caches.resolvingSymlinksInPath().standardizedFileURL
+  let roots = ["ImagePicker", "DocumentPicker"].compactMap { name -> URL? in
+    let expected = cacheRoot.appendingPathComponent(name, isDirectory: true)
+    guard let values = try? expected.resourceValues(forKeys: [.isDirectoryKey]), values.isDirectory == true else { return nil }
+    let resolved = expected.resolvingSymlinksInPath().standardizedFileURL
+    guard resolved.path == expected.path else { return nil }
+    return resolved
+  }
+  guard roots.contains(where: { file.deletingLastPathComponent().path == $0.path }) else { throw problem("SocialUnsafeMedia") }
+  return file
+}
+
 private func searchResultDocument(_ row: UserDirectorySearchResultFfi) -> Document {
   ["key": row.accountIdHex, "profile": bridgeValue(row.profile.map { profileDocument(row.accountIdHex, $0, nil, false) })]
 }
@@ -2027,6 +2406,8 @@ actor Runtime {
     let general: [String]
     let discovery: [String]
     let origin: String?
+    let chatRead: [String]?
+    let chatAccount: String?
   }
 
   private var kit: Marmot?
@@ -2352,10 +2733,10 @@ actor Runtime {
     deployment.groupImageEndpoint = next.origin
     deployment.newGroupMediaEndpoints = next.origin.map { [$0] } ?? []
     var seen = Set<String>()
-    let relays = (next.general + next.discovery).filter { seen.insert($0).inserted }
+    let relays = next.general.filter { seen.insert($0).inserted }
     let opened = try Marmot.newWithConfiguration(rootPath: root.resolvingSymlinksInPath().path, relayUrls: relays, options: MarmotOptions(
       clientName: "Boop", devicePlatform: "iOS", attachmentAcquisitionMode: .hostManaged,
-      acquirePublicAvatars: false, deployment: deployment
+      acquirePublicAvatars: false, chatReadRelays: next.chatRead, chatAccount: next.chatAccount, deployment: deployment
     ))
     kit = opened
     configuration = next
@@ -2382,7 +2763,7 @@ actor Runtime {
     defer { endTransition() }
     let current: Marmot
     if let kit { current = kit }
-    else { current = try await prepare(Configuration(general: general, discovery: discovery, origin: origin), start: false) }
+    else { current = try await prepare(Configuration(general: general, discovery: discovery, origin: origin, chatRead: nil, chatAccount: nil), start: false) }
     return try current.listAccounts().filter { $0.localSigning }.map {
       let key = $0.accountIdHex
       let readiness = try current.onboardingRecoveryRequired(accountRef: key)
@@ -2418,7 +2799,7 @@ actor Runtime {
     defer { endTransition() }
     let current: Marmot
     if let configuration { current = try await prepare(configuration) }
-    else { current = try await prepare(Configuration(general: general, discovery: discovery, origin: nil)) }
+    else { current = try await prepare(Configuration(general: general, discovery: discovery, origin: nil, chatRead: nil, chatAccount: nil)) }
     if let token {
       guard let candidate = identityImport, candidate.token == token else { throw problem("IdentityImportExpired") }
       identityImport = nil
@@ -2562,12 +2943,12 @@ actor Runtime {
     _ = try await kit.signInAccount(accountRef: key)
   }
 
-  func open(key: String, general: [String], discovery: [String], mediaOrigin: String?) async throws -> String {
+  func open(key: String, general: [String], discovery: [String], mediaOrigin: String?, chatRead: [String]?) async throws -> String {
     guard !changingAccount, transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     changingAccount = true
     defer { endTransition() }
     guard signerAccount == key else { throw problem("IdentityMismatch") }
-    let kit = try await prepare(Configuration(general: general, discovery: discovery, origin: mediaOrigin))
+    let kit = try await prepare(Configuration(general: general, discovery: discovery, origin: mediaOrigin, chatRead: chatRead, chatAccount: key))
     guard let known = try kit.listAccounts().first(where: { $0.accountIdHex == key && $0.localSigning }) else { throw problem("IdentityMismatch") }
     guard !known.unlinked && !known.signedOut else { throw problem("AccountSignedOut") }
     guard active == nil || active?.key == key else { throw problem("IdentityMismatch") }

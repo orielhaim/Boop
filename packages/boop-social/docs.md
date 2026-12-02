@@ -17,9 +17,25 @@ The host authorizes each callback against the active account and generation. Kee
 - Interpret coverage per relay, filter, and time range. A successful historical read confirms committed local results for that scope. An interrupted, truncated, or uncommitted response leaves a gap.
 - Reuse the original operation token for a publication retry. A missing acknowledgment after dispatch leaves the outcome uncertain. Cancellation cannot retract an event already sent to a relay.
 
+### Discover
+
+Open `FeedSource::Discover` through the usual feed window API. The SDK samples posts and public engagement across multiple days on configured read relays. It resolves active discussions and ranks them alongside recent candidates and older cached posts. Every result must pass the same on-device eligibility policy. Relay sampling is independent of the local interest model. `Following` reads the signed follow graph in chronological order.
+
+Use `browse_json` with `{"kind":"discover"}` for suggested authors, hashtags and public communities observed in the local cache. The graph APIs continue to describe verified edges. Community feeds show posts tagged with a public NIP-72 community coordinate. [NIP-72](https://github.com/nostr-protocol/nips/blob/master/72.md)
+
+Use the account's `action_json` bridge to read, disable or reset personalization and to hide a recommendation. Only report deliberate foreground reading and exploration. Keep the window's existing pending-content UI so readers can choose when to accept a new ordering.
+
+Damus documents separate personal and configured-relay feeds. Primal offers server-side discovery and caching. Boop draws its candidates directly from configured read relays and ranks them locally. [Damus](https://github.com/damus-io/damus#-global-feed-magnifying-glass-icon-in-bottom-navigation) · [Primal Server](https://github.com/PrimalHQ/primal-server)
+
+The ranker uses separate local samples of graph authors, active discussions and strong inferred interests when replenishing the ranked buffer. The initial sample also includes public posts across several age bands. The global continuation scans at most 768 cached notes per pass and collects at most 192 candidates. Older relay reads use public time ranges and only hydrate a bounded sample from the relay response. Current contact lists, moderation, withdrawals and the selected engagement threshold still govern eligibility.
+
+The Phase 5 ranker scores eligible events using explicit relationships, decayed local affinity, diminishing returns on unique-actor activity, separate post and discussion ages, and basic quality signals. It discounts repeated and very short discussion text in scoring. Local affinity has three-day and thirty-day components and uses a bounded, encrypted table. Selection suppresses identical post text and applies soft penalties for repeated authors and similar topics. The SDK reuses NostrDB, the Nostr graph library and Unicode segmentation. [X candidate sources and author diversity](https://github.com/xai-org/x-algorithm) · [Maximal marginal relevance](https://aclanthology.org/X98-1025/)
+
+The ranked sequence retains up to 8,192 event keys per Discover window. Up to 120 projected posts are materialized around the current browsing position. Recently visited pages are reconstructed from their keys and rechecked against current eligibility. Prepared unseen keys and the cache scan cursor are separate from the sequence. The cursor tracks the source scan rather than the time of the last displayed post. Window snapshots distinguish ready pages, searchable history, active preparation, unavailable coverage, and exhaustion. React Native uses scroll velocity and observed command latency to request pages before the edge and queues the latest page demand behind user actions.
+
 ## Protect account state
 
-The SDK keeps the public event cache separate from encrypted drafts, receipts, list state, notification state, and checkpoints. Use cache maintenance APIs for the public cache. Preserve the encrypted store across routine cache resets. If private storage fills up, discard unused drafts or release completed receipts to reclaim space without dropping pending work.
+The SDK keeps the public event cache separate from encrypted drafts, receipts, list state, notification state, and checkpoints. Active network windows compact the public cache near its size limit, reclaiming space from older cached events while retaining the account's signed events and withdrawal evidence. Use the cache maintenance APIs for explicit compaction or reset. If private storage fills up, discard unused drafts or release completed receipts to reclaim space without dropping pending work.
 
 Keep private list references local. Use public Social relay configuration and media handles exclusively for public activity. Social media transfers check destinations and pin validated DNS addresses. A media fallback requires a known SHA-256 digest. Relay connections use public TLS endpoints without redirects or NIP-42 authentication. Enable plaintext loopback only for local relay fixtures.
 
@@ -31,6 +47,15 @@ Use Rust 1.89 or newer and run these commands from the SDK directory.
 cargo fmt --check
 cargo clippy --locked --all-targets --features bindgen -- -D warnings
 cargo test --locked
+```
+
+Run the cached Discover replay to compare implementations on the same host and
+build profile. It reports window-open and page-command distributions using
+1,200 candidate posts from 80 authors, 40 explicit follows, and verified
+engagement fixtures.
+
+```sh
+cargo test --locked --test network phase5_cached_rank_replay -- --ignored --nocapture
 ```
 
 Use Bun and an installed Android NDK. Set `ANDROID_NDK_HOME` to the NDK, or set `ANDROID_HOME` to an SDK containing it. On Windows, install native Perl for host OpenSSL and MSYS2 make, Perl, pkgconf, and diffutils for Android builds. Set `BOOP_MSYS2_BIN` to the MSYS2 `usr/bin` directory if needed.

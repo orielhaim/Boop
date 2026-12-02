@@ -44,6 +44,7 @@ interface OpticsProps extends ViewProps {
   captureEnabled?: boolean;
   sampleWindow?: boolean;
   refractContent?: boolean;
+  backdropBlurRadius?: number;
   opaqueColor?: number;
   geometry?: number[];
   optics?: number[];
@@ -191,6 +192,8 @@ export interface GlassRendererProps extends Pick<
   enabled?: boolean;
   /** Window sampling is explicit. Android falls back to the named source where unavailable. */
   backdrop?: "source" | "window";
+  /** Android Gaussian prefilter in layout points, applied before the optical field. */
+  backdropBlurRadius?: number;
   colorScheme?: "auto" | "light" | "dark";
   systemStyle?: "clear" | "regular";
   systemTint?: string;
@@ -243,6 +246,7 @@ export function GlassRenderer({
   opaqueColor = "#202228",
   enabled = true,
   backdrop = "source",
+  backdropBlurRadius,
   colorScheme = "auto",
   systemStyle = "regular",
   systemTint,
@@ -274,6 +278,7 @@ export function GlassRenderer({
         sourceId={source?.id}
         captureEnabled={active}
         sampleWindow={backdrop === "window"}
+        backdropBlurRadius={backdropBlurRadius}
         opaqueColor={typeof color === "number" ? color : undefined}
         animatedProps={animatedProps}
       />

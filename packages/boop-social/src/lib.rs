@@ -1,3 +1,5 @@
+mod actions;
+mod browsing;
 mod compose;
 mod config;
 mod content;
@@ -11,17 +13,21 @@ mod identity;
 mod ingestion;
 mod lists;
 mod media;
+mod media_cache;
 mod moderation;
 mod notifications;
+mod personalization;
 mod polls;
 mod presentation;
 mod protocol;
 mod publication;
+mod recommend;
 mod relay;
 mod routing;
 mod runtime;
 mod search;
 mod session;
+mod settings;
 mod storage;
 mod sync;
 mod thread;
@@ -30,8 +36,8 @@ mod window;
 mod window_sync;
 
 pub use compose::{
-    DraftContent, DraftSummary, LocalDraft, PostComposition, ProfileLookup, ProfileView,
-    SocialReaction,
+    ArticleComposition, DraftContent, DraftSummary, LocalDraft, PostComposition, ProfileLookup,
+    ProfileView, SocialReaction,
 };
 pub use config::{SessionPolicy, SocialOptions};
 pub use content::{ContentDocument, ContentFormat, ContentMark, ContentNode};
@@ -62,7 +68,7 @@ pub use notifications::{
     HostNotification, NotificationCoverage, NotificationDelivery, NotificationKind,
     NotificationPage, SocialNotification,
 };
-pub use polls::{PollChoice, PollDraft, PollResult, PollView};
+pub use polls::{PollChoice, PollComposition, PollDraft, PollResult, PollView};
 pub use presentation::{
     AuthorRelationship, ContentReference, ContentTarget, EngagementSummary, PostKind, PostPreview,
     PostView, PostVisibility, ProfileSummary, ReactionLabel, ReactionSummary,
@@ -70,6 +76,7 @@ pub use presentation::{
 pub use protocol::{EventReference, PublicEventClass, PublicEventInfo};
 pub use publication::{Publication, PublicationState, RelayPublication, RelayPublicationState};
 pub use relay::RequestPriority;
+pub use relay::{RelayConnectionStatus, RelayHealth, relay_check_health};
 pub use routing::RelayConfig;
 pub use runtime::SocialCancellation;
 pub use search::{
@@ -77,11 +84,12 @@ pub use search::{
     SearchRequest, SearchResult, SearchScope,
 };
 pub use session::SocialSession;
+pub use settings::{DiscoverEngagement, DiscoverEngagementStatus};
 pub use sync::{Coverage, CoverageState, RelayReadCoverage, SyncQuery};
 pub use thread::{ThreadContext, ThreadReply, ThreadView};
 pub use window::{
-    PendingContent, SocialWindow, WindowActivity, WindowDelta, WindowInfo, WindowNavigation,
-    WindowRevision, WindowSnapshot, WindowSync, WindowUpdate,
+    PendingContent, SocialWindow, WindowActivity, WindowContinuation, WindowDelta, WindowInfo,
+    WindowNavigation, WindowRevision, WindowSnapshot, WindowSync, WindowUpdate,
 };
 
 uniffi::setup_scaffolding!();

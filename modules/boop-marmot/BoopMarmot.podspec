@@ -1,6 +1,8 @@
 require 'digest'
 
-revision = Digest::SHA256.file(File.join(__dir__, 'mdk-0.19.0.patch')).hexdigest[0, 12]
+patch_bytes = %w[mdk-0.19.0.patch mdk-0.19.0-chat-routes.patch mdk-0.19.0-device-projections.patch mdk-0.19.0-outgoing-queue.patch mdk-0.19.0-outgoing-polls.patch]
+  .map { |name| File.binread(File.join(__dir__, name)) }.join
+revision = Digest::SHA256.hexdigest(patch_bytes)[0, 12]
 sdk = "sdk/marmotkit-ios-0.19.0-boop-#{revision}"
 root = File.expand_path('../..', __dir__)
 Dir.chdir(root) do

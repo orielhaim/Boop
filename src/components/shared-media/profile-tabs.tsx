@@ -14,17 +14,23 @@ export function ProfileTabs<Key extends string>({
   tabs,
   value,
   onChange,
+  underline = false,
 }: {
   tabs: readonly ProfileTab<Key>[];
   value: Key;
   onChange: (value: Key) => void;
+  underline?: boolean;
 }) {
   const { i18n } = useTranslation();
   const rtl = directionFor(resolveLanguage(i18n.resolvedLanguage)) === "rtl";
   return (
     <View
       accessibilityRole="tablist"
-      style={[styles.tabs, { direction: rtl ? "rtl" : "ltr" }]}
+      style={[
+        styles.tabs,
+        underline && styles.underlineTabs,
+        { direction: rtl ? "rtl" : "ltr" },
+      ]}
     >
       {tabs.map((tab) => {
         const selected = tab.key === value;
@@ -39,11 +45,20 @@ export function ProfileTabs<Key extends string>({
               tapFeedback();
               onChange(tab.key);
             }}
-            style={[styles.tab, selected && styles.selected]}
+            style={[
+              styles.tab,
+              underline ? styles.underlineTab : selected && styles.selected,
+            ]}
           >
-            <Ink kind="label" muted={!selected} numberOfLines={1}>
+            <Ink
+              kind="label"
+              muted={!selected}
+              numberOfLines={1}
+              style={underline && selected && styles.underlineLabel}
+            >
               {tab.label}
             </Ink>
+            {underline && selected && <View style={styles.indicator} />}
           </Pressable>
         );
       })}
@@ -70,4 +85,23 @@ const styles = StyleSheet.create(({ colors }) => ({
     paddingHorizontal: space.md,
   },
   selected: { backgroundColor: colors.selected },
+  underlineTabs: {
+    paddingVertical: 0,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+  },
+  underlineTab: {
+    minHeight: 44,
+    paddingHorizontal: space.xs,
+    paddingVertical: space.sm,
+  },
+  underlineLabel: { color: colors.accent, fontWeight: "700" },
+  indicator: {
+    position: "absolute",
+    bottom: 0,
+    width: 32,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: colors.accent,
+  },
 }));

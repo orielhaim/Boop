@@ -13,6 +13,8 @@ import {
   formatTimestamp,
   mentionLabel,
 } from "@/core/marmot/message-content";
+import { decodeNostrReference } from "@/core/social/references";
+import { useSocialNavigation } from "@/components/social/navigation";
 
 export function PreparedMessageText<TMessage extends IMessage>({
   content,
@@ -24,6 +26,7 @@ export function PreparedMessageText<TMessage extends IMessage>({
 }) {
   const { position = "left", currentMessage, trailing } = props;
   const { colors, typography, spacing } = useTheme();
+  const navigation = useSocialNavigation();
   if (!content?.blocks.length || content.truncated)
     return <MessageText {...props} />;
 
@@ -34,7 +37,24 @@ export function PreparedMessageText<TMessage extends IMessage>({
   function render(node: ContentNode, key: number): ReactNode {
     if (node.kind === "break") return <Text key={key}>─────</Text>;
     if (node.kind === "timestamp") return formatTimestamp(node);
-    if (node.kind === "nostr") return mentionLabel(node.text, names);
+    if (node.kind === "nostr") {
+      const reference = decodeNostrReference(node.text);
+      if (!reference) return mentionLabel(node.text, names);
+      return (
+        <Text
+          key={key}
+          accessibilityRole="link"
+          style={[styles.link, { color: linkColor }]}
+          onPress={() => {
+            if (reference.kind === "profile")
+              navigation.onProfile(reference.publicKey);
+            else navigation.onTarget(reference.target);
+          }}
+        >
+          {mentionLabel(node.text, names)}
+        </Text>
+      );
+    }
     if (node.kind === "text") return node.text;
     if (node.kind === "code" || node.kind === "math")
       return (

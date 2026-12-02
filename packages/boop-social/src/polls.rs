@@ -9,7 +9,7 @@ use nostr::prelude::{
 
 use crate::{PostVisibility, Publication, SocialCancellation, SocialError, SocialSession};
 
-const MAX_RELAYS: usize = 8;
+pub(crate) const MAX_RELAYS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VoteScope {
@@ -36,20 +36,20 @@ impl VoteScope {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct PollChoice {
     pub id: String,
     pub label: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct PollResult {
     pub choice: PollChoice,
     pub known_votes: u32,
     pub selected: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct PollView {
     pub multiple: bool,
     pub ends_at: Option<u64>,
@@ -64,6 +64,80 @@ pub struct PollDraft {
     pub multiple: bool,
     pub ends_at: Option<u64>,
     pub relays: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
+pub struct PollComposition {
+    pub question: String,
+    pub choices: Vec<PollChoice>,
+    pub multiple: bool,
+    pub ends_at: Option<u64>,
+}
+
+impl PollComposition {
+    // Allow unfinished content in the encrypted editor.
+    pub(crate) fn check_draft(&self) -> Result<(), SocialError> {
+        if self.question.len() > 2048
+            || self.choices.len() > 32
+            || self
+                .choices
+                .iter()
+                .any(|choice| choice.label.len() > 300 || !valid_option(&choice.id, "vote"))
+        {
+            return Err(SocialError::InvalidEvent);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn build(
+        self,
+        relays: Vec<String>,
+        allow_loopback: bool,
+    ) -> Result<(Poll, BTreeSet<String>), SocialError> {
+        if !crate::lists::safe_text(&self.question, 2048)
+            || !(2..=32).contains(&self.choices.len())
+            || !(1..=MAX_RELAYS).contains(&relays.len())
+            || self
+                .choices
+                .iter()
+                .any(|choice| !valid_option(&choice.id, &choice.label))
+            || self
+                .choices
+                .iter()
+                .map(|choice| &choice.id)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != self.choices.len()
+        {
+            return Err(SocialError::InvalidEvent);
+        }
+        let urls = relays
+            .into_iter()
+            .map(|url| crate::relay::canonical_url(&url, allow_loopback))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let poll = Poll {
+            title: self.question,
+            r#type: if self.multiple {
+                PollType::MultipleChoice
+            } else {
+                PollType::SingleChoice
+            },
+            ends_at: self.ends_at.map(Timestamp::from_secs),
+            options: self
+                .choices
+                .into_iter()
+                .map(|choice| PollOption {
+                    id: choice.id,
+                    text: choice.label,
+                })
+                .collect(),
+            relays: urls
+                .iter()
+                .map(|url| RelayUrl::parse(url).map_err(|_| SocialError::UnsafeRelay))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok((poll, urls))
+    }
 }
 
 fn valid_option(id: &str, label: &str) -> bool {
@@ -229,49 +303,13 @@ impl SocialSession {
         draft: PollDraft,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Publication, SocialError> {
-        if !crate::lists::safe_text(&draft.question, 2048)
-            || !(2..=32).contains(&draft.choices.len())
-            || !(1..=MAX_RELAYS).contains(&draft.relays.len())
-            || draft
-                .choices
-                .iter()
-                .any(|choice| !valid_option(&choice.id, &choice.label))
-            || draft
-                .choices
-                .iter()
-                .map(|choice| &choice.id)
-                .collect::<BTreeSet<_>>()
-                .len()
-                != draft.choices.len()
-        {
-            return Err(SocialError::InvalidEvent);
+        let (poll, urls) = PollComposition {
+            question: draft.question,
+            choices: draft.choices,
+            multiple: draft.multiple,
+            ends_at: draft.ends_at,
         }
-        let urls = draft
-            .relays
-            .iter()
-            .map(|url| crate::relay::canonical_url(url, self.options.allow_loopback_relay))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        let poll = Poll {
-            title: draft.question,
-            r#type: if draft.multiple {
-                PollType::MultipleChoice
-            } else {
-                PollType::SingleChoice
-            },
-            ends_at: draft.ends_at.map(Timestamp::from_secs),
-            options: draft
-                .choices
-                .into_iter()
-                .map(|choice| PollOption {
-                    id: choice.id,
-                    text: choice.label,
-                })
-                .collect(),
-            relays: urls
-                .iter()
-                .map(|url| RelayUrl::parse(url).map_err(|_| SocialError::UnsafeRelay))
-                .collect::<Result<_, _>>()?,
-        };
+        .build(draft.relays, self.options.allow_loopback_relay)?;
         let ends_at = poll.ends_at;
         self.run(cancellation, move |session, op, _| async move {
             let signer = session.account_signer()?;

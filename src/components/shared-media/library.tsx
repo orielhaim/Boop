@@ -153,6 +153,7 @@ export function SharedMediaLibrary({
   scrollPositionRef,
   active = true,
   showLoadingPlaceholder = true,
+  stickyControls = true,
 }: {
   scope: SharedMediaScope;
   header?: ReactNode;
@@ -161,6 +162,7 @@ export function SharedMediaLibrary({
   scrollPositionRef?: { current: number };
   active?: boolean;
   showLoadingPlaceholder?: boolean;
+  stickyControls?: boolean;
 }) {
   const { t, i18n } = useTranslation(["messages", "common", "downloads"]);
   const locale = resolveLanguage(i18n.resolvedLanguage);
@@ -702,7 +704,7 @@ export function SharedMediaLibrary({
           }
           data={data}
           keyExtractor={(row) => row.key}
-          stickyHeaderIndices={[header ? 1 : 0]}
+          stickyHeaderIndices={stickyControls ? [header ? 1 : 0] : undefined}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           contentContainerStyle={{

@@ -4,8 +4,11 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import app.boop.social.ffi.HostException
 import java.util.Locale
@@ -33,6 +36,9 @@ internal fun postSocialNotification(context: Context, id: String, check: () -> U
     throw HostException.NotificationPermissionUnavailable()
   }
   val icon = context.applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_dialog_info
+  val openInbox = Intent(Intent.ACTION_VIEW, Uri.parse("boop:///social-browse/notifications"))
+    .setPackage(context.packageName)
+    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
   val notification = if (Build.VERSION.SDK_INT >= 26) {
     Notification.Builder(context, SOCIAL_CHANNEL_ID)
   } else {
@@ -42,6 +48,7 @@ internal fun postSocialNotification(context: Context, id: String, check: () -> U
     .setSmallIcon(icon)
     .setContentTitle(context.applicationInfo.loadLabel(context.packageManager))
     .setContentText(if (hebrew) "פעילות חברתית חדשה" else "New social activity")
+    .setContentIntent(PendingIntent.getActivity(context, SOCIAL_NOTIFICATION_ID, openInbox, PendingIntent.FLAG_IMMUTABLE))
     .setVisibility(Notification.VISIBILITY_PRIVATE)
     .setAutoCancel(true)
     .setOnlyAlertOnce(true)

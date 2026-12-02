@@ -101,3 +101,9 @@ export const torrentCache = sqliteTable("torrent_cache", {
   bytes: integer().notNull(),
   touched: integer().notNull(),
 });
+
+export const outgoingMessages = sqliteTable("outgoing_messages", {
+  sequence: integer().primaryKey(),
+  id: text().notNull().unique(),
+  sealed: text().notNull(),
+});

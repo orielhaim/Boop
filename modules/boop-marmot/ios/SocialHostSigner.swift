@@ -95,6 +95,7 @@ actor SocialHostSigner: HostSigner {
     case .publicMediaUpload where kind == 24242 && permitsPublicMediaUpload(event): break
     case .publicList where [10001, 10003, 10015, 30000, 30003, 30004, 30005, 30006, 30007, 30015, 39089, 39092].contains(kind): break
     case .publicReport where kind == 1984: break
+    case .publicLikeWithdrawal where kind == 5 && permitsLikeWithdrawal(event): break
     default: throw HostError.Unauthorized
     }
     let signature: String
@@ -174,6 +175,16 @@ actor SocialHostSigner: HostSigner {
     }
     try await authorize(account: request.account, generation: request.generation)
     try check()
+  }
+
+  private func permitsLikeWithdrawal(_ event: [String: Any]) -> Bool {
+    guard let content = event["content"] as? String, content.isEmpty,
+      let tags = event["tags"] as? [[String]], (2...66).contains(tags.count),
+      tags.last == ["k", "7"] else { return false }
+    return tags.dropLast().allSatisfy { tag in
+      tag.count == 2 && tag[0] == "e" &&
+        tag[1].range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil
+    }
   }
 
   private func permitsPublicMediaUpload(_ event: [String: Any]) -> Bool {
@@ -343,7 +354,7 @@ actor SocialNativeOwner {
       if let current = self.engine {
         engine = current
       } else {
-        engine = try SocialEngine(options: SocialOptions(
+        engine = try SocialEngine.newRestricted(options: SocialOptions(
           storageRoot: storageRoot, cacheMib: 64, operationTimeoutMs: 5_000,
           allowLoopbackRelay: false
         ))
@@ -459,7 +470,7 @@ actor SocialNativeOwner {
       guard !closed else { throw HostError.Unauthorized }
       if session?.account() == account { try await retireCurrent() }
       if engine == nil {
-        engine = try SocialEngine(options: SocialOptions(
+        engine = try SocialEngine.newRestricted(options: SocialOptions(
           storageRoot: storageRoot, cacheMib: 64, operationTimeoutMs: 5_000,
           allowLoopbackRelay: false
         ))

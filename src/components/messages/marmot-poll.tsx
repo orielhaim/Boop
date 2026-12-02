@@ -7,15 +7,18 @@ import { PreferenceToggle } from "@/components/ui/list-group";
 import { Action, Ink, Screen } from "@/components/ui/kit";
 import { marmot, type MarmotMessage } from "@/core/marmot/native";
 import { namespaces } from "@/i18n";
+import { useLocal } from "@/services/local-context";
 import { space } from "@/theme";
 import { useMarmotError } from "./use-marmot-error";
 
 export function MarmotPollComposer({
   group,
+  peer,
   cancel,
   canSend,
 }: {
   group: string;
+  peer?: string;
   cancel: () => void;
   canSend: () => boolean;
 }) {
@@ -27,6 +30,7 @@ export function MarmotPollComposer({
     >
       <MarmotPollComposerContent
         group={group}
+        peer={peer}
         cancel={cancel}
         canSend={canSend}
       />
@@ -36,16 +40,19 @@ export function MarmotPollComposer({
 
 function MarmotPollComposerContent({
   group,
+  peer,
   cancel,
   canSend,
 }: {
   group: string;
+  peer?: string;
   cancel: () => void;
   canSend: () => boolean;
 }) {
   const { t } = useTranslation(namespaces);
   const error = useMarmotError();
   const dialog = useDialog();
+  const { outgoingMessages } = useLocal();
   const [question, setQuestion] = useState("");
   const [options, setOptions] = useState("");
   const [hours, setHours] = useState("");
@@ -75,13 +82,15 @@ function MarmotPollComposerContent({
         : null;
     setWorking(true);
     try {
-      await marmot.createPoll(
-        group,
-        question.trim(),
-        labels,
+      await outgoingMessages.enqueue(group, {
+        kind: "poll",
+        question: question.trim(),
+        options: labels,
         multiple,
-        expires,
-      );
+        expiresAt: expires,
+        reply: null,
+        peer,
+      });
       cancel();
     } catch (reason) {
       dialog.show({ title: error(reason), tone: "error" });

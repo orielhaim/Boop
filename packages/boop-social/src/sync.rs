@@ -80,7 +80,8 @@ impl SyncQuery {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CoverageState {
     Complete,
     Partial,
@@ -120,7 +121,7 @@ pub struct Coverage {
     pub used_negentropy: bool,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug, uniffi::Record, serde::Serialize)]
 pub struct RelayReadCoverage {
     pub relay_url: String,
     pub state: CoverageState,
@@ -1384,6 +1385,17 @@ pub(crate) async fn history(
     scope: &Scope,
     operation: &Operation,
 ) -> Result<(u64, Vec<Coverage>), SocialError> {
+    history_observed(session, peer, relay_url, scope, operation, |_| {}).await
+}
+
+pub(crate) async fn history_observed(
+    session: &SocialSession,
+    peer: &Peer,
+    relay_url: &str,
+    scope: &Scope,
+    operation: &Operation,
+    mut observe: impl FnMut(&Event),
+) -> Result<(u64, Vec<Coverage>), SocialError> {
     let key = scope.key();
     let (progress, cache_epoch, _checkpoint) = session
         .with_store(operation, |store| {
@@ -1480,6 +1492,7 @@ pub(crate) async fn history(
             used_negentropy: negotiated,
         };
         for event in response.events {
+            observe(&event);
             match session
                 .commit_history(
                     event,
@@ -1782,12 +1795,24 @@ pub(crate) async fn read_matching(
     filters: &[Filter],
     operation: &Operation,
 ) -> Result<CoverageState, SocialError> {
+    read_matching_observed(session, peer, relay_url, filters, operation, |_| {}).await
+}
+
+pub(crate) async fn read_matching_observed(
+    session: &SocialSession,
+    peer: &Peer,
+    relay_url: &str,
+    filters: &[Filter],
+    operation: &Operation,
+    mut observe: impl FnMut(&Event) + Send,
+) -> Result<CoverageState, SocialError> {
     operation.check()?;
     let response = req_many(peer, filters, LIMIT, operation).await;
     for event in response.events {
-        session
+        let (committed, _) = session
             .commit_from(event, Some(relay_url), operation)
             .await?;
+        observe(&committed);
     }
     Ok(response.state)
 }

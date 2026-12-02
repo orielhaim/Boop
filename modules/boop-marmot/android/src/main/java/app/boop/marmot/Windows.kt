@@ -2,7 +2,6 @@ package app.boop.marmot
 
 import dev.ipf.marmotkit.*
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
 
 internal typealias Document = Map<String, Any?>
 
@@ -71,11 +70,16 @@ internal abstract class NativeWindow {
   abstract suspend fun next(): Document?
   abstract suspend fun page(generation: String, sequence: ULong, direction: String): Document
   abstract suspend fun anchor(generation: String, sequence: ULong, target: String): Document
+  protected open suspend fun cancel() {}
   protected abstract suspend fun release()
 
   suspend fun stop() {
-    job?.cancelAndJoin()
-    release()
+    job?.cancel()
+    try {
+      cancel()
+    } finally {
+      try { job?.join() } finally { release() }
+    }
   }
 }
 
@@ -237,9 +241,8 @@ internal class ConversationWindow(private val handle: ConversationWindowSubscrip
     project(handle.setVisibleAnchor(ConversationWindowRevisionFfi(generation, sequence), target, 0u))
   suspend fun jump(generation: String, sequence: ULong, target: String) =
     project(handle.jumpToMessage(ConversationWindowRevisionFfi(generation, sequence), target, 0u))
-  override suspend fun release() {
-    try { handle.cancel() } finally { handle.close() }
-  }
+  override suspend fun cancel() = handle.cancel()
+  override suspend fun release() = handle.close()
 }
 
 internal fun AvatarAssetFfi.document(): Document = mapOf(
@@ -325,6 +328,7 @@ private fun project(snapshot: ConversationWindowSnapshotFfi): Document = mapOf(
   "memberCount" to snapshot.header.memberCount?.toDouble(),
   "invited" to snapshot.pendingConfirmation,
   "authorityReady" to (snapshot.header.epoch != null),
+  "participating" to (snapshot.header.capabilities.participation == ConversationParticipationFfi.ACTIVE),
   "canSend" to snapshot.header.capabilities.canSend,
   "firstUnread" to snapshot.readState.firstUnreadMessageIdHex,
   "atTail" to (snapshot.anchor.kind == ConversationAnchorKindFfi.LATEST || snapshot.anchor.kind == ConversationAnchorKindFfi.EMPTY),

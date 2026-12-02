@@ -17,10 +17,10 @@ test("fresh baseline keeps application state and enforces contact uniqueness", (
   using db = new Database(":memory:");
   initializeTestDatabase(db);
   initializeTestDatabase(db);
-  expect(db.query("PRAGMA user_version").values()).toEqual([[5]]);
+  expect(db.query("PRAGMA user_version").values()).toEqual([[6]]);
   expect(
     db.query("SELECT count(*) FROM __drizzle_migrations").values(),
-  ).toEqual([[1]]);
+  ).toEqual([[2]]);
   expect(
     db
       .query(
@@ -33,6 +33,7 @@ test("fresh baseline keeps application state and enforces contact uniqueness", (
     "contacts",
     "downloads",
     "link_preview_cache",
+    "outgoing_messages",
     "peer_permissions",
     "settings",
     "speech_jobs",
@@ -83,7 +84,7 @@ test("requires a secure relay URL", () => {
     expect(relayUrl.safeParse(invalid).success).toBe(false);
   }
 });
-test("Expo Router discovers the primary routes including the optional Calls tab", () => {
+test("Expo Router discovers the feature tabs and the separate launch route", () => {
   const context = Object.assign(() => ({}), {
     keys: () =>
       Array.from(
@@ -118,13 +119,19 @@ test("Expo Router discovers the primary routes including the optional Calls tab"
     "requests",
     "settings",
     "shared-media",
+    "social-browse/[view]",
+    "social-compose",
+    "social-compose/drafts",
+    "social-compose/publications",
     "video-player",
   ]);
   const tabs = messenger?.children.find((route) => route.route === "(tabs)");
   expect(tabs?.children.map((route) => route.route).sort()).toEqual([
     "calls",
+    "chats",
     "index",
     "people",
+    "social",
   ]);
   expect(
     messenger?.children
@@ -137,8 +144,12 @@ test("Expo Router discovers the primary routes including the optional Calls tab"
     "calls",
     "connections",
     "connections/media-storage",
+    "connections/relays/[relay]",
+    "connections/relays/add",
+    "connections/relays/published",
     "devices",
     "edit-profile",
+    "features",
     "identity",
     "identity-keys",
     "identity/backup",
@@ -159,6 +170,15 @@ test("Expo Router discovers the primary routes including the optional Calls tab"
     "privacy/incoming-calls",
     "privacy/permissions",
     "privacy/profile-photos",
+    "social/content-types",
+    "social/engagement",
+    "social/hidden-posts",
+    "social/index",
+    "social/muted-accounts",
+    "social/muted-hashtags",
+    "social/muted-words",
+    "social/notifications",
+    "social/search-privacy",
     "storage",
   ]);
 });

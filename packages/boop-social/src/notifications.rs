@@ -36,7 +36,8 @@ const INBOX_SCOPES: [&str; 3] = [
     "notifications:own-posts",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NotificationKind {
     Mention,
     Reply,
@@ -74,18 +75,20 @@ pub struct HostNotification {
     pub kind: NotificationKind,
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone, uniffi::Record, serde::Serialize)]
 pub struct SocialNotification {
     pub id: String,
     pub kind: NotificationKind,
     pub event_id: String,
+    pub target: Option<crate::ContentTarget>,
     pub author: String,
     pub created_at: u64,
     pub read: bool,
     pub delivery: NotificationDelivery,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NotificationDelivery {
     Pending,
     Delivered,
@@ -94,15 +97,16 @@ pub enum NotificationDelivery {
     TemporaryFailure,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct NotificationCoverage {
     pub relay_url: String,
     pub complete_through: Option<u64>,
     pub state: CoverageState,
 }
 
-#[derive(uniffi::Record)]
+#[derive(uniffi::Record, serde::Serialize)]
 pub struct NotificationPage {
+    #[serde(serialize_with = "crate::browsing::decimal")]
     pub revision: u64,
     pub notifications: Vec<SocialNotification>,
     pub next_cursor: Option<String>,
@@ -112,9 +116,9 @@ pub struct NotificationPage {
     pub retention_limited: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Availability {
-    Eligible,
+    Eligible(Option<crate::ContentTarget>),
     Suppressed,
     Unavailable,
 }
@@ -147,6 +151,25 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
             id INTEGER PRIMARY KEY CHECK(id=1), incomplete_until INTEGER NOT NULL DEFAULT 0
          );
          INSERT INTO social_notification_resolution_state(id,incomplete_until) VALUES(1,0);",
+    )
+    .map_err(private_error)
+}
+
+pub(crate) fn migrate_delivery(db: &Connection) -> Result<(), SocialError> {
+    db.execute_batch(
+        "CREATE TABLE social_notification_preferences (
+            id INTEGER PRIMARY KEY CHECK(id=1), device_alerts INTEGER NOT NULL CHECK(device_alerts IN (0,1))
+         );
+         INSERT INTO social_notification_preferences VALUES(1,0);",
+    )
+    .map_err(private_error)
+}
+
+pub(crate) fn delivery_enabled(db: &Connection) -> Result<bool, SocialError> {
+    db.query_row(
+        "SELECT device_alerts FROM social_notification_preferences WHERE id=1",
+        [],
+        |row| row.get(0),
     )
     .map_err(private_error)
 }
@@ -896,6 +919,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SocialNotification> {
             .get(usize::from(kind))
             .ok_or(rusqlite::Error::InvalidQuery)?,
         event_id: row.get(2)?,
+        target: None,
         author: row.get(3)?,
         created_at: u64::try_from(row.get::<_, i64>(4)?)
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -932,7 +956,19 @@ fn available(
             _ => {}
         }
         if kind(&event, viewer, &read)? == Some(item.kind) {
-            return Ok(Availability::Eligible);
+            let target = match item.kind {
+                NotificationKind::Follow => None,
+                NotificationKind::Repost => {
+                    repost_reference(&event).map(|reference| reference.target)
+                }
+                NotificationKind::Reaction | NotificationKind::PollResponse => {
+                    notification_target_id(&event).map(Target::Event)
+                }
+                NotificationKind::Mention | NotificationKind::Reply | NotificationKind::Quote => {
+                    Some(Target::Event(id))
+                }
+            };
+            return Ok(Availability::Eligible(target.map(|target| target.view())));
         }
         unresolved_references(&event, viewer, &read)?
     } else {
@@ -1138,7 +1174,7 @@ pub(crate) async fn observe_inbox(
             }
             Ok(false) => match session
                 .with_store(&op, |store| {
-                    if store.moderation.ready() {
+                    if store.moderation.ready() && *store.notification_delivery.borrow() {
                         delivery_retry(&store.private, crate::time::now())
                     } else {
                         Ok(None)
@@ -1295,7 +1331,7 @@ async fn deliver_one(
     let now = crate::time::now();
     let (pending, progress) = session
         .with_store(op, |store| {
-            if !store.moderation.ready() {
+            if !store.moderation.ready() || !*store.notification_delivery.borrow() {
                 return Ok((None, false));
             }
             crate::moderation::refresh_distance(store, signer.account, op)?;
@@ -1314,7 +1350,7 @@ async fn deliver_one(
             let mut progress = false;
             for item in candidates {
                 match available(store, &item, signer.account)? {
-                    Availability::Eligible => {
+                    Availability::Eligible(_) => {
                         return Ok((Some(item), progress));
                     }
                     Availability::Unavailable => {
@@ -1348,7 +1384,7 @@ async fn deliver_one(
     op.wait(signer.authorize()).await?;
     let eligible = session
         .with_store(op, |store| {
-            if !store.moderation.ready() {
+            if !store.moderation.ready() || !*store.notification_delivery.borrow() {
                 return Ok(None);
             }
             let moderation = store.moderation_revision.clone();
@@ -1391,18 +1427,20 @@ async fn deliver_one(
             {
                 store.notify_notifications();
             }
-            Ok((availability == Availability::Eligible).then(|| {
+            Ok(matches!(availability, Availability::Eligible(_)).then(|| {
                 (
                     moderation,
                     moderation_revision,
                     graph,
                     graph_revision,
                     store.changes.subscribe(),
+                    store.notification_delivery.subscribe(),
                 )
             }))
         })
         .await?;
-    let Some((moderation, moderation_revision, graph, graph_revision, mut changes)) = eligible
+    let Some((moderation, moderation_revision, graph, graph_revision, mut changes, mut preference)) =
+        eligible
     else {
         return Ok(false);
     };
@@ -1421,6 +1459,7 @@ async fn deliver_one(
     });
     let delivered = tokio::select! {
         biased;
+        _ = preference.changed() => return Ok(false),
         _ = changes.wait_for(|_| {
             moderation.load(Ordering::Acquire) != moderation_revision
                 || graph.load(Ordering::Acquire) != graph_revision
@@ -1667,6 +1706,40 @@ fn coverage(db: &Connection) -> Result<Vec<NotificationCoverage>, SocialError> {
 
 #[uniffi::export]
 impl SocialSession {
+    pub(crate) async fn notification_device_alerts(
+        self: Arc<Self>,
+        enabled: Option<bool>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<bool, SocialError> {
+        self.run(cancellation, move |session, op, _| async move {
+            session
+                .with_store(&op, |store| {
+                    let previous = *store.notification_delivery.borrow();
+                    let Some(enabled) = enabled.filter(|enabled| *enabled != previous) else {
+                        return Ok(previous);
+                    };
+                    let tx = store.private.transaction().map_err(private_error)?;
+                    tx.execute(
+                        "UPDATE social_notification_preferences SET device_alerts=?1 WHERE id=1",
+                        [enabled],
+                    )
+                    .map_err(private_error)?;
+                    if enabled {
+                        tx.execute(
+                        "UPDATE social_notifications SET delivered=3 WHERE delivered IN (0,2,4)",
+                        [],
+                    ).map_err(private_error)?;
+                    }
+                    tx.commit().map_err(private_error)?;
+                    store.notification_delivery.send_replace(enabled);
+                    store.notify_notifications();
+                    Ok(enabled)
+                })
+                .await
+        })
+        .await
+    }
+
     pub async fn configure_notification_relays(
         self: Arc<Self>,
         relays: Vec<String>,
@@ -1717,10 +1790,22 @@ impl SocialSession {
         limit: u32,
         cursor: Option<String>,
     ) -> Result<NotificationPage, SocialError> {
-        if !(1..=100).contains(&limit) {
+        self.notification_page(limit, cursor, SocialCancellation::new())
+            .await
+    }
+}
+
+impl SocialSession {
+    pub(crate) async fn notification_page(
+        self: Arc<Self>,
+        limit: u32,
+        cursor: Option<String>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<NotificationPage, SocialError> {
+        if !(1..=256).contains(&limit) {
             return Err(SocialError::InvalidConfiguration);
         }
-        self.run(SocialCancellation::new(), move |session, op, _| async move {
+        self.run(cancellation, move |session, op, _| async move {
             session.ensure_blocks(&op).await?;
             let viewer = session.account_signer()?.account;
             session.with_store(&op, |store| {
@@ -1749,11 +1834,12 @@ impl SocialSession {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(private_error)?;
                 drop(query);
-                for item in candidates {
+                for mut item in candidates {
                     next_cursor = Some(format!("{}:{}", item.created_at, item.id));
                     scanned += 1;
                     match available(store, &item, viewer)? {
-                        Availability::Eligible => {
+                        Availability::Eligible(target) => {
+                            item.target = target;
                             result.push(item);
                             if result.len() == limit as usize {
                                 break;
@@ -1773,7 +1859,10 @@ impl SocialSession {
             }).await
         }).await
     }
+}
 
+#[uniffi::export]
+impl SocialSession {
     pub async fn retry_notification_delivery(self: Arc<Self>) -> Result<(), SocialError> {
         self.run(SocialCancellation::new(), move |session, op, _| async move {
             session.with_store(&op, |store| {
@@ -1967,6 +2056,7 @@ mod tests {
             id: activity.id.to_hex(),
             kind: NotificationKind::Reply,
             event_id: activity.id.to_hex(),
+            target: None,
             author: activity.pubkey.to_hex(),
             created_at: activity.created_at.as_secs(),
             read: false,

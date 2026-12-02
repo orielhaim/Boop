@@ -36,7 +36,7 @@ internal class SocialNativeOwner(
   private val lifecycle = Mutex()
   private val policyMonitor = Any()
   private val policy = AtomicReference(SocialPolicy())
-  private val engine = SocialEngine(
+  private val engine = SocialEngine.newRestricted(
     SocialOptions(
       storageRoot = storageRoot,
       cacheMib = 64u,

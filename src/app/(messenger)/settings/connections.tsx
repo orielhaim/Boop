@@ -12,13 +12,13 @@ export default function Connections() {
     <Screen
       navigationHeader={<ScreenHeader title={t("settings:connections")} />}
     >
+      <RelaySettings />
       <ListGroup>
         <ListRow
           title={t("settings:mediaStorage")}
           onPress={() => router.push("/settings/connections/media-storage")}
         />
       </ListGroup>
-      <RelaySettings />
     </Screen>
   );
 }

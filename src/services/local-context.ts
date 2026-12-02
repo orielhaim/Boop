@@ -1,4 +1,11 @@
-import { createContext, useContext, useSyncExternalStore } from "react";
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
+import { featureNavigation } from "@/core/features/navigation";
+import type { FeatureId } from "@/core/features/preferences";
 import type { initializeLocal } from "./local";
 
 export type LocalServices = Extract<
@@ -16,11 +23,25 @@ export function useLocal() {
 }
 
 export function useChatsEnabled() {
-  const { chatPreferences } = useLocal();
+  return useFeatureEnabled("chats");
+}
+
+export function useFeatureEnabled(id: FeatureId) {
+  const { features } = useLocal();
   return useSyncExternalStore(
-    chatPreferences.subscribe,
-    chatPreferences.enabled,
+    features.subscribe,
+    () => features.getSnapshot().enabled[id],
   );
+}
+
+export function useFeatureConfiguration() {
+  const { features } = useLocal();
+  return useSyncExternalStore(features.subscribe, features.getSnapshot);
+}
+
+export function useFeatureNavigation() {
+  const configuration = useFeatureConfiguration();
+  return useMemo(() => featureNavigation(configuration), [configuration]);
 }
 
 export function useChatPresentation() {

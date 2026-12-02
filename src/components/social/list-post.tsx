@@ -1,0 +1,101 @@
+import {
+  useViewability,
+  useViewabilityAmount,
+  type ViewabilityConfig,
+} from "@legendapp/list/react-native";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import type { SocialPost } from "@/core/social/native";
+import { SocialPostRow, type SocialPostRowProps } from "./post";
+import { useSocialPersonalizationDwell } from "./use-personalization-dwell";
+
+const postViewabilityId = "social-post";
+export const postViewability: ViewabilityConfig = {
+  id: postViewabilityId,
+  viewAreaCoveragePercentThreshold: 5,
+  minimumViewTime: 80,
+};
+
+export function postItemType(post: SocialPost) {
+  if (post.visibility !== "visible" && post.visibility !== "sensitive")
+    return "unavailable";
+  if (post.poll) return "poll";
+  if (post.attachments.length) return "media";
+  return post.kind === "article" ? "article" : "text";
+}
+
+export const SocialListPostScope = createContext<
+  | (Omit<
+      SocialPostRowProps,
+      "post" | "visible" | "focused" | "active" | "showReplyReference"
+    > & {
+      active: boolean;
+      onPostVisible?: (id: string, visible: boolean) => void;
+      recordReading?: boolean;
+    })
+  | null
+>(null);
+
+export const SocialListPost = memo(function SocialListPost({
+  itemKey,
+  post,
+  focused,
+  showReplyReference,
+}: Pick<SocialPostRowProps, "post" | "focused" | "showReplyReference"> & {
+  itemKey: string;
+}) {
+  const scope = useContext(SocialListPostScope);
+  if (!scope) throw new Error("SocialListPost requires its list scope");
+  const { active, onPostVisible, recordReading, ...presentation } = scope;
+  const [visibleKey, setVisibleKey] = useState<string>();
+  useViewability(
+    useCallback(({ key, isViewable }) => {
+      setVisibleKey((current) =>
+        isViewable ? key : current === key ? undefined : current,
+      );
+    }, []),
+    postViewabilityId,
+  );
+  const lastReadableKey = useRef<string>(undefined);
+  const [readableKey, setReadableKey] = useState<string>();
+  useViewabilityAmount(
+    useCallback(({ key, percentVisible, percentOfScroller, sizeVisible }) => {
+      const meaningful =
+        sizeVisible > 0 && (percentVisible >= 60 || percentOfScroller >= 45);
+      const next = meaningful ? key : undefined;
+      if (lastReadableKey.current === next) return;
+      lastReadableKey.current = next;
+      setReadableKey(next);
+    }, []),
+  );
+
+  const visible = active && visibleKey === itemKey;
+  useEffect(() => {
+    if (!visible || !onPostVisible) return;
+    onPostVisible(post.id, true);
+    return () => onPostVisible(post.id, false);
+  }, [onPostVisible, post.id, visible]);
+
+  useSocialPersonalizationDwell(
+    recordReading ? { kind: "post", eventId: post.id } : null,
+    visible && readableKey === itemKey && post.visibility === "visible",
+  );
+
+  return (
+    <SocialPostRow
+      {...presentation}
+      post={post}
+      focused={focused}
+      showReplyReference={showReplyReference}
+      active={active}
+      visible={visible}
+    />
+  );
+});

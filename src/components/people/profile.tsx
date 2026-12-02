@@ -1,5 +1,4 @@
 import { ScreenHeader } from "@/components/navigation/screen-header";
-import Transition from "react-native-screen-transitions";
 import {
   router,
   useFocusEffect,
@@ -9,19 +8,14 @@ import {
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  AccessibilityInfo,
-  Keyboard,
-  Linking,
-  useWindowDimensions,
-  View,
-} from "react-native";
-import { GestureDetector } from "react-native-gesture-handler";
+import { AccessibilityInfo, Keyboard, Share, View } from "react-native";
 import Animated from "react-native-reanimated";
 import { StyleSheet } from "react-native-unistyles";
 import { AvatarPicker } from "@/components/avatars/picker";
@@ -31,24 +25,18 @@ import {
   GlassSheetTitle,
 } from "@/components/glassyui/glass-sheet";
 import { GlassInput } from "@/components/glassyui/glass-input";
-import { ProfileElement } from "@/components/navigation/profile-elements";
 import {
   useDismissProfile,
   useSharedProfileBack,
 } from "@/components/navigation/profile-reopen";
 import { SharedMediaLibrary } from "@/components/shared-media/library";
-import {
-  ProfileTabs,
-  type ProfileTab,
-} from "@/components/shared-media/profile-tabs";
-import { ActionMenu, type ActionMenuProps } from "@/components/ui/action-menu";
+import { type ProfileTab } from "@/components/shared-media/profile-tabs";
+import { type ActionMenuProps } from "@/components/ui/action-menu";
 import { useDialog } from "@/components/ui/dialog";
-import { GlassBackButton } from "@/components/ui/back-button";
-import { Action, Empty, Icon, Ink, Screen } from "@/components/ui/kit";
-import { CompactAction, QuietState } from "@/components/ui/messenger-ui";
+import { Action, Empty, Ink, Screen } from "@/components/ui/kit";
+import { QuietState } from "@/components/ui/messenger-ui";
 import { useBlockAction } from "@/components/ui/privacy-actions";
 import { AuraLift } from "@/components/ui/organisms/aura-lift";
-import { useAnimateScrollView } from "@/components/ui/templates/parallax-header/hooks/useAnimatedScrollView";
 import { useAvatar } from "@/core/avatars/use-avatar";
 import { parsePublicIdentity, toNpub } from "@/core/identity/keys";
 import { marmot } from "@/core/marmot/native";
@@ -60,20 +48,42 @@ import {
   updateContactPreferences,
 } from "@/db/queries";
 import { namespaces } from "@/i18n";
-import { useChatsEnabled, useLocal } from "@/services/local-context";
-import { space, useTheme } from "@/theme";
-import { AddressSheetContent } from "./address-sheet";
+import {
+  useChatsEnabled,
+  useFeatureEnabled,
+  useLocal,
+} from "@/services/local-context";
+import { useTheme } from "@/theme";
+import { ProfileIdentitySheet } from "./profile-identity-sheet";
 import { PersonCallHistory, PersonGroups } from "./person-context";
-import { PersonAvatar } from "./person-avatar";
-import { ProfileBannerArtwork } from "./profile-banner-artwork";
+import { ProfileOverview } from "./profile-overview";
+import { ProfileActionGroup, type ProfileAction } from "./profile-actions";
+import {
+  ProfileChrome,
+  useProfileChrome,
+  type PersonProfileTab,
+} from "./profile-chrome";
 import { usePersonIdentity, useVerifiedIdentifier } from "./use-person";
+import {
+  SocialProfileHeader,
+  useSocialProfileHeader,
+} from "@/components/social/browse-screens";
+import { SocialFeed } from "@/components/social/following";
+import {
+  SocialFollowScope,
+  useSocialAuthorModerationMenu,
+} from "@/components/social/interactions";
 
 export function PersonProfile({
   publicKey,
+  self = false,
+  socialOrigin = false,
   hint,
   morph,
 }: {
   publicKey: string | null;
+  self?: boolean;
+  socialOrigin?: boolean;
   hint?: string;
   morph?: string;
 }) {
@@ -82,6 +92,8 @@ export function PersonProfile({
     <ProfileContent
       key={publicKey}
       publicKey={publicKey}
+      self={self}
+      socialOrigin={socialOrigin}
       hint={hint}
       morph={morph}
     />
@@ -100,22 +112,21 @@ export function PersonProfile({
 
 function ProfileContent({
   publicKey,
+  self,
+  socialOrigin,
   hint,
   morph,
 }: {
   publicKey: string;
+  self: boolean;
+  socialOrigin: boolean;
   hint?: string;
   morph?: string;
 }) {
-  const { height } = useWindowDimensions();
-  const bannerHeight = Math.max(1, Math.min(148, height * 0.2));
-  const bannerOverlap = Math.min(70, Math.max(0, bannerHeight - space.sm));
-  const profileMotion = useAnimateScrollView(bannerHeight);
-  const mediaMotion = useAnimateScrollView(bannerHeight);
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
   const { avatars, db, lock, marmotSession, privacy, profiles } = useLocal();
-  const { colors, reduceMotion, reduceTransparency } = useTheme();
+  const { reduceMotion, reduceTransparency } = useTheme();
   const focused = useIsFocused();
   const navigation = useNavigation();
   const dismissProfile = useDismissProfile(morph);
@@ -132,15 +143,17 @@ function ProfileContent({
     name: observedName,
   } = usePersonIdentity(publicKey);
   const photo = useAvatar(publicKey, true, false, true);
-  const canViewPhoto = Boolean(photo);
   const banner = useAvatar(publicKey, true, true, true);
   const block = useBlockAction(publicKey);
+  const socialModeration = useSocialAuthorModerationMenu(publicKey);
   const restricted = privacy.isBlocked(publicKey);
   const verified = useVerifiedIdentifier(
     focused && !restricted ? profile?.nip05 : undefined,
     publicKey,
   );
   const chatsEnabled = useChatsEnabled();
+  const callsEnabled = useFeatureEnabled("calls");
+  const socialEnabled = useFeatureEnabled("social");
   const sessionStatus = useSyncExternalStore(
     marmotSession.subscribe,
     marmotSession.status,
@@ -150,7 +163,10 @@ function ProfileContent({
     marmotSession.revision,
   );
   const address = toNpub(publicKey);
-  const [addressOpen, setAddressOpen] = useState(false);
+  const [identityMode, setIdentityMode] = useState<"details" | "qr" | null>(
+    null,
+  );
+  const [bioExpanded, setBioExpanded] = useState(false);
   const [contactEdit, setContactEdit] = useState<
     | { kind: "rename"; name: string }
     | {
@@ -193,7 +209,8 @@ function ProfileContent({
     privacyRevision: number;
     id: string | null;
   }>();
-  const [tabChoice, setSelectedTab] = useState<"media" | "groups">("media");
+  const [explicitTab, setSelectedTab] = useState<PersonProfileTab>();
+  const tabChoice = explicitTab ?? (morph ? "media" : "posts");
   const mediaScrollPosition = useRef(0);
   const mediaConversation =
     conversationRecord?.peer === publicKey &&
@@ -206,10 +223,35 @@ function ProfileContent({
     lockState.active && !lockState.locked && sessionStatus === "ready"
       ? mediaConversation
       : undefined;
-  const hasMediaTab = chatsEnabled && !restricted;
-  const selectedTab = hasMediaTab ? tabChoice : "groups";
+  const hasMediaTab = chatsEnabled && !restricted && !self;
+  const hasSocialTab = socialEnabled && !restricted;
+  const selectedTab =
+    tabChoice === "media"
+      ? hasMediaTab
+        ? "media"
+        : hasSocialTab
+          ? "posts"
+          : "groups"
+      : tabChoice === "posts"
+        ? hasSocialTab
+          ? "posts"
+          : hasMediaTab
+            ? "media"
+            : "groups"
+        : "groups";
   const showingMedia = selectedTab === "media";
   const showingGroups = selectedTab === "groups";
+  const showingPosts = selectedTab === "posts";
+  const chrome = useProfileChrome(selectedTab, Boolean(banner));
+  const socialProfile = useSocialProfileHeader({
+    publicKey,
+    enabled: hasSocialTab,
+    trackInterest: showingPosts && (socialOrigin || explicitTab === "posts"),
+  });
+  const socialFeed = useMemo(
+    () => ({ kind: "profile" as const, public_key: publicKey }),
+    [publicKey],
+  );
 
   useEffect(() => {
     let current = true;
@@ -277,16 +319,19 @@ function ProfileContent({
     useCallback(() => {
       leaving.current = false;
       return () => {
-        setAddressOpen(false);
+        setIdentityMode(null);
         setContactEdit(undefined);
       };
-    }, [setAddressOpen, setContactEdit]),
+    }, []),
   );
   useEffect(
     () =>
       lock.subscribe(() => {
         const state = lock.getState();
-        if (state.locked || !state.active) setContactEdit(undefined);
+        if (state.locked || !state.active) {
+          setContactEdit(undefined);
+          setIdentityMode(null);
+        }
       }),
     [lock],
   );
@@ -386,8 +431,6 @@ function ProfileContent({
       </Screen>
     );
 
-  const about = profile?.about;
-  const website = profile?.website;
   const back = () => {
     if (leaving.current || !navigation.isFocused()) return;
     if (dismissProfile()) return;
@@ -429,7 +472,16 @@ function ProfileContent({
     run: () => void;
   })[] = [];
   if (canManageProfile) {
-    if (canRequestImages) {
+    if (self) {
+      menu.push({
+        id: "settings",
+        icon: "settings",
+        image: "gearshape",
+        title: t("navigation:settings"),
+        run: () => router.push("/settings"),
+      });
+    }
+    if (!self && canRequestImages) {
       menu.push({
         id: "loadImages",
         icon: "download",
@@ -438,7 +490,7 @@ function ProfileContent({
         run: () => avatars.requestProfileImages(publicKey),
       });
     }
-    if (contact) {
+    if (contact && !self) {
       if (!restricted) {
         menu.push({
           id: "nickname",
@@ -481,7 +533,7 @@ function ProfileContent({
         }
       }
     }
-    if (!block.disabled) {
+    if (!self && !block.disabled) {
       menu.push({
         id: "block",
         icon: block.blocked ? "check" : "warning",
@@ -491,7 +543,16 @@ function ProfileContent({
         run: block.onPress,
       });
     }
-    if (contact) {
+    if (!self)
+      for (const action of socialModeration.actions) {
+        if (!action.id) continue;
+        menu.push({
+          ...action,
+          id: action.id,
+          run: () => socialModeration.onSelect(action.id),
+        });
+      }
+    if (contact && !self) {
       menu.push({
         id: "removeContact",
         icon: "trash",
@@ -514,300 +575,226 @@ function ProfileContent({
       });
     }
   }
-  const tabs: ProfileTab<"media" | "groups">[] = [];
+  if (menu.length > 0) {
+    menu.unshift({
+      id: "identity",
+      icon: "qr",
+      image: "person.text.rectangle",
+      title: t("contacts:identityDetails"),
+      run: () => setIdentityMode("details"),
+    });
+  }
+  const tabs: ProfileTab<PersonProfileTab>[] = [];
+  if (hasSocialTab)
+    tabs.push({ key: "posts", label: t("social:profilePosts") });
   if (hasMediaTab)
     tabs.push({ key: "media", label: t("messages:marmot.shortcutMedia") });
   tabs.push({ key: "groups", label: t("contacts:groupsTab") });
-  const personHero = (active: boolean) => (
-    <View style={styles.hero}>
-      <View style={styles.identityLine}>
-        <Transition.Boundary
-          id={`avatar:${publicKey}`}
-          enabled={active}
-          accessibilityRole={canViewPhoto ? "button" : undefined}
-          accessibilityLabel={
-            canViewPhoto ? t("messenger:viewProfilePhoto") : undefined
-          }
-          {...(canViewPhoto
-            ? {
-                onPress: () =>
-                  router.push({
-                    pathname: "/profile-photo/[key]",
-                    params: {
-                      key: publicKey,
-                      origin: `avatar:${publicKey}`,
-                    },
-                  }),
-              }
-            : {})}
-          style={[styles.avatar, { backgroundColor: colors.background }]}
-        >
-          <ProfileElement profile={active ? morph : undefined} part="avatar">
-            <PersonAvatar
-              publicKey={publicKey}
-              name={name}
-              photo={photo}
-              animateArrival={!morph}
-              hasName={Boolean(contact?.name || profile?.name)}
-              size="xxl"
-            />
-          </ProfileElement>
-        </Transition.Boundary>
-        <View style={styles.identity}>
-          <ProfileElement profile={active ? morph : undefined} part="name">
-            <Ink
-              kind="profileName"
-              accessibilityRole="header"
-              numberOfLines={2}
-              style={[
-                styles.name,
-                !contact?.name && !profile?.name && styles.fallbackName,
-              ]}
-            >
-              {name}
-            </Ink>
-          </ProfileElement>
-          {profile?.name && profile.name !== name && (
-            <Ink muted kind="caption">
-              {profile.name}
-            </Ink>
-          )}
-          {profile?.handle && profile.handle !== profile.name && (
-            <Ink muted kind="caption">
-              @{profile.handle}
-            </Ink>
-          )}
-          {profile?.nip05 && (
-            <View
-              style={styles.badge}
-              accessible
-              accessibilityLabel={`${t(verified ? "messenger:verified" : "messenger:unverified")}: ${profile.nip05}`}
-            >
-              {verified && <Icon name="check" size={14} />}
-              <Ink muted={!verified} kind="caption">
-                {profile.nip05}
-              </Ink>
-            </View>
-          )}
-        </View>
-      </View>
-      {profile?.bot && (
-        <Ink kind="caption" muted>
-          {t("messenger:bot")}
-        </Ink>
-      )}
-    </View>
-  );
-  const profileActions = (
-    <View style={styles.actions}>
-      <CompactAction
-        icon="qr"
-        iconOnly
-        label={t("security:showIdentityQr")}
-        onPress={() => setAddressOpen(true)}
-      />
-      {chatsEnabled && (
-        <CompactAction
-          prominent
-          style={styles.primary}
-          icon="chat"
-          label={t("contacts:message")}
-          disabled={restricted}
-          onPress={() =>
+
+  const command = (
+    icon: Extract<ProfileAction, { kind: "command" }>["icon"],
+    label: string,
+    run: () => void,
+  ): ProfileAction => ({
+    kind: "command",
+    icon,
+    label,
+    run: () => {
+      const state = lock.getState();
+      if (navigation.isFocused() && state.active && !state.locked) run();
+    },
+  });
+  const canReachPeer = !self && !restricted;
+  const message =
+    canReachPeer && chatsEnabled
+      ? command("chat", t("contacts:message"), () => {
+          if (!privacy.isBlocked(publicKey))
             router.push({
               pathname: "/chat/[key]",
               params: { key: publicKey },
-            })
-          }
-        />
-      )}
-      <CompactAction
-        iconOnly
-        icon="phone"
-        label={t("messenger:voice")}
-        disabled={restricted}
-        onPress={() =>
-          router.push({
-            pathname: "/call/[key]",
-            params: { key: publicKey },
-          })
-        }
-      />
-    </View>
-  );
-  const profileTabs = (
-    <ProfileTabs tabs={tabs} value={selectedTab} onChange={setSelectedTab} />
-  );
-  function renderOverview(motion: typeof profileMotion, active: boolean) {
+            });
+        })
+      : undefined;
+  const call =
+    canReachPeer && callsEnabled
+      ? command("phone", t("messenger:voice"), () => {
+          if (!privacy.isBlocked(publicKey))
+            router.push({
+              pathname: "/call/[key]",
+              params: { key: publicKey },
+            });
+        })
+      : undefined;
+  const add =
+    canReachPeer && !contact
+      ? command("addPerson", t("contacts:addToContacts"), confirmAddContact)
+      : undefined;
+  const follow: ProfileAction | undefined =
+    canReachPeer && hasSocialTab && socialProfile.session?.account !== publicKey
+      ? socialProfile.relationship
+        ? { kind: "follow" }
+        : socialProfile.loading
+          ? { kind: "followLoading" }
+          : undefined
+      : undefined;
+
+  let primary: ProfileAction | undefined;
+  let secondary: ProfileAction[];
+  if (self) {
+    primary = command("edit", t("settings:editProfile"), () =>
+      router.push("/settings/edit-profile"),
+    );
+    secondary = [
+      command("forward", t("contacts:shareProfile"), () => {
+        void Share.share({ message: `nostr:${address}` }).catch(() => {
+          setNotice(t("contacts:unavailable"));
+        });
+      }),
+    ];
+  } else {
+    const ordered = contact
+      ? [message, follow, call]
+      : [follow, message, call, add];
+    [primary, ...secondary] = ordered.filter((action) => action !== undefined);
+  }
+
+  const hasName = Boolean(contact?.name || profile?.name);
+  function renderOverview(tab: PersonProfileTab) {
+    const active = selectedTab === tab;
     return (
-      <View>
-        <View
-          style={[
-            styles.banner,
-            {
-              height: bannerHeight,
-              backgroundColor: colors.selected,
-            },
-          ]}
+      <>
+        <ProfileOverview
+          publicKey={publicKey}
+          name={name}
+          hasName={hasName}
+          publicName={contact?.name ? profile?.name : undefined}
+          handle={profile?.handle}
+          photo={photo}
+          banner={banner}
+          bannerHeight={chrome.bannerHeight}
+          nip05={profile?.nip05}
+          verified={verified}
+          bot={profile?.bot}
+          morph={morph}
+          active={active}
+          about={profile?.about?.trim()}
+          website={profile?.website}
+          bioExpanded={bioExpanded}
+          onToggleBio={() => setBioExpanded(!bioExpanded)}
+          onLayout={chrome[tab].onOverviewLayout}
+          onNameLayout={chrome[tab].onNameLayout}
+          nameMotion={chrome[tab].nameMotion}
+          avatarMotion={chrome[tab].avatarMotion}
+          onIdentity={() => setIdentityMode("details")}
+          onLinkError={() => setNotice(t("contacts:unavailable"))}
+          onPhoto={
+            photo
+              ? () =>
+                  router.push({
+                    pathname: "/profile-photo/[key]",
+                    params: { key: publicKey, origin: `avatar:${publicKey}` },
+                  })
+              : undefined
+          }
+          actions={
+            <ProfileActionGroup
+              primary={primary}
+              secondary={secondary}
+              active={active && canManageProfile}
+            />
+          }
         >
-          <Animated.View
-            pointerEvents="none"
-            style={[styles.bannerArtwork, motion.artwork]}
-          >
-            <ProfileBannerArtwork source={banner} />
-          </Animated.View>
-          {!sharedBack && (
-            <GlassBackButton
-              style={styles.bannerBack}
-              elevation={morph ? "none" : undefined}
-              dimOnPress={!morph}
-              onPress={back}
+          {hasSocialTab && (
+            <SocialProfileHeader
+              publicKey={publicKey}
+              profile={socialProfile}
+              active={active}
             />
           )}
-          {menu.length > 0 && (
-            <ActionMenu
-              style={styles.bannerEnd}
-              label={t("contacts:profileOptions")}
-              actions={menu.map(({ run, ...action }) => action)}
-              onSelect={(id) => {
-                const state = lock.getState();
-                if (!navigation.isFocused() || !state.active || state.locked)
-                  return;
-                menu.find((action) => action.id === id)?.run();
-              }}
-            >
-              <View style={styles.profileMenu}>
-                <Icon
-                  name="more"
-                  size={22}
-                  weight="bold"
-                  color={colors.accent}
-                />
-              </View>
-            </ActionMenu>
+          {callsEnabled && !restricted && !self && (
+            <PersonCallHistory publicKey={publicKey} />
           )}
-        </View>
-        <Animated.View
-          style={[styles.overview, { marginTop: -bannerOverlap }, motion.body]}
-        >
-          <View
-            pointerEvents="none"
-            style={[
-              styles.overviewBackground,
-              { top: bannerOverlap, backgroundColor: colors.background },
-            ]}
-          />
-          {personHero(active)}
-          {profileActions}
-          {(about || website) && (
-            <View style={styles.details}>
-              {about && <Ink selectable>{about}</Ink>}
-              {website && (
-                <View style={styles.link}>
-                  <Icon name="language" size={16} />
-                  <Ink
-                    kind="label"
-                    numberOfLines={1}
-                    style={[styles.primary, { color: colors.accent }]}
-                    accessibilityRole="link"
-                    onPress={() => {
-                      void Linking.openURL(website).catch(() =>
-                        setNotice(t("contacts:unavailable")),
-                      );
-                    }}
-                  >
-                    {new URL(website).hostname}
-                  </Ink>
-                </View>
-              )}
-            </View>
-          )}
-          {active && !restricted && <PersonCallHistory publicKey={publicKey} />}
-          {!contact && !restricted && canManageProfile && (
-            <Action
-              onPress={confirmAddContact}
-              variant="soft"
-              style={styles.addContact}
-            >
-              <Icon name="addPerson" size={20} color={colors.accent} />
-              {t("contacts:addToContacts")}
-            </Action>
-          )}
-        </Animated.View>
-        {notice && (
-          <Ink style={styles.notice} accessibilityLiveRegion="polite">
-            {notice}
-          </Ink>
-        )}
-      </View>
+          {notice && <Ink accessibilityLiveRegion="polite">{notice}</Ink>}
+        </ProfileOverview>
+        <View style={{ height: chrome.tabHeight }} />
+      </>
     );
   }
-  const profilePage = (
-    <Animated.ScrollView
-      style={styles.pages}
-      stickyHeaderIndices={[1]}
-      keyboardShouldPersistTaps="handled"
-      keyboardDismissMode="on-drag"
-      onScroll={profileMotion.onScroll}
-      scrollEventThrottle={16}
-      alwaysBounceVertical={false}
-      bounces={!profileMotion.reduceMotion}
-      overScrollMode={profileMotion.reduceMotion ? "auto" : "never"}
-    >
-      {renderOverview(profileMotion, showingGroups)}
-      <Animated.View style={profileMotion.body}>{profileTabs}</Animated.View>
-      <Animated.View style={[styles.body, profileMotion.body]}>
-        {showingGroups && chatsEnabled && !restricted && canManageProfile && (
-          <PersonGroups publicKey={publicKey} />
-        )}
-        {showingGroups && (!chatsEnabled || restricted) && (
-          <QuietState icon="people" title={t("common:unavailable")} />
-        )}
-      </Animated.View>
-    </Animated.ScrollView>
-  );
 
   return (
     <Screen scroll={false} topInset>
-      <View style={styles.pages}>
-        <View
-          pointerEvents={showingMedia ? "none" : "auto"}
-          accessibilityElementsHidden={showingMedia}
-          importantForAccessibility={
-            showingMedia ? "no-hide-descendants" : "auto"
-          }
-          style={[styles.profileLayer, showingMedia && styles.hiddenLayer]}
+      <SocialFollowScope
+        publicKey={publicKey}
+        following={socialProfile.relationship?.follows ?? null}
+        active={canManageProfile && follow?.kind === "follow"}
+      >
+        <ProfileChrome
+          chrome={chrome}
+          name={name}
+          hasName={hasName}
+          publicKey={publicKey}
+          photo={photo}
+          tabs={tabs}
+          tab={selectedTab}
+          onTabChange={setSelectedTab}
+          onBack={sharedBack ? undefined : back}
+          onQr={() => setIdentityMode("qr")}
+          menu={menu.map(({ run, ...action }) => action)}
+          onMenu={(id) => {
+            const state = lock.getState();
+            if (navigation.isFocused() && state.active && !state.locked)
+              menu.find((action) => action.id === id)?.run();
+          }}
+          primary={primary}
+          active={canManageProfile}
         >
-          {profileMotion.android && !profileMotion.reduceMotion ? (
-            <GestureDetector gesture={profileMotion.androidGesture}>
-              {profilePage}
-            </GestureDetector>
-          ) : (
-            profilePage
+          <ProfilePage active={showingGroups}>
+            <Animated.ScrollView
+              style={styles.pages}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode="on-drag"
+              onScroll={chrome.groups.onScroll}
+              scrollEventThrottle={16}
+              alwaysBounceVertical={false}
+              showsVerticalScrollIndicator={false}
+            >
+              {renderOverview("groups")}
+              <View style={styles.body}>
+                {chatsEnabled && !restricted && canManageProfile && (
+                  <PersonGroups publicKey={publicKey} />
+                )}
+                {showingGroups && (!chatsEnabled || restricted) && (
+                  <QuietState icon="people" title={t("common:unavailable")} />
+                )}
+              </View>
+            </Animated.ScrollView>
+          </ProfilePage>
+          {hasMediaTab && (
+            <ProfilePage active={showingMedia}>
+              <SharedMediaLibrary
+                scope={{ kind: "direct", group: mediaGroup }}
+                header={renderOverview("media")}
+                onAnimatedScroll={chrome.media.onScroll}
+                scrollPositionRef={mediaScrollPosition}
+                active={showingMedia && focused}
+                showLoadingPlaceholder={false}
+                stickyControls={false}
+              />
+            </ProfilePage>
           )}
-        </View>
-        {/* Warm the first page while Groups is visible. Media actions still require focus. */}
-        {hasMediaTab && (
-          <View
-            pointerEvents={showingMedia ? "auto" : "none"}
-            accessibilityElementsHidden={!showingMedia}
-            importantForAccessibility={
-              showingMedia ? "auto" : "no-hide-descendants"
-            }
-            style={[styles.profileLayer, !showingMedia && styles.hiddenLayer]}
-          >
-            <SharedMediaLibrary
-              scope={{ kind: "direct", group: mediaGroup }}
-              header={renderOverview(mediaMotion, showingMedia)}
-              tabs={profileTabs}
-              onAnimatedScroll={mediaMotion.onScroll}
-              scrollPositionRef={mediaScrollPosition}
-              active={showingMedia && focused}
-              showLoadingPlaceholder={false}
-            />
-          </View>
-        )}
-      </View>
+          {hasSocialTab && (
+            <ProfilePage active={showingPosts}>
+              <SocialFeed
+                feed={socialFeed}
+                active={showingPosts && focused && !restricted}
+                keepWarm={canManageProfile && !restricted}
+                onAnimatedScroll={chrome.posts.onScroll}
+                header={renderOverview("posts")}
+              />
+            </ProfilePage>
+          )}
+        </ProfileChrome>
+      </SocialFollowScope>
       {contactEdit?.kind !== "saved" && (
         <GlassSheet
           open={
@@ -855,11 +842,13 @@ function ProfileContent({
           </GlassSheetContent>
         </GlassSheet>
       )}
-      <GlassSheet open={focused && addressOpen} onOpenChange={setAddressOpen}>
-        <GlassSheetContent>
-          <AddressSheetContent address={address} showQr hideAddress />
-        </GlassSheetContent>
-      </GlassSheet>
+      <ProfileIdentitySheet
+        address={address}
+        nip05={profile?.nip05}
+        verified={verified}
+        mode={canManageProfile ? identityMode : null}
+        onChange={setIdentityMode}
+      />
       {focused &&
         !reduceMotion &&
         !reduceTransparency &&
@@ -869,80 +858,33 @@ function ProfileContent({
   );
 }
 
-const styles = StyleSheet.create((theme) => ({
-  hero: { gap: theme.space.md },
+function ProfilePage({
+  active,
+  children,
+}: {
+  active: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <View
+      pointerEvents={active ? "auto" : "none"}
+      accessibilityElementsHidden={!active}
+      importantForAccessibility={active ? "auto" : "no-hide-descendants"}
+      style={[styles.page, !active && styles.hiddenPage]}
+    >
+      {children}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create(({ space }) => ({
   body: {
-    gap: theme.space.lg,
-    paddingHorizontal: theme.space.lg,
-    paddingTop: theme.space.md,
-    paddingBottom: theme.space.xxl,
+    gap: space.lg,
+    paddingHorizontal: space.md,
+    paddingTop: space.md,
+    paddingBottom: space.xxl,
   },
-  profileLayer: { ...StyleSheet.absoluteFill },
-  hiddenLayer: { opacity: 0 },
+  page: { ...StyleSheet.absoluteFill },
+  hiddenPage: { opacity: 0 },
   pages: { flex: 1 },
-  overview: {
-    gap: theme.space.md,
-    paddingHorizontal: theme.space.lg,
-    paddingBottom: theme.space.md,
-  },
-  banner: { position: "relative" },
-  bannerArtwork: {
-    ...StyleSheet.absoluteFill,
-    overflow: "hidden",
-    transformOrigin: "center top",
-  },
-  overviewBackground: { ...StyleSheet.absoluteFill },
-  bannerBack: {
-    position: "absolute",
-    zIndex: 2,
-    start: theme.space.sm,
-    top: theme.space.sm,
-  },
-  bannerEnd: {
-    position: "absolute",
-    top: theme.space.sm,
-    end: theme.space.sm,
-  },
-  profileMenu: {
-    width: 44,
-    height: 44,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: theme.colors.raised,
-    borderRadius: theme.radius.round,
-  },
-  addContact: { alignSelf: "center" },
-  identityLine: {
-    alignItems: "center",
-    gap: theme.space.sm,
-    paddingHorizontal: theme.space.sm,
-  },
-  avatar: { padding: 4, borderRadius: theme.radius.round },
-  identity: {
-    maxWidth: "100%",
-    alignItems: "center",
-    gap: theme.space.xs,
-    paddingBottom: theme.space.sm,
-  },
-  name: { ...theme.type.profileName, textAlign: "center" },
-  fallbackName: { ...theme.type.heading, fontSize: 18, letterSpacing: 0 },
-  badge: { flexDirection: "row", alignItems: "center", gap: theme.space.xs },
-  actions: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    flexWrap: "wrap",
-    gap: theme.space.sm,
-  },
-  primary: { flex: 1 },
-  details: {
-    gap: theme.space.sm,
-  },
-  notice: { marginHorizontal: theme.space.lg },
-  link: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.space.sm,
-    minHeight: 44,
-  },
 }));

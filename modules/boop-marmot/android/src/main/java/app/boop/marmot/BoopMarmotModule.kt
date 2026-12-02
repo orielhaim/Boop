@@ -25,6 +25,14 @@ import app.boop.social.ffi.IdentityKind
 import app.boop.social.ffi.ListEntry
 import app.boop.social.ffi.ListPrivacy
 import app.boop.social.ffi.SocialSession
+import app.boop.social.ffi.SocialException
+import app.boop.social.ffi.SocialWindow
+import app.boop.social.ffi.SocialCancellation
+import app.boop.social.ffi.RelayConfig
+import app.boop.social.ffi.relayCheckHealth
+import app.boop.social.ffi.WindowActivity
+import app.boop.social.ffi.WindowRevision
+import app.boop.social.ffi.PublicMediaDownload
 import dev.ipf.marmotkit.*
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.functions.Coroutine
@@ -36,6 +44,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
+import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,7 +63,6 @@ class BoopMarmotModule : Module() {
   private val socialLifecycle = Mutex()
   private val shutdownTurn = Mutex()
   private val chatPins = Mutex()
-  private val draftStages = mutableSetOf<String>() // Guarded by uploads.
   private val observer = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private data class SecurityObservation(val account: String, val events: EventsSubscription, val job: Job)
   private val securityObservations = ConcurrentHashMap<String, SecurityObservation>()
@@ -71,8 +83,15 @@ class BoopMarmotModule : Module() {
   private var signerGeneration = 0L
   private var signerTransitioning = false
   private class SignerCalls(var count: Int = 0, val drained: CompletableDeferred<Unit> = CompletableDeferred())
-  private val socialSignerCalls = mutableMapOf<Long, SignerCalls>()
+  private val signerCalls = mutableMapOf<Long, SignerCalls>()
+  private var retiringWindows = 0
   @Volatile private var socialOwner: SocialNativeOwner? = null
+  private val socialWindows = SocialWindowRegistry<SocialWindow>()
+  private val socialMedia = SocialMediaRegistry<PublicMediaDownload>(release = PublicMediaDownload::release)
+  private val socialCancellations = ConcurrentHashMap<String, SocialCancellation>()
+  private val socialCancellationLock = Any()
+  private data class SocialBridgeSession(val token: String, val session: SocialSession)
+  @Volatile private var socialBridgeSession: SocialBridgeSession? = null
   private var socialOwnerClosing = false // Guarded by this@BoopMarmotModule.
   private var marmotRuntime: Marmot? = null
   private var identityImport: Pair<String, PreparedIdentityImport>? = null
@@ -121,9 +140,313 @@ class BoopMarmotModule : Module() {
     }
   }
 
+  private fun ModuleDefinitionBuilder.defineSocial() {
+    AsyncFunction("socialActivate") Coroutine { account: String ->
+      socialProtocol {
+        if (!Regex("[0-9a-f]{64}").matches(account)) throw problem("SocialInvalidArgument")
+        socialLifecycle.withLock {
+          val opened = activateSocialForNativeOwner(account)
+          synchronized(socialCancellationLock) {
+            socialWindows.activate(opened.generation()).forEach { it.closeWindow() }
+            socialMedia.activate(opened.generation())
+            retireSocialCancellations()
+            SocialBridgeSession(socialBridgeGeneration.incrementAndGet().toString(), opened).also {
+              socialBridgeSession = it
+            }.token
+          }
+        }
+      }
+    }
+    AsyncFunction("socialSetAuthorization") Coroutine { generation: String, enabled: Boolean, unlocked: Boolean ->
+      socialProtocol {
+        socialLifecycle.withLock {
+          val active = socialSession(generation)
+          socialOwner?.setAuthorization(active, enabled, unlocked)
+          if (!enabled || !unlocked) socialMedia.revoke(active.generation())
+        }
+      }
+    }
+    AsyncFunction("socialConfigureRelays") Coroutine { generation: String, relays: List<Map<String, Any>> ->
+      socialProtocol {
+        val active = socialSession(generation)
+        val config = relays.map { relay ->
+          RelayConfig(
+            url = relay["url"] as? String ?: throw problem("SocialInvalidArgument"),
+            read = relay["read"] as? Boolean ?: throw problem("SocialInvalidArgument"),
+            write = relay["write"] as? Boolean ?: throw problem("SocialInvalidArgument"),
+            discovery = relay["discovery"] as? Boolean ?: throw problem("SocialInvalidArgument"),
+          )
+        }
+        active.configureRelays(config)
+        active.configureNotificationRelays(config.asSequence().filter { it.read }.map { it.url }.take(2).toList())
+      }
+    }
+    AsyncFunction("socialRelayConnectionStatuses") Coroutine { generation: String ->
+      socialProtocol {
+        socialSession(generation).relayConnectionStatuses().map {
+          mapOf("url" to it.url, "connected" to it.connected)
+        }
+      }
+    }
+    AsyncFunction("socialReconnectRelay") Coroutine { generation: String, url: String ->
+      socialProtocol {
+        socialSession(generation).socialReconnectRelay(url)
+        Unit
+      }
+    }
+    AsyncFunction("relayCheckHealth") Coroutine { account: String, url: String, cancellationId: String ->
+      socialProtocol {
+        if (!account.matches(Regex("^[0-9a-f]{64}$"))) throw problem("SocialInvalidArgument")
+        val token = socialCancellation(cancellationId)
+        try {
+          synchronized(socialCancellationLock) {
+            if (socialCancellations[cancellationId] !== token) throw problem("SocialCancelled")
+          }
+          withSigner(account) { Unit }
+          synchronized(socialCancellationLock) {
+            if (socialCancellations[cancellationId] !== token) throw problem("SocialCancelled")
+          }
+          val result = relayCheckHealth(url, token)
+          synchronized(socialCancellationLock) {
+            if (socialCancellations[cancellationId] !== token) throw problem("SocialCancelled")
+          }
+          mapOf(
+            "connectivity" to result.connectivity,
+            "protocol" to result.protocol,
+            "latencyMs" to result.latencyMs?.toDouble(),
+          )
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialRetire") Coroutine { generation: String ->
+      socialProtocol {
+        socialLifecycle.withLock {
+          val active = socialSession(generation)
+          retireSocialOwner(active.account())
+        }
+      }
+    }
+    AsyncFunction("socialOpenFeed") Coroutine { generation: String, sourceJson: String, size: Int, cancellationId: String ->
+      socialProtocol {
+        requireSocialJson(sourceJson, 32_768)
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val token = socialCancellation(cancellationId)
+        try {
+          val window = active.openBrowsingFeed(sourceJson, size.toUInt(), token)
+          socialOpened(generation, active, window, accessEpoch, cancellationId, token)
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialOpenThread") Coroutine { generation: String, targetJson: String, size: Int, cancellationId: String ->
+      socialProtocol {
+        requireSocialJson(targetJson, 32_768)
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val token = socialCancellation(cancellationId)
+        try {
+          val window = active.openBrowsingThread(targetJson, size.toUInt(), token)
+          socialOpened(generation, active, window, accessEpoch, cancellationId, token)
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialWindowSnapshot") Coroutine { generation: String, id: String ->
+      socialProtocol {
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val snapshot = socialWindow(generation, id).snapshotJson()
+        socialWindow(generation, id)
+        if (!socialMedia.isCurrent(active.generation(), accessEpoch)) throw problem("SocialSessionClosed")
+        snapshot
+      }
+    }
+    AsyncFunction("socialWindowObserve") Coroutine { generation: String, id: String, revisionGeneration: String, sequence: String, cancellationId: String ->
+      socialProtocol {
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val window = socialWindow(generation, id)
+        val token = socialCancellation(cancellationId)
+        try {
+          val update = window.observeJson(WindowRevision(revisionGeneration.toULong(), sequence.toULong()), token)
+          socialWindow(generation, id)
+          if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+            throw problem("SocialCancelled")
+          update
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialWindowCommand") Coroutine { generation: String, id: String, command: String, revisionGeneration: String, sequence: String, target: String? ->
+      socialProtocol {
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val window = socialWindow(generation, id)
+        val revision = WindowRevision(revisionGeneration.toULong(), sequence.toULong())
+        val navigation = when (command) {
+          "next" -> mapOf("revision" to socialRevision(window.loadNext(revision)), "target" to null)
+          "previous" -> mapOf("revision" to socialRevision(window.loadPrevious(revision)), "target" to null)
+          "refresh" -> mapOf("revision" to socialRevision(window.refresh(revision)), "target" to null)
+          "anchor" -> mapOf("revision" to socialRevision(window.setAnchor(revision, target ?: throw problem("SocialInvalidArgument"))), "target" to null)
+          "reveal" -> {
+            val result = window.revealReply(revision, target ?: throw problem("SocialInvalidArgument"))
+            mapOf("revision" to socialRevision(result.revision), "target" to result.target)
+          }
+          "jump" -> {
+            val result = window.jumpToStart(revision)
+            mapOf("revision" to socialRevision(result.revision), "target" to result.target)
+          }
+          else -> throw problem("SocialInvalidArgument")
+        }
+        socialWindow(generation, id)
+        if (!socialMedia.isCurrent(active.generation(), accessEpoch)) throw problem("SocialSessionClosed")
+        navigation
+      }
+    }
+    AsyncFunction("socialWindowActivity") Coroutine { generation: String, id: String, activity: String, visibleIds: List<String> ->
+      socialProtocol {
+        val mode = when (activity) {
+          "suspended" -> WindowActivity.SUSPENDED
+          "preparing" -> WindowActivity.PREPARING
+          "visible" -> WindowActivity.VISIBLE
+          "focused" -> WindowActivity.FOCUSED
+          else -> throw problem("SocialInvalidArgument")
+        }
+        socialWindow(generation, id).setActivity(mode, visibleIds)
+      }
+    }
+    AsyncFunction("socialCloseWindow") Coroutine { generation: String, id: String ->
+      socialProtocol {
+        val active = socialSession(generation)
+        (socialWindows.remove(active.generation(), id) ?: throw problem("SocialWindowClosed")).closeWindow()
+      }
+    }
+    AsyncFunction("socialBrowse") Coroutine { generation: String, requestJson: String, cancellationId: String ->
+      socialProtocol {
+        requireSocialJson(requestJson, 65_536)
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val token = socialCancellation(cancellationId)
+        try {
+          val result = active.browseJson(requestJson, token)
+          socialSession(generation)
+          if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+            throw problem("SocialCancelled")
+          result
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialAction") Coroutine { generation: String, requestJson: String, cancellationId: String ->
+      socialProtocol {
+        requireSocialJson(requestJson, 65_536)
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val token = socialCancellation(cancellationId)
+        try {
+          val result = active.actionJson(requestJson, token)
+          socialSession(generation)
+          if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+            throw problem("SocialCancelled")
+          result
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialUploadAttachment") Coroutine { generation: String, uri: String, mime: String, server: String, cancellationId: String ->
+      socialProtocol {
+        if (uri.toByteArray(Charsets.UTF_8).size > 4_096 || mime.length !in 1..256 || server.length !in 1..2_048)
+          throw problem("SocialInvalidArgument")
+        val active = socialSession(generation)
+        val accessEpoch = socialMedia.epoch(active.generation()) ?: throw problem("SocialSessionClosed")
+        val token = socialCancellation(cancellationId)
+        var source: app.boop.social.ffi.PublicMediaSource? = null
+        try {
+          val file = socialPickerFile(uri)
+          val channel = Files.newByteChannel(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+          channel.use { input ->
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || input.size() == 0L)
+              throw problem("SocialInvalidMedia")
+            if (input.size() > 32L * 1024 * 1024) throw problem("SocialMediaTooLarge")
+            socialSession(generation)
+            if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+              throw problem("SocialCancelled")
+            source = active.beginPublicMediaUpload(token)
+            val stage = source ?: throw problem("SocialNativeFailure")
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            var uploaded = 0L
+            var offset = 0uL
+            while (true) {
+              buffer.clear()
+              val count = input.read(buffer)
+              if (count < 0) break
+              if (count == 0) continue
+              uploaded += count
+              if (uploaded > 32L * 1024 * 1024) throw problem("SocialMediaTooLarge")
+              socialSession(generation)
+              if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+                throw problem("SocialCancelled")
+              val nextOffset = active.appendPublicMedia(stage, offset, buffer.array().copyOf(count), token)
+              if (nextOffset != uploaded.toULong()) throw problem("SocialNativeFailure")
+              offset = nextOffset
+            }
+            if (uploaded == 0L) throw problem("SocialInvalidMedia")
+            socialSession(generation)
+            if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+              throw problem("SocialCancelled")
+            val result = active.uploadAttachmentJson(stage, server, mime, token)
+            socialSession(generation)
+            if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
+              throw problem("SocialCancelled")
+            result
+          }
+        } finally {
+          source?.release()
+          socialCancellations.remove(cancellationId, token)
+        }
+      }
+    }
+    AsyncFunction("socialOpenMedia") Coroutine { generation: String, attachmentJson: String, cancellationId: String ->
+      socialProtocol {
+        requireSocialJson(attachmentJson, 32_768)
+        val active = socialSession(generation)
+        val generationId = active.generation()
+        val mediaEpoch = socialMedia.epoch(generationId) ?: throw problem("SocialSessionClosed")
+        val token = socialCancellation(cancellationId)
+        try {
+          val media = active.downloadBrowsingMedia(attachmentJson, token)
+          var mediaId: String? = null
+          try {
+            socialSession(generation)
+            synchronized(socialCancellationLock) {
+              if (socialCancellations[cancellationId] !== token) throw problem("SocialCancelled")
+              val registeredId = socialMedia.register(generationId, mediaEpoch, media)
+                ?: throw problem("SocialSessionClosed")
+              mediaId = registeredId
+              mapOf("id" to registeredId, "path" to media.localPath(), "mime" to media.mimeType())
+            }
+          } catch (error: Throwable) {
+            mediaId?.let { socialMedia.remove(generationId, it) }
+            media.release()
+            throw error
+          }
+        } finally { socialCancellations.remove(cancellationId, token) }
+      }
+    }
+    AsyncFunction("socialCloseMedia") Coroutine { generation: String, id: String ->
+      socialProtocol {
+        val active = socialSession(generation)
+        socialMedia.remove(active.generation(), id)?.release() ?: throw problem("SocialMediaClosed")
+        Unit
+      }
+    }
+    AsyncFunction("socialCancel") Coroutine { cancellationId: String ->
+      socialProtocol {
+        synchronized(socialCancellationLock) { socialCancellations.remove(cancellationId)?.cancel() }
+      }
+    }
+  }
+
   override fun definition() = ModuleDefinition {
     Name("BoopMarmot")
     Events("windowChanged", "windowClosed", "attachmentProgress", "directorySearchResults", "relayLiveness", "blockedUsers", "backupRestore", "memoryPressure", "accountSecurityEvent")
+    defineSocial()
     OnStartObserving("memoryPressure") {
       if (pressureContext == null) {
         pressureContext = appContext.reactContext?.applicationContext
@@ -144,6 +467,9 @@ class BoopMarmotModule : Module() {
         foregroundGeneration.incrementAndGet()
       }
       socialOwner?.setForeground(false, generation)
+      synchronized(socialCancellationLock) {
+        socialBridgeSession?.let { socialMedia.revoke(it.session.generation()) }
+      }
       observations.forEach { (id, observation) ->
         if (!observation.accountScoped && observations.remove(id, observation)) observation.ticket.cancel()
       }
@@ -350,7 +676,7 @@ class BoopMarmotModule : Module() {
         }
         try {
           protocol {
-            socialOwner?.retire(key)
+            retireSocialOwner(key)
             markPendingSocialCleanup(key)
             lifecycle.withLock {
               val kit = marmotRuntime ?: throw problem("AccountClosed")
@@ -391,8 +717,8 @@ class BoopMarmotModule : Module() {
         }
         try {
           protocol {
-            socialOwner?.retire(key)
-            signerGenerationToDrain?.let { awaitSocialSignerCalls(it) }
+            retireSocialOwner(key)
+            signerGenerationToDrain?.let { awaitSignerCalls(it) }
             lifecycle.withLock {
               val outcome = (marmotRuntime ?: throw problem("AccountClosed")).signOut(key, deleteKeyPackages)
               securityObservations.filterValues { it.account == key }.keys.toList().forEach(::stopAccountSecurityEventsLocked)
@@ -416,8 +742,8 @@ class BoopMarmotModule : Module() {
         }
         try {
           protocol {
-            socialOwner?.retire(key)
-            signerGenerationToDrain?.let { awaitSocialSignerCalls(it) }
+            retireSocialOwner(key)
+            signerGenerationToDrain?.let { awaitSignerCalls(it) }
             markPendingSocialCleanup(key)
             withContext(NonCancellable + Dispatchers.IO) { shutdownLocked(false, false) }
             val outcome = lifecycle.withLock {
@@ -469,9 +795,9 @@ class BoopMarmotModule : Module() {
         try {
           withContext(NonCancellable) {
             try {
-              protocol { socialOwner?.retire(key) }
+              protocol { retireSocialOwner(key) }
             } finally {
-              if (retiringGeneration != null) awaitSocialSignerCalls(retiringGeneration)
+              if (retiringGeneration != null) awaitSignerCalls(retiringGeneration)
             }
           }
         } finally {
@@ -482,9 +808,9 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("openAccount") Coroutine { key: String, general: List<String>, discovery: List<String>, mediaOrigin: String? ->
+    AsyncFunction("openAccount") Coroutine { key: String, general: List<String>, discovery: List<String>, mediaOrigin: String?, chatRead: List<String>? ->
       socialLifecycle.withLock {
-        withRuntime(general, discovery, mediaOrigin) { kit ->
+        withRuntime(general, discovery, mediaOrigin, chatRead, key) { kit ->
           if (transitioningAccounts.isNotEmpty()) throw problem("AccountBusy")
           if (signerAccount != key) throw problem("IdentityMismatch")
           val known = kit.listAccounts().singleOrNull { it.accountIdHex == key && it.localSigning }
@@ -571,27 +897,21 @@ class BoopMarmotModule : Module() {
     defineBackupRestore()
 
     AsyncFunction("openChatList") Coroutine { id: String, view: String, invitations: Boolean, search: String? ->
-      lifecycle.withLock {
-        protocol {
-          val active = requireSession()
-          val selected = ChatListViewFfi.valueOf(view.uppercase())
-          val pending = ChatListFilterNodeFfi.Condition(ChatListConditionFfi.PENDING_INVITE)
-          val filter = when {
-            invitations -> listOf(pending)
-            search != null -> listOf(ChatListFilterNodeFfi.All(listOf(1u, 2u)), ChatListFilterNodeFfi.Not(3u), ChatListFilterNodeFfi.Text(search), pending)
-            else -> listOf(ChatListFilterNodeFfi.Not(1u), pending)
-          }
-          val handle = active.kit.openChatListQueryWindow(active.account, ChatListViewQueryFfi(selected, filter), 40u)
-          install(id, ChatListWindow(handle))
+      withSession { active ->
+        val selected = ChatListViewFfi.valueOf(view.uppercase())
+        val pending = ChatListFilterNodeFfi.Condition(ChatListConditionFfi.PENDING_INVITE)
+        val filter = when {
+          invitations -> listOf(pending)
+          search != null -> listOf(ChatListFilterNodeFfi.All(listOf(1u, 2u)), ChatListFilterNodeFfi.Not(3u), ChatListFilterNodeFfi.Text(search), pending)
+          else -> listOf(ChatListFilterNodeFfi.Not(1u), pending)
         }
+        val handle = active.kit.openChatListQueryWindow(active.account, ChatListViewQueryFfi(selected, filter), 40u)
+        install(active, id, ChatListWindow(handle))
       }
     }
     AsyncFunction("openAttention") Coroutine { id: String ->
-      lifecycle.withLock {
-        protocol {
-          val active = requireSession()
-          install(id, AttentionWindow(active.kit.subscribeAccountAttention(), active.account))
-        }
+      withSession { active ->
+        install(active, id, AttentionWindow(active.kit.subscribeAccountAttention(), active.account))
       }
     }
     AsyncFunction("openGroupState") Coroutine { id: String, group: String, roster: Boolean ->
@@ -602,16 +922,11 @@ class BoopMarmotModule : Module() {
           else groupDocument(active.kit, active.account, group)
         }
         val details = try { read() } catch (error: Throwable) { handle.close(); throw error }
-        lifecycle.withLock {
-          if (session !== active || active.closing) {
-            handle.close()
-            throw problem("AccountClosed")
-          }
-          install(id, GroupStateWindow(id, handle, details, if (roster) "groupRoster" else "groupState", read))
-        }
+        install(active, id, GroupStateWindow(id, handle, details, if (roster) "groupRoster" else "groupState", read))
       }
     }
     AsyncFunction("openConversation") Coroutine { id: String, group: String, target: String?, speculative: Boolean ->
+      val requested = SystemClock.elapsedRealtime()
       withSession { active ->
         val started = SystemClock.elapsedRealtime()
         val mode = when {
@@ -625,36 +940,26 @@ class BoopMarmotModule : Module() {
           active.account, group, mode, target, rows, timeoutMs,
         )
         try {
-          val snapshot = lifecycle.withLock {
-            if (session !== active || active.closing) {
-              val window = ConversationWindow(handle)
-              window.stop()
-              throw problem("AccountClosed")
-            }
-            install(id, ConversationWindow(handle))
-          }
+          val snapshot = install(active, id, ConversationWindow(handle))
           if (isDebuggable()) Log.i(
             "BoopMarmot",
-            "conversation_open elapsedMs=${SystemClock.elapsedRealtime() - started} speculative=$speculative rows=$rows ok=true",
+            "conversation_open admissionMs=${started - requested} elapsedMs=${SystemClock.elapsedRealtime() - started} speculative=$speculative rows=$rows ok=true",
           )
           snapshot
         } catch (error: Throwable) {
           if (isDebuggable()) Log.i(
             "BoopMarmot",
-            "conversation_open elapsedMs=${SystemClock.elapsedRealtime() - started} speculative=$speculative rows=$rows ok=false",
+            "conversation_open admissionMs=${started - requested} elapsedMs=${SystemClock.elapsedRealtime() - started} speculative=$speculative rows=$rows ok=false",
           )
           throw error
         }
       }
     }
     AsyncFunction("openGroupCall") Coroutine { id: String, group: String ->
-      lifecycle.withLock {
-        protocol {
-          val active = requireSession()
-          val kinds = listOf(24884uL)
-          val handle = active.kit.subscribeMessages(active.account, group, 64u, kinds)
-          install(id, GroupCallWindow(id, handle) { active.kit.messages(active.account, group, 64u, kinds) })
-        }
+      withSession { active ->
+        val kinds = listOf(24884uL)
+        val handle = active.kit.subscribeMessages(active.account, group, 64u, kinds)
+        install(active, id, GroupCallWindow(id, handle) { active.kit.messages(active.account, group, 64u, kinds) })
       }
     }
     AsyncFunction("observeWindow") Coroutine { id: String ->
@@ -681,7 +986,7 @@ class BoopMarmotModule : Module() {
       }
     }
     AsyncFunction("closeWindow") Coroutine { id: String ->
-      lifecycle.withLock { windowSessions.remove(id); windows.remove(id)?.stop() }
+      releaseWindow(id)
     }
     AsyncFunction("windowSnapshot") Coroutine { id: String ->
       withWindow(id) { it.latest }
@@ -698,8 +1003,8 @@ class BoopMarmotModule : Module() {
       }
     }
 
-    AsyncFunction("startDirect") Coroutine { peer: String ->
-      withSession { it.kit.startDirectConversation(it.account, peer) }
+    AsyncFunction("startDirect") Coroutine { account: String, peer: String ->
+      withSession(account) { it.kit.startDirectConversation(it.account, peer) }
     }
     AsyncFunction("prewarmInvitees") Coroutine { members: List<String> ->
       withSession { it.kit.prewarmGroupMemberKeyPackages(it.account, members); Unit }
@@ -833,184 +1138,7 @@ class BoopMarmotModule : Module() {
         Unit
       }
     }
-    AsyncFunction("sendText") Coroutine { group: String, text: String, token: String, reply: String? ->
-      withSession {
-        val result = if (reply == null) it.kit.sendTextWithClientToken(it.account, group, text, token)
-        else it.kit.replyToMessageWithClientToken(it.account, group, reply, text, token)
-        result.messageIdHex
-      }
-    }
-    AsyncFunction("sendDraftText") Coroutine { group: String, text: String, token: String, reply: String? ->
-      withSession { active ->
-        when (val status = active.kit.localSendStatus(active.account, group, token)) {
-          is LocalSendStatusFfi.Completed -> return@withSession status.summary.messageIds.firstOrNull().orEmpty()
-          LocalSendStatusFfi.Queued, LocalSendStatusFfi.EngineOwned -> return@withSession ""
-          LocalSendStatusFfi.Rejected -> throw problem("MessageSendNotAccepted")
-          null -> Unit
-        }
-        var accepted: String? = null
-        retryDraftEdit {
-          active.kit.selectedMessageDraft(active.account, group).use { selected ->
-            if (selected.draft?.mediaAttachments?.isNotEmpty() == true) throw problem("MediaDraftPending")
-            val saved = active.kit.saveMessageDraftInputsIfRevision(
-              active.account, selected.revision, text, reply, emptyList(),
-            )
-            saved.use { draft ->
-              accepted = active.kit.sendMessageDraftWithClientToken(
-                active.account, draft.revision, emptyList(), emptyList(), token,
-              ).messageIdHex
-            }
-          }
-        }
-        accepted ?: throw problem("MessageSendNotAccepted")
-      }
-    }
-    AsyncFunction("saveDraft") Coroutine { group: String, text: String, reply: String? ->
-      withSession { active ->
-        retryDraftEdit {
-          active.kit.selectedMessageDraft(active.account, group).use { selected ->
-            if (text.isBlank() && selected.draft?.mediaAttachments.orEmpty().isEmpty()) {
-              active.kit.clearMessageDraftIfRevision(active.account, selected.revision).destroy()
-            } else {
-              active.kit.saveMessageDraftInputsIfRevision(active.account, selected.revision, text, reply, emptyList()).destroy()
-            }
-          }
-        }
-      }
-    }
-    AsyncFunction("sendSpecial") Coroutine { group: String, kind: Int, body: String, reply: String?, token: String ->
-      withSession {
-        if (kind !in setOf(24881, 24883, 24884)) throw problem("InvalidApplicationEvent")
-        val tags = reply?.let { target -> listOf(listOf("e", target, "", "reply")) } ?: emptyList()
-        if (kind == 24884) {
-          it.kit.sendCustomEvent(it.account, group, kind.toULong(), tags, body)
-          return@withSession ""
-        }
-        it.kit.submitCustomEventWithClientToken(it.account, group, kind.toULong(), tags, body, token).messageIdHex
-      }
-    }
-    AsyncFunction("stageMediaDraft") Coroutine { group: String, files: List<Map<String, String>>, caption: String, token: String, reply: String? ->
-      withSession { active ->
-        val inputs = uploadInputs(files)
-        MediaFileTransferControlFfi().use { control ->
-          registerUpload(active, token, control, draftGroup = group)
-          try {
-            var draft = active.kit.selectedMessageDraft(active.account, group)
-            try {
-              if (draft.draft?.mediaAttachments?.isNotEmpty() == true) throw problem("MediaDraftPending")
-              val updated = active.kit.saveMessageDraftInputsIfRevision(active.account, draft.revision, caption, reply, emptyList())
-              draft.destroy()
-              draft = updated
-              sendEvent("attachmentProgress", mapOf("transfer" to token, "received" to 0.0, "state" to "preparing"))
-              for ((index, input) in inputs.withIndex()) {
-                val file = files[index]
-                val presentation = mediaPresentation(file["presentation"], input.mediaType)
-                val waveform = mediaWaveform(file["waveform"])
-                val request = MessageDraftAttachmentFileRequestFfi(
-                  "$token:${inputs.size}:$index:$presentation", input.sourcePath, input.expectedSize,
-                  input.fileName, input.mediaType, input.dim, input.thumbhash,
-                  mediaDuration(file["duration"]), waveform,
-                )
-                val next = active.kit.stageMessageDraftAttachmentFile(active.account, draft.revision, request, control)
-                draft.destroy()
-                draft = next
-              }
-            } finally { draft.destroy() }
-          } finally {
-            synchronized(uploads) {
-              uploads.remove(token)
-              draftStages.remove(group)
-            }
-          }
-        }
-      }
-    }
-    AsyncFunction("discardMediaDraft") Coroutine { group: String ->
-      withSession { active ->
-        if (synchronized(uploads) { group in draftStages }) throw problem("TransferInProgress")
-        var idsToRemove: Set<String>? = null
-        retryDraftEdit {
-          active.kit.selectedMessageDraft(active.account, group).use { selected ->
-            val draft = selected.draft ?: return@use
-            val ids = idsToRemove ?: draft.mediaAttachments.map { it.id }.toSet().also { idsToRemove = it }
-            val removed = draft.mediaAttachments.filter { it.id in ids }.map { MessageDraftAttachmentInputFfi.Removed(it.id) }
-            if (removed.isNotEmpty()) {
-              active.kit.saveMessageDraftInputsIfRevision(active.account, selected.revision, draft.content, draft.replyToMessageIdHex, removed).destroy()
-            }
-          }
-        }
-      }
-    }
-    AsyncFunction("sendMedia") Coroutine { group: String, files: List<Map<String, String>>, caption: String?, token: String, server: String?, reply: String? ->
-      withSession { active ->
-        when (val status = active.kit.localSendStatus(active.account, group, token)) {
-          is LocalSendStatusFfi.Completed -> return@withSession mapOf("id" to status.summary.messageIds.firstOrNull().orEmpty(), "blobs" to emptyList<Any>())
-          LocalSendStatusFfi.Queued, LocalSendStatusFfi.EngineOwned -> return@withSession mapOf("id" to "", "blobs" to emptyList<Any>())
-          LocalSendStatusFfi.Rejected -> throw problem("MediaSendNotAccepted")
-          null -> Unit
-        }
-        if (active.kit.groupDetails(active.account, group).group.encryptedMedia.version != EncryptedMediaVersionFfi.V2) throw problem("MediaNotConfigured")
-        val inputs = if (files.isEmpty()) emptyList() else uploadInputs(files)
-        val selected = if (files.isEmpty()) active.kit.selectedMessageDraft(active.account, group) else null
-        val draftFiles = selected?.draft?.mediaAttachments.orEmpty()
-        if (selected != null && !matchesDraftBatch(token, draftFiles)) {
-          selected.destroy()
-          throw problem("MediaDraftPending")
-        }
-        val tags = inputs.mapIndexed { index, input ->
-          val file = files[index]
-          mediaMetadata(index, input.expectedSize ?: throw problem("InvalidMediaPath"), mediaDuration(file["duration"]), mediaWaveform(file["waveform"]),
-            mediaPresentation(file["presentation"], input.mediaType))
-        } + reply?.let { id -> listOf(listOf("e", id, "", "reply")) }.orEmpty()
-        MediaFileTransferControlFfi().use { control ->
-          registerUpload(active, token, control)
-          try {
-            coroutineScope {
-              val total = (inputs.sumOf { it.expectedSize?.toLong() ?: 0L } + draftFiles.sumOf { it.plaintextSize.toLong() }) * 3.0
-              val progress = launch {
-                while (isActive) {
-                  sendEvent("attachmentProgress", mapOf("transfer" to token, "received" to control.processedBytes().toDouble(),
-                    "total" to total, "state" to "uploading"))
-                  delay(250)
-                }
-              }
-              try {
-                val (id, uploaded) = if (selected == null) {
-                  val result = active.kit.uploadMediaFilesWithClientToken(active.account, group,
-                    MediaFileUploadRequestFfi(inputs, caption, true, server, tags), control, token)
-                  (result.acceptance?.messageIdHex ?: throw problem("MediaSendNotAccepted")) to result.upload
-                } else {
-                  val result = active.kit.uploadMessageDraftAttachments(active.account, selected.revision, draftFiles.map { it.id }, server, control)
-                  if (control.isCancelled()) throw problem("MediaCancelled")
-                  val metadata = draftFiles.mapIndexed { index, item ->
-                    mediaMetadata(index, item.plaintextSize, item.durationSeconds, item.waveformSamples, item.id.substringAfterLast(":"))
-                  }
-                  val accepted = active.kit.sendMessageDraftWithClientToken(active.account, selected.revision, result.attachments.map { it.reference }, metadata, token)
-                  accepted.messageIdHex to result
-                }
-                mapOf("id" to id, "blobs" to uploaded.attachments.mapNotNull { item ->
-                  item.reference.locators.firstOrNull()?.let { locator ->
-                    mapOf("url" to locator.value, "hash" to item.reference.ciphertextSha256, "size" to item.encryptedSizeBytes.toDouble())
-                  }
-                })
-              } catch (error: MarmotKitException.Runtime) {
-                if (control.isCancelled()) throw problem("MediaCancelled")
-                if (error.details == "media upload timed out" ||
-                  error.details.startsWith("blob store request failed: upload failed for all Blossom servers:"))
-                  throw problem("UploadEndpointFailed")
-                throw error
-              } finally { progress.cancelAndJoin() }
-            }
-          } finally {
-            synchronized(uploads) { uploads.remove(token) }
-            selected?.destroy()
-          }
-        }
-      }
-    }
-    AsyncFunction("cancelUpload") Coroutine { token: String ->
-      synchronized(uploads) { uploads[token]?.also { it.cancel() } != null }
-    }
+    defineOutgoingCommands()
     AsyncFunction("audioMetadata") Coroutine { path: String ->
       protocol {
         val context = appContext.reactContext ?: throw problem("ContextUnavailable")
@@ -1446,13 +1574,6 @@ class BoopMarmotModule : Module() {
     AsyncFunction("retryConversation") Coroutine { group: String ->
       withSession { it.kit.retryGroupConvergence(it.account, group); Unit }
     }
-    AsyncFunction("createPoll") Coroutine { group: String, question: String, options: List<String>, multiple: Boolean, expiresAt: Double? ->
-      withSession {
-        val type = if (multiple) PollTypeFfi.MULTIPLE_CHOICE else PollTypeFfi.SINGLE_CHOICE
-        it.kit.createPoll(it.account, group, question, options, type, expiresAt?.toULong())
-        Unit
-      }
-    }
     AsyncFunction("vote") Coroutine { group: String, message: String, selected: List<String> ->
       withSession { it.kit.castPollVote(it.account, group, message, selected); Unit }
     }
@@ -1460,6 +1581,201 @@ class BoopMarmotModule : Module() {
     OnDestroy {
       stopMemoryPressure()
       observer.launch { try { shutdown(closeRuntime = true) } finally { observer.cancel() } }
+    }
+  }
+
+  private fun ModuleDefinitionBuilder.defineOutgoingCommands() {
+    AsyncFunction("queuedSendStatus") Coroutine { account: String, group: String, token: String ->
+      withSession(account) { active ->
+        when (active.kit.localSendStatus(active.account, group, token)) {
+          null -> "absent"
+          LocalSendStatusFfi.Queued -> "admitted"
+          LocalSendStatusFfi.EngineOwned, is LocalSendStatusFfi.Completed -> "owned"
+          LocalSendStatusFfi.Rejected -> "rejected"
+        }
+      }
+    }
+    AsyncFunction("sendQueuedText") Coroutine { account: String, group: String, text: String, token: String, reply: String? ->
+      withSession(account) { active ->
+        active.kit.sendQueuedText(active.account, group, text, token, reply).messageIdHex
+      }
+    }
+    AsyncFunction("sendQueuedSpecial") Coroutine { account: String, group: String, kind: Int, body: String, reply: String?, token: String ->
+      withSession(account) { active ->
+        if (kind != 24881 && kind != 24883) throw problem("InvalidApplicationEvent")
+        active.kit.sendQueuedSpecial(active.account, group, kind.toULong(), body, reply, token).messageIdHex
+      }
+    }
+    AsyncFunction("stageOutgoingFile") Coroutine { account: String, source: String, destination: String, keyHex: String ->
+      withSession(account) { active ->
+        val context = appContext.reactContext ?: throw problem("ContextUnavailable")
+        val base = File(context.applicationInfo.dataDir).canonicalFile.toPath()
+        val sourceFile = File(source).canonicalFile
+        val destinationFile = File(destination)
+        val destinationParent = destinationFile.parentFile?.canonicalFile ?: throw problem("InvalidMediaPath")
+        val target = File(destinationParent, destinationFile.name)
+        requireOutgoingStagePath(active.account, target, context.filesDir)
+        val targetExists = Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)
+        if ((targetExists && (!target.isFile || Files.isSymbolicLink(target.toPath()))) ||
+          (!targetExists && (!sourceFile.toPath().startsWith(base) || !sourceFile.isFile)) ||
+          !destinationParent.toPath().startsWith(base)) throw problem("InvalidMediaPath")
+        active.kit.stageOutgoingFile(active.account, sourceFile.path, target.path, keyHex).toDouble()
+      }
+    }
+    AsyncFunction("sendQueuedMedia") Coroutine { account: String, group: String, files: List<Map<String, String>>, caption: String?, token: String, server: String?, reply: String? ->
+      withSession(account) { active ->
+        when (active.kit.localSendStatus(active.account, group, token)) {
+          LocalSendStatusFfi.Queued, LocalSendStatusFfi.EngineOwned, is LocalSendStatusFfi.Completed ->
+            return@withSession mapOf("id" to "", "blobs" to emptyList<Any>())
+          LocalSendStatusFfi.Rejected -> throw problem("MediaSendNotAccepted")
+          null -> Unit
+        }
+        if (active.kit.groupDetails(active.account, group).group.encryptedMedia.version != EncryptedMediaVersionFfi.V2)
+          throw problem("MediaNotConfigured")
+        val inputs = sealedUploadInputs(active.account, files)
+        val tags = inputs.mapIndexed { index, input ->
+          val file = files[index]
+          mediaMetadata(index, input.expectedSize ?: throw problem("InvalidMediaPath"),
+            mediaDuration(file["duration"]), mediaWaveform(file["waveform"]),
+            mediaPresentation(file["presentation"], input.mediaType))
+        }
+        MediaFileTransferControlFfi().use { control ->
+          registerUpload(active, token, control)
+          val total = inputs.sumOf { it.expectedSize?.toLong() ?: 0L } * 3.0
+          try {
+            coroutineScope {
+              sendEvent("attachmentProgress", mapOf("transfer" to token, "received" to 0.0,
+                "total" to total, "state" to "uploading"))
+              val progress = launch {
+                while (isActive) {
+                  sendEvent("attachmentProgress", mapOf("transfer" to token,
+                    "received" to control.processedBytes().toDouble(), "total" to total, "state" to "uploading"))
+                  delay(250)
+                }
+              }
+              try {
+                val result = active.kit.sendQueuedMedia(active.account, group, inputs, caption, server, tags, reply, control, token)
+                mapOf("id" to (result.acceptance?.messageIdHex ?: throw problem("MediaSendNotAccepted")),
+                  "blobs" to result.upload.attachments.mapNotNull { item ->
+                    item.reference.locators.firstOrNull()?.let { locator ->
+                      mapOf("url" to locator.value, "hash" to item.reference.ciphertextSha256,
+                        "size" to item.encryptedSizeBytes.toDouble())
+                    }
+                  }
+                )
+              } finally { progress.cancelAndJoin() }
+            }
+          } catch (error: MarmotKitException.Runtime) {
+            if (control.isCancelled()) throw problem("MediaCancelled")
+            if (error.details == "media upload timed out" ||
+              error.details.startsWith("blob store request failed: upload failed for all Blossom servers:"))
+              throw problem("UploadEndpointFailed")
+            throw error
+          } finally {
+            synchronized(uploads) { uploads.remove(token) }
+          }
+        }
+      }
+    }
+    AsyncFunction("saveDraft") Coroutine { account: String, group: String, text: String, reply: String? ->
+      withSession(account) { active ->
+        retryDraftEdit {
+          active.kit.selectedMessageDraft(active.account, group).use { selected ->
+            if (text.isBlank() && selected.draft?.mediaAttachments.orEmpty().isEmpty()) {
+              active.kit.clearMessageDraftIfRevision(active.account, selected.revision).destroy()
+            } else {
+              active.kit.saveMessageDraftInputsIfRevision(active.account, selected.revision, text, reply, emptyList()).destroy()
+            }
+          }
+        }
+      }
+    }
+    AsyncFunction("sendSpecial") Coroutine { group: String, kind: Int, body: String, reply: String?, _: String ->
+      if (kind != 24884) throw problem("InvalidApplicationEvent")
+      withSession {
+        val tags = reply?.let { target -> listOf(listOf("e", target, "", "reply")) } ?: emptyList()
+        it.kit.sendCustomEvent(it.account, group, kind.toULong(), tags, body)
+        ""
+      }
+    }
+    AsyncFunction("discardMediaDraft") Coroutine { group: String ->
+      withSession { active ->
+        var idsToRemove: Set<String>? = null
+        retryDraftEdit {
+          active.kit.selectedMessageDraft(active.account, group).use { selected ->
+            val draft = selected.draft ?: return@use
+            val ids = idsToRemove ?: draft.mediaAttachments.map { it.id }.toSet().also { idsToRemove = it }
+            val removed = draft.mediaAttachments.filter { it.id in ids }.map { MessageDraftAttachmentInputFfi.Removed(it.id) }
+            if (removed.isNotEmpty()) {
+              active.kit.saveMessageDraftInputsIfRevision(active.account, selected.revision, draft.content, draft.replyToMessageIdHex, removed).destroy()
+            }
+          }
+        }
+      }
+    }
+    AsyncFunction("sendLegacyMediaDraft") Coroutine { account: String, group: String, draftToken: String, token: String, server: String ->
+      withSession(account) { active ->
+        when (val status = active.kit.localSendStatus(active.account, group, token)) {
+          is LocalSendStatusFfi.Completed -> return@withSession mapOf("id" to status.summary.messageIds.firstOrNull().orEmpty(), "blobs" to emptyList<Any>())
+          LocalSendStatusFfi.Queued, LocalSendStatusFfi.EngineOwned -> return@withSession mapOf("id" to "", "blobs" to emptyList<Any>())
+          LocalSendStatusFfi.Rejected -> throw problem("MediaSendNotAccepted")
+          null -> Unit
+        }
+        if (active.kit.groupDetails(active.account, group).group.encryptedMedia.version != EncryptedMediaVersionFfi.V2) throw problem("MediaNotConfigured")
+        val selected = active.kit.selectedMessageDraft(active.account, group)
+        val draftFiles = selected.draft?.mediaAttachments.orEmpty()
+        if (!matchesDraftBatch(draftToken, draftFiles)) {
+          selected.destroy()
+          throw problem("MediaDraftPending")
+        }
+        MediaFileTransferControlFfi().use { control ->
+          registerUpload(active, token, control)
+          try {
+            coroutineScope {
+              val total = draftFiles.sumOf { it.plaintextSize.toLong() } * 3.0
+              val progress = launch {
+                while (isActive) {
+                  sendEvent("attachmentProgress", mapOf("transfer" to token, "received" to control.processedBytes().toDouble(),
+                    "total" to total, "state" to "uploading"))
+                  delay(250)
+                }
+              }
+              try {
+                val uploaded = active.kit.uploadMessageDraftAttachments(active.account, selected.revision, draftFiles.map { it.id }, server, control)
+                if (control.isCancelled()) throw problem("MediaCancelled")
+                val metadata = draftFiles.mapIndexed { index, item ->
+                  mediaMetadata(index, item.plaintextSize, item.durationSeconds, item.waveformSamples, item.id.substringAfterLast(":"))
+                }
+                val id = active.kit.sendMessageDraftWithClientToken(
+                  active.account, selected.revision, uploaded.attachments.map { it.reference }, metadata, token,
+                ).messageIdHex
+                mapOf("id" to id, "blobs" to uploaded.attachments.mapNotNull { item ->
+                  item.reference.locators.firstOrNull()?.let { locator ->
+                    mapOf("url" to locator.value, "hash" to item.reference.ciphertextSha256, "size" to item.encryptedSizeBytes.toDouble())
+                  }
+                })
+              } catch (error: MarmotKitException.Runtime) {
+                if (control.isCancelled()) throw problem("MediaCancelled")
+                if (error.details == "media upload timed out" ||
+                  error.details.startsWith("blob store request failed: upload failed for all Blossom servers:"))
+                  throw problem("UploadEndpointFailed")
+                throw error
+              } finally { progress.cancelAndJoin() }
+            }
+          } finally {
+            synchronized(uploads) { uploads.remove(token) }
+            selected.destroy()
+          }
+        }
+      }
+    }
+    AsyncFunction("cancelUpload") Coroutine { token: String ->
+      synchronized(uploads) { uploads[token]?.also { it.cancel() } != null }
+    }
+    AsyncFunction("sendQueuedPoll") Coroutine { account: String, group: String, question: String, options: List<String>, multiple: Boolean, expiresAt: Double?, token: String ->
+      withSession(account) {
+        it.kit.createPollWithClientToken(it.account, group, question, options, multiple, expiresAt?.toULong(), token).messageIdHex
+      }
     }
   }
 
@@ -1529,15 +1845,45 @@ class BoopMarmotModule : Module() {
   private fun dimensions(width: Int, height: Int): String? =
     if (width > 0 && height > 0) "${width}x$height" else null
 
-  private fun uploadInputs(files: List<Map<String, String>>): List<MediaFileUploadAttachmentRequestFfi> {
+  private fun sealedUploadInputs(account: String, files: List<Map<String, String>>): List<SealedMediaFileUploadAttachmentRequestFfi> {
     val context = appContext.reactContext ?: throw problem("ContextUnavailable")
     val base = File(context.applicationInfo.dataDir).canonicalFile.toPath()
     if (files.isEmpty() || files.size > 16) throw problem("InvalidMedia")
     return files.map { file ->
       val path = File(file.getValue("path")).canonicalFile
-      if (!path.toPath().startsWith(base) || !path.isFile) throw problem("InvalidMediaPath")
-      MediaFileUploadAttachmentRequestFfi(path.path, path.length().toULong(), file.getValue("name"), file.getValue("type"), file["dimensions"], file["thumbhash"])
+      val size = file.getValue("size").toULongOrNull() ?: throw problem("InvalidMediaPath")
+      val keyHex = file.getValue("keyHex")
+      if (!Regex("[0-9a-fA-F]{64}").matches(keyHex) || !path.toPath().startsWith(base) || !path.isFile ||
+        size > 900uL * 1024uL * 1024uL - 16uL || path.length().toULong() != size + 36uL)
+        throw problem("InvalidMediaPath")
+      val context = appContext.reactContext ?: throw problem("ContextUnavailable")
+      requireOutgoingStagePath(account, path, context.filesDir)
+      SealedMediaFileUploadAttachmentRequestFfi(
+        path.path, keyHex, size, file.getValue("name"), file.getValue("type"),
+        file["dimensions"], file["thumbhash"],
+      )
     }
+  }
+
+  private fun requireOutgoingStagePath(account: String, file: File, documentDirectory: File) {
+    val accountHash = java.security.MessageDigest.getInstance("SHA-256")
+      .digest(account.toByteArray(Charsets.UTF_8))
+      .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+    val documentRoot = documentDirectory.canonicalFile
+    val rootPath = File(documentRoot, "outgoing-media")
+    if (Files.isSymbolicLink(rootPath.toPath())) throw problem("InvalidMediaPath")
+    val root = rootPath.canonicalFile
+    val accountPath = File(root, accountHash)
+    if (root.parentFile != documentRoot || Files.isSymbolicLink(accountPath.toPath()))
+      throw problem("InvalidMediaPath")
+    val accountDir = accountPath.canonicalFile
+    val operationPath = file.parentFile ?: throw problem("InvalidMediaPath")
+    if (Files.isSymbolicLink(operationPath.toPath())) throw problem("InvalidMediaPath")
+    val parent = operationPath.canonicalFile
+    val operation = parent.name
+    if (accountDir.parentFile != root || parent.parentFile?.canonicalFile != accountDir ||
+      !Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}").matches(operation) ||
+      !Regex("[0-9]+\\.stage").matches(file.name)) throw problem("InvalidMediaPath")
   }
 
   private fun matchesDraftBatch(token: String, draft: List<SelectedMessageDraftAttachmentFfi>) =
@@ -1545,21 +1891,38 @@ class BoopMarmotModule : Module() {
       item.fileBacked && item.id.startsWith("$token:${draft.size}:$index:")
     }
 
-  private suspend fun install(id: String, window: NativeWindow): Document {
-    if (id in windows || windows.size >= 16) {
-      window.stop()
-      throw problem("WindowLimit")
+  private suspend fun install(owner: Session, id: String, window: NativeWindow): Document {
+    try {
+      val initial = window.initial() ?: throw problem("WindowClosed")
+      lifecycle.withLock {
+        if (session !== owner || closingAccount || owner.closing) throw problem("AccountClosed")
+        requireEligibleAccount(owner.kit, owner.account)
+        if (id in windows || windows.size + retiringWindows >= 16) throw problem("WindowLimit")
+        window.latest = initial
+        windows[id] = window
+        windowSessions[id] = owner
+      }
+      return initial
+    } catch (error: Throwable) {
+      withContext(NonCancellable) { window.stop() }
+      throw error
     }
-    val initial = window.initial()
-    if (initial == null) {
-      window.stop()
-      throw problem("WindowClosed")
+  }
+
+  private suspend fun releaseWindow(id: String): Unit = withContext(NonCancellable + Dispatchers.IO) {
+    val (owner, window) = lifecycle.withLock {
+      val window = windows.remove(id) ?: return@withContext
+      val owner = checkNotNull(windowSessions.remove(id))
+      owner.activeCalls++
+      retiringWindows++
+      owner to window
     }
-    val owner = try { requireSession() } catch (error: Throwable) { window.stop(); throw error }
-    window.latest = initial
-    windows[id] = window
-    windowSessions[id] = owner
-    return initial
+    try { window.stop() } finally {
+      lifecycle.withLock {
+        retiringWindows--
+        releaseSessionCallLocked(owner)
+      }
+    }
   }
 
   private suspend fun shutdown(closeRuntime: Boolean = false, pauseMessaging: Boolean = false) = withContext(NonCancellable + Dispatchers.IO) {
@@ -1581,8 +1944,12 @@ class BoopMarmotModule : Module() {
       }
       var socialShutdownSucceeded = owner == null
       try {
-        owner?.shutdown()
-        socialShutdownSucceeded = true
+        try {
+          retireSocialBridgeAccount()
+        } finally {
+          owner?.shutdown()
+          socialShutdownSucceeded = true
+        }
       } catch (error: Throwable) {
         Log.w("BoopMarmot", "Social shutdown failed", error)
       } finally {
@@ -1604,7 +1971,7 @@ class BoopMarmotModule : Module() {
       work.forEach { it.cancel() }
       try {
         work.joinAll()
-        if (closeRuntime || pauseMessaging) awaitSocialSignerCalls()
+        if (closeRuntime || pauseMessaging) awaitSignerCalls()
         drain(pauseMessaging, closeRuntime)
       } finally {
         accountAttachmentHistoryCursors.values.forEach { it.cursor.destroy() }
@@ -1671,18 +2038,23 @@ class BoopMarmotModule : Module() {
   private fun isDebuggable() =
     ((appContext.reactContext?.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
-  private suspend fun <T> withSession(work: suspend (Session) -> T): T = protocol {
+  private suspend fun <T> withSession(expectedAccount: String? = null, work: suspend (Session) -> T): T = protocol {
     val active = lifecycle.withLock {
-      requireSession().also { it.activeCalls += 1 }
-    }
-    try { work(active) } finally {
-      withContext(NonCancellable) {
-        lifecycle.withLock {
-          active.activeCalls -= 1
-          if (active.closing && active.activeCalls == 0) active.callsDrained.complete(Unit)
-        }
+      requireSession().also {
+        if (expectedAccount != null && it.account != expectedAccount) throw problem("AccountClosed")
+        it.activeCalls++
       }
     }
+    try { work(active) } finally { finishSessionCall(active) }
+  }
+
+  private suspend fun finishSessionCall(active: Session): Unit = withContext(NonCancellable) {
+    lifecycle.withLock { releaseSessionCallLocked(active) }
+  }
+
+  private fun releaseSessionCallLocked(active: Session) {
+    active.activeCalls--
+    if (active.closing && active.activeCalls == 0) active.callsDrained.complete(Unit)
   }
   private inline fun retryDraftEdit(edit: () -> Unit) {
     repeat(3) { attempt ->
@@ -1696,13 +2068,13 @@ class BoopMarmotModule : Module() {
   }
 
   private suspend fun registerUpload(
-    active: Session, token: String, control: MediaFileTransferControlFfi, draftGroup: String? = null,
+    active: Session, token: String, control: MediaFileTransferControlFfi,
   ) {
     lifecycle.withLock {
       if (session !== active || active.closing) throw problem("AccountClosed")
       requireEligibleAccount(active.kit, active.account)
       synchronized(uploads) {
-        if (uploads.containsKey(token) || (draftGroup != null && !draftStages.add(draftGroup))) throw problem("TransferInProgress")
+        if (uploads.containsKey(token)) throw problem("TransferInProgress")
         uploads[token] = control
       }
     }
@@ -1715,16 +2087,7 @@ class BoopMarmotModule : Module() {
       current.activeCalls += 1
       current to selected
     }
-    try {
-      work(window)
-    } finally {
-      withContext(NonCancellable) {
-        lifecycle.withLock {
-          active.activeCalls -= 1
-          if (active.closing && active.activeCalls == 0) active.callsDrained.complete(Unit)
-        }
-      }
-    }
+    try { work(window) } finally { finishSessionCall(active) }
   }
 
   private data class Session(
@@ -1740,6 +2103,8 @@ class BoopMarmotModule : Module() {
 
   private data class RuntimeConfiguration(
     val general: List<String>, val discovery: List<String>, val mediaOrigin: String?,
+    val chatRead: List<String>? = null,
+    val chatAccount: String? = null,
   )
 
   private fun discardImport() {
@@ -1768,11 +2133,13 @@ class BoopMarmotModule : Module() {
       initializeBindings(context)
       val kit = Marmot.newWithConfiguration(
         File(context.noBackupFilesDir, "marmot-accounts").canonicalPath,
-        (configuration.general + configuration.discovery).distinct(),
+        configuration.general.distinct(),
         MarmotOptions(
           clientName = "Boop", devicePlatform = "Android",
           attachmentAcquisitionMode = AttachmentAcquisitionModeFfi.HOST_MANAGED,
           acquirePublicAvatars = false,
+          chatReadRelays = configuration.chatRead,
+          chatAccount = configuration.chatAccount,
           deployment = marmotDeploymentNeutral().copy(
             keychainService = "app.boop.accounts",
             discoveryIndexerRelays = configuration.discovery,
@@ -1799,13 +2166,15 @@ class BoopMarmotModule : Module() {
 
   private suspend fun <T> withRuntime(
     general: List<String>, discovery: List<String>, mediaOrigin: String?,
+    chatRead: List<String>? = null,
+    chatAccount: String? = null,
     reconfigure: Boolean = true, start: Boolean = true,
     work: suspend (Marmot) -> T,
   ): T = lifecycle.withLock {
     protocol {
       if (closingAccount) throw problem("AccountBusy")
-      val configuration = RuntimeConfiguration(general, discovery, mediaOrigin)
-      if (reconfigure && marmotRuntime != null && runtimeConfiguration != configuration && socialSignerCalls.isNotEmpty())
+      val configuration = RuntimeConfiguration(general, discovery, mediaOrigin, chatRead, chatAccount)
+      if (reconfigure && marmotRuntime != null && runtimeConfiguration != configuration && signerCalls.isNotEmpty())
         throw problem("AccountBusy")
       val kit = if (marmotRuntime != null && (!reconfigure || runtimeConfiguration == configuration)) {
         checkNotNull(marmotRuntime)
@@ -1825,7 +2194,7 @@ class BoopMarmotModule : Module() {
       kit.start()
       runtimeStarted = true
     } catch (error: Throwable) {
-      if (socialSignerCalls.isEmpty()) withContext(NonCancellable) {
+      if (signerCalls.isEmpty()) withContext(NonCancellable) {
         val configuration = runtimeConfiguration
         runCatching { stopRuntime() }
         if (signerAccount != null && configuration != null) runCatching { makeRuntime(configuration) }
@@ -1887,10 +2256,10 @@ class BoopMarmotModule : Module() {
           }
         },
         signWithMdk = { key, event ->
-          withSocialMdk(key) { kit -> kit.signNostrEvent(key, event) }
+          withSignerLease(key) { kit -> kit.signNostrEvent(key, event) }
         },
         cipherWithMdk = { key, payload, encrypt ->
-          withSocialMdk(key) { kit -> kit.nostrCipher(key, key, payload, encrypt || !payload.contains("?iv="), encrypt) }
+          withSignerLease(key) { kit -> kit.nostrCipher(key, key, payload, encrypt || !payload.contains("?iv="), encrypt) }
         },
         readBlockList = { key -> readSocialModeration(key, null) },
         waitForBlockListChange = ::readSocialModeration,
@@ -1901,10 +2270,10 @@ class BoopMarmotModule : Module() {
             IdentityKind.RELAY_DECLARATION -> 10_002uL
             IdentityKind.MUTES -> throw HostException.IdentityUnavailable()
           }
-          withSocialMdk(key) { kit -> kit.socialIdentityHead(key, eventKind) }
+          withSignerLease(key) { kit -> kit.socialIdentityHead(key, eventKind) }
         },
         readAuthoritativeMutes = { key, check ->
-          withSocialMdk(key) { kit ->
+          withSignerLease(key) { kit ->
             currentCoroutineContext().ensureActive()
             check()
             val snapshot = kit.refreshSocialMuteList(key)
@@ -1919,10 +2288,10 @@ class BoopMarmotModule : Module() {
     }
   }
 
-  private suspend fun awaitSocialSignerCalls(generation: Long? = null) {
+  private suspend fun awaitSignerCalls(generation: Long? = null) {
     val drains = lifecycle.withLock {
-      if (generation == null) socialSignerCalls.values.map { it.drained }
-      else listOfNotNull(socialSignerCalls[generation]?.drained)
+      if (generation == null) signerCalls.values.map { it.drained }
+      else listOfNotNull(signerCalls[generation]?.drained)
     }
     drains.forEach { it.await() }
   }
@@ -1973,7 +2342,7 @@ class BoopMarmotModule : Module() {
   }
 
   private fun markPendingSocialCleanup(account: String) {
-    require(Regex("[0-9a-f]{64}").matches(account))
+    if (!Regex("[0-9a-f]{64}").matches(account)) throw problem("SocialInvalidArgument")
     val context = appContext.reactContext?.applicationContext ?: throw problem("AccountClosed")
     val directory = File(File(context.noBackupFilesDir, "boop-social"), "pending-cleanup")
     check(directory.exists() || directory.mkdirs())
@@ -1995,9 +2364,9 @@ class BoopMarmotModule : Module() {
     check(!record.exists() || record.delete())
   }
 
-  private data class SocialSignerLease(val kit: Marmot, val generation: Long)
+  private data class SignerLease(val kit: Marmot, val generation: Long)
 
-  private suspend fun <T> withSocialMdk(
+  private suspend fun <T> withSignerLease(
     account: String,
     verifyAfter: Boolean = true,
     action: suspend (Marmot) -> T,
@@ -2008,8 +2377,8 @@ class BoopMarmotModule : Module() {
         val kit = marmotRuntime ?: throw problem("AccountClosed")
         requireEligibleAccount(kit, account)
         val generation = signerGeneration
-        beginSocialSignerCallLocked(generation)
-        SocialSignerLease(kit, generation)
+        beginSignerCallLocked(generation)
+        SignerLease(kit, generation)
       }
     } catch (error: Throwable) {
       if (verifyAfter) throw error
@@ -2019,7 +2388,8 @@ class BoopMarmotModule : Module() {
       val result = action(lease.kit)
       if (verifyAfter) {
         val stillAuthorized = lifecycle.withLock {
-          if (closingAccount || !downloadsForeground || signerAccount != account || signerGeneration != lease.generation) {
+          if (closingAccount || !downloadsForeground || signerAccount != account ||
+              signerGeneration != lease.generation || marmotRuntime !== lease.kit) {
             false
           } else {
             runCatching { requireEligibleAccount(lease.kit, account) }.isSuccess
@@ -2030,7 +2400,7 @@ class BoopMarmotModule : Module() {
       result
     } finally {
       withContext(NonCancellable) {
-        endSocialSignerCall(lease.generation)
+        endSignerCall(lease.generation)
       }
     }
   }
@@ -2041,7 +2411,7 @@ class BoopMarmotModule : Module() {
         if (closingAccount || key in transitioningAccounts || !downloadsForeground || signerAccount != key) throw problem("AccountClosed")
         val kit = marmotRuntime ?: throw problem("AccountClosed")
         requireEligibleAccount(kit, key)
-        SocialSignerLease(kit, signerGeneration) to kit.subscribeBlockedUsers(key)
+        SignerLease(kit, signerGeneration) to kit.subscribeBlockedUsers(key)
       }
       stream.use {
         var snapshot = stream.snapshot() ?: throw HostException.IdentityUnavailable()
@@ -2066,14 +2436,14 @@ class BoopMarmotModule : Module() {
       }
     }
 
-  private fun beginSocialSignerCallLocked(generation: Long) {
-    socialSignerCalls.getOrPut(generation) { SignerCalls() }.count++
+  private fun beginSignerCallLocked(generation: Long) {
+    signerCalls.getOrPut(generation) { SignerCalls() }.count++
   }
 
-  private suspend fun endSocialSignerCall(generation: Long) = lifecycle.withLock {
-    val calls = checkNotNull(socialSignerCalls[generation])
+  private suspend fun endSignerCall(generation: Long) = lifecycle.withLock {
+    val calls = checkNotNull(signerCalls[generation])
     if (--calls.count == 0) {
-      socialSignerCalls.remove(generation)
+      signerCalls.remove(generation)
       calls.drained.complete(Unit)
     }
   }
@@ -2083,7 +2453,7 @@ class BoopMarmotModule : Module() {
       is IdentityBase.Current -> base.eventId
       IdentityBase.Initialize -> null
     }
-    withSocialMdk(request.account, verifyAfter = false) { kit ->
+    withSignerLease(request.account, verifyAfter = false) { kit ->
       check()
       suspend fun publish(kind: Int): Boolean? {
         val event = request.unsignedJson ?: throw HostException.Unauthorized()
@@ -2122,36 +2492,147 @@ class BoopMarmotModule : Module() {
     }
   }
 
-  /** Bootstrap and policy updates are native-owner APIs; no JavaScript route is registered. */
-  internal suspend fun activateSocialForNativeOwner(account: String): SocialSession {
-    return socialLifecycle.withLock {
-      val context = appContext.reactContext?.applicationContext ?: throw problem("AccountClosed")
-      withSigner(account) { Unit }
-      val owner = nativeSocialOwner()
-      val (foreground, generation) = synchronized(foregroundLock) {
-        downloadsForeground to foregroundGeneration.get()
+  /** Called with socialLifecycle held so shutdown cannot race bridge registration. */
+  private suspend fun activateSocialForNativeOwner(account: String): SocialSession {
+    val context = appContext.reactContext?.applicationContext ?: throw problem("AccountClosed")
+    withSigner(account) { Unit }
+    val owner = nativeSocialOwner()
+    val (foreground, generation) = synchronized(foregroundLock) {
+      downloadsForeground to foregroundGeneration.get()
+    }
+    val storageKey = withContext(Dispatchers.IO) { SocialStorageKey.load(context, account) }
+    return try {
+      owner.activate(account, storageKey, foreground, generation)
+    } finally {
+      storageKey.fill(0)
+    }
+  }
+
+  private suspend fun retireSocialOwner(account: String) {
+    try {
+      retireSocialBridgeAccount(account)
+    } finally {
+      socialOwner?.retire(account)
+    }
+  }
+
+  private fun retireSocialCancellations() = synchronized(socialCancellationLock) {
+    socialCancellations.values.forEach { it.cancel() }
+    socialCancellations.clear()
+  }
+
+  private fun retireSocialBridgeAccount(account: String? = null) {
+    synchronized(socialCancellationLock) {
+      val active = socialBridgeSession?.session
+      if (account != null && active?.account() != account) return
+      socialBridgeSession = null
+      retireSocialCancellations()
+      if (active != null) {
+        val generation = active.generation()
+        try {
+          active.invalidate()
+        } finally {
+          socialMedia.retire(generation)
+          socialWindows.retire(generation).forEach { window ->
+            runCatching { window.closeWindow() }
+              .onFailure { Log.w("BoopMarmot", "Social window close failed", it) }
+          }
+        }
       }
-      val storageKey = withContext(Dispatchers.IO) { SocialStorageKey.load(context, account) }
+    }
+  }
+
+  private fun socialSession(generation: String): SocialSession {
+    val active = socialBridgeSession ?: throw problem("SocialSessionClosed")
+    if (active.token != generation) throw problem("SocialSessionClosed")
+    return active.session
+  }
+
+  private fun socialPickerFile(uri: String): java.nio.file.Path {
+    val parsed = try { URI(uri) } catch (_: Exception) { throw problem("SocialUnsafeMedia") }
+    if (parsed.scheme?.equals("file", ignoreCase = true) != true || parsed.rawAuthority != null ||
+      parsed.rawQuery != null || parsed.rawFragment != null || parsed.path.isNullOrEmpty())
+      throw problem("SocialUnsafeMedia")
+    val context = appContext.reactContext?.applicationContext ?: throw problem("ContextUnavailable")
+    val cache = try { context.cacheDir.toPath().toRealPath() } catch (_: Exception) { throw problem("SocialUnsafeMedia") }
+    val roots = listOf("ImagePicker", "DocumentPicker").mapNotNull { name ->
+      val expected = cache.resolve(name)
+      if (!Files.exists(expected, LinkOption.NOFOLLOW_LINKS)) return@mapNotNull null
+      val root = try { expected.toRealPath() } catch (_: Exception) { throw problem("SocialUnsafeMedia") }
+      if (root != expected || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw problem("SocialUnsafeMedia")
+      root
+    }
+    val requested = try { java.nio.file.Paths.get(parsed).toRealPath() } catch (_: Exception) { throw problem("SocialUnsafeMedia") }
+    if (roots.none { requested.parent == it }) throw problem("SocialUnsafeMedia")
+    return requested
+  }
+
+  private fun socialWindow(generation: String, id: String): SocialWindow {
+    val active = socialSession(generation)
+    return socialWindows.get(active.generation(), id) ?: throw problem("SocialWindowClosed")
+  }
+
+  private fun socialOpened(
+    generation: String,
+    active: SocialSession,
+    window: SocialWindow,
+    accessEpoch: Long,
+    cancellationId: String,
+    token: SocialCancellation,
+  ): Map<String, Any?> = synchronized(socialCancellationLock) {
+    try {
+      if (socialCancellations[cancellationId] !== token) throw problem("SocialCancelled")
+      socialSession(generation)
+      if (!socialMedia.isCurrent(active.generation(), accessEpoch)) throw problem("SocialSessionClosed")
+      val id = socialWindows.put(active.generation(), window) ?: throw problem("SocialSessionClosed")
       try {
-        owner.activate(account, storageKey, foreground, generation)
-      } finally {
-        storageKey.fill(0)
+        val snapshot = window.snapshotJson()
+        socialWindow(generation, id)
+        if (!socialMedia.isCurrent(active.generation(), accessEpoch)) throw problem("SocialSessionClosed")
+        mapOf("id" to id, "snapshot" to snapshot)
+      } catch (error: Throwable) {
+        socialWindows.remove(active.generation(), id)
+        throw error
       }
+    } catch (error: Throwable) {
+      window.closeWindow()
+      throw error
     }
   }
 
-  internal fun setSocialAuthorizationForNativeOwner(current: SocialSession, enabled: Boolean, unlocked: Boolean) {
-    socialOwner?.setAuthorization(current, enabled, unlocked)
+  private fun socialCancellation(id: String): SocialCancellation {
+    if (id.length !in 1..100) throw problem("SocialInvalidArgument")
+    val token = SocialCancellation()
+    if (socialCancellations.putIfAbsent(id, token) != null) throw problem("SocialCancellationInUse")
+    return token
   }
 
-  internal suspend fun <T> withSecurityAccount(key: String, work: suspend (Marmot) -> T): T = lifecycle.withLock {
-    protocol {
-      if (closingAccount || !downloadsForeground || signerAccount != key) throw problem("AccountClosed")
-      val kit = marmotRuntime ?: throw problem("AccountClosed")
-      requireEligibleAccount(kit, key)
-      work(kit)
-    }
+  private fun requireSocialJson(value: String, maximumBytes: Int) {
+    if (value.toByteArray(Charsets.UTF_8).size !in 2..maximumBytes || value.firstOrNull() != '{')
+      throw problem("SocialInvalidArgument")
+    try { JSONObject(value) } catch (_: Exception) { throw problem("SocialInvalidArgument") }
   }
+
+  private fun socialRevision(revision: WindowRevision) = mapOf(
+    "generation" to revision.generation.toString(), "sequence" to revision.sequence.toString(),
+  )
+
+  private suspend fun <T> socialProtocol(work: suspend () -> T): T = try {
+    work()
+  } catch (error: CancellationException) {
+    throw problem("SocialCancelled")
+  } catch (error: SocialException) {
+    throw problem("Social${error.javaClass.simpleName}")
+  } catch (error: CodedException) {
+    throw error
+  } catch (error: IllegalArgumentException) {
+    throw problem("SocialInvalidArgument")
+  } catch (error: Exception) {
+    throw problem("SocialNativeFailure")
+  }
+
+  internal suspend fun <T> withSecurityAccount(key: String, work: suspend (Marmot) -> T): T =
+    protocol { withSignerLease(key, action = work) }
 
   internal suspend fun accountIsUnlinked(key: String): Boolean {
     val (kit, unlinked) = lifecycle.withLock {
@@ -2173,7 +2654,10 @@ class BoopMarmotModule : Module() {
       unlinkedLocked().also { if (it) AttachmentHandoffProvider.retire(account) }
     }
     if (!unlinked) return@withContext false
-    runCatching { socialOwner?.retireIf(account) { lifecycle.withLock { unlinkedLocked() } } }
+    runCatching {
+      socialOwner?.retireIf(account) { lifecycle.withLock { unlinkedLocked() } }
+      if (lifecycle.withLock { unlinkedLocked() }) retireSocialBridgeAccount(account)
+    }
       .onFailure { Log.w("BoopMarmot", "Could not finish Social retirement after unlink", it) }
     lifecycle.withLock { unlinkedLocked() }
   }
@@ -2298,6 +2782,7 @@ class BoopMarmotModule : Module() {
   }
 
   companion object {
+    private val socialBridgeGeneration = AtomicLong()
     // Expo can create the next module while the previous module drains asynchronously.
     private val runtimeOwner = Mutex()
     private val HEX = Regex("[a-f0-9]{64}")

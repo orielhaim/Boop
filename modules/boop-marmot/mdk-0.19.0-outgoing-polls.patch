@@ -1,0 +1,124 @@
+diff --git a/crates/marmot-app/src/local_submissions.rs b/crates/marmot-app/src/local_submissions.rs
+--- a/crates/marmot-app/src/local_submissions.rs
++++ b/crates/marmot-app/src/local_submissions.rs
+@@ -104,6 +104,15 @@
+     /// An app-defined event kind (`send_custom_event`'s rules) instead of chat.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub custom_kind: Option<u64>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub poll: Option<LocalPoll>,
++}
++
++#[derive(Clone, Serialize, Deserialize)]
++pub(crate) struct LocalPoll {
++    pub options: Vec<String>,
++    pub multiple: bool,
++    pub ends_at: Option<u64>,
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -136,7 +145,19 @@
+         .map_err(|_| AppError::InvalidAppMessagePayload("invalid local submission request".into()))
+     }
+     pub(crate) fn intent(&self) -> AppMessageIntent {
+-        if let Some(kind) = self.custom_kind {
++        if let Some(poll) = &self.poll {
++            AppMessageIntent::Poll {
++                question: self.content.clone(),
++                options: poll.options.clone(),
++                poll_type: if poll.multiple {
++                    cgka_traits::PollType::MultipleChoice
++                } else {
++                    cgka_traits::PollType::SingleChoice
++                },
++                ends_at: poll.ends_at,
++                message_tags: self.tags.clone(),
++            }
++        } else if let Some(kind) = self.custom_kind {
+             AppMessageIntent::Custom {
+                 kind,
+                 tags: self.tags.clone(),
+diff --git a/crates/marmot-app/src/runtime/local_submissions.rs b/crates/marmot-app/src/runtime/local_submissions.rs
+--- a/crates/marmot-app/src/runtime/local_submissions.rs
++++ b/crates/marmot-app/src/runtime/local_submissions.rs
+@@ -388,6 +388,43 @@
+                 content,
+                 tags,
+                 custom_kind: Some(kind),
++                ..Default::default()
++            },
++            None,
++            None,
++        )
++        .await
++    }
++
++    /// Admit a poll through the same durable lane as ordinary messages.
++    #[allow(clippy::too_many_arguments)]
++    pub async fn submit_poll(
++        &self,
++        account: &str,
++        group: &GroupId,
++        question: String,
++        options: Vec<String>,
++        multiple: bool,
++        ends_at: Option<u64>,
++        client_token: String,
++    ) -> Result<crate::LocalSendAcceptance, AppError> {
++        use sha2::{Digest, Sha256};
++        let mut hash = Sha256::new();
++        hash.update(b"boop.outgoing.poll.nonce.v1");
++        hash.update(client_token.as_bytes());
++        let nonce = hex::encode(hash.finalize());
++        self.submit_local_message(
++            account,
++            group,
++            client_token,
++            LocalMessageRequest {
++                content: question,
++                tags: vec![vec!["boop-event-nonce".into(), nonce]],
++                poll: Some(crate::local_submissions::LocalPoll {
++                    options,
++                    multiple,
++                    ends_at,
++                }),
+                 ..Default::default()
+             },
+             None,
+diff --git a/crates/marmot-uniffi/src/commands/message.rs b/crates/marmot-uniffi/src/commands/message.rs
+--- a/crates/marmot-uniffi/src/commands/message.rs
++++ b/crates/marmot-uniffi/src/commands/message.rs
+@@ -366,6 +366,33 @@
+         Ok(summary.into())
+     }
+ 
++    /// Durably admit a poll before transport publication.
++    #[allow(clippy::too_many_arguments)]
++    pub async fn create_poll_with_client_token(
++        &self,
++        account_ref: String,
++        group_id_hex: String,
++        question: String,
++        options: Vec<String>,
++        multiple: bool,
++        ends_at: Option<u64>,
++        client_token: String,
++    ) -> Result<super::local_submissions::LocalSendAcceptanceFfi, MarmotKitError> {
++        Ok(self
++            .runtime
++            .submit_poll(
++                &account_ref,
++                &group_id_from_hex(&group_id_hex)?,
++                question,
++                options,
++                multiple,
++                ends_at,
++                client_token,
++            )
++            .await?
++            .into())
++    }
++
+     /// Create a poll with reply (`e`), NIP-22 (`E`, `K`, `P`), or effect tags.
+     /// Rejects `imeta`, `option`, `polltype`, `endsAt`, and `response` context tags.
+     /// Generated poll tags plus context tags must total at most 32.

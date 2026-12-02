@@ -31,7 +31,8 @@ const REMOTE_BUDGET: Duration = Duration::from_secs(4);
 static WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{L}\p{M}\p{N}_]+").expect("Unicode word pattern"));
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SearchScope {
     All,
     Posts,
@@ -54,14 +55,15 @@ pub struct SearchRequest {
     pub remote_relays: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct SearchObservation {
     /// True when this event matched the local search before relay queries started.
     pub matched_locally: bool,
     pub remote_relays: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SearchHit {
     Post {
         post: Box<PostView>,
@@ -73,7 +75,7 @@ pub enum SearchHit {
     },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct LocalSearchCoverage {
     pub native_text_limited: bool,
     pub native_profiles_limited: bool,
@@ -82,7 +84,7 @@ pub struct LocalSearchCoverage {
     pub result_limit_reached: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct SearchRelayCoverage {
     pub relay_url: String,
     pub state: CoverageState,
@@ -90,7 +92,7 @@ pub struct SearchRelayCoverage {
     pub invalid_or_irrelevant: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub local_coverage: LocalSearchCoverage,

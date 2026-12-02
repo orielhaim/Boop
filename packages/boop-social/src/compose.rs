@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use nostr::nips::nip10::TextNoteReplyBuilder;
 use nostr::nips::nip18::{Nip18Tag, RepostBuilder};
@@ -7,12 +7,15 @@ use nostr::nips::nip25::ReactionBuilder;
 use nostr::nips::nip30::Nip30Tag;
 use nostr::prelude::{
     Coordinate, Event, EventBuilder, Filter, FinalizeUnsignedEvent, IntoEventBuilder, Kind,
-    PublicKey, Tag,
+    PublicKey, Tag, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::presentation::{ReadView, Target, post_kind, reply_references};
+use crate::presentation::{
+    ReadView, Target, post_kind, reaction_label, reaction_target, reference_filters,
+    reply_references,
+};
 use crate::runtime::Operation;
 use crate::storage::{AccountStore, private_error};
 use crate::{
@@ -45,11 +48,26 @@ pub enum DraftContent {
         post: PostComposition,
         target: ContentTarget,
     },
+    Poll {
+        poll: crate::polls::PollComposition,
+    },
+    Article {
+        article: ArticleComposition,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct ArticleComposition {
+    pub identifier: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, uniffi::Record)]
 pub struct LocalDraft {
     pub id: String,
+    #[serde(serialize_with = "crate::browsing::decimal")]
     pub revision: u64,
     pub updated_at: i64,
     pub content: DraftContent,
@@ -62,7 +80,7 @@ pub struct DraftSummary {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum SocialReaction {
     Like,
     Dislike,
@@ -75,7 +93,7 @@ pub enum SocialReaction {
     },
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, Debug, uniffi::Record, serde::Serialize)]
 pub struct ProfileView {
     pub profile: ProfileSummary,
     pub relationship: GraphRelationship,
@@ -86,6 +104,7 @@ pub struct ProfileView {
 pub enum ProfileLookup {
     CacheOnly,
     Refresh,
+    RefreshWithFollowers,
 }
 
 enum Action {
@@ -171,14 +190,29 @@ fn text_and_tags(post: &PostComposition) -> Result<(String, Vec<Tag>), SocialErr
 impl DraftContent {
     fn encode(&self) -> Result<String, SocialError> {
         match self {
-            Self::Post { post } => text_and_tags(post)?,
+            Self::Post { post } => {
+                text_and_tags(post)?;
+            }
             Self::Reply { post, parent }
             | Self::Quote {
                 post,
                 target: parent,
             } => {
                 Target::parse(parent)?;
-                text_and_tags(post)?
+                text_and_tags(post)?;
+            }
+            Self::Poll { poll } => poll.check_draft()?,
+            Self::Article { article } => {
+                if article.identifier.len() > 180
+                    || article.title.len() > 512
+                    || article
+                        .summary
+                        .as_ref()
+                        .is_some_and(|summary| summary.len() > 1024)
+                    || article.text.len() > crate::config::MAX_NOTE_BYTES
+                {
+                    return Err(SocialError::InvalidEvent);
+                }
             }
         };
         serde_json::to_string(self).map_err(|_| SocialError::InvalidEvent)
@@ -233,10 +267,34 @@ fn reply_builder(
 }
 
 fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, SocialError> {
+    if let DraftContent::Article { article } = content {
+        if !crate::lists::safe_text(&article.identifier, 180)
+            || !crate::lists::safe_text(&article.title, 512)
+            || article.text.trim().is_empty()
+        {
+            return Err(SocialError::InvalidEvent);
+        }
+        let mut article_builder = EventBuilder::new(Kind::from(30023u16), article.text)
+            .tag(Tag::identifier(article.identifier))
+            .tag(
+                Tag::parse(["title".to_owned(), article.title])
+                    .map_err(|_| SocialError::InvalidEvent)?,
+            );
+        if let Some(summary) = article.summary.filter(|value| !value.trim().is_empty()) {
+            article_builder = article_builder.tag(
+                Tag::parse(["summary".to_owned(), summary])
+                    .map_err(|_| SocialError::InvalidEvent)?,
+            );
+        }
+        return Ok(article_builder);
+    }
     let post = match &content {
         DraftContent::Post { post }
         | DraftContent::Reply { post, .. }
         | DraftContent::Quote { post, .. } => post,
+        DraftContent::Poll { .. } | DraftContent::Article { .. } => {
+            return Err(SocialError::InvalidEvent);
+        }
     };
     let (text, tags) = text_and_tags(post)?;
     let builder = match content {
@@ -268,6 +326,9 @@ fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, S
             EventBuilder::new(Kind::TextNote, text)
                 .tag(quote)
                 .tag(Tag::public_key(event.pubkey))
+        }
+        DraftContent::Poll { .. } | DraftContent::Article { .. } => {
+            return Err(SocialError::InvalidEvent);
         }
     };
     Ok(builder.tags(tags))
@@ -338,6 +399,131 @@ pub(crate) fn interaction_view<'a>(
 }
 
 impl SocialSession {
+    pub(crate) async fn set_like(
+        self: Arc<Self>,
+        token: String,
+        target: ContentTarget,
+        liked: bool,
+        previous: Option<String>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Option<Publication>, SocialError> {
+        let request = serde_json::to_string(&("set_like", &target, liked, &previous))
+            .map_err(|_| SocialError::InvalidEvent)?;
+        self.run(
+            cancellation,
+            move |session, operation, network| async move {
+                if let Some(receipt) = session
+                    .with_store(&operation, |store| {
+                        publication::status_for_request(&store.private, &token, &request)
+                    })
+                    .await?
+                {
+                    return Ok(Some(receipt));
+                }
+                session.ensure_blocks(&operation).await?;
+                let account = session.account_signer()?.account;
+                let parsed = Target::parse(&target)?;
+                let prepared = session
+                    .with_store(&operation, |store| {
+                        let prior = match previous.as_deref() {
+                            Some(token) => publication::signed_for_token(&store.private, token)?
+                                .filter(|event| event.pubkey == account),
+                            None => None,
+                        };
+                        let mut destinations = BTreeSet::new();
+                        if let Some(token) = previous.as_deref()
+                            && prior
+                                .as_ref()
+                                .is_some_and(|event| event.kind == Kind::Reaction)
+                            && !liked
+                            && let Some(receipt) = publication::status(&store.private, token)?
+                        {
+                            destinations.extend(receipt.relays.into_iter().map(|relay| relay.url));
+                        }
+                        let read = interaction_view(store, account, &operation)?;
+                        let post = read_target(&read, &parsed)?;
+
+                        let aliases = Target::aliases(&post).collect::<Vec<_>>();
+                        let filters =
+                            reference_filters(aliases.iter(), &[('e', &[7]), ('a', &[7])])
+                                .into_iter()
+                                .map(|filter| filter.author(account))
+                                .collect::<Vec<_>>();
+                        let (mut events, _) = read.read_related(&filters, 64)?;
+                        let is_like = |event: &Event| {
+                            event.kind == Kind::Reaction
+                                && event.pubkey == account
+                                && reaction_target(event)
+                                    .is_some_and(|reference| reference.matches(&post))
+                                && reaction_label(event).is_some_and(|label| label.text == "❤️")
+                        };
+                        events.retain(is_like);
+                        let deletion = prior
+                            .as_ref()
+                            .filter(|event| event.kind == Kind::EventDeletion);
+                        if liked {
+                            let withdrawn = read.withdrawals(&events.iter().collect::<Vec<_>>())?;
+                            if deletion.is_none()
+                                && events.iter().any(|event| !withdrawn.contains(&event.id))
+                            {
+                                return Ok(None);
+                            }
+                            // Reusing a timestamp can recreate an already withdrawn reaction ID.
+                            let created = events
+                                .iter()
+                                .chain(deletion)
+                                .map(|event| event.created_at.as_secs().saturating_add(1))
+                                .fold(Timestamp::now().as_secs(), u64::max);
+                            let builder = ReactionBuilder::new(&post, "+")
+                                .into_event_builder()
+                                .custom_created_at(Timestamp::from_secs(created));
+                            return Ok(Some((builder.finalize_unsigned(account), BTreeSet::new())));
+                        }
+                        if let Some(event) = prior.filter(is_like) {
+                            events.push(event);
+                        } else {
+                            destinations.clear();
+                        }
+                        let withdrawn = read.withdrawals(&events.iter().collect::<Vec<_>>())?;
+                        let created = events
+                            .iter()
+                            .map(|event| event.created_at.as_secs())
+                            .fold(Timestamp::now().as_secs(), u64::max);
+                        let ids = events
+                            .into_iter()
+                            .map(|event| event.id)
+                            .filter(|id| !withdrawn.contains(id))
+                            .collect::<BTreeSet<_>>();
+                        if ids.is_empty() {
+                            return Ok(None);
+                        }
+                        let tags = ids.into_iter().map(Tag::event);
+                        let builder = EventBuilder::new(Kind::EventDeletion, "")
+                            .tags(tags)
+                            .custom_created_at(Timestamp::from_secs(created))
+                            .tag(Tag::parse(["k", "7"]).map_err(|_| SocialError::InvalidEvent)?);
+                        Ok(Some((builder.finalize_unsigned(account), destinations)))
+                    })
+                    .await?;
+                let Some((unsigned, destinations)) = prepared else {
+                    return Ok(None);
+                };
+                crate::protocol::validate_unsigned(&unsigned)?;
+                let receipt = if destinations.is_empty() {
+                    session
+                        .enqueue_with_discovery(&network, &operation, &token, &request, &unsigned)
+                        .await?
+                } else {
+                    session
+                        .enqueue_to(&operation, &token, &request, &unsigned, destinations)
+                        .await?
+                };
+                Ok(Some(receipt))
+            },
+        )
+        .await
+    }
+
     async fn publish_action(
         self: Arc<Self>,
         token: String,
@@ -358,19 +544,47 @@ impl SocialSession {
                 }
                 session.ensure_blocks(&operation).await?;
                 let account = session.account_signer()?.account;
-                let unsigned = session
+                let (unsigned, destinations) = session
                     .with_store(&operation, |store| {
                         let action = action(&store.private)?;
-                        let unsigned =
-                            build(&interaction_view(store, account, &operation)?, action)?
-                                .finalize_unsigned(account);
+                        let (unsigned, destinations) =
+                            if let Action::Compose(DraftContent::Poll { poll }) = action {
+                                interaction_view(store, account, &operation)?;
+                                let relays = crate::routing::relays(&store.private)?
+                                    .into_iter()
+                                    .filter(|relay| relay.write)
+                                    .map(|relay| relay.url)
+                                    .take(crate::polls::MAX_RELAYS)
+                                    .collect::<Vec<_>>();
+                                if relays.is_empty() {
+                                    return Err(SocialError::InvalidConfiguration);
+                                }
+                                let (poll, destinations) =
+                                    poll.build(relays, session.options.allow_loopback_relay)?;
+                                if poll.ends_at.is_some_and(|ends| ends <= Timestamp::now()) {
+                                    return Err(SocialError::InvalidEvent);
+                                }
+                                (poll.finalize_unsigned(account), Some(destinations))
+                            } else {
+                                (
+                                    build(&interaction_view(store, account, &operation)?, action)?
+                                        .finalize_unsigned(account),
+                                    None,
+                                )
+                            };
                         crate::protocol::validate_unsigned(&unsigned)?;
-                        Ok(unsigned)
+                        Ok((unsigned, destinations))
                     })
                     .await?;
-                session
-                    .enqueue_with_discovery(&network, &operation, &token, &request, &unsigned)
-                    .await
+                if let Some(destinations) = destinations {
+                    session
+                        .enqueue_to(&operation, &token, &request, &unsigned, destinations)
+                        .await
+                } else {
+                    session
+                        .enqueue_with_discovery(&network, &operation, &token, &request, &unsigned)
+                        .await
+                }
             },
         )
         .await
@@ -410,7 +624,7 @@ impl SocialSession {
                     .with_store(&operation, |store| check_visibility(store))
                     .await?;
                 let mut relay_coverage = Vec::new();
-                if matches!(lookup, ProfileLookup::Refresh) {
+                if !matches!(lookup, ProfileLookup::CacheOnly) {
                     let routes = session
                         .with_store(&operation, |store| {
                             crate::routing::Routing::load(store, &[author])
@@ -426,18 +640,41 @@ impl SocialSession {
                     let filter = Filter::new()
                         .author(author)
                         .kinds([Kind::Metadata, Kind::ContactList]);
-                    relay_coverage = crate::sync::read_interactive(
+                    let profile = crate::sync::read_interactive(
                         &session,
                         &network,
                         targets.into_keys(),
-                        &[filter],
+                        std::slice::from_ref(&filter),
                         &operation,
-                    )
-                    .await;
+                    );
+                    if matches!(lookup, ProfileLookup::RefreshWithFollowers) {
+                        let followers = Filter::new()
+                            .kind(Kind::ContactList)
+                            .pubkey(author)
+                            .limit(128);
+                        let (profile_coverage, follower_coverage) = tokio::join!(
+                            profile,
+                            crate::sync::read_interactive(
+                                &session,
+                                &network,
+                                routes.public_sample_relays(2).map(str::to_owned),
+                                std::slice::from_ref(&followers),
+                                &operation
+                            )
+                        );
+                        relay_coverage = profile_coverage;
+                        relay_coverage.extend(follower_coverage);
+                    } else {
+                        relay_coverage = profile.await;
+                    }
                 }
                 session
                     .with_store(&operation, |store| {
                         check_visibility(store)?;
+                        let hidden_authors = store
+                            .moderation
+                            .hidden_authors()
+                            .ok_or(SocialError::ModerationUnavailable)?;
                         let (read, graph) = graph::read_graph(
                             store,
                             account,
@@ -453,7 +690,13 @@ impl SocialSession {
                         };
                         Ok(ProfileView {
                             profile: crate::presentation::profile(author, metadata.as_ref()),
-                            relationship: graph.relationship(&read, author, account)?,
+                            relationship: graph.relationship(
+                                &read,
+                                author,
+                                account,
+                                Some(&hidden_authors),
+                                &operation,
+                            )?,
                             relay_coverage,
                         })
                     })
@@ -582,6 +825,33 @@ impl SocialSession {
         }).await
     }
 
+    pub(crate) async fn editor_drafts(self: Arc<Self>) -> Result<Vec<LocalDraft>, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session
+                    .with_store(&operation, |store| {
+                        let mut query = store
+                            .private
+                            .prepare_cached(
+                                "SELECT id FROM social_drafts ORDER BY updated_at DESC, id",
+                            )
+                            .map_err(private_error)?;
+                        let ids = query
+                            .query_map([], |row| row.get::<_, String>(0))
+                            .map_err(private_error)?;
+                        ids.map(|id| {
+                            read_draft(&store.private, &id.map_err(private_error)?)?
+                                .ok_or(SocialError::PrivateStorage)
+                        })
+                        .collect()
+                    })
+                    .await
+            },
+        )
+        .await
+    }
+
     pub async fn update_draft(
         self: Arc<Self>,
         id: String,
@@ -598,6 +868,9 @@ impl SocialSession {
                             read_draft(&store.private, &id)?.ok_or(SocialError::DraftNotFound)?;
                         if previous.revision != expected_revision {
                             return Err(SocialError::DraftConflict);
+                        }
+                        if previous.content == content {
+                            return Ok(previous);
                         }
                         let revision = previous
                             .revision

@@ -22,6 +22,7 @@ import { ActivityIndicator, AppState, Modal, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
+import { ReservedRegionsProvider } from "react-native-reserved-regions";
 import { CallIndicator } from "@/components/calls/call-indicator";
 import { DeviceBadge } from "@/components/devices/presentation";
 import { DeviceSecurityBanner } from "@/components/devices/security-banner";
@@ -51,7 +52,6 @@ import { Onboarding } from "@/components/onboarding";
 import { IdentityMismatchError } from "@/core/identity";
 import { LocalContext, type LocalServices } from "@/services/local-context";
 import {
-  callNavigationKeys,
   defaultFavoritesDisplay,
   favoritesDisplayKey,
   favoritesDisplays,
@@ -110,12 +110,6 @@ function Boot() {
           favoritesDisplay:
             favoritesDisplays.find((item) => item === favoritesDisplay) ??
             defaultFavoritesDisplay,
-          separateCallsTab:
-            preference(result.db, callNavigationKeys.separateTab) === "on",
-          defaultScreen:
-            preference(result.db, callNavigationKeys.defaultScreen) === "calls"
-              ? "calls"
-              : "chats",
         });
         setStartup({ phase: "loaded", data: result });
       })
@@ -435,10 +429,9 @@ function ProtectedApplication({ data }: { data: LocalServices }) {
   const direction = directionFor(resolveLanguage(i18n.resolvedLanguage));
   const { colors, reduceMotion } = useTheme();
   const { db, calling, lock } = data;
-  const chatsEnabled = useSyncExternalStore(
-    data.chatPreferences.subscribe,
-    data.chatPreferences.enabled,
-  );
+  const {
+    enabled: { chats: chatsEnabled, calls: callsEnabled },
+  } = useSyncExternalStore(data.features.subscribe, data.features.getSnapshot);
   const state = useSyncExternalStore(lock.subscribe, lock.getState);
   const callActive = useSyncExternalStore(
     (listener) => calling.store.subscribe(listener),
@@ -532,7 +525,7 @@ function ProtectedApplication({ data }: { data: LocalServices }) {
             key={data.identity.publicKey}
             obscured={obscured}
           >
-            <View
+            <ReservedRegionsProvider
               style={[styles.root, { direction }, obscured && styles.obscured]}
               pointerEvents={obscured ? "none" : "auto"}
               accessibilityElementsHidden={obscured}
@@ -552,10 +545,16 @@ function ProtectedApplication({ data }: { data: LocalServices }) {
                   name="(messenger)"
                   options={{ headerShown: false }}
                 />
-                <Stack.Screen
-                  name="call/[key]"
-                  options={{ headerShown: false, presentation: "card" }}
-                />
+                <Stack.Protected guard={callsEnabled}>
+                  <Stack.Screen
+                    name="call/[key]"
+                    options={{ headerShown: false, presentation: "card" }}
+                  />
+                  <Stack.Screen
+                    name="dial-address"
+                    options={{ headerShown: false, presentation: "modal" }}
+                  />
+                </Stack.Protected>
                 <Stack.Screen
                   name="scan"
                   options={{
@@ -563,13 +562,9 @@ function ProtectedApplication({ data }: { data: LocalServices }) {
                     presentation: "modal",
                   }}
                 />
-                <Stack.Screen
-                  name="dial-address"
-                  options={{ headerShown: false, presentation: "modal" }}
-                />
               </Stack>
-              {!obscured && <CallIndicator />}
-            </View>
+              {!obscured && callsEnabled && <CallIndicator />}
+            </ReservedRegionsProvider>
           </IdentitySheetProvider>
         </LocaleProvider>
       </MarmotChatLists>

@@ -695,6 +695,20 @@ async fn committed_notifications_use_host_blocks_and_persist_read_state(root: Te
         state.blocked = vec![blocked.public_key().to_hex()];
     });
     let session = enable(&engine, &signer).await;
+    let alerts = |enabled| match enabled {
+        Some(enabled) => {
+            serde_json::json!({"kind":"set_notification_device_alerts","enabled":enabled})
+        }
+        None => serde_json::json!({"kind":"notification_device_alerts"}),
+    };
+    assert_eq!(
+        session
+            .clone()
+            .action_json(alerts(None).to_string(), SocialCancellation::new())
+            .await
+            .unwrap(),
+        "false"
+    );
     let mention = |keys: &Keys, content| {
         keys.sign_event(UnsignedEvent::new(
             keys.public_key(),
@@ -706,6 +720,23 @@ async fn committed_notifications_use_host_blocks_and_persist_read_state(root: Te
         .unwrap()
     };
     let withheld = mention(&blocked, "suppressed");
+    let before_opt_in = mention(&other, "hello while alerts were off");
+    session
+        .clone()
+        .ingest_event(before_opt_in.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let page = session.clone().notifications(10, None).await.unwrap();
+    assert_eq!(page.notifications.len(), 1);
+    assert!(signer.delivered.borrow().is_empty());
+    assert_eq!(
+        session
+            .clone()
+            .action_json(alerts(Some(true)).to_string(), SocialCancellation::new())
+            .await
+            .unwrap(),
+        "true"
+    );
     let visible = mention(&other, "hello");
     let mut observed = signer.delivered.subscribe();
     for event in [&withheld, &visible, &visible] {
@@ -725,12 +756,14 @@ async fn committed_notifications_use_host_blocks_and_persist_read_state(root: Te
     .unwrap();
     assert_eq!(observed.borrow().len(), 1);
     let page = session.clone().notifications(10, None).await.unwrap();
-    assert_eq!(page.notifications.len(), 1);
-    assert_eq!(
-        page.notifications[0].kind,
-        boop_social::NotificationKind::Mention
-    );
-    assert!(!page.notifications[0].read);
+    assert_eq!(page.notifications.len(), 2);
+    let item = page
+        .notifications
+        .iter()
+        .find(|item| item.id == id)
+        .unwrap();
+    assert_eq!(item.kind, boop_social::NotificationKind::Mention);
+    assert!(!item.read);
     session
         .clone()
         .mark_notifications_read(vec![id.clone()])
@@ -739,9 +772,22 @@ async fn committed_notifications_use_host_blocks_and_persist_read_state(root: Te
     engine.clone().retire(session.generation()).await.unwrap();
     let reopened = enable(&engine, &signer).await;
     let page = reopened.clone().notifications(10, None).await.unwrap();
-    assert_eq!(page.notifications.len(), 1);
-    assert_eq!(page.notifications[0].id, id);
-    assert!(page.notifications[0].read);
+    assert_eq!(page.notifications.len(), 2);
+    assert!(
+        page.notifications
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap()
+            .read
+    );
+    assert_eq!(
+        reopened
+            .clone()
+            .action_json(alerts(None).to_string(), SocialCancellation::new())
+            .await
+            .unwrap(),
+        "true"
+    );
     assert_eq!(observed.borrow().len(), 1);
     let window = reopened
         .clone()
@@ -755,7 +801,7 @@ async fn committed_notifications_use_host_blocks_and_persist_read_state(root: Te
         .await
         .unwrap();
     let first = window.snapshot().unwrap();
-    assert_eq!(first.posts[0].id, id);
+    assert!(first.posts.iter().any(|post| post.id == id));
     signer.blocked.send_modify(|state| {
         state.revision += 1;
         state.mute_list = Some(boop_social::HostMuteList {

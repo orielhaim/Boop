@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useRef,
   useState,
   type ForwardedRef,
   type ReactNode,
@@ -47,6 +48,8 @@ export type GlassSheetContentProps = ViewProps & {
   children?: ReactNode;
   /** Names the close button for assistive tech. Defaults to "Close sheet". */
   closeLabel?: string;
+  showCloseButton?: boolean;
+  onDismiss?: () => void;
   /**
    * The edge the sheet slides in from. Left and right follow the layout direction, so a left
    * sheet opens from the right in a right-to-left layout. Defaults to bottom.
@@ -101,6 +104,7 @@ type SheetLayerProps = GlassSheetContentProps & {
 function SheetLayer({
   children,
   closeLabel,
+  showCloseButton = true,
   onClose,
   onHidden,
   open,
@@ -292,14 +296,16 @@ function SheetLayer({
               </View>
             ) : null}
             {children}
-            <ModalLayerCloseButton
-              label={closeLabel ?? t("common:closeSheet")}
-              onPress={onClose}
-              style={{
-                end: padding.paddingEnd - EDGE,
-                top: padding.paddingTop - EDGE,
-              }}
-            />
+            {showCloseButton ? (
+              <ModalLayerCloseButton
+                label={closeLabel ?? t("common:closeSheet")}
+                onPress={onClose}
+                style={{
+                  end: padding.paddingEnd - EDGE,
+                  top: padding.paddingTop - EDGE,
+                }}
+              />
+            ) : null}
           </GlassSurface>
         </Animated.View>
       </View>
@@ -311,11 +317,19 @@ function SheetLayer({
 export const GlassSheetContent = forwardRef<
   ComponentRef<typeof View>,
   GlassSheetContentProps
->(({ side = "bottom", ...props }, ref) => {
+>(({ side = "bottom", onDismiss, ...props }, ref) => {
   const { open, setOpen } = useModalLayer("GlassSheetContent", "GlassSheet");
   const { preferences } = useGlassTheme();
   const [present, hide] = useLayerPresence(open, preferences.reduceMotion);
   const close = useCallback(() => setOpen(false), [setOpen]);
+  const dismissed = useEffectEvent(() => onDismiss?.());
+  const wasPresent = useRef(present);
+
+  useEffect(() => {
+    const finished = wasPresent.current && !present;
+    wasPresent.current = present;
+    if (finished) dismissed();
+  }, [present]);
 
   return (
     <ModalLayerHost onRequestClose={close} present={present}>

@@ -82,6 +82,8 @@ Shapes have a top-left origin in layout points. Rotation is in radians around th
 
 `mergeSmoothness` is a smoothing radius in points. For two mirrored contours, a gap smaller than half the radius can close. Larger values also soften the neck. Animating shape size, pose, radius, material and light from one derived value keeps them aligned. The two optical backends share the shader source. Android clamps lengths, light intensity and color controls at the renderer boundary.
 
+`SkiaLiquidAbsorption` from `react-native-liquid-engine/skia` takes an authorized texture, source and sink bounds in overlay coordinates, and shared progress in the range 0–1. Android can also bind a prepared PNG to the native scroll view. That path samples the offset during the window draw and runs the same shader as Skia, so the avatar and scroll view present together. Decreasing progress retraces the same geometry. The caller owns texture preparation, layout measurement and reduced-motion behavior.
+
 ## Backend and resource ownership
 
 | Backend           | Source                                                                                                                                               | Limits                                                                                                                     |

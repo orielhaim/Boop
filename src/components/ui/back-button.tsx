@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { Pressable, type StyleProp, type ViewStyle } from "react-native";
+import { Pressable, View, type StyleProp, type ViewStyle } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
@@ -7,6 +7,7 @@ import {
   type SurfaceElevation,
 } from "@/components/glassyui/glass-surface";
 import { Icon, tapFeedback } from "@/components/ui/kit";
+import type { IconName } from "@/components/ui/icon";
 import { directionFor, resolveLanguage } from "@/i18n";
 import { space, useTheme } from "@/theme";
 
@@ -21,7 +22,37 @@ export function GlassBackIcon({
   elevation?: SurfaceElevation;
   lensTint?: string;
 }) {
+  return (
+    <GlassHeaderIcon
+      icon="back"
+      color={color}
+      elevation={elevation}
+      lensTint={lensTint}
+    />
+  );
+}
+
+export function GlassHeaderIcon({
+  icon,
+  color,
+  elevation,
+  lensTint,
+  grouped = false,
+}: {
+  icon: IconName;
+  color?: string;
+  elevation?: SurfaceElevation;
+  lensTint?: string;
+  grouped?: boolean;
+}) {
   const { colors } = useTheme();
+  const glyph = <Icon name={icon} size={21} color={color ?? colors.text} />;
+  if (grouped)
+    return (
+      <View pointerEvents="none" style={styles.circle}>
+        {glyph}
+      </View>
+    );
   return (
     <GlassSurface
       preset="control"
@@ -30,7 +61,7 @@ export function GlassBackIcon({
       pointerEvents="none"
       style={styles.circle}
     >
-      <Icon name="back" size={21} color={color ?? colors.text} />
+      {glyph}
     </GlassSurface>
   );
 }

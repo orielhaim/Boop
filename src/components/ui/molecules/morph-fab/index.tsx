@@ -37,16 +37,17 @@ export function MorphFab(
     closeLabel: string;
     trigger: ReactNode;
     rtl: boolean;
+    interactive: boolean;
   } & (
     | { mode: "menu"; actions: readonly FabAction[] }
     | { mode: "action"; onPress: () => void }
   ),
 ) {
-  const { label, closeLabel, trigger, rtl, mode } = props;
+  const { label, closeLabel, trigger, rtl, mode, interactive } = props;
   const actions = props.mode === "menu" ? props.actions : noActions;
   const { colors, reduceMotion } = useTheme();
   const [openMenu, setOpenMenu] = useState<string | null>(null);
-  const open = mode === "menu" && openMenu === label;
+  const open = interactive && mode === "menu" && openMenu === label;
   if (openMenu !== null && !open) setOpenMenu(null);
   const progress = useSharedValue(0);
   const geo = buildGeo({
@@ -116,6 +117,7 @@ export function MorphFab(
           ))}
           <Pressable
             accessibilityRole="button"
+            disabled={!interactive}
             accessibilityLabel={open ? closeLabel : label}
             accessibilityState={
               mode === "menu" ? { expanded: open } : undefined

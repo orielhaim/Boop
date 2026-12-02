@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use futures::StreamExt;
 use nostr::prelude::{Event, Filter, Kind};
 use nostrdb::SubscriptionStream;
@@ -85,7 +87,10 @@ impl SocialSession {
             Write::Committed(event) => (event, true),
             Write::Pending(mut stream) => {
                 let unconfirmed = |error| match error {
-                    SocialError::Deadline => SocialError::CommitUnconfirmed,
+                    SocialError::Deadline => {
+                        self.public_write_stalled.store(true, Ordering::Release);
+                        SocialError::CommitUnconfirmed
+                    }
                     error => error,
                 };
                 operation

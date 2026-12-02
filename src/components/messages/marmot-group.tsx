@@ -70,7 +70,7 @@ import { contactByKey } from "@/db/queries";
 import { contacts } from "@/db/schema";
 import { namespaces, resolveLanguage } from "@/i18n";
 import { formatDateTime, isolateText } from "@/i18n/format";
-import { useLocal } from "@/services/local-context";
+import { useFeatureEnabled, useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
 import { conversationRoute } from "./marmot-inbox";
 import { useChatClock, useMuteDuration } from "./chat-mute";
@@ -136,6 +136,7 @@ export function NewMarmotGroup() {
   const dialog = useDialog();
   const {
     db,
+    features,
     identity,
     marmotSession,
     privacy,
@@ -212,7 +213,7 @@ export function NewMarmotGroup() {
     if (status === "creating") return;
     if (status === "idle" && canReturnToPeople) setStep("people");
     else if (router.canGoBack()) router.back();
-    else router.replace("/");
+    else router.replace("/chats");
   }
 
   function openDetails() {
@@ -250,6 +251,7 @@ export function NewMarmotGroup() {
       await marmotSession.ready();
       if (
         !isCurrent() ||
+        !features.getSnapshot().enabled.chats ||
         lock.getState().locked ||
         AppState.currentState !== "active"
       )
@@ -274,9 +276,10 @@ export function NewMarmotGroup() {
       if (!isCurrent()) return;
       if (result.createdAt)
         chatPreferences.recordGroupCreation(group, result.createdAt);
+      if (!features.getSnapshot().enabled.chats) return;
       setStatus("created");
       const openGroup = () => {
-        if (!isCurrent()) return;
+        if (!isCurrent() || !features.getSnapshot().enabled.chats) return;
         disablePrevention();
         router.replace(conversationRoute(group));
       };
@@ -582,6 +585,7 @@ export function MarmotGroupDetailsScreen({
   morph?: string;
 }) {
   const { t, i18n } = useTranslation(namespaces);
+  const callsEnabled = useFeatureEnabled("calls");
   const dialog = useDialog();
   const chooseMuteDuration = useMuteDuration();
   const { colors } = useTheme();
@@ -684,7 +688,7 @@ export function MarmotGroupDetailsScreen({
   const isGroup = details?.kind !== "direct";
   const groupCalls = useGroupCallWindow(
     id,
-    focused && member && isGroup && !editing && !state.error,
+    callsEnabled && focused && member && isGroup && !editing && !state.error,
   );
   const canReadDeviceActivation = Boolean(
     focused &&
@@ -1045,18 +1049,22 @@ export function MarmotGroupDetailsScreen({
           </View>
         }
       >
-        <MarmotActiveCall
-          group={id}
-          discovery={groupCalls}
-          enabled={Boolean(ready && member)}
-          members={details?.members}
-          canStart={
-            details?.lifecycle === "stable" &&
-            !details.pendingLeave &&
-            !details.disbanding
-          }
-          profile={({ shortcut, status }) => pages(shortcut, status)}
-        />
+        {callsEnabled ? (
+          <MarmotActiveCall
+            group={id}
+            discovery={groupCalls}
+            enabled={Boolean(ready && member)}
+            members={details?.members}
+            canStart={
+              details?.lifecycle === "stable" &&
+              !details.pendingLeave &&
+              !details.disbanding
+            }
+            profile={({ shortcut, status }) => pages(shortcut, status)}
+          />
+        ) : (
+          pages()
+        )}
       </Screen>
     );
   }
@@ -1635,7 +1643,7 @@ export function MarmotGroupDetailsScreen({
                     }
                     if (isCurrent()) {
                       chatPreferences.clearGroupCreation(id);
-                      if (!lock.getState().locked) router.dismissTo("/");
+                      if (!lock.getState().locked) router.dismissTo("/chats");
                     }
                   },
                   false,
@@ -1918,7 +1926,8 @@ export function MarmotGroupDetailsScreen({
                         }
                         if (isCurrent()) {
                           chatPreferences.clearGroupCreation(id);
-                          if (!lock.getState().locked) router.dismissTo("/");
+                          if (!lock.getState().locked)
+                            router.dismissTo("/chats");
                         }
                       },
                       false,

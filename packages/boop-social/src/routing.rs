@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::relay::{Network, RequestPriority};
+use crate::relay::{Network, RelayConnectionStatus, RequestPriority};
 use crate::runtime::Operation;
 use crate::{SocialCancellation, SocialSession, sync};
 
@@ -72,7 +72,7 @@ pub(crate) fn configure(
     conn: &Connection,
     relays: &[RelayConfig],
     allow_loopback: bool,
-) -> Result<(), SocialError> {
+) -> Result<Vec<RelayConfig>, SocialError> {
     if relays.len() > MAX_CONFIGURED_RELAYS {
         return Err(SocialError::InvalidConfiguration);
     }
@@ -108,7 +108,8 @@ pub(crate) fn configure(
             )
             .map_err(private_storage_error)?;
     }
-    transaction.commit().map_err(private_storage_error)
+    transaction.commit().map_err(private_storage_error)?;
+    Ok(canonical.into_values().collect())
 }
 
 pub(crate) fn clear_discovery(conn: &Connection) -> Result<(), SocialError> {
@@ -118,6 +119,7 @@ pub(crate) fn clear_discovery(conn: &Connection) -> Result<(), SocialError> {
 }
 
 pub(crate) struct Routing {
+    restricted: bool,
     configured: Vec<RelayConfig>,
     declarations: Vec<Event>,
 }
@@ -125,8 +127,9 @@ pub(crate) struct Routing {
 impl Routing {
     pub(crate) fn load(store: &AccountStore, authors: &[PublicKey]) -> Result<Self, SocialError> {
         let configured = relays(&store.private)?;
-        if authors.is_empty() {
+        if authors.is_empty() || store.restrict_relays {
             return Ok(Self {
+                restricted: store.restrict_relays,
                 configured,
                 declarations: Vec::new(),
             });
@@ -141,6 +144,7 @@ impl Routing {
         let now = time::to_nostr(time::now());
         declarations.retain(|event| !event.is_expired_at(now) && !withdrawn.contains(&event.id));
         Ok(Self {
+            restricted: false,
             configured,
             declarations,
         })
@@ -148,6 +152,37 @@ impl Routing {
 
     pub(crate) fn configured(&self) -> &[RelayConfig] {
         &self.configured
+    }
+
+    pub(crate) fn restricted(&self) -> bool {
+        self.restricted
+    }
+
+    pub(crate) fn read_enabled(&self, url: &str) -> bool {
+        self.configured
+            .iter()
+            .any(|relay| relay.read && relay.url == url)
+    }
+
+    pub(crate) fn write_enabled(&self, url: &str) -> bool {
+        self.configured
+            .iter()
+            .any(|relay| relay.write && relay.url == url)
+    }
+
+    /// Read-enabled public relays for bounded discovery samples, preferring relays
+    /// also enabled for NIP-65 relay discovery.
+    pub(crate) fn public_sample_relays(&self, limit: usize) -> impl Iterator<Item = &str> {
+        self.configured
+            .iter()
+            .filter(|relay| relay.read && relay.discovery)
+            .chain(
+                self.configured
+                    .iter()
+                    .filter(|relay| relay.read && !relay.discovery),
+            )
+            .take(limit)
+            .map(|relay| relay.url.as_str())
     }
 
     async fn gossip(&self) -> Result<NostrGossipMemory, SocialError> {
@@ -177,7 +212,10 @@ impl Routing {
             .filter(|relay| relay.read)
             .map(|relay| relay.url.clone())
             .collect::<Vec<_>>();
-        let hints = canonical_candidates(hints, allow_loopback);
+        let mut hints = canonical_candidates(hints, allow_loopback);
+        if self.restricted {
+            hints.retain(|url| self.read_enabled(url));
+        }
         let mut routes = BTreeMap::<String, Vec<PublicKey>>::new();
         for author in authors.iter().copied().collect::<BTreeSet<_>>() {
             let mut selected = best(
@@ -262,6 +300,16 @@ impl Routing {
             .filter(|relay| relay.read)
             .map(|relay| relay.url.clone())
             .collect::<Vec<_>>();
+        let authorized_hints;
+        let hints = if self.restricted {
+            authorized_hints = canonical_candidates(hints, allow_loopback)
+                .into_iter()
+                .filter(|url| self.read_enabled(url))
+                .collect::<Vec<_>>();
+            authorized_hints.as_slice()
+        } else {
+            hints
+        };
         Ok(merge_interaction_routes(
             &declared,
             hints,
@@ -276,15 +324,18 @@ impl Routing {
         author: PublicKey,
         allow_loopback: bool,
     ) -> Result<Option<BTreeSet<String>>, SocialError> {
-        let mut routes = self
-            .write_routes(&author, &[], allow_loopback)
-            .await?
-            .into_iter()
-            .collect::<BTreeSet<_>>();
+        let mut routes = if self.restricted {
+            BTreeSet::new()
+        } else {
+            self.write_routes(&author, &[], allow_loopback)
+                .await?
+                .into_iter()
+                .collect()
+        };
         routes.extend(
             self.configured
                 .iter()
-                .filter(|relay| relay.read || relay.write)
+                .filter(|relay| relay.read || (!self.restricted && relay.write))
                 .map(|relay| relay.url.clone()),
         );
         Ok((!routes.is_empty()).then_some(routes))
@@ -395,6 +446,21 @@ pub(crate) fn merge_interaction_routes(
 
 #[uniffi::export]
 impl SocialSession {
+    pub async fn social_reconnect_relay(self: Arc<Self>, url: String) -> Result<(), SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, network| async move {
+                let url = canonical_url(&url, session.options.allow_loopback_relay)?;
+                let peer = network.reconnect_peer(&url, &operation).await?;
+                peer.connect(&operation).await?;
+                session.wake.notify_one();
+                session.notify_network_change();
+                Ok(())
+            },
+        )
+        .await
+    }
+
     pub async fn configure_relays(
         self: Arc<Self>,
         relays: Vec<RelayConfig>,
@@ -404,16 +470,38 @@ impl SocialSession {
             |session, operation, _| async move {
                 session
                     .with_store(&operation, |store| {
-                        configure(
+                        let configured = configure(
                             &store.private,
                             &relays,
                             session.options.allow_loopback_relay,
                         )?;
+                        session.relay_access.replace(configured);
+                        session.wake.notify_one();
                         store.notify_views();
                         session.notify_network_change();
                         Ok(())
                     })
                     .await
+            },
+        )
+        .await
+    }
+
+    pub async fn relay_connection_statuses(
+        self: Arc<Self>,
+    ) -> Result<Vec<RelayConnectionStatus>, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            |session, operation, network| async move {
+                let urls = session
+                    .with_store(&operation, |store| {
+                        Ok(relays(&store.private)?
+                            .into_iter()
+                            .map(|relay| relay.url)
+                            .collect())
+                    })
+                    .await?;
+                Ok(network.connection_statuses(urls).await)
             },
         )
         .await
@@ -504,7 +592,7 @@ impl SocialSession {
                 break;
             }
             let result = async {
-                let peer = network.peer(&url, operation).await?;
+                let peer = network.discovery_peer(&url, operation).await?;
                 peer.connect(operation).await?;
                 sync::discover(self, &peer, authors.clone(), operation).await
             }
@@ -653,6 +741,7 @@ mod tests {
         let keys = Keys::generate();
         let outbox = "wss://outbox.example";
         let routing = Routing {
+            restricted: false,
             configured: (0..16)
                 .map(|index| RelayConfig {
                     url: format!("wss://relay-{index}.example"),
@@ -693,6 +782,7 @@ mod tests {
             .map(|event| event.pubkey)
             .collect::<Vec<_>>();
         let router = Routing {
+            restricted: false,
             configured: Vec::new(),
             declarations,
         };

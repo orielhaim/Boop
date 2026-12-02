@@ -1,6 +1,4 @@
 import { acceptedAttachments } from "@/core/marmot/message-projection";
-import { randomUUID } from "expo-crypto";
-import { sendMarmotAttachment } from "@/core/marmot/send-attachment";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ScrollView, View } from "react-native";
@@ -12,6 +10,7 @@ import {
   type MarmotEditHistory,
   type MarmotMessage,
   type MarmotSearchResult,
+  type MarmotUpload,
 } from "@/core/marmot/native";
 import { namespaces } from "@/i18n";
 import { useLocal } from "@/services/local-context";
@@ -236,13 +235,12 @@ export function ForwardMessage({
 }) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { privacy, mediaSdk } = useLocal();
+  const { privacy, outgoingMessages } = useLocal();
   const open = useCallback(() => marmot.openChatList("chats"), []);
   const { snapshot, window, error } = useMarmotWindow(open);
   const [busy, setBusy] = useState(false);
   const translateError = useMarmotError();
   const attempt = useRef<AbortController>(undefined);
-  const tokens = useRef(new Map<string, string>());
   useEffect(() => () => attempt.current?.abort(), []);
   async function send(destination: string, peer: string | null | undefined) {
     if (
@@ -266,10 +264,8 @@ export function ForwardMessage({
         !canDispatch()
       )
         return;
-      const token = tokens.current.get(destination) ?? randomUUID();
-      tokens.current.set(destination, token);
       if (row.attachments.length && row.sourceId) {
-        const files = [];
+        const files: MarmotUpload[] = [];
         const attachments = acceptedAttachments(row).filter(
           (item) => onlyAttachment == null || item.index === onlyAttachment,
         );
@@ -307,42 +303,36 @@ export function ForwardMessage({
           !privacy.isBlocked(row.sender) &&
           !abort.signal.aborted
         )
-          await sendMarmotAttachment({
-            sdk: mediaSdk,
-            group: destination,
-            source: { kind: "files", files, saveDraft: false },
+          await outgoingMessages.enqueue(destination, {
+            kind: "media",
+            files,
             caption: onlyAttachment == null ? row.text || null : null,
-            token,
             reply: null,
-            allowed: () =>
-              !abort.signal.aborted &&
-              canDispatch() &&
-              !privacy.isBlocked(row.sender) &&
-              (!peer || !privacy.isBlocked(peer)),
-            signal: abort.signal,
-            progress: () => undefined,
-            mirrorFailed: () =>
-              dialog.show({
-                title: t("messages:mediaMirrorFailed"),
-                tone: "error",
-              }),
+            peer: peer ?? undefined,
+            sourcePeer: row.sender,
           });
       } else if (onlyAttachment != null) {
         throw new Error("MediaUnavailable");
       } else if (row.eventKind === 24883) {
-        await marmot.sendSpecial(
-          destination,
-          row.eventKind,
-          row.text,
-          null,
-          token,
-        );
+        await outgoingMessages.enqueue(destination, {
+          kind: "special",
+          eventKind: 24883,
+          body: row.text,
+          reply: null,
+          peer: peer ?? undefined,
+          sourcePeer: row.sender,
+        });
       } else if (row.eventKind === 9 || row.eventKind === 1111) {
-        await marmot.sendText(destination, row.text, token, null);
+        await outgoingMessages.enqueue(destination, {
+          kind: "text",
+          text: row.text,
+          reply: null,
+          peer: peer ?? undefined,
+          sourcePeer: row.sender,
+        });
       } else {
         return;
       }
-      tokens.current.delete(destination);
       onClose();
     } catch (reason) {
       if (!abort.signal.aborted)

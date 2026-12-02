@@ -32,13 +32,15 @@ static LINKS: LazyLock<LinkFinder> = LazyLock::new(|| {
     finder
 });
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContentFormat {
     PlainText,
     Markdown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContentMark {
     Paragraph,
     Heading { level: u8 },
@@ -53,7 +55,8 @@ pub enum ContentMark {
     Image { url: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContentNode {
     Text {
         text: String,
@@ -76,6 +79,7 @@ pub enum ContentNode {
     },
     Address {
         author: String,
+        #[serde(rename = "address_kind")]
         kind: u16,
         identifier: String,
         relay_hints: Vec<String>,
@@ -96,7 +100,7 @@ pub enum ContentNode {
     Rule,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct ContentDocument {
     pub format: ContentFormat,
     pub original: String,

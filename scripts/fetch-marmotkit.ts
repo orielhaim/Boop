@@ -15,8 +15,25 @@ const source = "3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e";
 const moduleRoot = resolve(import.meta.dir, "../modules/boop-marmot");
 const sdk = join(moduleRoot, "sdk");
 const patch = join(moduleRoot, `mdk-${version}.patch`);
+const chatRoutesPatch = join(moduleRoot, `mdk-${version}-chat-routes.patch`);
+const deviceProjectionsPatch = join(
+  moduleRoot,
+  `mdk-${version}-device-projections.patch`,
+);
+const outgoingQueuePatch = join(
+  moduleRoot,
+  `mdk-${version}-outgoing-queue.patch`,
+);
+const outgoingPollsPatch = join(
+  moduleRoot,
+  `mdk-${version}-outgoing-polls.patch`,
+);
 const revision = createHash("sha256")
   .update(await readFile(patch))
+  .update(await readFile(chatRoutesPatch))
+  .update(await readFile(deviceProjectionsPatch))
+  .update(await readFile(outgoingQueuePatch))
+  .update(await readFile(outgoingPollsPatch))
   .digest("hex");
 const provenance = `${source}\n${revision}\n`;
 const platform = process.argv[2];
@@ -144,7 +161,29 @@ if (!(await matches(sourceStamp))) {
     ],
     tree,
   );
-  run(["git", "apply", patch], tree);
+  const patches = [
+    patch,
+    chatRoutesPatch,
+    deviceProjectionsPatch,
+    outgoingQueuePatch,
+    outgoingPollsPatch,
+  ];
+  const applied: string[] = [];
+  try {
+    for (const patchFile of patches) {
+      run(
+        patchFile === chatRoutesPatch
+          ? ["git", "apply", "--ignore-space-change", patchFile]
+          : ["git", "apply", patchFile],
+        tree,
+      );
+      applied.push(patchFile);
+    }
+  } catch (error) {
+    for (const patchFile of applied.reverse())
+      run(["git", "apply", "--reverse", patchFile], tree);
+    throw error;
+  }
   await writeFile(sourceStamp, provenance);
 }
 const crate = join(tree, "crates", "marmot-uniffi");

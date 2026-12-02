@@ -12,8 +12,11 @@ import { MORPH_SPRING } from "./dock-geometry";
 type DockMotion = {
   minimized: SharedValue<number>;
   target: SharedValue<number>;
-  profileProgress: SharedValue<number>;
+  profileOpen: SharedValue<boolean>;
   selectedIndex: SharedValue<number>;
+  selectedName: SharedValue<string | undefined>;
+  socialSelected: SharedValue<number>;
+  committedRoute: SharedValue<string | undefined>;
   pageIntent: SharedValue<string | undefined>;
   slideTarget: SharedValue<number>;
   slideIndex: SharedValue<number>;
@@ -26,8 +29,11 @@ const DockMotionContext = createContext<DockMotion | null>(null);
 export function DockMinimizeProvider({ children }: { children: ReactNode }) {
   const minimized = useSharedValue(0);
   const target = useSharedValue(0);
-  const profileProgress = useSharedValue(0);
+  const profileOpen = useSharedValue(false);
   const selectedIndex = useSharedValue(0);
+  const selectedName = useSharedValue<string | undefined>(undefined);
+  const socialSelected = useSharedValue(0);
+  const committedRoute = useSharedValue<string | undefined>(undefined);
   const pageIntent = useSharedValue<string | undefined>(undefined);
   const slideTarget = useSharedValue(0);
   const slideIndex = useSharedValue(0);
@@ -37,8 +43,11 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
     () => ({
       minimized,
       target,
-      profileProgress,
+      profileOpen,
       selectedIndex,
+      selectedName,
+      socialSelected,
+      committedRoute,
       pageIntent,
       slideTarget,
       slideIndex,
@@ -46,12 +55,15 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
       dragVelocity,
     }),
     [
+      committedRoute,
       dragging,
       dragVelocity,
       minimized,
       pageIntent,
-      profileProgress,
+      profileOpen,
       selectedIndex,
+      selectedName,
+      socialSelected,
       slideIndex,
       slideTarget,
       target,
@@ -69,12 +81,6 @@ export function useDockMotion() {
   const motion = useContext(DockMotionContext);
   if (!motion) throw new Error("DockMinimizeProvider is missing");
   return motion;
-}
-
-export function useTabBarMinimized() {
-  const motion = useContext(DockMotionContext);
-  const fallback = useSharedValue(0);
-  return motion?.minimized ?? fallback;
 }
 
 export const LENS_SPRING = { damping: 20, mass: 0.7, stiffness: 320 };
@@ -117,20 +123,18 @@ export function setMinimized(
 }
 
 export function useMinimizeOnScroll() {
-  const contextMotion = useContext(DockMotionContext);
-  const hasDock = contextMotion !== null;
-  const fallbackMinimized = useSharedValue(0);
-  const fallbackTarget = useSharedValue(0);
-  const motion = contextMotion ?? {
-    minimized: fallbackMinimized,
-    target: fallbackTarget,
-  };
+  const motion = useContext(DockMotionContext);
   const { reduceMotion } = useTheme();
   const previousY = useSharedValue(0);
 
   return useAnimatedScrollHandler({
     onScroll: (event) => {
-      if (!hasDock) return;
+      if (
+        !motion ||
+        motion.profileOpen.get() ||
+        motion.committedRoute.get() === "social"
+      )
+        return;
       const maxY = Math.max(
         event.contentSize.height - event.layoutMeasurement.height,
         0,

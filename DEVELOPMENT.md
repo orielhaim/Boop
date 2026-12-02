@@ -48,6 +48,14 @@ From the `android` directory, build the development APK and native test APK for 
 
 The `MarmotRelayTest#socialBindingsSignAndVerifyThroughTheMdkHostWithoutSharingRuntime` fixture uses a generated MDK account. It exercises Social policy transitions and MDK signing after Social retirement. Set the `relay` runner argument to a literal loopback WebSocket URL to exercise the generated Kotlin signing callback, publication receipts, verified cache reads and explicit acceptance of pending feed content.
 
+### Social moderation and distribution
+
+Review the current [Google Play UGC policy](https://support.google.com/googleplay/android-developer/answer/9876937) and applicable [child safety standards](https://support.google.com/googleplay/android-developer/answer/14747720) before distributing Social. Publish the [community rules](website/content/docs/social-policy.mdx) and privacy policy before enabling a public rollout.
+
+Verify with a controlled relay that confirming the post and profile report actions publishes signed NIP-56 events targeting the intended post or profile. Boop uses the normal Nostr publication pipeline. Independent relays decide how to handle those events. Assess public Nostr reports, local content controls, and application-wide blocking against the applicable store policies before public rollout.
+
+Use `cargo metadata --locked --format-version 1` in `packages/boop-social` to inventory the exact native build's dependency graph. Include notices and the corresponding buildable source for distributed binaries. The [SDK redistribution notes](packages/boop-social/docs.md#redistribution) describe the pinned NostrDB license discrepancy. The locked graph also includes MPL-2.0 UniFFI components. Preserve their license notices and provide the corresponding covered files and any local modifications. Keep the licenses and source offers with the distribution they cover.
+
 ### Account devices
 
 MDK owns device slots, the trusted group, roster, sign-in decisions, and pairing state. An account public key identifies the identity, and device slots identify individual installations. The protected account in `src/services/local.ts` owns the device controller. It subscribes before reading projections, refreshes them on native events, and discards results from retired streams and accounts. The Devices screen shares that controller with Settings and the account-security banner. An import uses the same controller and pairing view once MDK completes account setup.
@@ -128,6 +136,10 @@ Generate schema changes with `bun run db:generate` and check them with `bunx dri
 ## Account and transfer boundaries
 
 MarmotKit owns the account keyring, MLS membership, relay declarations, timeline, encrypted drafts, and attachment retention. Build bindings and libraries from the same pinned MDK source and patch in `scripts/fetch-marmotkit.ts`. Preserve MDK client tokens on send retries. Probe new inbox relays before publishing them and keep the expiring handoff for callers with cached routes.
+
+The account SQLite database stores outgoing messages until MDK takes durable ownership. Queue payloads are sealed with a dedicated device-only key. The queue commits text before returning to the composer and commits media after native staging has synced the encrypted files. Account activation removes encrypted stages without a matching queue entry.
+
+Use the same MDK client token across upload retries, restarts, and ambiguous acknowledgments. A durable MDK outbox handoff ends Boop's retry responsibility. MDK's timeline then provides relay delivery status. Only MDK's explicit rejection permits a new token for the same local queue item. Cancel waits for in-flight admission to settle and checks ownership before removing the queue item.
 
 Check attachment origins with signed BUD-06 preflight. Advance to another origin after a confirmed upload-stage failure, and keep uncertain sends tied to the saved draft and token. BUD-04 mirrors hold backup ciphertext. Attachment references keep their primary locator.
 

@@ -1,15 +1,6 @@
-import {
-  EXPANDED_HEIGHT,
-  MINIMIZED_HEIGHT,
-} from "@/components/navigation/dock-geometry";
-import { useTabBarMinimized } from "@/components/navigation/dock-motion";
+import { EXPANDED_HEIGHT } from "@/components/navigation/dock-geometry";
 import { createContext, type ReactNode, useContext } from "react";
 import { Platform } from "react-native";
-import {
-  Extrapolation,
-  interpolate,
-  useAnimatedStyle,
-} from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 const DOCK_GAP = 12;
@@ -37,24 +28,9 @@ export function TabBarInsetProvider({
   );
 }
 
-export function useTabBarClearance(safeBottom: number, padding: number) {
+export function useTabBarClearance(safeBottom = 0) {
   const bottomOffset = useContext(TabBarInsetContext);
-  const progress = useTabBarMinimized();
-
-  return useAnimatedStyle(() => {
-    if (bottomOffset === null) {
-      return { paddingBottom: padding + safeBottom };
-    }
-
-    const height = interpolate(
-      progress.value,
-      [0, 1],
-      [EXPANDED_HEIGHT, MINIMIZED_HEIGHT],
-      Extrapolation.CLAMP,
-    );
-    return {
-      paddingBottom:
-        padding + Math.max(safeBottom, bottomOffset + height + DOCK_GAP),
-    };
-  });
+  return bottomOffset === null
+    ? safeBottom
+    : Math.max(safeBottom, bottomOffset + EXPANDED_HEIGHT + DOCK_GAP);
 }

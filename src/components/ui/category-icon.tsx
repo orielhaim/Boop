@@ -4,6 +4,8 @@ import { StyleSheet } from "react-native-unistyles";
 import { Icon, type IconName } from "@/components/ui/icon";
 
 export const settingsCategories = [
+  "features",
+  "social",
   "appearance",
   "calls",
   "audio",
@@ -20,6 +22,14 @@ export const settingsCategories = [
 export type SettingsCategory = (typeof settingsCategories)[number];
 
 const categories = {
+  features: {
+    icon: "filters",
+    colors: ["#8D9DDB", "#545CB3"],
+  },
+  social: {
+    icon: "social",
+    colors: ["#AE88CE", "#6A489C"],
+  },
   appearance: {
     icon: "palette",
     colors: ["#E99580", "#B94D68"],

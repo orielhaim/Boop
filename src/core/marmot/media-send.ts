@@ -36,33 +36,6 @@ export function localAttachmentUpload(
   };
 }
 
-export function createAttachmentUploadQueue() {
-  const jobs = new Map<string, AbortController>();
-  let tail = Promise.resolve();
-  return {
-    has: (token: string) => jobs.has(token),
-    enqueue(token: string, run: (signal: AbortSignal) => Promise<void>) {
-      if (jobs.has(token)) return Promise.resolve();
-      const controller = new AbortController();
-      jobs.set(token, controller);
-      const task = tail
-        .then(async () => {
-          controller.signal.throwIfAborted();
-          await run(controller.signal);
-        })
-        .finally(() => {
-          jobs.delete(token);
-        });
-      tail = task.catch(() => undefined);
-      return task;
-    },
-    cancel: (token: string) => jobs.get(token)?.abort(),
-    cancelAll() {
-      for (const controller of jobs.values()) controller.abort();
-    },
-  };
-}
-
 // Expo's native string maps cannot represent undefined values.
 export function mediaUploadArguments(files: readonly MarmotUpload[]) {
   return files.map(
@@ -86,32 +59,6 @@ export function mediaUploadArguments(files: readonly MarmotUpload[]) {
       ...(presentation !== undefined && { presentation }),
     }),
   );
-}
-
-export async function waitForAttachmentForeground(
-  foreground: { get(): boolean; subscribe(notify: () => void): () => void },
-  signal: AbortSignal,
-) {
-  signal.throwIfAborted();
-  if (foreground.get()) return;
-  await new Promise<void>((resolve, reject) => {
-    const dispose = () => {
-      unsubscribe();
-      signal.removeEventListener("abort", cancel);
-    };
-    const cancel = () => {
-      dispose();
-      reject(signal.reason);
-    };
-    const resume = () => {
-      if (!foreground.get()) return;
-      dispose();
-      resolve();
-    };
-    const unsubscribe = foreground.subscribe(resume);
-    signal.addEventListener("abort", cancel, { once: true });
-    resume();
-  });
 }
 
 export function pendingMediaDraft(draft: MarmotConversation["draft"]) {

@@ -132,8 +132,15 @@ export function useLibrary(
   query: SharedMediaQuery | undefined,
   active: boolean,
 ) {
-  const { chatPreferences, downloads, identity, lock, marmotSession, privacy } =
-    useLocal();
+  const {
+    chatPreferences,
+    features,
+    downloads,
+    identity,
+    lock,
+    marmotSession,
+    privacy,
+  } = useLocal();
   const focused = useIsFocused();
   const foreground = useSyncExternalStore(subscribeForeground, appActive);
   const locked = useSyncExternalStore(lock.subscribe, lock.getState).locked;
@@ -150,8 +157,8 @@ export function useLibrary(
     marmotSession.revision,
   );
   const enabled = useSyncExternalStore(
-    chatPreferences.subscribe,
-    chatPreferences.enabled,
+    features.subscribe,
+    () => features.getSnapshot().enabled.chats,
   );
   const authorized =
     baseQuery !== undefined &&
@@ -232,7 +239,7 @@ export function useLibrary(
       return (
         appActive() &&
         !lock.getState().locked &&
-        chatPreferences.enabled() &&
+        features.getSnapshot().enabled.chats &&
         marmotSession.status() === "ready" &&
         marmotSession.revision() === revision &&
         privacy.blocks.ready() &&
@@ -242,7 +249,7 @@ export function useLibrary(
         (row.expiresAt == null || row.expiresAt * 1_000 > at)
       );
     },
-    [chatPreferences, lock, marmotSession, privacy, revision],
+    [chatPreferences, features, lock, marmotSession, privacy, revision],
   );
 
   const scopedRows = useMemo(

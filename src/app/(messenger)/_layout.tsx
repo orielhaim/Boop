@@ -17,8 +17,9 @@ import {
   marmotChatScene,
   profileMorphParam,
 } from "@/core/marmot/conversation-route";
-import { useChatsEnabled } from "@/services/local-context";
+import { useChatsEnabled, useFeatureEnabled } from "@/services/local-context";
 import { VideoFrame, videoNavigationScene } from "@/components/video/host";
+import { useSocialTermsAccepted } from "@/components/social/terms";
 
 const audioPlayerOptions: BlankStackNavigationOptions = {
   gestureEnabled: false,
@@ -43,6 +44,8 @@ export const unstable_settings = { anchor: "(tabs)" };
 
 export default function MessengerLayout() {
   const chats = useChatsEnabled();
+  const social = useFeatureEnabled("social");
+  const socialTermsAccepted = useSocialTermsAccepted();
   const { reduceMotion } = useTheme();
   const { push, chat, detail, media, modal, profileMorph } =
     useNavigationMotion();
@@ -94,9 +97,23 @@ export default function MessengerLayout() {
                 overlay: ProfilePhotoControls,
               }}
             />
-            <BlankStack.Screen name="connect" options={modal} />
             <BlankStack.Screen name="add-contact" options={modal} />
+            <BlankStack.Protected guard={social}>
+              <BlankStack.Screen
+                name="social-browse/[view]"
+                options={{ ...push, inactiveBehavior: "keep" }}
+              />
+            </BlankStack.Protected>
+            <BlankStack.Protected guard={social && socialTermsAccepted}>
+              <BlankStack.Screen
+                name="social-compose"
+                options={{ ...modal, gestureEnabled: false }}
+              />
+              <BlankStack.Screen name="social-compose/drafts" />
+              <BlankStack.Screen name="social-compose/publications" />
+            </BlankStack.Protected>
             <BlankStack.Protected guard={chats}>
+              <BlankStack.Screen name="connect" options={modal} />
               <BlankStack.Screen
                 name="chat/[key]"
                 dangerouslySingular={(_, params) =>

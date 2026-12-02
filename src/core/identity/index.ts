@@ -20,6 +20,7 @@ const options = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
 };
 const downloadSlot = (account: string) => `boop.downloads.v2.${account}`;
+const outgoingSlot = (account: string) => `boop.outgoing.v1.${account}`;
 
 export function copyInstallationPreferences(
   source: Database,
@@ -84,11 +85,18 @@ export async function createOrImportIdentity(
 }
 
 export async function accountDownloadKey(account: string) {
-  const slot = downloadSlot(account);
+  return accountStorageKey(downloadSlot(account));
+}
+
+export async function accountOutgoingKey(account: string) {
+  return accountStorageKey(outgoingSlot(account));
+}
+
+async function accountStorageKey(slot: string) {
   const stored = await SecureStore.getItemAsync(slot, options);
   if (stored !== null) {
     if (!/^[a-f0-9]{64}$/.test(stored))
-      throw new Error("Invalid download storage key");
+      throw new Error("Invalid account storage key");
     return hexToBytes(stored);
   }
   const key = await getRandomBytesAsync(32);
@@ -118,8 +126,19 @@ export async function removeBoopAccountData(account: string) {
   await Promise.all([
     SecureStore.deleteItemAsync(downloadSlot(account), options),
     SecureStore.deleteItemAsync(speechKeySlot(account), options),
+    removeAccountOutgoingFiles(account),
   ]);
   await removeAccountDatabase(account);
+}
+
+export async function removeAccountOutgoingFiles(account: string) {
+  await SecureStore.deleteItemAsync(outgoingSlot(account), options);
+  const outgoing = new Directory(
+    Paths.document,
+    "outgoing-media",
+    bytesToHex(sha256(new TextEncoder().encode(account))),
+  );
+  if (outgoing.exists) outgoing.delete();
 }
 
 export async function removeLocalAccount(account: string) {

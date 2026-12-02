@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { createAccountRelays } from "../src/core/nostr/account-relays";
+import { readFeatureRelays, type FeatureRelay } from "../src/core/nostr/config";
+import { socialRelayConfiguration } from "../src/core/social/runtime";
 import type { MarmotRelayLists } from "../src/core/marmot/native";
 
 const old = "wss://old.example.com/";
@@ -7,7 +9,7 @@ const next = "wss://new.example.com/";
 const other = "wss://another.example.com/";
 const indexer = "wss://discovery.example.com/";
 
-function fixture() {
+function fixture(saved?: string) {
   let lists: MarmotRelayLists = {
     general: [old],
     write: [old],
@@ -20,15 +22,25 @@ function fixture() {
   const publications: { list: "general" | "inbox"; urls: string[] }[] = [];
   let hold: Promise<void> | undefined;
   let publishError = false;
+  let initialReadFailure = false;
   let probe: Promise<boolean> = Promise.resolve(true);
   const policies = new Map<string, "allowed" | "retired" | "unsafe">();
   const probeStarted = Promise.withResolvers<void>();
   let releases = 0;
-  const configurations: { inbox: readonly string[]; allowed: boolean }[] = [];
+  const configurations: {
+    inbox: readonly string[];
+    allowed: boolean;
+    identity?: { general: readonly string[]; discovery: readonly string[] };
+  }[] = [];
+  let persisted = saved;
   const relays = createAccountRelays({
     owner: "fixture",
     source: {
       async read() {
+        if (initialReadFailure) {
+          initialReadFailure = false;
+          throw Error("temporary relay storage failure");
+        }
         return lists;
       },
       async refresh() {},
@@ -44,8 +56,14 @@ function fixture() {
         lists = { ...lists, [list]: [...urls] };
       },
     },
-    initial: { discovery: [indexer], incomingCalls: true },
-    save() {},
+    initial: {
+      discovery: [indexer],
+      incomingCalls: true,
+      relays: readFeatureRelays(saved ?? null),
+    },
+    save({ relays }) {
+      if (relays) persisted = JSON.stringify(relays);
+    },
     async prepareInbox() {
       probeStarted.resolve();
       return (await probe)
@@ -55,14 +73,18 @@ function fixture() {
         : null;
     },
     eligibility: () => generation,
-    configure(routes, allowed) {
-      configurations.push({ inbox: routes.inbox, allowed });
+    configure(routes, allowed, _retiredHosts, identity) {
+      configurations.push({ inbox: routes.inbox, allowed, identity });
     },
   });
   return {
     relays,
     publications,
+    persisted: () => persisted,
     configurations,
+    failNextRead: () => {
+      initialReadFailure = true;
+    },
     probeStarted: probeStarted.promise,
     replaceObserved: (observed: MarmotRelayLists) => {
       lists = observed;
@@ -86,6 +108,26 @@ function fixture() {
   };
 }
 
+test("a failed startup read recovers while the app remains foregrounded", async () => {
+  const { relays, failNextRead } = fixture();
+  const recovered = Promise.withResolvers<void>();
+  const unsubscribe = relays.subscribe((state) => {
+    if (state.lists) recovered.resolve();
+  });
+  try {
+    failNextRead();
+    await expect(relays.refresh()).rejects.toThrow(
+      "temporary relay storage failure",
+    );
+    expect(relays.snapshot().startupFailed).toBe(true);
+    await recovered.promise;
+    expect(relays.snapshot().startupFailed).toBe(false);
+    expect(relays.snapshot().lists?.inbox).toEqual([old]);
+  } finally {
+    unsubscribe();
+  }
+});
+
 test("refresh consumes imported and changed declarations without publishing either", async () => {
   const { relays, publications, replaceObserved } = fixture();
   await relays.refresh(true);
@@ -95,8 +137,9 @@ test("refresh consumes imported and changed declarations without publishing eith
   replaceObserved({ ...account, inbox: [next] });
   await relays.refresh(true);
   expect(relays.snapshot().lists?.inbox).toEqual([next]);
-  await relays.edit({ list: "discovery", url: other, enabled: true });
-  expect(relays.snapshot().discovery).toEqual([indexer, other]);
+  expect(relays.configuration("calls").inbox).toEqual([]);
+  expect(relays.configuration("calls").discovery).toEqual([indexer]);
+  expect(relays.configuration("chats").general).toEqual([old]);
   expect(publications).toEqual([]);
 });
 
@@ -206,9 +249,140 @@ test("an unverified inbox or failed MDK publication leaves the old routes intact
   expect(configurations.at(-1)?.inbox).toEqual([old]);
   expect(released()).toBe(1);
   failPublication(false);
+  await relays.edit({
+    list: "featureRelay",
+    relay: {
+      url: next,
+      enabled: true,
+      inbox: true,
+      purposes: ["calls"],
+      read: true,
+      write: false,
+      discovery: false,
+    },
+  });
   await add();
   expect(configurations.at(-1)?.inbox).toEqual([old, next]);
   expect(released()).toBe(2);
+});
+
+test("local relay purposes and roles survive reopening without publishing declarations", async () => {
+  const { relays, persisted, publications } = fixture();
+  const social: FeatureRelay = {
+    url: next,
+    enabled: true,
+    inbox: true,
+    purposes: ["social"],
+    read: true,
+    write: false,
+    discovery: true,
+  };
+  await relays.edit({ list: "featureRelay", relay: social });
+  await relays.edit({
+    list: "featureRelay",
+    relay: {
+      url: old,
+      enabled: true,
+      inbox: true,
+      purposes: ["calls", "chats"],
+      read: true,
+      write: true,
+      discovery: false,
+    },
+  });
+  expect(relays.configuration("social")).toEqual({
+    general: [next],
+    write: [],
+    inbox: [],
+    discovery: [indexer, next],
+  });
+  expect(relays.configuration("calls").general).toEqual([old]);
+  expect(relays.configuration("chats").write).toEqual([old]);
+  expect(publications).toEqual([]);
+  const restored = fixture(persisted());
+  await restored.relays.refresh();
+  expect(restored.relays.configuration("social")).toEqual(
+    relays.configuration("social"),
+  );
+  expect(restored.relays.configuration("calls")).toEqual(
+    relays.configuration("calls"),
+  );
+  expect(restored.publications).toEqual([]);
+});
+
+test("legacy relay entries migrate enabled and disabling preserves assignments across restart", async () => {
+  const legacy = JSON.stringify([
+    {
+      url: next,
+      purposes: ["chats", "calls", "social"],
+      read: true,
+      write: true,
+      discovery: true,
+    },
+  ]);
+  expect(readFeatureRelays(legacy)?.[0]?.enabled).toBe(true);
+
+  const { relays, persisted, configurations } = fixture(legacy);
+  await relays.refresh();
+  const assigned = relays.snapshot().relays?.[0];
+  if (!assigned) throw new Error("Expected migrated relay");
+  await relays.edit({
+    list: "featureRelay",
+    relay: { ...assigned, enabled: false },
+  });
+
+  expect(relays.snapshot().relays?.[0]).toEqual({
+    ...assigned,
+    enabled: false,
+  });
+  expect(relays.configuration("chats").general).not.toContain(next);
+  expect(relays.configuration("chats").write).not.toContain(next);
+  expect(relays.configuration("calls").general).not.toContain(next);
+  expect(relays.configuration("social").general).not.toContain(next);
+  expect(
+    socialRelayConfiguration(relays.snapshot().eligible),
+  ).not.toContainEqual(expect.objectContaining({ url: next }));
+  expect(configurations.at(-1)?.identity?.discovery).not.toContain(next);
+  expect(configurations.at(-1)?.identity?.general).not.toContain(next);
+
+  const restored = fixture(persisted());
+  await restored.relays.refresh();
+  expect(restored.relays.snapshot().relays?.[0]?.enabled).toBe(false);
+  expect(restored.relays.configuration("calls").general).not.toContain(next);
+  expect(restored.relays.configuration("social").discovery).not.toContain(next);
+});
+
+test("removing a feature relay never gets undone by a declaration refresh or restart", async () => {
+  const { relays, persisted, publications } = fixture();
+  await relays.refresh();
+  await relays.edit({ list: "removeFeatureRelay", url: old });
+  await relays.refresh(true);
+  expect(relays.configuration("calls").inbox).toEqual([]);
+  expect(relays.snapshot().lists?.inbox).toEqual([old]);
+  const restored = fixture(persisted());
+  await restored.relays.refresh(true);
+  expect(restored.relays.configuration("chats").general).toEqual([]);
+  expect(restored.relays.configuration("social").write).toEqual([]);
+  expect(publications).toEqual([]);
+});
+
+test("the local call inbox permission preserves the public declaration and reads", async () => {
+  const { relays, publications, configurations, persisted } = fixture();
+  await relays.refresh();
+  const current = relays.snapshot().relays?.find(({ url }) => url === old);
+  if (!current) throw new Error("Expected the migrated inbox relay");
+  await relays.edit({
+    list: "featureRelay",
+    relay: { ...current, inbox: false },
+  });
+  expect(relays.configuration("calls").general).toEqual([old]);
+  expect(configurations.at(-1)?.inbox).toEqual([]);
+  expect(relays.snapshot().lists?.inbox).toEqual([old]);
+  expect(
+    readFeatureRelays(persisted() ?? null)?.find(({ url }) => url === old)
+      ?.inbox,
+  ).toBe(false);
+  expect(publications).toEqual([]);
 });
 
 test("a pending inbox probe cannot publish into a new transport session", async () => {

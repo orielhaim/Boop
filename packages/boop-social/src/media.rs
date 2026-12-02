@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use bitcoin_hashes::sha256;
 use nostr::nips::nip94::Nip94Tag;
 use nostr::prelude::{
-    AsyncGetPublicKey, AsyncSignEvent, Coordinate, Event, Kind, Metadata, PublicKey, Tag,
+    AsyncGetPublicKey, AsyncSignEvent, Coordinate, Event, EventId, Kind, Metadata, PublicKey, Tag,
     UnsignedEvent,
 };
 use nostr_blossom::prelude::{
@@ -17,7 +17,7 @@ use nostr_blossom::prelude::{
 };
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::{NamedTempFile, TempDir, tempdir_in};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -39,7 +39,7 @@ const DOWNLOADS_DIRECTORY: &str = "public-media-staging";
 static MEDIA_TRANSFERS: Semaphore = Semaphore::const_new(2);
 static MEDIA_FILES: Semaphore = Semaphore::const_new(8);
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct MediaAttachment {
     pub url: String,
     pub mime_type: Option<String>,
@@ -132,8 +132,14 @@ impl Drop for PublicMediaSource {
 }
 
 struct DownloadFile {
-    path: TempPath,
+    path: PathBuf,
+    _owner: DownloadOwner,
     _permit: SemaphorePermit<'static>,
+}
+
+enum DownloadOwner {
+    Staged { _directory: TempDir },
+    Cached { _token: Arc<()> },
 }
 
 #[derive(uniffi::Object)]
@@ -893,14 +899,24 @@ impl SocialSession {
         limits: Option<PublicMediaLimits>,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Arc<PublicMediaDownload>, SocialError> {
+        self.open_public_media(attachment, limits, None, cancellation)
+            .await
+    }
+}
+
+impl SocialSession {
+    pub(crate) async fn open_public_media(
+        self: Arc<Self>,
+        attachment: MediaAttachment,
+        limits: Option<PublicMediaLimits>,
+        post: Option<EventId>,
+        cancellation: Arc<SocialCancellation>,
+    ) -> Result<Arc<PublicMediaDownload>, SocialError> {
         let limits = PublicMediaLimits::checked(limits)?;
         self.run_with_budget(
             cancellation,
             Some(limits.timeout()),
             move |session, operation, _| async move {
-                let _transfer = MEDIA_TRANSFERS
-                    .try_acquire()
-                    .map_err(|_| SocialError::Busy)?;
                 let permit = MEDIA_FILES.try_acquire().map_err(|_| SocialError::Busy)?;
                 let primary = safe_public_url(&attachment.url).ok_or(SocialError::UnsafeMedia)?;
                 let explicit = attachment
@@ -922,14 +938,31 @@ impl SocialSession {
                 if attachment.size.is_some_and(|size| size > limits.max_bytes) {
                     return Err(SocialError::MediaTooLarge);
                 }
-                let (directory, servers) = session
+                let cache_key = post.map(|post| {
+                    sha256::Hash::hash(
+                        format!(
+                            "{post}\n{primary}\n{expected_hash:?}\n{:?}",
+                            attachment.size
+                        )
+                        .as_bytes(),
+                    )
+                    .to_string()
+                });
+                let (directory, servers, cached, cache_epoch) = session
                     .with_store(&operation, |store| {
+                        let directory = tempdir_in(store.directory.join(DOWNLOADS_DIRECTORY))
+                            .map_err(|_| SocialError::Filesystem)?;
+                        let cached = match &cache_key {
+                            Some(key) => crate::media_cache::acquire(store, key, limits.max_bytes)?,
+                            None => None,
+                        };
                         let mut servers = Vec::new();
-                        if let Some(author) = attachment
-                            .blossom_author
-                            .as_deref()
-                            .and_then(|author| PublicKey::from_hex(author).ok())
-                            .filter(|_| expected_hash.is_some())
+                        if cached.is_none()
+                            && let Some(author) = attachment
+                                .blossom_author
+                                .as_deref()
+                                .and_then(|author| PublicKey::from_hex(author).ok())
+                                .filter(|_| expected_hash.is_some())
                             && let Ok(read) = store.read_view()
                             && let Ok(Some(event)) =
                                 read.latest(&Coordinate::new(Kind::BlossomServerList, author))
@@ -940,9 +973,74 @@ impl SocialSession {
                         {
                             servers = server_urls(&event);
                         }
-                        Ok((store.directory.join(DOWNLOADS_DIRECTORY), servers))
+                        Ok((directory, servers, cached, store.cache_epoch()))
                     })
                     .await?;
+                let path = directory.path().join("media");
+                let lease =
+                    |media: crate::media_cache::CachedMedia,
+                     entry: Option<crate::media_cache::CacheLease>| {
+                        let (path, owner) = match entry {
+                            Some(entry) => (
+                                entry.path,
+                                DownloadOwner::Cached {
+                                    _token: entry.token,
+                                },
+                            ),
+                            None => (
+                                path.clone(),
+                                DownloadOwner::Staged {
+                                    _directory: directory,
+                                },
+                            ),
+                        };
+                        let download = Arc::new(PublicMediaDownload {
+                            file: Mutex::new(Some(DownloadFile {
+                                path,
+                                _owner: owner,
+                                _permit: permit,
+                            })),
+                            stop: operation.policy_token().child_token(),
+                            size: media.size,
+                            mime_type: media.mime,
+                            sha256: media.sha256,
+                            hash_verified: expected_hash.is_some(),
+                        });
+                        let weak = Arc::downgrade(&download);
+                        let stop = download.stop.clone();
+                        session.tasks.spawn(async move {
+                            stop.cancelled().await;
+                            if let Some(download) = weak.upgrade() {
+                                download.release();
+                            }
+                        });
+                        download
+                    };
+                if let Some((entry, cached)) = cached {
+                    let hash = tokio::task::block_in_place(|| {
+                        let mut file = std::fs::File::open(&entry.path)?;
+                        let mut engine = sha256::Hash::engine();
+                        std::io::copy(&mut file, &mut engine)?;
+                        Ok::<_, std::io::Error>(sha256::Hash::from_engine(engine))
+                    })
+                    .map_err(|_| SocialError::Filesystem)?;
+                    if cached.sha256 != hash.to_string()
+                        || expected_hash.is_some_and(|expected| expected != hash)
+                    {
+                        if let Some(key) = &cache_key {
+                            session
+                                .with_store(&operation, |store| {
+                                    crate::media_cache::remove(store, key)
+                                })
+                                .await?;
+                        }
+                        return Err(SocialError::MediaIntegrity);
+                    }
+                    return Ok(lease(cached, Some(entry)));
+                }
+                let _transfer = MEDIA_TRANSFERS
+                    .try_acquire()
+                    .map_err(|_| SocialError::Busy)?;
                 let client =
                     blossom_client(&session, primary.clone(), &operation, limits, false).await?;
                 let urls =
@@ -956,10 +1054,9 @@ impl SocialSession {
                 let mut last_error = SocialError::MediaTransfer;
                 for url in urls {
                     operation.check()?;
-                    let file = tokio::task::block_in_place(|| NamedTempFile::new_in(&directory))
+                    let mut file = tokio::fs::File::create(&path)
+                        .await
                         .map_err(|_| SocialError::Filesystem)?;
-                    let (file, path) = file.into_parts();
-                    let mut file = tokio::fs::File::from_std(file);
                     let download = operation
                         .wait(async {
                             client
@@ -978,26 +1075,29 @@ impl SocialSession {
                                 .as_deref()
                                 .and_then(|value| mime(value.split(';').next()?.trim()))
                                 .unwrap_or_else(|| "application/octet-stream".to_owned());
-                            let download = Arc::new(PublicMediaDownload {
-                                file: Mutex::new(Some(DownloadFile {
-                                    path,
-                                    _permit: permit,
-                                })),
-                                stop: operation.policy_token().child_token(),
+                            let media = crate::media_cache::CachedMedia {
                                 size: download.size,
-                                mime_type,
+                                mime: mime_type,
                                 sha256: download.sha256.to_string(),
-                                hash_verified: expected_hash.is_some(),
-                            });
-                            let weak = Arc::downgrade(&download);
-                            let stop = download.stop.clone();
-                            session.tasks.spawn(async move {
-                                stop.cancelled().await;
-                                if let Some(download) = weak.upgrade() {
-                                    download.release();
-                                }
-                            });
-                            return Ok(download);
+                            };
+                            let entry = if let (Some(key), Some(post)) = (&cache_key, post) {
+                                session
+                                    .with_store(&operation, |store| {
+                                        if store.cache_epoch() == cache_epoch {
+                                            return crate::media_cache::insert(
+                                                store, key, &post, &path, &media,
+                                            );
+                                        }
+                                        Ok(None)
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                None
+                            };
+                            operation.check()?;
+                            return Ok(lease(media, entry));
                         }
                         Err(
                             error @ (SocialError::Cancelled

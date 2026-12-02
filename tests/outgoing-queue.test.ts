@@ -1,0 +1,483 @@
+import { Database } from "bun:sqlite";
+import { afterEach, expect, test } from "bun:test";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import { migrate } from "drizzle-orm/bun-sqlite/migrator";
+import {
+  createOutgoingQueue,
+  type NativeSendStatus,
+} from "@/core/marmot/outgoing-queue";
+import type { OutgoingRecord } from "@/core/marmot/outgoing-types";
+import {
+  outgoingMessageStore,
+  purgeOutgoingMessages,
+} from "@/db/outgoing-messages";
+import * as schema from "@/db/schema";
+
+const alpha = "a".repeat(64);
+const beta = "b".repeat(64);
+const gamma = "c".repeat(64);
+const databases: Database[] = [];
+const queues: ReturnType<typeof createOutgoingQueue>[] = [];
+
+afterEach(async () => {
+  await Promise.all(queues.splice(0).map((queue) => queue.retire()));
+  for (const sqlite of databases.splice(0)) sqlite.close();
+});
+
+const text = (body: string) => ({
+  kind: "text" as const,
+  text: body,
+  reply: null,
+});
+const image = {
+  path: "/tmp/original.jpg",
+  name: "Original.jpg",
+  type: "image/jpeg",
+};
+const staged = {
+  file: { name: image.name, type: image.type },
+  size: 120_000_000,
+  key: "e".repeat(64),
+};
+
+function fixture(
+  overrides: Partial<Parameters<typeof createOutgoingQueue>[0]> = {},
+) {
+  const sqlite = new Database(":memory:");
+  databases.push(sqlite);
+  const db = drizzle(sqlite, { schema });
+  migrate(db, { migrationsFolder: "src/db/migrations" });
+  const key = randomBytes(32);
+  const store = outgoingMessageStore(db, "active-account", key, randomBytes);
+  const admitted = new Map<string, NativeSendStatus>();
+  const calls: OutgoingRecord[] = [];
+  const removed: string[] = [];
+  const permission = { online: true, unlocked: true };
+
+  function open(
+    extra: Partial<Parameters<typeof createOutgoingQueue>[0]> = {},
+  ) {
+    const queue = createOutgoingQueue({
+      store,
+      access: () =>
+        permission.online && permission.unlocked ? "ready" : "wait",
+      canEnqueue: () => permission.unlocked,
+      status: async ({ token }) => admitted.get(token) ?? "absent",
+      send: async (row) => {
+        calls.push(row);
+        admitted.set(row.token, "owned");
+      },
+      stage: async () => [staged],
+      cleanup: (id) => {
+        removed.push(id);
+      },
+      encodeLater: async () => "sealed-time-lock-body",
+      id: randomUUID,
+      random: () => 0,
+      ...overrides,
+      ...extra,
+    });
+    queues.push(queue);
+    return queue;
+  }
+  return { sqlite, db, store, key, calls, removed, admitted, permission, open };
+}
+
+async function until(check: () => boolean) {
+  for (let attempt = 0; attempt < 100 && !check(); attempt++)
+    await Bun.sleep(2);
+  expect(check()).toBe(true);
+}
+
+test("offline sends are sealed in the migrated account SQLite database and resume in order after restart", async () => {
+  const f = fixture();
+  f.permission.online = false;
+  let queue = f.open();
+  const first = await queue.enqueue(alpha, text("private identical message"));
+  const second = await queue.enqueue(alpha, text("private identical message"));
+  const third = await queue.enqueue(alpha, { ...text("reply"), reply: gamma });
+  expect(queue.get(alpha).map(({ id, status }) => [id, status])).toEqual([
+    [third, "queued"],
+    [second, "queued"],
+    [first, "queued"],
+  ]);
+  expect(f.calls).toHaveLength(0);
+  expect(
+    JSON.stringify(f.sqlite.query("SELECT * FROM outgoing_messages").all()),
+  ).not.toContain("private identical message");
+  expect(f.sqlite.query("PRAGMA user_version").values()).toEqual([[6]]);
+  expect(() =>
+    outgoingMessageStore(f.db, "other-account", f.key, randomBytes).load(),
+  ).toThrow();
+  await queue.retire();
+  queue = f.open();
+  const unsubscribe = queue.subscribe(alpha, () => undefined);
+  expect(queue.get(alpha).map((row) => row.id)).toEqual([third, second, first]);
+  f.permission.online = true;
+  queue.sync(true);
+  await until(() => f.store.load().length === 0);
+  expect(f.calls.map(({ id }) => id)).toEqual([first, second, third]);
+  expect(f.calls[2]?.request).toEqual({
+    kind: "text",
+    text: "reply",
+    reply: gamma,
+  });
+  expect(queue.get(alpha).map(({ status }) => status)).toEqual([
+    "accepted",
+    "accepted",
+    "accepted",
+  ]);
+  queue.reconcile(alpha, new Set([first, second, third]));
+  expect(queue.get(alpha)).toEqual([]);
+  unsubscribe();
+});
+
+test("an unfinished media stage holds its conversation while another chat makes progress", async () => {
+  const prepared = Promise.withResolvers<(typeof staged)[]>();
+  const f = fixture({ stage: () => prepared.promise });
+  const queue = f.open();
+  const attachment = queue.enqueue(alpha, {
+    kind: "media",
+    files: [image],
+    caption: "large",
+    reply: null,
+  });
+  const followup = await queue.enqueue(alpha, text("after the attachment"));
+  const other = await queue.enqueue(beta, text("independent"));
+  await until(() => f.calls.length === 1);
+  expect(f.calls.map(({ id }) => id)).toEqual([other]);
+  prepared.resolve([staged]);
+  const file = await attachment;
+  await until(() => f.store.load().length === 0);
+  expect(f.calls.map(({ id }) => id)).toEqual([other, file, followup]);
+  expect(f.calls[1]?.request).toEqual({
+    kind: "media",
+    files: [staged],
+    caption: "large",
+    reply: null,
+  });
+  expect(f.removed).toEqual([file]);
+});
+
+test("interrupted uploads restart from staged data, and an uncertain acknowledgment never resubmits an owned token", async () => {
+  let receiptsAvailable = false;
+  let uploaded = false;
+  let invocations = 0;
+  const f = fixture();
+  const sent = Promise.withResolvers<void>();
+  let queue = f.open({
+    status: async ({ token }) => {
+      if (!receiptsAvailable) throw new Error("native bridge disconnected");
+      return f.admitted.get(token) ?? "absent";
+    },
+    send: async (row, signal) => {
+      invocations++;
+      await new Promise<void>((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        }),
+      );
+    },
+  });
+  const id = await queue.enqueue(alpha, {
+    kind: "media",
+    files: [image],
+    caption: null,
+    reply: null,
+  });
+  await until(() => invocations === 1);
+  await queue.retire();
+  expect(f.store.load()[0]?.request).toEqual({
+    kind: "media",
+    files: [staged],
+    caption: null,
+    reply: null,
+  });
+  receiptsAvailable = true;
+  queue = f.open({
+    status: async ({ token }) => {
+      if (!receiptsAvailable) throw new Error("native bridge disconnected");
+      return f.admitted.get(token) ?? "absent";
+    },
+    send: async ({ token, request }) => {
+      invocations++;
+      uploaded =
+        request.kind === "media" && request.files[0]?.key === staged.key;
+      f.admitted.set(token, "owned");
+      receiptsAvailable = false;
+      sent.resolve();
+      throw new Error("acknowledgment dropped");
+    },
+  });
+  queue.sync();
+  await sent.promise;
+  await until(() => f.store.load()[0]?.attempts === 1);
+  expect(f.store.load()[0]).toMatchObject({ id, token: id, attempted: true });
+  await queue.retire();
+  receiptsAvailable = true;
+  queue = f.open();
+  queue.sync(true);
+  await until(() => f.store.load().length === 0);
+  expect(uploaded).toBe(true);
+  expect(invocations).toBe(2);
+  expect(f.calls).toHaveLength(0);
+  expect(f.removed).toEqual([id]);
+});
+
+test("only a provably rejected token is replaced on manual retry", async () => {
+  const f = fixture();
+  const queue = f.open({
+    send: async (row) => {
+      f.calls.push(row);
+      f.admitted.set(row.token, f.calls.length === 1 ? "admitted" : "owned");
+    },
+  });
+  const id = await queue.enqueue(alpha, text("first"));
+  const second = await queue.enqueue(alpha, text("next"));
+  await until(() => Boolean(f.store.load()[0]?.retryAt));
+  expect(await queue.cancel(alpha, id)).toBe(false);
+  f.admitted.set(id, "rejected");
+  queue.sync(true);
+  await until(() =>
+    queue.get(alpha).some((row) => row.id === id && row.status === "failed"),
+  );
+  expect(f.calls.map((row) => row.id)).toEqual([id]);
+  queue.retry(alpha, id);
+  await until(() => f.store.load().length === 0);
+  expect(f.calls.map((row) => row.id)).toEqual([id, id, second]);
+  expect(f.calls[1]?.token).not.toBe(id);
+  const retried = f.calls[1]?.token ?? "";
+  expect(queue.echoId(id)).toBe("");
+  expect(queue.echoId(retried)).toBe(id);
+  expect(
+    outgoingMessageStore(f.db, "active-account", f.key, randomBytes).echoId(
+      retried,
+    ),
+  ).toBe(id);
+});
+
+test("offline cancellations are durable and locked accounts do not dispatch on a reconnect", async () => {
+  const f = fixture();
+  f.permission.online = false;
+  const queue = f.open();
+  const id = await queue.enqueue(alpha, text("cancel me"));
+  const kept = await queue.enqueue(alpha, text("keep me"));
+  expect(await queue.cancel(alpha, id)).toBe(true);
+  expect(f.store.load().map((row) => row.id)).toEqual([kept]);
+  f.permission.unlocked = false;
+  f.permission.online = true;
+  queue.sync(true);
+  expect(() => queue.enqueue(alpha, text("locked"))).toThrow();
+  expect(f.calls).toHaveLength(0);
+  f.permission.unlocked = true;
+  queue.sync();
+  await until(() => f.store.load().length === 0);
+  expect(f.calls.map((row) => row.id)).toEqual([kept]);
+});
+
+test("a cancellation racing an upload only clears the message when native admission is absent", async () => {
+  let uploads = 0;
+  const f = fixture();
+  const queue = f.open({
+    send: async (row, signal) => {
+      uploads++;
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      if (row.group === beta) f.admitted.set(row.token, "owned");
+      throw new Error("upload interrupted");
+    },
+  });
+  const media = {
+    kind: "media" as const,
+    files: [image],
+    caption: null,
+    reply: null,
+  };
+  const first = await queue.enqueue(alpha, media);
+  const second = await queue.enqueue(beta, media);
+  await until(() => uploads === 2);
+  expect(await queue.cancel(alpha, first)).toBe(true);
+  expect(await queue.cancel(beta, second)).toBe(false);
+  expect(f.store.load()).toEqual([]);
+  expect(f.admitted.has(first)).toBe(false);
+  expect(f.admitted.get(second)).toBe("owned");
+});
+
+test("switching accounts preserves each queue and unlink cleanup purges only its owner", async () => {
+  const a = fixture();
+  const b = fixture();
+  a.permission.online = false;
+  b.permission.online = false;
+  const original = a.open();
+  const id = await original.enqueue(alpha, text("first account"));
+  await original.retire();
+  const replacement = b.open();
+  expect(replacement.get(alpha)).toEqual([]);
+  const other = await replacement.enqueue(alpha, text("second account"));
+  expect(a.store.load().map((row) => row.id)).toEqual([id]);
+  await replacement.retire();
+  purgeOutgoingMessages(b.db);
+  expect(b.store.load()).toEqual([]);
+  expect(a.store.load().map((row) => row.id)).toEqual([id]);
+  expect(other).not.toBe(id);
+});
+
+test("retryable delivery errors persist a backoff and permission changes prevent another attempt", async () => {
+  let now = 1000;
+  let blocked = false;
+  let attempts = 0;
+  const f = fixture({
+    now: () => now,
+    access: ({ sourcePeer }) =>
+      blocked && sourcePeer === beta ? "blocked" : "ready",
+    send: async (row) => {
+      if (!row.sourcePeer) {
+        f.admitted.set(row.token, "owned");
+        return;
+      }
+      attempts++;
+      throw { code: "UploadEndpointFailed" };
+    },
+  });
+  const q = f.open();
+  const id = await q.enqueue(alpha, { ...text("forwarded"), sourcePeer: beta });
+  await until(() => f.store.load()[0]?.retryAt === 1500);
+  q.sync();
+  expect(attempts).toBe(1);
+  now = 1500;
+  q.sync();
+  await until(() => f.store.load()[0]?.retryAt === 2500);
+  blocked = true;
+  q.sync(true);
+  await until(() => q.get(alpha)[0]?.status === "failed");
+  expect(f.store.load()[0]).toMatchObject({ id, failure: "blocked" });
+  expect(attempts).toBe(2);
+  const followup = await q.enqueue(alpha, text("still allowed"));
+  expect(await q.cancel(alpha, id)).toBe(true);
+  await until(() => f.admitted.get(followup) === "owned");
+});
+
+test("an attachment without a configured server waits for manual retry", async () => {
+  let configured = false;
+  let attempts = 0;
+  const f = fixture({
+    send: async (row) => {
+      attempts++;
+      if (!configured) throw new Error("MediaNotConfigured");
+      f.admitted.set(row.token, "owned");
+    },
+  });
+  const queue = f.open();
+  const id = await queue.enqueue(alpha, {
+    kind: "media",
+    files: [image],
+    caption: "attachment",
+    reply: null,
+  });
+  await until(() => queue.get(alpha)[0]?.status === "failed");
+  expect(f.store.load()[0]).toMatchObject({ id, failure: "unavailable" });
+  queue.sync(true);
+  expect(attempts).toBe(1);
+  configured = true;
+  queue.retry(alpha, id);
+  await until(() => f.store.load().length === 0);
+  expect(attempts).toBe(2);
+  expect(f.admitted.get(id)).toBe("owned");
+});
+
+test("legacy recovery cannot silently attach a used token to different content", async () => {
+  const f = fixture();
+  f.permission.online = false;
+  const queue = f.open();
+  const token = randomUUID();
+  const draft = {
+    kind: "draft" as const,
+    token,
+    sizes: [1],
+    caption: "stored caption",
+    reply: null,
+  };
+  expect(await queue.enqueue(alpha, draft)).toBe(token);
+  expect(await queue.enqueue(alpha, draft)).toBe(token);
+  expect(() =>
+    queue.enqueue(alpha, { ...draft, caption: "different caption" }),
+  ).toThrow("already been used");
+  expect(f.store.load().map(({ request }) => request)).toEqual([
+    { kind: "draft", sizes: [1], caption: "stored caption", reply: null },
+  ]);
+});
+
+test("a killed process leaves its accepted offline message in SQLite", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "boop-outgoing-"));
+  const path = join(directory, "account.db");
+  const id = randomUUID();
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `
+      import { Database } from "bun:sqlite";
+      import { drizzle } from "drizzle-orm/bun-sqlite";
+      import { migrate } from "drizzle-orm/bun-sqlite/migrator";
+      import { randomBytes } from "node:crypto";
+      import { createOutgoingQueue } from "./src/core/marmot/outgoing-queue";
+      import { outgoingMessageStore } from "./src/db/outgoing-messages";
+      import * as schema from "./src/db/schema";
+      const sqlite = new Database(process.env.BOOP_TEST_QUEUE_DB);
+      sqlite.run("PRAGMA journal_mode = WAL");
+      const db = drizzle(sqlite, { schema });
+      migrate(db, { migrationsFolder: "src/db/migrations" });
+      const queue = createOutgoingQueue({
+        store: outgoingMessageStore(db, "owner", new Uint8Array(32).fill(41), randomBytes),
+        access: () => "wait", canEnqueue: () => true,
+        send: async () => { throw new Error("offline"); },
+        status: async () => "absent", stage: async () => [],
+        cleanup: () => undefined, encodeLater: async () => "",
+        id: () => ${JSON.stringify(id)},
+      });
+      await queue.enqueue(${JSON.stringify(alpha)}, { kind: "text", text: "survives kill", reply: null });
+      console.log("durable");
+      setInterval(() => {}, 1000);
+    `,
+    ],
+    {
+      env: { ...process.env, BOOP_TEST_QUEUE_DB: path },
+      stdout: "pipe",
+      stderr: "inherit",
+    },
+  );
+  try {
+    const output = await child.stdout.getReader().read();
+    expect(new TextDecoder().decode(output.value)).toContain("durable");
+    child.kill(9);
+    expect(await child.exited).not.toBe(0);
+    const db = new Database(path);
+    try {
+      const persisted = outgoingMessageStore(
+        drizzle(db, { schema }),
+        "owner",
+        new Uint8Array(32).fill(41),
+        randomBytes,
+      ).load();
+      expect(persisted).toMatchObject([
+        { id, token: id, request: text("survives kill") },
+      ]);
+    } finally {
+      db.close(true);
+    }
+  } finally {
+    if (child.exitCode === null) child.kill(9);
+    await child.exited;
+    rmSync(directory, {
+      recursive: true,
+      force: true,
+      maxRetries: 8,
+      retryDelay: 50,
+    });
+  }
+});

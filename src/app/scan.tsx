@@ -1,5 +1,10 @@
 import { CameraView, useCameraPermissions } from "expo-camera";
-import { router, useIsFocused, useLocalSearchParams } from "expo-router";
+import {
+  Redirect,
+  router,
+  useIsFocused,
+  useLocalSearchParams,
+} from "expo-router";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Linking, View } from "react-native";
@@ -9,14 +14,25 @@ import { ScreenHeader } from "@/components/navigation/screen-header";
 import { Action, Empty, Ink, Screen } from "@/components/ui/kit";
 import { parsePublicIdentity } from "@/core/identity/keys";
 import { namespaces } from "@/i18n";
+import {
+  useFeatureEnabled,
+  useFeatureNavigation,
+} from "@/services/local-context";
 import { radius, space, useTheme } from "@/theme";
 
 export default function ScanAddress() {
+  const { action } = useLocalSearchParams<{ action?: string }>();
+  const callsEnabled = useFeatureEnabled("calls");
+  const { launchHref } = useFeatureNavigation();
+  const forCall = action === "call";
+  if (forCall && !callsEnabled) return <Redirect href={launchHref} />;
+  return <ScanCamera forCall={forCall} />;
+}
+
+function ScanCamera({ forCall }: { forCall: boolean }) {
   const { t } = useTranslation(namespaces);
   const focused = useIsFocused();
-  const { action } = useLocalSearchParams<{ action?: string }>();
   const callAddress = useCallAddress();
-  const forCall = action === "call";
   const [permission, requestPermission] = useCameraPermissions();
   const [error, setError] = useState("");
   const locked = useRef(false);

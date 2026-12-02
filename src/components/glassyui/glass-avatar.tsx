@@ -65,7 +65,7 @@ const STATUS_TONE = {
 // so a ring in the surface colour draws that gap instead.
 const GAP = 2;
 
-function initialsOf(name: string) {
+export function initialsOf(name: string) {
   const words = name.trim().split(/\s+/).filter(Boolean);
 
   if (words.length === 0) return "";

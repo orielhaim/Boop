@@ -1,8 +1,26 @@
 import { expect, test } from "bun:test";
 import {
   nextTabTravel,
+  tabActionMotion,
   resolveTabPressTarget,
 } from "../src/components/navigation/tab-travel";
+
+test("a shared tab action stays still and follows a page only when one tab owns it", () => {
+  const routes = ["people", "social"];
+  expect(
+    tabActionMotion({ from: "people", to: "social", sign: 1 }, 0.25, routes),
+  ).toEqual({ opacity: 1, x: 0 });
+  expect(
+    tabActionMotion({ from: "social", to: "chats", sign: -1 }, 0.25, routes),
+  ).toEqual({ opacity: 0.75, x: 25 });
+  expect(
+    tabActionMotion({ from: "chats", to: "people", sign: 1 }, 0.75, routes),
+  ).toEqual({ opacity: 0.75, x: 25 });
+  expect(tabActionMotion({ to: "chats", sign: 1 }, 1, routes)).toEqual({
+    opacity: 0,
+    x: 0,
+  });
+});
 
 test("a newly enabled Calls tab can be pressed before its route is instantiated", () => {
   const state = {

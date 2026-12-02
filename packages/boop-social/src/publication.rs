@@ -29,7 +29,8 @@ const MAX_RECEIPTS: u32 = 4096;
 const SIGNED_RETENTION: SignedDuration = SignedDuration::from_hours(24 * 30);
 const INITIAL_RETRY: SignedDuration = SignedDuration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PublicationState {
     Queued,
     Signing,
@@ -44,7 +45,8 @@ pub enum PublicationState {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RelayPublicationState {
     Pending,
     Publishing,
@@ -56,7 +58,7 @@ pub enum RelayPublicationState {
     Skipped,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct RelayPublication {
     pub url: String,
     pub state: RelayPublicationState,
@@ -65,7 +67,7 @@ pub struct RelayPublication {
     pub uncertain: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct Publication {
     pub token: String,
     pub event_id: Option<String>,
@@ -394,6 +396,42 @@ pub(crate) fn status_for_request(
     }
 }
 
+pub(crate) fn signed_for_token(db: &Connection, token: &str) -> Result<Option<Event>, SocialError> {
+    validate_token(token)?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT s.event FROM publications p JOIN signed_events s ON s.id=p.event_id
+             WHERE p.token=?1",
+            [token],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(private_error)?;
+    raw.map(|raw| protocol::admit(&raw)).transpose()
+}
+
+pub(crate) fn check_identity_publication(
+    db: &Connection,
+    coordinate: &str,
+    created_at: Option<i64>,
+) -> Result<(), SocialError> {
+    let conflict = db
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM publications p WHERE coordinate=?1 AND
+        (created_at>=?2 OR (cancelled=0 AND signing_rejected=0 AND (p.event_id IS NULL OR EXISTS (
+            SELECT 1 FROM publication_relays r WHERE r.token=p.token AND
+            (r.due_at IS NOT NULL OR r.state='publishing'))))))",
+            (coordinate, created_at),
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(private_error)?;
+    if conflict {
+        Err(SocialError::IdentityConflict)
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn enqueue(
     db: &mut Connection,
     token: &str,
@@ -440,19 +478,7 @@ pub(crate) fn enqueue(
         i64::try_from(unsigned.created_at.as_secs()).map_err(|_| SocialError::InvalidEvent)?;
     let coordinate = coordinate(unsigned);
     if let Some(coordinate) = &coordinate {
-        let conflict: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM publications p WHERE coordinate=?1 AND
-                (created_at>=?2 OR (cancelled=0 AND signing_rejected=0 AND (p.event_id IS NULL OR EXISTS (
-                    SELECT 1 FROM publication_relays r WHERE r.token=p.token AND
-                    (r.due_at IS NOT NULL OR r.state='publishing'))))))",
-                (coordinate, created_at),
-                |row| row.get(0),
-            )
-            .map_err(private_error)?;
-        if conflict {
-            return Err(SocialError::IdentityConflict);
-        }
+        check_identity_publication(&tx, coordinate, Some(created_at))?;
     }
     tx.execute(
         "INSERT INTO publications(token,request,unsigned_event,coordinate,created_at)
@@ -1018,7 +1044,14 @@ async fn publication_routes(
     destinations: &std::collections::BTreeSet<String>,
     allow_loopback: bool,
 ) -> Result<Vec<String>, SocialError> {
-    let mut urls: Vec<_> = destinations.iter().cloned().collect();
+    let mut urls: Vec<_> = destinations
+        .iter()
+        .filter(|url| !routing.restricted() || routing.write_enabled(url))
+        .cloned()
+        .collect();
+    if routing.restricted() && unsigned.kind == Kind::from(1018) {
+        return Ok(urls);
+    }
     let routed = routing
         .write_routes(&unsigned.pubkey, recipients, allow_loopback)
         .await?;
@@ -1030,7 +1063,7 @@ async fn publication_routes(
             urls.push(url);
         }
     }
-    if unsigned.kind == Kind::RelayList {
+    if !routing.restricted() && unsigned.kind == Kind::RelayList {
         for tag in unsigned.tags.iter() {
             let [name, url, rest @ ..] = tag.as_slice() else {
                 continue;
@@ -1128,6 +1161,65 @@ impl SocialSession {
         .await
     }
 
+    /// Schedule another attempt for an existing operation while retaining its signed
+    /// bytes, uncertainty and applicable per-relay backoff.
+    pub async fn retry_publication(
+        self: Arc<Self>,
+        token: String,
+    ) -> Result<Publication, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                let receipt = session
+                    .with_store(&operation, |store| {
+                        let current = required_status(&store.private, &token)?;
+                        if current.cancelled {
+                            return Ok(current);
+                        }
+                        let now = time::now().as_second();
+                        let tx = store.private.transaction().map_err(private_error)?;
+                        tx.execute(
+                            "UPDATE publications SET signing_due_at=min(signing_due_at,?2)
+                     WHERE token=?1 AND signing=0 AND signing_rejected=0 AND event_id IS NULL",
+                            (&token, now),
+                        )
+                        .map_err(private_error)?;
+                        tx.execute(
+                            "UPDATE publication_relays SET due_at=min(due_at,?2)
+                     WHERE token=?1 AND state IN ('retry','unknown') AND due_at IS NOT NULL",
+                            (&token, now),
+                        )
+                        .map_err(private_error)?;
+                        let receipt = required_status(&tx, &token)?;
+                        tx.commit().map_err(private_error)?;
+                        Ok(receipt)
+                    })
+                    .await?;
+                session.wake.notify_one();
+                Ok(receipt)
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn outbox(self: Arc<Self>) -> Result<Vec<Publication>, SocialError> {
+        self.run(SocialCancellation::new(), move |session, operation, _| async move {
+            session.with_store(&operation, |store| {
+                let db = &store.private;
+                let mut query = db.prepare_cached(
+                    "SELECT token FROM publications p ORDER BY
+                       CASE WHEN EXISTS (SELECT 1 FROM publication_relays r WHERE r.token=p.token AND
+                              (r.due_at IS NOT NULL OR r.local_pending=1 OR r.uncertain=1 OR r.state='publishing'))
+                         OR (p.event_id IS NULL AND p.cancelled=0 AND p.signing_rejected=0)
+                       THEN 0 ELSE 1 END, created_at DESC, token LIMIT 320",
+                ).map_err(private_error)?;
+                let tokens = query.query_map([], |row| row.get::<_, String>(0))
+                    .map_err(private_error)?;
+                tokens.map(|token| required_status(db, &token.map_err(private_error)?)).collect()
+            }).await
+        }).await
+    }
+
     /// Release receipts the caller has permanently retired. Pending and uncertain work is protected.
     pub async fn release_publication_receipts(
         self: Arc<Self>,
@@ -1210,6 +1302,7 @@ impl SocialSession {
         let routing = self
             .with_store(operation, |store| routing::Routing::load(store, &authors))
             .await?;
+        let routing_is_restricted = routing.restricted();
         let urls = publication_routes(
             routing,
             unsigned,
@@ -1218,6 +1311,9 @@ impl SocialSession {
             self.options.allow_loopback_relay,
         )
         .await?;
+        if routing_is_restricted && urls.is_empty() {
+            return Err(SocialError::NoWriteRelays);
+        }
         self.persist_publication(operation, token, request, unsigned, &urls)
             .await
     }
@@ -1230,6 +1326,9 @@ impl SocialSession {
         request: &str,
         unsigned: &UnsignedEvent,
     ) -> Result<Publication, SocialError> {
+        if self.relay_access.restricted() {
+            return self.enqueue(operation, token, request, unsigned).await;
+        }
         let (authors, recipients) = publication_authors(unsigned);
         let destinations = std::collections::BTreeSet::new();
         let urls = self
@@ -1249,7 +1348,7 @@ impl SocialSession {
                 }
             })
             .await?
-            .ok_or(SocialError::InvalidConfiguration)?;
+            .ok_or(SocialError::NoWriteRelays)?;
         self.persist_publication(operation, token, request, unsigned, &urls)
             .await
     }
@@ -1281,6 +1380,12 @@ impl SocialSession {
             loop {
                 if token.is_cancelled() {
                     break;
+                }
+                if !self.relay_access.ready() {
+                    tokio::select! {
+                        () = token.cancelled() => break,
+                        () = self.wake.notified() => continue,
+                    }
                 }
                 let operation = Operation::background(&token, Some(self.options.deadline()));
                 let recovery = if needs_recovery {
@@ -1465,7 +1570,7 @@ impl SocialSession {
         else {
             return AttemptOutcome::Rejected;
         };
-        let Ok(peer) = network.peer(&url, operation).await else {
+        let Ok(peer) = network.write_peer(&url, operation).await else {
             return AttemptOutcome::Retry;
         };
         if peer.connect(operation).await.is_err() {
@@ -1487,7 +1592,10 @@ impl SocialSession {
         match result {
             SendOutcome::Accepted => AttemptOutcome::Accepted,
             SendOutcome::Rejected(message) if message.starts_with("duplicate:") => {
-                match peer.fetch_exact(attempt.event.id, operation).await {
+                let Ok(reader) = network.peer(&url, operation).await else {
+                    return AttemptOutcome::Unknown;
+                };
+                match reader.fetch_exact(attempt.event.id, operation).await {
                     Ok(event) if protocol::validate(&event).is_ok() => AttemptOutcome::Accepted,
                     _ => AttemptOutcome::Unknown,
                 }

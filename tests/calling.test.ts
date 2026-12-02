@@ -140,6 +140,8 @@ function pair(
   acceptAcknowledgment?: Promise<boolean>,
   backgroundAudio = false,
   authorizeGroup?: (group: string, peers: string[]) => Promise<boolean>,
+  canAct?: () => boolean,
+  prepareInvite?: () => Promise<InviteSignal["offer"]>,
 ) {
   const events: CallSignal[] = [];
   const records: CallRecord[] = [];
@@ -151,9 +153,11 @@ function pair(
     createCallController({
       localKey,
       authorizeGroup,
+      canAct,
       randomId: () => id(nonce++),
-      prepareInvite: async () => invitation(clock).offer,
-      send: async (signal) => {
+      prepareInvite: prepareInvite ?? (async () => invitation(clock).offer),
+      send: async (signal, live) => {
+        if (!live()) return false;
         events.push(signal);
         if (signal.type === "call.accept" && acceptAcknowledgment)
           return acceptAcknowledgment;
@@ -202,6 +206,60 @@ function pair(
     },
   };
 }
+
+test("revoked Calls admission rejects direct invites and aborts a pending call", async () => {
+  let permitted = true;
+  const preparing = Promise.withResolvers<InviteSignal["offer"]>();
+  const { a, b, events } = pair(
+    undefined,
+    undefined,
+    undefined,
+    false,
+    undefined,
+    () => permitted,
+    () => preparing.promise,
+  );
+  const dialing = a.dial(callee.pubkey);
+  expect(a.store.getState().call?.phase).toBe("outgoing");
+  permitted = false;
+  a.revoke();
+  preparing.resolve(invitation(1_700_000_000_000).offer);
+  expect(await dialing).toBe(false);
+  permitted = true;
+  b.receive(invitation(1_700_000_000_000));
+  expect(b.store.getState().call?.phase).toBe("incoming");
+  permitted = false;
+  b.revoke();
+  expect(a.store.getState().call?.phase).toBe("ended");
+  expect(b.store.getState().call?.phase).toBe("ended");
+  events.length = 0;
+  expect(await a.dial(callee.pubkey)).toBe(false);
+  b.receive(invitation(1_700_000_000_000));
+  expect(b.store.getState().call?.phase).toBe("ended");
+  expect(events).toEqual([]);
+});
+
+test("feature disable permits the pending call's teardown signal once", async () => {
+  let permitted = true;
+  const { a, b, deliver, events } = pair(
+    undefined,
+    undefined,
+    undefined,
+    false,
+    undefined,
+    () => permitted,
+  );
+  expect(await a.dial(callee.pubkey)).toBe(true);
+  deliver();
+  expect(b.store.getState().call?.phase).toBe("incoming");
+  permitted = false;
+  await a.end();
+  expect(events.map(({ type }) => type)).toEqual([
+    "call.ringing",
+    "call.cancel",
+  ]);
+  expect(await a.dial(callee.pubkey)).toBe(false);
+});
 
 test("a group call rechecks Marmot membership before answering while first-contact calls remain independent", async () => {
   const group = id(99);

@@ -106,6 +106,8 @@ pub enum SocialError {
     UnsupportedSchema,
     #[error("SDK runtime failure")]
     Runtime,
+    #[error("No eligible relay destinations for publishing")]
+    NoWriteRelays,
 }
 
 impl From<HostError> for SocialError {

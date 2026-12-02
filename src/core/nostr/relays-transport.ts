@@ -17,7 +17,7 @@ import {
   verifiedEvent,
   wrapRumor,
 } from "./gift-wrap";
-import { isPublicRelayAddress, secureRelays } from "./relays";
+import { isPublicRelayAddress, relayUrl, secureRelays } from "./relays";
 
 const timeout = 7_000;
 const connected = (relay: NDKRelay) => relay.status >= NDKRelayStatus.CONNECTED;
@@ -30,6 +30,7 @@ export function createNostrRelays(signer: NDKSigner) {
   });
   const configured = new Map<string, boolean>();
   let retiredHosts = new Set<string>();
+  let disabledUrls = new Set<string>();
   const publishing = new Map<NDKRelay, number>();
   const discoveryRequests = new Set<() => void>();
   const connecting = new Map<
@@ -108,8 +109,12 @@ export function createNostrRelays(signer: NDKSigner) {
 
   function permitted(url: string) {
     try {
-      return !retiredHosts.has(
-        new URL(url).hostname.toLowerCase().replace(/\.$/, ""),
+      const normalized = relayUrl.safeParse(url);
+      return (
+        !disabledUrls.has(normalized.data ?? url) &&
+        !retiredHosts.has(
+          new URL(url).hostname.toLowerCase().replace(/\.$/, ""),
+        )
       );
     } catch {
       return false;
@@ -348,6 +353,7 @@ export function createNostrRelays(signer: NDKSigner) {
             !active() ||
             !(await connect(relay)) ||
             !active() ||
+            !permitted(relay.url) ||
             !connected(relay)
           )
             return false;
@@ -452,10 +458,18 @@ export function createNostrRelays(signer: NDKSigner) {
     },
     findInbox,
     findCallInbox,
+    cancelCallDiscovery() {
+      callInboxes.clear();
+    },
     lookupLists,
     safeTargets,
     setRetiredHosts(hosts: readonly string[]) {
       retiredHosts = new Set(hosts);
+    },
+    setDisabledUrls(urls: readonly string[]) {
+      disabledUrls = new Set(urls);
+      for (const [url, relay] of ndk.pool.relays)
+        if (!configured.has(url) && !permitted(url)) removeRelay(relay);
     },
     permitted,
     async verifyInboxUrl(url: string, active: () => boolean) {

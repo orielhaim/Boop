@@ -28,6 +28,7 @@ import {
   type GlassInputProps,
 } from "@/components/glassyui/glass-input";
 import { ScreenInsets } from "@/components/ui/screen-insets";
+import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { space, spring, type, useTheme } from "@/theme";
 import { Icon, type IconName } from "./icon";
 import { tapFeedback } from "./tap-feedback";
@@ -171,8 +172,15 @@ export function Screen({
   navigationHeader?: ReactNode;
   onScroll?: React.ComponentProps<typeof Animated.ScrollView>["onScroll"];
 }) {
+  const dockClearance = useTabBarClearance();
+  const scrollContentStyle = [
+    styles.body,
+    compact && styles.compactBody,
+    tab && { paddingBottom: space.xxl + dockClearance },
+  ];
   return (
     <ScreenInsets
+      avoidDock={!tab}
       edges={
         tab
           ? topInset
@@ -189,9 +197,7 @@ export function Screen({
         <Animated.ScrollView
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
-          contentContainerStyle={
-            compact ? [styles.body, styles.compactBody] : styles.body
-          }
+          contentContainerStyle={scrollContentStyle}
           onScroll={onScroll}
           scrollEventThrottle={16}
         >
@@ -201,9 +207,7 @@ export function Screen({
         <ScrollView
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
-          contentContainerStyle={
-            compact ? [styles.body, styles.compactBody] : styles.body
-          }
+          contentContainerStyle={scrollContentStyle}
         >
           {children}
         </ScrollView>

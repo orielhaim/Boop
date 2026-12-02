@@ -232,6 +232,7 @@ const conversationMetadata = windowRevision.extend({
   memberCount: z.number().nullish(),
   invited: z.boolean(),
   authorityReady: z.boolean(),
+  participating: z.boolean(),
   canSend: z.boolean(),
   firstUnread: z.string().nullish(),
   atTail: z.boolean(),
@@ -613,6 +614,7 @@ type Bridge = {
     general: readonly string[],
     discovery: readonly string[],
     mediaOrigin: string | null,
+    chatRead: readonly string[] | null,
   ): Promise<unknown>;
   signNostrEvent(key: string, event: string): Promise<string>;
   nostrCipher(
@@ -680,7 +682,7 @@ type Bridge = {
     sequence: string,
     target: string,
   ): Promise<unknown>;
-  startDirect(peer: string): Promise<string>;
+  startDirect(account: string, peer: string): Promise<string>;
   prewarmInvitees(members: string[]): Promise<void>;
   createGroup(
     name: string,
@@ -729,41 +731,70 @@ type Bridge = {
     action: MemberAction,
   ): Promise<unknown>;
   changeMembership(group: string, action: MembershipAction): Promise<unknown>;
-  sendText(
+  queuedSendStatus(
+    account: string,
+    group: string,
+    token: string,
+  ): Promise<unknown>;
+  sendQueuedText(
+    account: string,
     group: string,
     text: string,
     token: string,
     reply: string | null,
   ): Promise<string>;
-  sendDraftText(
+  sendQueuedSpecial(
+    account: string,
+    group: string,
+    kind: number,
+    body: string,
+    reply: string | null,
+    token: string,
+  ): Promise<string>;
+  sendQueuedPoll(
+    account: string,
+    group: string,
+    question: string,
+    options: string[],
+    multiple: boolean,
+    expiresAt: number | null,
+    token: string,
+  ): Promise<string>;
+  stageOutgoingFile(
+    account: string,
+    path: string,
+    destination: string,
+    key: string,
+  ): Promise<number>;
+  sendQueuedMedia(
+    account: string,
+    group: string,
+    files: Record<string, string>[],
+    caption: string | null,
+    token: string,
+    server: string,
+    reply: string | null,
+  ): Promise<unknown>;
+  saveDraft(
+    account: string,
     group: string,
     text: string,
-    token: string,
-    reply: string | null,
-  ): Promise<string>;
-  saveDraft(group: string, text: string, reply: string | null): Promise<void>;
-  stageMediaDraft(
-    group: string,
-    files: ReturnType<typeof mediaUploadArguments>,
-    caption: string,
-    token: string,
     reply: string | null,
   ): Promise<void>;
   discardMediaDraft(group: string): Promise<void>;
   sendSpecial(
     group: string,
-    kind: 24881 | 24883 | 24884,
+    kind: 24884,
     body: string,
     reply: string | null,
     token: string,
   ): Promise<string>;
-  sendMedia(
+  sendLegacyMediaDraft(
+    account: string,
     group: string,
-    files: ReturnType<typeof mediaUploadArguments>,
-    caption: string | null,
+    draftToken: string,
     token: string,
-    server: string | null,
-    reply: string | null,
+    server: string,
   ): Promise<unknown>;
   cancelUpload(token: string): Promise<boolean>;
   audioMetadata(path: string): Promise<unknown>;
@@ -1143,9 +1174,16 @@ export const marmotAccounts = {
     key: string,
     { general, discovery }: Omit<MarmotRelays, "inbox">,
     mediaOrigin: string | null,
+    chatRead: readonly string[] | null = null,
   ) {
     return readiness.parse(
-      await native().openAccount(key, general, discovery, mediaOrigin),
+      await native().openAccount(
+        key,
+        general,
+        discovery,
+        mediaOrigin,
+        chatRead,
+      ),
     );
   },
   async onboarding(key: string, command: OnboardingAction) {
@@ -1351,6 +1389,30 @@ const avatarRead = z.object({
   deferred: z.boolean(),
   uri: z.string().startsWith("data:image/").nullish(),
 });
+async function observeUpload(
+  token: string,
+  progress: (fraction: number) => void,
+  signal: AbortSignal,
+  upload: (bridge: ReturnType<typeof native>) => Promise<unknown>,
+) {
+  signal.throwIfAborted();
+  const bridge = native();
+  const cancel = () => void bridge.cancelUpload(token).catch(() => undefined);
+  const listener = bridge.addListener("attachmentProgress", (event) => {
+    if (event.transfer !== token) return;
+    if (signal.aborted) cancel();
+    else if (event.total)
+      progress(Math.min(0.99, event.received / event.total));
+  });
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    return uploadReceipt.parse(await upload(bridge));
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    listener.remove();
+  }
+}
+
 export const marmot = {
   existingDirectConversation: (peer: string) =>
     native().existingDirectConversation(peer),
@@ -1503,7 +1565,8 @@ export const marmot = {
       true,
       options.signal,
     ),
-  startDirect: (peer: string) => native().startDirect(peer),
+  startDirect: (account: string, peer: string) =>
+    native().startDirect(account, peer),
   prewarmInvitees: (members: string[]) => native().prewarmInvitees(members),
   async createGroup(
     name: string,
@@ -1588,90 +1651,112 @@ export const marmot = {
       .nullish()
       .parse(await native().changeMembership(group, action));
   },
-  sendText: (
+  queuedSendStatus: async (account: string, group: string, token: string) =>
+    z
+      .enum(["absent", "admitted", "owned", "rejected"])
+      .parse(await native().queuedSendStatus(account, group, token)),
+  sendQueuedText: (
+    account: string,
     group: string,
     text: string,
     token: string,
     reply: string | null,
-  ) => native().sendText(group, text, token, reply),
-  sendDraftText: (
+  ) => native().sendQueuedText(account, group, text, token, reply),
+  saveDraft: (
+    account: string,
     group: string,
     text: string,
-    token: string,
     reply: string | null,
-  ) => native().sendDraftText(group, text, token, reply),
-  saveDraft: (group: string, text: string, reply: string | null) =>
-    native().saveDraft(group, text, reply),
+  ) => native().saveDraft(account, group, text, reply),
   sendSpecial: (
     group: string,
-    kind: 24881 | 24883 | 24884,
+    kind: 24884,
     body: string,
     reply: string | null,
-    token = randomUUID(),
-  ) => native().sendSpecial(group, kind, body, reply, token),
-  async sendMedia(
+  ) => native().sendSpecial(group, kind, body, reply, randomUUID()),
+  sendQueuedSpecial: (
+    account: string,
     group: string,
-    files: MarmotUpload[],
+    kind: number,
+    body: string,
+    reply: string | null,
+    token: string,
+  ) => native().sendQueuedSpecial(account, group, kind, body, reply, token),
+  sendQueuedPoll: (
+    account: string,
+    group: string,
+    question: string,
+    options: string[],
+    multiple: boolean,
+    expiresAt: number | null,
+    token: string,
+  ) =>
+    native().sendQueuedPoll(
+      account,
+      group,
+      question,
+      options,
+      multiple,
+      expiresAt,
+      token,
+    ),
+  async stageOutgoingFile(
+    account: string,
+    path: string,
+    destination: string,
+    key: string,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const size = await native().stageOutgoingFile(
+      account,
+      path,
+      destination,
+      key,
+    );
+    signal.throwIfAborted();
+    return size;
+  },
+  async sendQueuedMedia(
+    account: string,
+    group: string,
+    files: (MarmotUpload & { key: string; size: number })[],
     caption: string | null,
     token: string,
-    server: string | null,
+    server: string,
     reply: string | null,
     progress: (fraction: number) => void,
     signal: AbortSignal,
   ) {
-    signal.throwIfAborted();
-    const bridge = native();
-    const cancel = () => void bridge.cancelUpload(token).catch(() => undefined);
-    const listener = bridge.addListener("attachmentProgress", (event) => {
-      if (event.transfer !== token) return;
-      if (signal.aborted) cancel();
-      else if (event.total)
-        progress(Math.min(0.99, event.received / event.total));
-    });
-    signal.addEventListener("abort", cancel, { once: true });
-    try {
-      return uploadReceipt.parse(
-        await bridge.sendMedia(
-          group,
-          mediaUploadArguments(files),
-          caption,
-          token,
-          server,
-          reply,
-        ),
-      );
-    } finally {
-      signal.removeEventListener("abort", cancel);
-      listener.remove();
-    }
-  },
-  async stageMediaDraft(
-    group: string,
-    files: MarmotUpload[],
-    caption: string,
-    token: string,
-    reply: string | null,
-    signal: AbortSignal,
-  ) {
-    signal.throwIfAborted();
-    const bridge = native();
-    const cancel = () => void bridge.cancelUpload(token).catch(() => undefined);
-    const listener = bridge.addListener("attachmentProgress", (event) => {
-      if (event.transfer === token && signal.aborted) cancel();
-    });
-    signal.addEventListener("abort", cancel, { once: true });
-    try {
-      await bridge.stageMediaDraft(
+    const argumentsForMedia = files.map(({ key, size, ...file }) => ({
+      ...mediaUploadArguments([file])[0],
+      keyHex: key,
+      size: String(size),
+    }));
+    return observeUpload(token, progress, signal, (bridge) =>
+      bridge.sendQueuedMedia(
+        account,
         group,
-        mediaUploadArguments(files),
+        argumentsForMedia,
         caption,
         token,
+        server,
         reply,
-      );
-    } finally {
-      signal.removeEventListener("abort", cancel);
-      listener.remove();
-    }
+      ),
+    );
+  },
+  async sendLegacyMediaDraft(
+    account: string,
+    group: string,
+    draftToken: string,
+    token: string,
+    server: string,
+    progress: (fraction: number) => void,
+    signal: AbortSignal,
+  ) {
+    return observeUpload(token, progress, signal, (bridge) =>
+      bridge.sendLegacyMediaDraft(account, group, draftToken, token, server),
+    );
   },
   discardMediaDraft: (group: string) => native().discardMediaDraft(group),
   audioMetadata: async (path: string) =>

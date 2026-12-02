@@ -100,21 +100,19 @@ test("i18next starts with bundled English fallback and Hebrew controls direction
     "ביטול נעילה",
   );
   expect<string>(
-    i18n.t("connectionCount", {
+    i18n.t("noPurposeRelays", {
       ns: "connections",
       lng: "he",
-      connected: 2,
-      total: 3,
+      purposes: "צ׳אטים",
     }),
-  ).toBe("2 מתוך 3 מחוברים");
+  ).toBe("לא הוקצו ממסרים זמינים עבור צ׳אטים.");
   expect<string>(
-    i18n.t("connectionCount", {
+    i18n.t("noPurposeRelays", {
       ns: "connections",
       lng: "en",
-      connected: 1,
-      total: 2,
+      purposes: "Chats",
     }),
-  ).toBe("1 of 2 connected");
+  ).toBe("No available relays are assigned to Chats.");
   expect<string>(i18n.t("close", { lng: "fr" })).toBe("Close");
   const chat = i18n.getFixedT("he", "chatKit")("labels", {
     returnObjects: true,

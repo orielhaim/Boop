@@ -9,14 +9,17 @@ const allEdges: readonly Edge[] = ["top", "bottom", "left", "right"];
 export function ScreenInsets({
   edges = allEdges,
   padding = 0,
+  avoidDock = true,
   style,
   ...props
-}: ViewProps & { edges?: readonly Edge[]; padding?: number }) {
+}: ViewProps & {
+  edges?: readonly Edge[];
+  padding?: number;
+  avoidDock?: boolean;
+}) {
   const insets = useSafeAreaInsets();
-  const bottomPadding = useTabBarClearance(
-    edges.includes("bottom") ? insets.bottom : 0,
-    padding,
-  );
+  const safeBottom = edges.includes("bottom") ? insets.bottom : 0;
+  const dockClearance = useTabBarClearance(safeBottom);
   return (
     <Animated.View
       {...props}
@@ -26,8 +29,8 @@ export function ScreenInsets({
           paddingTop: padding + (edges.includes("top") ? insets.top : 0),
           paddingLeft: padding + (edges.includes("left") ? insets.left : 0),
           paddingRight: padding + (edges.includes("right") ? insets.right : 0),
+          paddingBottom: padding + (avoidDock ? dockClearance : safeBottom),
         },
-        bottomPadding,
       ]}
     />
   );

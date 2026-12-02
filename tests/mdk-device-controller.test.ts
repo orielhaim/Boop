@@ -108,12 +108,14 @@ function fixture() {
   };
   let allowed = true;
   let networkAllowed = true;
+  let refreshAllowed = true;
   let unlinks = 0;
   const controller = createDeviceController({
     account: owner,
     source,
     canAct: () => allowed,
     canSynchronize: () => networkAllowed,
+    canRefresh: () => refreshAllowed,
     onUnlinked: () => unlinks++,
   });
   return {
@@ -126,11 +128,94 @@ function fixture() {
     allowNetwork: (next: boolean) => {
       networkAllowed = next;
     },
+    allowRefresh: (next: boolean) => {
+      refreshAllowed = next;
+    },
     unlinks: () => unlinks,
   };
 }
 
 describe("MDK device controller", () => {
+  test("messaging startup defers background device reads while explicit security checks stay available", async () => {
+    const { controller, observers, source, allowRefresh } = fixture();
+    let reads = 0;
+    source.linkedDevices = async () => {
+      reads++;
+      return [];
+    };
+    allowRefresh(false);
+    controller.start();
+    try {
+      observers[0]?.ready.resolve();
+      await drain();
+      expect(reads).toBe(0);
+      await controller.checkSignIns();
+      expect(controller.getState().discovery).toBe("checked");
+      allowRefresh(true);
+      controller.reconnect();
+      await drain();
+      expect(reads).toBe(1);
+    } finally {
+      controller.stop();
+    }
+  });
+
+  test("foreground resume refreshes invalidated device data without replaying every read", async () => {
+    const { controller, observers, source, allow } = fixture();
+    const reads: string[] = [];
+    source.linkedDevices = async () => {
+      reads.push("roster");
+      return [];
+    };
+    source.unrecognizedSignIns = async () => {
+      reads.push("sign-ins");
+      return [];
+    };
+    controller.start();
+    try {
+      observers[0]?.ready.resolve();
+      await drain();
+      expect(reads).toEqual(["roster", "sign-ins"]);
+      allow(false);
+      controller.suspend();
+      observers[0]?.receive("unrecognizedSignInsChanged");
+      await drain();
+      allow(true);
+      controller.reconnect();
+      await drain();
+      expect(reads).toEqual(["roster", "sign-ins", "sign-ins"]);
+    } finally {
+      controller.stop();
+    }
+  });
+
+  test("resume waits for an interrupted device read before attempting its replacement", async () => {
+    const { controller, observers, source, allow } = fixture();
+    const previous =
+      Promise.withResolvers<Awaited<ReturnType<Source["linkedDevices"]>>>();
+    let reads = 0;
+    source.linkedDevices = () =>
+      ++reads === 1 ? previous.promise : Promise.resolve([]);
+    controller.start();
+    try {
+      observers[0]?.ready.resolve();
+      await drain();
+      expect(reads).toBe(1);
+      allow(false);
+      controller.suspend();
+      allow(true);
+      controller.reconnect();
+      await drain();
+      expect(reads).toBe(1);
+      previous.resolve([row("b", false)]);
+      await drain();
+      expect(reads).toBe(2);
+      expect(controller.getState().projections.roster).toEqual([]);
+    } finally {
+      controller.stop();
+    }
+  });
+
   test("a reconnect checks durable unlink even when the event was missed", async () => {
     const { controller, observers, source, unlinks, allow } = fixture();
     allow(false);

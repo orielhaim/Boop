@@ -14,6 +14,9 @@ import { AndroidLogoIcon } from "phosphor-react-native/src/icons/AndroidLogo";
 import { BackspaceIcon } from "phosphor-react-native/src/icons/Backspace";
 import { BellIcon } from "phosphor-react-native/src/icons/Bell";
 import { BellSlashIcon } from "phosphor-react-native/src/icons/BellSlash";
+import { BookmarkSimpleIcon } from "phosphor-react-native/src/icons/BookmarkSimple";
+import { CompassIcon } from "phosphor-react-native/src/icons/Compass";
+import { HashIcon } from "phosphor-react-native/src/icons/Hash";
 import { BroadcastIcon } from "phosphor-react-native/src/icons/Broadcast";
 import { CalendarBlankIcon } from "phosphor-react-native/src/icons/CalendarBlank";
 import { CameraIcon } from "phosphor-react-native/src/icons/Camera";
@@ -28,12 +31,14 @@ import { ClockCounterClockwiseIcon } from "phosphor-react-native/src/icons/Clock
 import { ClosedCaptioningIcon } from "phosphor-react-native/src/icons/ClosedCaptioning";
 import { CopyIcon } from "phosphor-react-native/src/icons/Copy";
 import { DotsThreeIcon } from "phosphor-react-native/src/icons/DotsThree";
+import { DotsThreeVerticalIcon } from "phosphor-react-native/src/icons/DotsThreeVertical";
 import { DotsSixVerticalIcon } from "phosphor-react-native/src/icons/DotsSixVertical";
 import { DesktopIcon } from "phosphor-react-native/src/icons/Desktop";
 import { DeviceMobileIcon } from "phosphor-react-native/src/icons/DeviceMobile";
 import { DevicesIcon } from "phosphor-react-native/src/icons/Devices";
 import { DownloadSimpleIcon } from "phosphor-react-native/src/icons/DownloadSimple";
 import { EnvelopeIcon } from "phosphor-react-native/src/icons/Envelope";
+import { EyeSlashIcon } from "phosphor-react-native/src/icons/EyeSlash";
 import { FileIcon } from "phosphor-react-native/src/icons/File";
 import { FileArchiveIcon } from "phosphor-react-native/src/icons/FileArchive";
 import { FileDocIcon } from "phosphor-react-native/src/icons/FileDoc";
@@ -44,7 +49,9 @@ import { FlagIcon } from "phosphor-react-native/src/icons/Flag";
 import { GearIcon } from "phosphor-react-native/src/icons/Gear";
 import { PuzzlePieceIcon } from "phosphor-react-native/src/icons/PuzzlePiece";
 import { GlobeIcon } from "phosphor-react-native/src/icons/Globe";
+import { GlobeHemisphereWestIcon } from "phosphor-react-native/src/icons/GlobeHemisphereWest";
 import { HardDriveIcon } from "phosphor-react-native/src/icons/HardDrive";
+import { HeartIcon } from "phosphor-react-native/src/icons/Heart";
 import { HeadphonesIcon } from "phosphor-react-native/src/icons/Headphones";
 import { InfoIcon } from "phosphor-react-native/src/icons/Info";
 import { KeyIcon } from "phosphor-react-native/src/icons/Key";
@@ -69,6 +76,7 @@ import { PlusIcon } from "phosphor-react-native/src/icons/Plus";
 import { PlusCircleIcon } from "phosphor-react-native/src/icons/PlusCircle";
 import { PushPinIcon } from "phosphor-react-native/src/icons/PushPin";
 import { QrCodeIcon } from "phosphor-react-native/src/icons/QrCode";
+import { QuotesIcon } from "phosphor-react-native/src/icons/Quotes";
 import { RepeatIcon } from "phosphor-react-native/src/icons/Repeat";
 import { RepeatOnceIcon } from "phosphor-react-native/src/icons/RepeatOnce";
 import { ShareFatIcon } from "phosphor-react-native/src/icons/ShareFat";
@@ -121,18 +129,26 @@ const icons = {
   devices: DevicesIcon,
   phone: PhoneIcon,
   chat: ChatCircleIcon,
+  social: GlobeHemisphereWestIcon,
   calendar: CalendarBlankIcon,
   invitations: EnvelopeIcon,
   person: UserCircleIcon,
   people: UsersIcon,
   add: PlusIcon,
   subtract: MinusIcon,
+  eyeOff: EyeSlashIcon,
   addPerson: UserPlusIcon,
   search: MagnifyingGlassIcon,
   media: ImagesIcon,
   bell: BellIcon,
   bellOff: BellSlashIcon,
+  bookmark: BookmarkSimpleIcon,
+  heart: HeartIcon,
+  quote: QuotesIcon,
+  compass: CompassIcon,
+  hashtag: HashIcon,
   more: DotsThreeIcon,
+  moreVertical: DotsThreeVerticalIcon,
   back: ArrowLeftIcon,
   previous: CaretLeftIcon,
   language: GlobeIcon,

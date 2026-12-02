@@ -38,6 +38,7 @@ function snapshot(
     lifecycle: "ready",
     atTail: true,
     authorityReady: false,
+    participating: true,
     canSend: false,
     invited: false,
     identities: [],
