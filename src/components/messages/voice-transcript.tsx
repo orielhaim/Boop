@@ -1,4 +1,4 @@
-import type { VoiceTranscriptionControl } from "@kesha-antonov/react-native-chat/lib/MessageAudio";
+import type { VoiceTranscriptionControl } from "@kesha-antonov/react-native-chat";
 import * as Clipboard from "expo-clipboard";
 import { useRouter } from "expo-router";
 import {

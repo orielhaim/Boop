@@ -15,6 +15,7 @@ import {
   type IMessage,
   MediaViewer,
   MediaViewerPage,
+  type MediaViewerPageProps,
   MessageFile,
   MessageImage,
   MessageVideo,
@@ -28,7 +29,6 @@ import { BlurTargetView, BlurView } from "expo-blur";
 import { saveToLibraryAsync } from "expo-media-library/legacy";
 import Transition from "react-native-screen-transitions";
 import {
-  type ComponentProps,
   useCallback,
   useEffect,
   useMemo,
@@ -496,7 +496,7 @@ function GalleryPage({
   onPlay,
   neighbors,
   ...page
-}: ComponentProps<typeof MediaViewerPage> & {
+}: MediaViewerPageProps<IMessage> & {
   asset: Asset;
   dialog: ReturnType<typeof useDialog>;
   presentation: AttachmentPresentation;
@@ -545,7 +545,7 @@ export function SharedMediaPhotoPage({
   senderName,
   presentation,
   ...page
-}: ComponentProps<typeof MediaViewerPage> & {
+}: MediaViewerPageProps<IMessage> & {
   row: SharedMediaRow;
   senderName: string;
   presentation: AttachmentPresentation;
@@ -627,7 +627,7 @@ function Attachment({
       <MessageImage
         currentMessage={{ ...shown, image: uri }}
         imageStyle={frame}
-        onOpen={openPhoto}
+        onPressImage={openPhoto}
       />
     );
     body =

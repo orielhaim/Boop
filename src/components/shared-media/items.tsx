@@ -1,11 +1,10 @@
 import {
   MediaViewer,
-  MediaViewerPage,
+  type MediaViewerPageProps,
   type IMessage,
 } from "@kesha-antonov/react-native-chat";
 import { Image } from "expo-image";
 import {
-  type ComponentProps,
   useCallback,
   useEffect,
   useMemo,
@@ -451,7 +450,7 @@ function ViewerPage({
   moreLabel,
   menuLabel,
   ...page
-}: ComponentProps<typeof MediaViewerPage> & {
+}: MediaViewerPageProps<IMessage> & {
   count: number;
   groupLabel?: string;
   row: SharedMediaRow;

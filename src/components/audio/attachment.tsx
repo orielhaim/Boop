@@ -113,7 +113,7 @@ export function VoiceUploadAttachment({
   const { t } = useTranslation(["messages", "common"]);
   return (
     <MessageAudio
-      currentMessage={{ ...message, duration, waveform: waveform ?? [] }}
+      currentMessage={{ ...message, duration, waveform }}
       position="right"
       controlledPlayback={{
         control: retry ? (
@@ -247,7 +247,7 @@ export function VoiceMessageAttachment({
 
   return (
     <MessageAudio
-      currentMessage={{ ...message, waveform: message.waveform ?? [] }}
+      currentMessage={message}
       position={props.outgoing ? "right" : "left"}
       transcriptionControl={transcript?.control}
       controlledPlayback={{

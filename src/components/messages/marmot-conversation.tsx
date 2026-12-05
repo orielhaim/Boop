@@ -176,6 +176,7 @@ import type { OutgoingMessage } from "@/core/marmot/outgoing-queue";
 import { outgoingReplyId } from "@/core/marmot/outgoing-types";
 
 const locationKind = 24883;
+const roundNoteResolution = { width: 640, height: 480 };
 function subscribeForeground(listener: () => void) {
   const subscription = AppState.addEventListener("change", listener);
   return () => subscription.remove();
@@ -420,6 +421,14 @@ function MarmotConversationContent({
   const { open: openAudio, queue: queueAudio } = useAudioActions();
   const recordingOwner = useRef(Symbol("chat recording")).current;
   const audioSessionOwner = useRef(Symbol("recorder audio session")).current;
+  const canRecord = useCallback(() => {
+    const call = calling.store.getState().call;
+    return !call || call.phase === "ended";
+  }, [calling]);
+  const recordingSessionChanged = useCallback(
+    (active: boolean) => audio.recording(active, audioSessionOwner),
+    [audio, audioSessionOwner],
+  );
   const recordingChanged = useCallback(
     (active: boolean) => {
       audio.recording(active, recordingOwner);
@@ -3107,21 +3116,17 @@ function MarmotConversationContent({
               audioRecording={{
                 isEnabled: canAttach,
                 isViewOnceEnabled: false,
-                canUseAudioSession: () => {
-                  const call = calling.store.getState().call;
-                  return !call || call.phase === "ended";
-                },
-                canReleaseAudioSession: () => {
-                  const call = calling.store.getState().call;
-                  return !call || call.phase === "ended";
-                },
-                onAudioSessionChange: (active) =>
-                  audio.recording(active, audioSessionOwner),
+                canUseAudioSession: canRecord,
+                canReleaseAudioSession: canRecord,
+                onAudioSessionChange: recordingSessionChanged,
                 onActiveChange: recordingChanged,
               }}
               videoRecording={{
                 isEnabled: canAttach,
                 isViewOnceEnabled: false,
+                canUseCapture: canRecord,
+                targetResolution: roundNoteResolution,
+                targetBitRate: 2_000_000,
               }}
             />
           </AttachmentTrayBoundary>

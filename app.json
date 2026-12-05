@@ -153,8 +153,7 @@
             "minSdkVersion": 34,
             "targetSdkVersion": 36,
             "enableMinifyInReleaseBuilds": true,
-            "enableShrinkResourcesInReleaseBuilds": true,
-            "extraProguardRules": "# Jitsi WebRTC 155 ships the unused Dav1d JNI shim without its decoder. Require R8 to discard the shim.\n-dontwarn org.webrtc.Dav1dDecoder$Natives\n-checkdiscard class org.webrtc.Dav1dDecoderJni"
+            "enableShrinkResourcesInReleaseBuilds": true
           }
         }
       ],
