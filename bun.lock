@@ -10,7 +10,7 @@
         "@hzblj/expo-flags-kit": "^0.1.3",
         "@hzblj/expo-speech": "0.4.0",
         "@hzblj/expo-translation": "0.1.4",
-        "@kesha-antonov/react-native-chat": "^7.3.0",
+        "@kesha-antonov/react-native-chat": "7.4.0",
         "@legendapp/list": "3.9.2",
         "@noble/ciphers": "2.4.0",
         "@noble/curves": "2.4.0",
@@ -136,7 +136,7 @@
     "expo-video@58.0.14": "patches/expo-video@58.0.14.patch",
     "expo-intent-launcher@58.0.3": "patches/expo-intent-launcher@58.0.3.patch",
     "react-native-animated-codes@1.0.2": "patches/react-native-animated-codes@1.0.2.patch",
-    "@kesha-antonov/react-native-chat@7.3.0": "patches/@kesha-antonov%2Freact-native-chat@7.3.0.patch",
+    "@kesha-antonov/react-native-chat@7.4.0": "patches/@kesha-antonov%2Freact-native-chat@7.4.0.patch",
     "expo-audio@58.0.12": "patches/expo-audio@58.0.12.patch",
     "react-native-screen-transitions@4.2.0": "patches/react-native-screen-transitions@4.2.0.patch",
   },
@@ -483,7 +483,7 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
-    "@kesha-antonov/react-native-chat": ["@kesha-antonov/react-native-chat@7.3.0", "", { "dependencies": { "@legendapp/list": "^3.7.1", "dayjs": "^1.11.23", "react-native-zoom-reanimated": "^1.6.0" }, "peerDependencies": { "@lodev09/react-native-true-sheet": ">=3.0.0", "@react-native-async-storage/async-storage": "*", "@react-native-clipboard/clipboard": "*", "expo-audio": "*", "expo-blur": "*", "expo-clipboard": "*", "expo-device": "*", "expo-document-picker": "*", "expo-file-system": "*", "expo-haptics": "*", "expo-image": "*", "expo-image-picker": "*", "expo-location": "*", "expo-media-library": "*", "expo-sharing": "*", "expo-video": "*", "react": ">=19.0.0", "react-native": ">=0.82.0", "react-native-audio-api": "*", "react-native-gesture-handler": ">=3.0.0", "react-native-keyboard-controller": ">=1.21.7", "react-native-reanimated": ">=3.0.0 || ^4.0.0", "react-native-safe-area-context": ">=5.0.0", "react-native-streamdown": "*", "react-native-svg": "*", "react-native-vision-camera": ">=5.0.0" }, "optionalPeers": ["@lodev09/react-native-true-sheet", "@react-native-async-storage/async-storage", "@react-native-clipboard/clipboard", "expo-audio", "expo-blur", "expo-clipboard", "expo-device", "expo-document-picker", "expo-file-system", "expo-haptics", "expo-image", "expo-image-picker", "expo-location", "expo-media-library", "expo-sharing", "expo-video", "react-native-audio-api", "react-native-streamdown", "react-native-svg", "react-native-vision-camera"] }, "sha512-iQmKLGfDoBrnrE5xyWJnzJyO7THC7aSIp5L0dbHegKC+FhNFmSGpnX9ATiUktDQ0f+iU1UAdSkX0XuWdtaX8Rg=="],
+    "@kesha-antonov/react-native-chat": ["@kesha-antonov/react-native-chat@7.4.0", "", { "dependencies": { "@legendapp/list": "^3.7.1", "dayjs": "^1.11.23", "react-native-zoom-reanimated": "^1.6.0" }, "peerDependencies": { "@lodev09/react-native-true-sheet": ">=3.0.0", "@react-native-async-storage/async-storage": "*", "@react-native-clipboard/clipboard": "*", "expo-audio": "*", "expo-blur": "*", "expo-clipboard": "*", "expo-device": "*", "expo-document-picker": "*", "expo-file-system": "*", "expo-haptics": "*", "expo-image": "*", "expo-image-picker": "*", "expo-location": "*", "expo-media-library": "*", "expo-sharing": "*", "expo-video": "*", "react": ">=19.0.0", "react-native": ">=0.82.0", "react-native-audio-api": "*", "react-native-gesture-handler": ">=3.0.0", "react-native-keyboard-controller": ">=1.21.7", "react-native-reanimated": ">=3.0.0 || ^4.0.0", "react-native-safe-area-context": ">=5.0.0", "react-native-streamdown": "*", "react-native-svg": "*", "react-native-vision-camera": ">=5.0.0" }, "optionalPeers": ["@lodev09/react-native-true-sheet", "@react-native-async-storage/async-storage", "@react-native-clipboard/clipboard", "expo-audio", "expo-blur", "expo-clipboard", "expo-device", "expo-document-picker", "expo-file-system", "expo-haptics", "expo-image", "expo-image-picker", "expo-location", "expo-media-library", "expo-sharing", "expo-video", "react-native-audio-api", "react-native-streamdown", "react-native-svg", "react-native-vision-camera"] }, "sha512-n05BAtLHzmYIjZuKNsM1K49P24j77sL7AEffP2xjz68ryDkW+QdNTpsSbysi/hAJJCEdugnHvH8cikaf2XlDDg=="],
 
     "@legendapp/list": ["@legendapp/list@3.9.2", "", { "dependencies": { "use-sync-external-store": "^1.5.0" }, "peerDependencies": { "react": "*", "react-dom": "*", "react-native": "*" }, "optionalPeers": ["react-dom", "react-native"] }, "sha512-xIrVg6Oy1UKbYXQPc2yBfWEWBFT6T+dZ4WOSUUKmOXSkr9PhcTRjmg03vGDZJBvLoN592bzgWqAo61vKig5KLg=="],
 

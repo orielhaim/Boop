@@ -1,24 +1,3 @@
-diff --git a/lib/Bubble/BubbleBody.js b/lib/Bubble/BubbleBody.js
-index b5fa9ff764af4161ebd775f7237e5fcb4f1c9aa9..962040f9ed5c3a1ecf6549681a1f00364527e17f 100644
---- a/lib/Bubble/BubbleBody.js
-+++ b/lib/Bubble/BubbleBody.js
-@@ -9,6 +9,7 @@ import { renderComponentOrElement } from '../utils';
- import { BubbleContent } from './BubbleContent';
- import { BubbleMeta, useTimeSpacer } from './BubbleMeta';
- import { createBubbleStyles } from './styles';
-+import { messageRowKey } from '../MessagesContainer/rowStore';
- /** The bubble's surface: its gradient or tail, and the tint of a quote-jump flash. */
- function BubbleSurface(t0) {
-   const $ = _c(19);
-@@ -40,7 +41,7 @@ function BubbleSurface(t0) {
-   const tailSide = hasTail ? visualPosition : undefined;
-   let t1;
-   if ($[0] !== bodyColor || $[1] !== cornerStyle || $[2] !== currentMessage || $[3] !== gradientStops || $[4] !== hasGradient || $[5] !== hasShadow || $[6] !== isGroupedWithNext || $[7] !== shadowColor || $[8] !== tailSide || $[9] !== theme) {
--    t1 = hasGradient && currentMessage ? <GradientBubbleBackground stops={gradientStops} mode={theme.bubble.outgoingGradientMode} messageId={currentMessage._id} bottomGap={isGroupedWithNext ? theme.spacing.withinGroup : theme.spacing.betweenGroups} cornerStyle={cornerStyle} tailSide={tailSide} /> : tailSide && <BubbleTail side={tailSide} color={bodyColor} shadowColor={hasShadow ? shadowColor : undefined} />;
-+    t1 = hasGradient && currentMessage ? <GradientBubbleBackground stops={gradientStops} mode={theme.bubble.outgoingGradientMode} messageId={messageRowKey(currentMessage)} bottomGap={isGroupedWithNext ? theme.spacing.withinGroup : theme.spacing.betweenGroups} cornerStyle={cornerStyle} tailSide={tailSide} /> : tailSide && <BubbleTail side={tailSide} color={bodyColor} shadowColor={hasShadow ? shadowColor : undefined} />;
-     $[0] = bodyColor;
-     $[1] = cornerStyle;
-     $[2] = currentMessage;
 diff --git a/lib/Bubble/BubbleMeta.js b/lib/Bubble/BubbleMeta.js
 index e513fc74ba2a348b29cfdf553863552404a1681c..0f17ae691c1ff66afdb92b0078dafc33c688e849 100644
 --- a/lib/Bubble/BubbleMeta.js
@@ -38,25 +17,25 @@ index e513fc74ba2a348b29cfdf553863552404a1681c..0f17ae691c1ff66afdb92b0078dafc33
      if ($[37] !== styles.mediaMeta || $[38] !== t3 || $[39] !== t4) {
        t5 = [styles.mediaMeta, t3, t4];
 diff --git a/lib/Bubble/layout.js b/lib/Bubble/layout.js
-index f76894211a82752aeb71eb9b1de6c30ae8174dff..c7aa2ab248db15c1ebc3be2405acf037cdd8ca76 100644
+index bddf00bf23e27a68936e2064a83d266ce12355ce..48029c82e09c0c83e68f407aa0e7de1360376a97 100644
 --- a/lib/Bubble/layout.js
 +++ b/lib/Bubble/layout.js
-@@ -53,7 +53,7 @@ export function useBubbleLayout(props) {
-     t0 = $[2];
+@@ -63,7 +63,7 @@ export function useBubbleLayout(props) {
+     t1 = $[4];
    }
-   const visualPosition = t0;
--  const isVideoNote = !!currentMessage?.videoNote && !!currentMessage?.video && !currentMessage?.text;
-+  const isVideoNote = !!currentMessage?.videoNote && !currentMessage?.text;
-   const isVoiceNote = !!currentMessage?.audio && !currentMessage?.text && !isVideoNote && !currentMessage?.image && !currentMessage?.video && !currentMessage?.location && !props.renderMessageAudio;
-   const isFileNote = !!currentMessage?.file && !currentMessage?.text && !currentMessage?.image && !currentMessage?.video && !currentMessage?.audio && !currentMessage?.location && !props.renderMessageFile;
+   const hasVideo = t1;
+-  const isVideoNote = hasVideo && !!currentMessage?.videoNote && !currentMessage.text;
++  const isVideoNote = !!currentMessage?.videoNote && !currentMessage.text;
+   const isVoiceNote = !!currentMessage?.audio && !currentMessage?.text && !isVideoNote && !currentMessage?.image && !hasVideo && !currentMessage?.location && !props.renderMessageAudio;
+   const isFileNote = !!currentMessage?.file && !currentMessage?.text && !currentMessage?.image && !hasVideo && !currentMessage?.audio && !currentMessage?.location && !props.renderMessageFile;
    const bigEmojiMaxCount = theme.bubble.bigEmojiMaxCount;
-@@ -102,12 +102,13 @@ export function useBubbleLayout(props) {
-     t3 = $[11];
+@@ -112,12 +112,13 @@ export function useBubbleLayout(props) {
+     t4 = $[13];
    }
-   const isGroupedWithNext = t3;
--  const isMediaBubble = !currentMessage?.text && (!!currentMessage?.image || !!currentMessage?.video || !!currentMessage?.location);
+   const isGroupedWithNext = t4;
+-  const isMediaBubble = !currentMessage?.text && (!!currentMessage?.image || hasVideo || !!currentMessage?.location);
 +  const hasCustomMediaTime = !!props.mediaTimestampBackground && !currentMessage?.text?.trim();
-+  const isMediaBubble = hasCustomMediaTime || (!currentMessage?.text && (!!currentMessage?.image || !!currentMessage?.video || !!currentMessage?.location));
++  const isMediaBubble = hasCustomMediaTime || (!currentMessage?.text && (!!currentMessage?.image || hasVideo || !!currentMessage?.location));
    const hasTail = theme.bubble.hasTail && !isGroupedWithNext && !isVideoNote && !isMediaBubble && !isBigEmoji;
    const outer = theme.radii.bubble;
    const near = theme.radii.bubbleGrouped;
@@ -64,19 +43,19 @@ index f76894211a82752aeb71eb9b1de6c30ae8174dff..c7aa2ab248db15c1ebc3be2405acf037
 -  const bottom = hasTail ? 0 : isGroupedWithNext ? near : outer;
 +  const top = !hasCustomMediaTime && isGroupedWithPrevious ? near : outer;
 +  const bottom = hasTail ? 0 : !hasCustomMediaTime && isGroupedWithNext ? near : outer;
-   let t4;
-   if ($[12] !== bottom || $[13] !== outer || $[14] !== top || $[15] !== visualPosition) {
-     t4 = visualPosition === "right" ? {
-@@ -159,6 +160,10 @@ export function useBubbleLayout(props) {
-       t6 = "note";
+   let t5;
+   if ($[14] !== bottom || $[15] !== outer || $[16] !== top || $[17] !== visualPosition) {
+     t5 = visualPosition === "right" ? {
+@@ -189,6 +190,10 @@ export function useBubbleLayout(props) {
+       t7 = props.renderMessageText || hasLinkPreview ? "row" : "inline";
        break bb1;
      }
 +    if (hasCustomMediaTime) {
-+      t6 = "overlay";
++      t7 = "overlay";
 +      break bb1;
 +    }
-     if (isBigEmoji && !props.renderTime) {
-       t6 = "emoji";
+     if (currentMessage?.image && !hasVideo && !currentMessage.location && !currentMessage.audio && !props.renderMessageImage) {
+       t7 = "overlay";
        break bb1;
 diff --git a/lib/Bubble/styles.js b/lib/Bubble/styles.js
 index 31092ddaf994f1012b98cf77cf9bd9793e8eed84..58877491b40363e25b8f9068b18b95af09085578 100644
@@ -106,186 +85,6 @@ index 8e99ccddc999cb21d5c56a2852451f693a07ef16..203e3fccded8d8415dde9da8a8e1ccb3
      user?: User;
      touchableProps?: ComponentProps<typeof Pressable>;
      isUsernameVisible?: boolean;
-diff --git a/lib/Chat/Chat.js b/lib/Chat/Chat.js
-index 5340a83016a9bb272c1d9e2b3238631489b9c320..f06fb254421a5178c5a6ee4dd0590f555a76307d 100644
---- a/lib/Chat/Chat.js
-+++ b/lib/Chat/Chat.js
-@@ -1,6 +1,7 @@
- import { c as _c } from "react/compiler-runtime";
--import React, { createRef, useEffect, useImperativeHandle, useMemo, useState } from 'react';
-+import React, { createRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
- import { View } from 'react-native';
-+import { messageRowKey } from '../MessagesContainer/rowStore';
- import { useWindowDimensions } from 'react-native-keyboard-controller';
- import { useSafeAreaInsets } from 'react-native-safe-area-context';
- import { ChatContext } from '../ChatContext';
-@@ -161,13 +162,16 @@ export function Chat(props) {
-     jumpToQuotedMessage,
-     pageDownReturn
-   } = useMessageNavigation(t10);
-+  const currentMessages = useRef(messages);
-+  useLayoutEffect(() => { currentMessages.current = messages; }, [messages]);
-   let t11;
-   let t12;
-   if ($[21] !== highlightStore || $[22] !== messagesContainerRef) {
-     t11 = () => ({
-       scrollToMessage: (messageId, options) => {
-+        const message = currentMessages.current.find(entry => entry._id === messageId);
-         messagesContainerRef.current?.scrollToKey({
--          key: String(messageId),
-+          key: message ? messageRowKey(message) : String(messageId),
-           animated: options?.animated ?? true,
-           viewPosition: options?.viewPosition ?? 0.5
-         });
-diff --git a/lib/Chat/ComposerHost.js b/lib/Chat/ComposerHost.js
-index 16003b1255cacc093918ff9ebb9adb8c6c9074d4..43ca1ab60e90786452307af94c0f3497b4db4981 100644
---- a/lib/Chat/ComposerHost.js
-+++ b/lib/Chat/ComposerHost.js
-@@ -43,7 +43,7 @@ const sameValue = value => value;
- /**
-  * The composer, and the only part of the chat a keystroke re-renders: the typed text lives in a
-  * store this host reads, not in `Chat`'s state, so typing leaves `Chat`, the keyboard-avoiding
-- * view and the overlay provider alone. A controlled `text` prop still wins over the store.
-+ * view and the overlay provider alone. A controlled draft takes precedence outside editing.
-  */
- export function ComposerHost(t0) {
-   const $ = _c(15);
-@@ -57,10 +57,10 @@ export function ComposerHost(t0) {
-     props
-   } = t0;
-   const storedText = useStore(textStore, sameText, "");
--  const text = controlledText === undefined ? storedText : controlledText;
-   const storedReply = useStore(replyStore, sameValue, null);
-   const replyMessage = controlledReply === undefined ? storedReply : controlledReply;
-   const editMessage = useStore(editStore, sameValue, null);
-+  const text = editMessage || controlledText === undefined ? storedText : controlledText;
-   if (render) {
-     let t1;
-     if ($[0] !== editMessage || $[1] !== props || $[2] !== replyMessage || $[3] !== text) {
-diff --git a/lib/Chat/useComposerHandlers.js b/lib/Chat/useComposerHandlers.js
-index 2c5552b6abc77d438c9128c228d878c13cc5b04f..3eb8cac426a447904428acbee5eef40f9407719e 100644
---- a/lib/Chat/useComposerHandlers.js
-+++ b/lib/Chat/useComposerHandlers.js
-@@ -15,7 +15,7 @@ const clearInput = ref => ref.current?.clear();
-  * built from the chat's props and the state `useComposerState` holds.
-  */
- export function useComposerHandlers(t0) {
--  const $ = _c(65);
-+  const $ = _c(67);
-   const {
-     props,
-     textInputRef,
-@@ -180,8 +180,12 @@ export function useComposerHandlers(t0) {
-   }
-   const _onSend = t10;
-   let t11;
--  if ($[26] !== notifyDraft || $[27] !== props.text || $[28] !== props.textInputProps || $[29] !== textStore) {
-+  if ($[26] !== notifyDraft || $[27] !== props.text || $[28] !== props.textInputProps || $[29] !== textStore || $[65] !== editStore) {
-     t11 = text => {
-+      if (editStore.get()) {
-+        textStore.set(text);
-+        return;
-+      }
-       props.textInputProps?.onChangeText?.(text);
-       if (props.text === undefined) {
-         textStore.set(text);
-@@ -189,6 +193,7 @@ export function useComposerHandlers(t0) {
-       notifyDraft(text);
-     };
-     $[26] = notifyDraft;
-+    $[65] = editStore;
-     $[27] = props.text;
-     $[28] = props.textInputProps;
-     $[29] = textStore;
-@@ -288,13 +293,14 @@ export function useComposerHandlers(t0) {
-   const inputToolbarFragment = t18;
-   let t19;
-   let t20;
--  if ($[58] !== props.text || $[59] !== textStore) {
-+  if ($[58] !== props.text || $[59] !== textStore || $[66] !== editStore) {
-     t19 = () => {
--      if (props.text != null) {
-+      if (props.text != null && !editStore.get()) {
-         textStore.set(props.text);
-       }
-     };
--    t20 = [props.text, textStore];
-+    t20 = [props.text, textStore, editStore];
-+    $[66] = editStore;
-     $[58] = props.text;
-     $[59] = textStore;
-     $[60] = t19;
-diff --git a/lib/Chat/useComposerState.js b/lib/Chat/useComposerState.js
-index a1178dd4838c97aff5fce4481972dc0b296ea868..7182fa729fd345c3c16c45f2a30ec28e92ca0daf 100644
---- a/lib/Chat/useComposerState.js
-+++ b/lib/Chat/useComposerState.js
-@@ -7,7 +7,7 @@ import { createStore } from '../store';
-  * `Chat`.
-  */
- export function useComposerState(props, textInputRef) {
--  const $ = _c(52);
-+  const $ = _c(53);
-   const {
-     reply
-   } = props;
-@@ -165,9 +165,6 @@ export function useComposerState(props, textInputRef) {
-   let t10;
-   if ($[28] !== clearReply || $[29] !== editStore || $[30] !== focusComposer || $[31] !== getReplyMessage || $[32] !== getTextFromProp || $[33] !== textStore) {
-     t10 = message_1 => {
--      if (getReplyMessage()) {
--        clearReply();
--      }
-       if (!editStore.get()) {
-         stashedDraftRef.current = getTextFromProp(textStore.get());
-       }
-@@ -187,7 +184,7 @@ export function useComposerState(props, textInputRef) {
-   }
-   const startEdit = t10;
-   let t11;
--  if ($[35] !== editStore) {
-+  if ($[35] !== editStore || $[52] !== getTextFromProp) {
-     t11 = () => {
-       if (!editStore.get()) {
-         return;
-@@ -195,9 +192,10 @@ export function useComposerState(props, textInputRef) {
-       editStore.set(null);
-       const draft_0 = stashedDraftRef.current;
-       stashedDraftRef.current = "";
--      changeTextRef.current(draft_0);
-+      changeTextRef.current(getTextFromProp(draft_0));
-     };
-     $[35] = editStore;
-+    $[52] = getTextFromProp;
-     $[36] = t11;
-   } else {
-     t11 = $[36];
-diff --git a/lib/Chat/useMessageNavigation.js b/lib/Chat/useMessageNavigation.js
-index 87a57cdc3ecfcf8bedbb1bd1c05cda07e30270a8..45cba81d263198dd3f52cd80969cec32bfa9b62e 100644
---- a/lib/Chat/useMessageNavigation.js
-+++ b/lib/Chat/useMessageNavigation.js
-@@ -1,6 +1,7 @@
- import { c as _c } from "react/compiler-runtime";
- import { useCallback, useEffect, useMemo, useState } from 'react';
- import { createMessageHighlightStore } from '../components/messageHighlight';
-+import { messageRowKey } from '../MessagesContainer/rowStore';
- /**
-  * Moving around the list: scrolling to a message (from the now-playing bar or a quote),
-  * flashing it, and the way back to where a quote was tapped.
-@@ -38,11 +39,10 @@ export function useMessageNavigation(t0) {
-   let t4;
-   if ($[5] !== messagesContainerRef || $[6] !== messagesRef) {
-     t4 = messageId_0 => {
--      if (!messagesRef.current.some(message_0 => message_0._id === messageId_0)) {
--        return;
--      }
-+      const message = messagesRef.current.find(entry => entry._id === messageId_0);
-+      if (!message) return;
-       messagesContainerRef.current?.scrollToKey({
--        key: String(messageId_0),
-+        key: messageRowKey(message),
-         animated: true,
-         viewPosition: 0.5
-       });
 diff --git a/lib/ChatList/ChatListCell.js b/lib/ChatList/ChatListCell.js
 index dbc9dda64a074684734eba7652cb9c5dbe266b69..26c290bd29875c588bc06b87dea9b5b799205018 100644
 --- a/lib/ChatList/ChatListCell.js
@@ -409,17 +208,17 @@ index b76654d48d5504c947518b7ce8b90c23701a9f00..cfa6dc2fd036423494392da13ee63e51
      isDeleteConfirmed?: boolean;
      /** Swipe a row to archive it (needs `onArchiveChats`). Default true. */
 diff --git a/lib/ChatList/utils.js b/lib/ChatList/utils.js
-index e84c0c40b13e18900cfffcc136eb2a510784c585..3a65acc4bd90bb1ff7cc1ab50171bb7d6a11ba60 100644
+index 2cfc725f08d7c4b42dd8b8cf3667e3ae07f3dc4d..3e3cdda84a0bf137c0ee2086df54e9c0c8df3bbf 100644
 --- a/lib/ChatList/utils.js
 +++ b/lib/ChatList/utils.js
-@@ -53,7 +53,8 @@ export function getChatPreview(chat, labels, user) {
+@@ -54,7 +54,8 @@ export function getChatPreview(chat, labels, user) {
      text: ''
    };
    const isMine = user != null && message.user?._id === user._id;
 -  const prefix = chat.kind === 'group' && !message.system ? `${isMine ? labels.chatListYou : firstName(message.user?.name)}: ` : undefined;
 +  const sender = isMine ? labels.chatListYou : firstName(message.user?.name?.trim());
-+  const prefix = chat.kind === 'group' && !message.system && sender ? `${sender}: ` : undefined;
-   const attachment = message.image ? labels.chatListPhoto : message.videoNote ? labels.videoMessage : message.video ? labels.video : message.audio ? labels.voiceMessage : message.file ? message.file.name || labels.chatListFile : message.location ? labels.location : undefined;
++  const prefix = chat.kind === 'group' && !message.system && sender ? sender + ': ' : undefined;
+   const attachment = message.image ? labels.chatListPhoto : message.videoNote ? labels.videoMessage : hasVideoContent(message) ? labels.video : message.audio ? labels.voiceMessage : message.file ? message.file.name || labels.chatListFile : message.location ? labels.location : undefined;
    return {
      prefix,
 diff --git a/lib/InputToolbar/index.js b/lib/InputToolbar/index.js
@@ -480,7 +279,7 @@ index 797be169b8c4ccce5240ecaee7dfe3f60082bd7d..fa155bde313b7422de5468d89becbecf
  //# sourceMappingURL=MessageAudio.d.ts.map
 \ No newline at end of file
 diff --git a/lib/MessageAudio.js b/lib/MessageAudio.js
-index 0985b9803fa48414371ebf2074d6f3f7ac951819..a707be04ae0ba72aa5e46288d4bbf558f1247149 100644
+index 56bcdcab2df0bf34ba323a3dd0d70a797b3496b4..ccb227a55257494a7be96c7c1486451aa4a140ab 100644
 --- a/lib/MessageAudio.js
 +++ b/lib/MessageAudio.js
 @@ -14,6 +14,7 @@ import { useVoicePlaybackEvents } from './components/useVoicePlaybackEvents';
@@ -491,9 +290,9 @@ index 0985b9803fa48414371ebf2074d6f3f7ac951819..a707be04ae0ba72aa5e46288d4bbf558
  import { WaveformPlayer, isWaveformAvailable } from './components/WaveformPlayer';
  import { useThemedStyles } from './hooks/useTheme';
  import { getExpoAudio } from './optional';
-@@ -570,7 +571,72 @@ const ExpoAudioPlayer = t0 => {
+@@ -594,7 +595,72 @@ const ExpoAudioPlayer = t0 => {
    }
-   return t53;
+   return t54;
  };
 -export function MessageAudio(t0) {
 +function VoiceAudioView({
@@ -640,48 +439,21 @@ index 0000000000000000000000000000000000000000..ac5ac6eabc6f220d8fd22c064f343039
 +  return <RoundNotePlayer {...props} uri={loaded.uri} ownedPlayer={loaded.player} claim={props.claim && (stop => !loaded.signal.aborted && props.claim(stop))} />;
 +}
 diff --git a/lib/MessageVideo/RoundNotePlayer.js b/lib/MessageVideo/RoundNotePlayer.js
-index 5af0389209872e86368afee77a4cbdeb9eecf520..1a4e89f88e4748341d01af1658d75b0a375f8631 100644
+index cafa9b5f012e641166b206a635333893d4f36037..0627f760fb6ec4fcfd14276c34b0aeb770315287 100644
 --- a/lib/MessageVideo/RoundNotePlayer.js
 +++ b/lib/MessageVideo/RoundNotePlayer.js
-@@ -6,7 +6,7 @@ import Animated, { runOnJS } from 'react-native-reanimated';
- import { useRaiseToListen } from '../components/earpiece';
- import { isRemoteUri } from '../components/mediaDownload';
- import { MEDIA_LOADER_BACKGROUND, MEDIA_LOADER_ICON, ROUND_BUTTON_SIZE } from '../components/MediaLoader';
--import { detachRoundNoteFromRow, releasePlayback, useIsNoteFloating, useNotePlaybackOptions, useReportNoteGrown, useReportNowPlaying } from '../components/mediaPlayback';
-+import { detachRoundNoteFromRow, releasePlayback, useIsNoteFloating, useMediaPlaybackController, useNotePlaybackOptions, useReportNoteGrown, useReportNowPlaying } from '../components/mediaPlayback';
- import { transferState, useMediaTransfer } from '../components/mediaTransfer';
- import { PRESS_HOLD_MS } from '../components/messagePress';
- import { RadialProgress } from '../components/RadialProgress';
-@@ -33,8 +33,26 @@ import { expoVideo, playerTime } from './videoPlayers';
- const ACTIVATE = [{
+@@ -34,7 +34,9 @@ const ACTIVATE = [{
    name: 'activate'
  }];
--export const RoundNotePlayer = t0 => {
--  const $ = _c(149);
-+export function RoundNotePlayer(props) {
-+  const controller = useMediaPlaybackController();
-+  if (props.ownedPlayer) return <RoundNoteView {...props} />;
-+  return controller?.getOptions().isFloatingRoundNoteEnabled === false
-+    ? <OwnedRoundNotePlayer {...props} />
-+    : <RoundNoteView {...props} />;
-+}
-+
-+function OwnedRoundNotePlayer(props) {
-+  const player = expoVideo.useVideoPlayer(props.uri, instance => {
-+    instance.muted = true;
-+    instance.loop = false;
-+  });
-+  return <RoundNoteView {...props} ownedPlayer={player} />;
-+}
-+
-+const RoundNoteView = t0 => {
-+  const $ = _c(152);
+ export const RoundNotePlayer = t0 => {
+-  const $ = _c(154);
++  const $ = _c(157);
 +  const { ownedPlayer, claim, poster } = t0;
 +  const [firstFrame, setFirstFrame] = useState(false);
    const {
      uri,
      autoPlay,
-@@ -83,7 +101,7 @@ export const RoundNotePlayer = t0 => {
+@@ -83,7 +85,7 @@ export const RoundNotePlayer = t0 => {
      isReady,
      isPlayerLoading,
      bufferProgress
@@ -690,7 +462,7 @@ index 5af0389209872e86368afee77a4cbdeb9eecf520..1a4e89f88e4748341d01af1658d75b0a
    let t3;
    if ($[2] !== message) {
      t3 = transferState(message);
-@@ -167,7 +185,7 @@ export const RoundNotePlayer = t0 => {
+@@ -167,7 +169,7 @@ export const RoundNotePlayer = t0 => {
      resume,
      playFromStart,
      onPress
@@ -699,79 +471,35 @@ index 5af0389209872e86368afee77a4cbdeb9eecf520..1a4e89f88e4748341d01af1658d75b0a
    useReportNoteGrown(messageId, isGrown, timeShift);
    let t7;
    if ($[23] !== playerId || $[24] !== reset) {
-@@ -444,8 +462,13 @@ export const RoundNotePlayer = t0 => {
+@@ -444,8 +446,13 @@ export const RoundNotePlayer = t0 => {
      t29 = $[83];
    }
    let t30;
 -  if ($[84] !== liftEpoch || $[85] !== videoProps || $[86] !== viewPlayer) {
 -    t30 = <VideoView key={liftEpoch} style={StyleSheet.absoluteFill} player={viewPlayer} fullscreenOptions={t29} allowsPictureInPicture={false} nativeControls={false} contentFit="cover" {...videoProps} />;
-+  if ($[84] !== liftEpoch || $[85] !== videoProps || $[86] !== viewPlayer || $[149] !== !!poster) {
++  if ($[84] !== liftEpoch || $[85] !== videoProps || $[86] !== viewPlayer || $[154] !== !!poster) {
 +    const firstFrameProps = poster ? { onFirstFrameRender: (...args) => {
 +      setFirstFrame(true);
 +      videoProps?.onFirstFrameRender?.(...args);
 +    } } : undefined;
-+    $[149] = !!poster;
++    $[154] = !!poster;
 +    t30 = <VideoView key={liftEpoch} style={StyleSheet.absoluteFill} player={viewPlayer} fullscreenOptions={t29} allowsPictureInPicture={false} nativeControls={false} contentFit="cover" {...videoProps} {...firstFrameProps} />;
      $[84] = liftEpoch;
      $[85] = videoProps;
      $[86] = viewPlayer;
-@@ -482,8 +505,10 @@ export const RoundNotePlayer = t0 => {
+@@ -482,8 +489,10 @@ export const RoundNotePlayer = t0 => {
      t33 = $[102];
    }
    let t34;
 -  if ($[103] !== t24 || $[104] !== t25 || $[105] !== t26 || $[106] !== t27 || $[107] !== t28 || $[108] !== t30 || $[109] !== t32 || $[110] !== t33) {
 -    t34 = <View accessible={true} onAccessibilityTap={t24} accessibilityActions={ACTIVATE} onAccessibilityAction={t25} accessibilityRole="button" accessibilityState={t26} accessibilityLabel={t27} accessibilityHint={t28} style={StyleSheet.absoluteFill}>{t30}{t32}{t33}</View>;
-+  if ($[103] !== t24 || $[104] !== t25 || $[105] !== t26 || $[106] !== t27 || $[107] !== t28 || $[108] !== t30 || $[109] !== t32 || $[110] !== t33 || $[150] !== poster || $[151] !== firstFrame) {
++  if ($[103] !== t24 || $[104] !== t25 || $[105] !== t26 || $[106] !== t27 || $[107] !== t28 || $[108] !== t30 || $[109] !== t32 || $[110] !== t33 || $[155] !== poster || $[156] !== firstFrame) {
 +    t34 = <View accessible={true} onAccessibilityTap={t24} accessibilityActions={ACTIVATE} onAccessibilityAction={t25} accessibilityRole="button" accessibilityState={t26} accessibilityLabel={t27} accessibilityHint={t28} style={StyleSheet.absoluteFill}>{t30}{!firstFrame && poster && <View pointerEvents="none" style={StyleSheet.absoluteFill}>{poster}</View>}{t32}{t33}</View>;
-+    $[150] = poster;
-+    $[151] = firstFrame;
++    $[155] = poster;
++    $[156] = firstFrame;
      $[103] = t24;
      $[104] = t25;
      $[105] = t26;
-diff --git a/lib/MessageVideo/VideoPoster.js b/lib/MessageVideo/VideoPoster.js
-new file mode 100644
-index 0000000000000000000000000000000000000000..f953b9126314ffce7bc8eacc461294e735895cc7
---- /dev/null
-+++ b/lib/MessageVideo/VideoPoster.js
-@@ -0,0 +1,38 @@
-+import React from 'react';
-+import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
-+import { useLabels } from '../hooks/useLabels';
-+import { MEDIA_BUTTON_SIZE, MEDIA_LOADER_BACKGROUND, MEDIA_LOADER_ICON, MediaInfoPill, ROUND_BUTTON_SIZE } from '../components/MediaLoader';
-+import { transferState } from '../components/mediaTransfer';
-+import { suppressPressAfterHold } from '../components/messagePress';
-+import { RadialProgress } from '../components/RadialProgress';
-+import { VideoNoteMeta } from '../components/VideoNoteOverlay';
-+import { styles } from './styles';
-+import { VideoTransferOverlay } from './VideoTransferOverlay';
-+
-+export function VideoPoster({ message, poster, style, onOpen, isRound, isOutgoing, isPreparing, isPlaybackDisabled, uploadProgressLabel, transferAccessibilityLabel, retryAction }) {
-+  const labels = useLabels();
-+  const transferring = !!transferState(message);
-+  const duration = message.duration;
-+  const action = retryAction?.onPress ?? (isPlaybackDisabled ? undefined : onOpen);
-+  return (
-+    <View>
-+      <View style={[isRound ? styles.note : styles.video, style, { overflow: 'hidden' }]}>
-+        <View style={StyleSheet.absoluteFill} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">{poster}</View>
-+        {!transferring && (isPreparing ? (
-+          <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.noteButton]}><ActivityIndicator color={MEDIA_LOADER_ICON} /></View>
-+        ) : action ? (
-+          <Pressable style={[StyleSheet.absoluteFill, styles.noteButton]} onPress={action} accessibilityRole="button" accessibilityLabel={retryAction?.label ?? labels.video} {...suppressPressAfterHold}>
-+            <RadialProgress icon="play" center={retryAction?.icon} size={isRound ? ROUND_BUTTON_SIZE : MEDIA_BUTTON_SIZE} color={MEDIA_LOADER_ICON} backgroundColor={MEDIA_LOADER_BACKGROUND} />
-+          </Pressable>
-+        ) : null)}
-+        <VideoTransferOverlay message={message} inFrame isRound={isRound} progressLabel={uploadProgressLabel} accessibilityLabel={transferAccessibilityLabel} />
-+        {!isRound && !transferring && duration > 0 && (
-+          <View pointerEvents="none" style={styles.videoPill}>
-+            <MediaInfoPill label={`${Math.floor(duration / 60)}:${String(Math.floor(duration % 60)).padStart(2, '0')}`} />
-+          </View>
-+        )}
-+      </View>
-+      {isRound && <VideoNoteMeta duration={duration} isWatched={!message.isMediaUnread} isPlaying={false} isOutgoing={!!isOutgoing} />}
-+    </View>
-+  );
-+}
 diff --git a/lib/MessageVideo/VideoTransferOverlay.d.ts b/lib/MessageVideo/VideoTransferOverlay.d.ts
 index 607116040437566d6f4782c0275eb713f7adf850..66361060753a85458a580973057e3a02308242d5 100644
 --- a/lib/MessageVideo/VideoTransferOverlay.d.ts
@@ -787,7 +515,7 @@ index 607116040437566d6f4782c0275eb713f7adf850..66361060753a85458a580973057e3a02
  /**
   * A video's media button while it uploads or waits to download (`transfer`,
 diff --git a/lib/MessageVideo/VideoTransferOverlay.js b/lib/MessageVideo/VideoTransferOverlay.js
-index e7756aa098b4f985a147a2b4f6ad82c203f74b73..936e567e2b74e111a467f8ea60ad7dbfc9224d70 100644
+index e7756aa098b4f985a147a2b4f6ad82c203f74b73..16cc6c6cd07ebf972906a30eeefac7c54d82ca24 100644
 --- a/lib/MessageVideo/VideoTransferOverlay.js
 +++ b/lib/MessageVideo/VideoTransferOverlay.js
 @@ -1,7 +1,7 @@
@@ -837,7 +565,7 @@ index e7756aa098b4f985a147a2b4f6ad82c203f74b73..936e567e2b74e111a467f8ea60ad7dbf
 +  if ($[4] !== t10 || $[5] !== t9 || $[21] !== isRound || $[22] !== progressLabel) {
 +    t11 = <RadialProgress icon={t9} progress={t10} size={isRound ? ROUND_BUTTON_SIZE : MEDIA_BUTTON_SIZE} color={MEDIA_LOADER_ICON} backgroundColor={MEDIA_LOADER_BACKGROUND} center={progressLabel != null && state ? <Text style={percentStyle}>{progressLabel}</Text> : undefined} />
 +    $[21] = isRound;
-+    $[22] = progressLabel;;
++    $[22] = progressLabel;
      $[4] = t10;
      $[5] = t9;
      $[6] = t11;
@@ -849,59 +577,179 @@ index e7756aa098b4f985a147a2b4f6ad82c203f74b73..936e567e2b74e111a467f8ea60ad7dbf
  //# sourceMappingURL=VideoTransferOverlay.js.map
 \ No newline at end of file
 diff --git a/lib/MessageVideo/index.js b/lib/MessageVideo/index.js
-index 914db5f2d7e50377ed64603597c90334e5f6196d..37d6a2db99fc0ea1c661761105d2fb2fc1ee5658 100644
+index 5cd1936253f9a93c13949d3faf8935a481b4d31c..1fab1a4f41f7ad0e8d3be1282941834c90dc2ba3 100644
 --- a/lib/MessageVideo/index.js
 +++ b/lib/MessageVideo/index.js
-@@ -11,6 +11,8 @@ import { RoundNotePlayer } from './RoundNotePlayer';
+@@ -1,12 +1,13 @@
+ import { c as _c } from "react/compiler-runtime";
+ import React, { useContext, useInsertionEffect, useRef } from 'react';
+-import { Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
++import { ActivityIndicator, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
+ import { MediaCard } from '../components/MediaCard';
+-import { MEDIA_BUTTON_SIZE, MEDIA_LOADER_BACKGROUND, MEDIA_LOADER_ICON } from '../components/MediaLoader';
++import { MEDIA_BUTTON_SIZE, MEDIA_LOADER_BACKGROUND, MEDIA_LOADER_ICON, MediaInfoPill, ROUND_BUTTON_SIZE } from '../components/MediaLoader';
+ import { LiftedPlaybackContext } from '../components/mediaPlayback';
+ import { transferState } from '../components/mediaTransfer';
+ import { suppressPressAfterHold } from '../components/messagePress';
+ import { RadialProgress } from '../components/RadialProgress';
++import { VideoNoteMeta } from '../components/VideoNoteOverlay';
+ import { isFreshOutgoingNote } from '../components/voiceWaveform';
+ import { useLabels } from '../hooks/useLabels';
+ import { NOTE_SIZE_RATIO, PLAYING_NOTE_INSET } from './constants';
+@@ -16,8 +17,9 @@ import { RoundNotePlayer } from './RoundNotePlayer';
  import { styles } from './styles';
  import { isExpoVideoAvailable, isRoundNotePlayerAvailable, videoPlayerKey } from './videoPlayers';
  import { VideoTransferOverlay } from './VideoTransferOverlay';
 +import { ManagedRoundNote } from './ManagedRoundNote';
-+import { VideoPoster } from './VideoPoster';
  export function MessageVideo(t0) {
-   const $ = _c(29);
+-  const $ = _c(57);
++  const $ = _c(31);
    const {
-@@ -19,7 +21,7 @@ export function MessageVideo(t0) {
-     containerStyle,
-     videoStyle,
+     currentMessage,
+     position: t1,
+@@ -26,7 +28,13 @@ export function MessageVideo(t0) {
      videoProps,
--    autoPlay
-+    autoPlay, onOpen, poster, isPreparing, isPlaybackDisabled, uploadProgressLabel, transferAccessibilityLabel, retryAction, roundNotePlayback
+     autoPlay,
+     poster,
+-    onOpen
++    onOpen,
++    isPreparing,
++    isPlaybackDisabled,
++    uploadProgressLabel,
++    transferAccessibilityLabel,
++    retryAction,
++    roundNotePlayback
    } = t0;
    const position = t1 === undefined ? "left" : t1;
    const {
-@@ -62,9 +64,7 @@ export function MessageVideo(t0) {
-     t3 = $[5];
+@@ -80,7 +88,7 @@ export function MessageVideo(t0) {
+     t4 = $[7];
    }
-   useInsertionEffect(t3);
--  if (!uri) {
--    return null;
--  }
-+
-   const t4 = noteSize / 2;
-   let t5;
-   if ($[6] !== noteSize || $[7] !== t4) {
-@@ -80,6 +80,39 @@ export function MessageVideo(t0) {
-     t5 = $[8];
+   const isTransferring = !!t4;
+-  if (!currentMessage || !uri && !isTransferring && !isExternal) {
++  if (!currentMessage || !uri && !isTransferring && !isExternal && poster == null && !roundNotePlayback) {
+     return null;
    }
-   const noteStyle = t5;
-+  if (!currentMessage || (!uri && !onOpen && !roundNotePlayback && !poster && !currentMessage.transfer)) return null;
-+  if (isNote && roundNotePlayback) {
-+    const fallback = <VideoPoster message={currentMessage} poster={poster} style={noteStyle} isRound isPreparing={isPreparing} isOutgoing={position === "right"} uploadProgressLabel={uploadProgressLabel} transferAccessibilityLabel={transferAccessibilityLabel} retryAction={retryAction} />;
-+    return <View style={[styles.container, styles.noteContainer, position === "right" ? styles.noteRight : styles.noteLeft, containerStyle]}>
-+      {!lifted && roundNotePlayback.acquire && isRoundNotePlayerAvailable ? (
+   const t5 = noteSize / 2;
+@@ -111,110 +119,82 @@ export function MessageVideo(t0) {
+     t9 = $[14];
+   }
+   const messageStyle = t9;
+-  if (!uri || isExternal) {
+-    let t10;
+-    if ($[15] !== isNote || $[16] !== noteStyle) {
+-      t10 = isNote ? [styles.note, noteStyle] : styles.video;
+-      $[15] = isNote;
+-      $[16] = noteStyle;
+-      $[17] = t10;
+-    } else {
+-      t10 = $[17];
+-    }
+-    let t11;
+-    if ($[18] !== t10 || $[19] !== videoStyle) {
+-      t11 = [t10, videoStyle, styles.poster];
+-      $[18] = t10;
+-      $[19] = videoStyle;
+-      $[20] = t11;
+-    } else {
+-      t11 = $[20];
+-    }
+-    let t12;
+-    if ($[21] !== poster) {
+-      t12 = <View style={StyleSheet.absoluteFill} pointerEvents="none" accessibilityElementsHidden={true} importantForAccessibility="no-hide-descendants">{poster}</View>;
+-      $[21] = poster;
+-      $[22] = t12;
+-    } else {
+-      t12 = $[22];
+-    }
+-    let t13;
+-    if ($[23] !== currentMessage || $[24] !== isExternal || $[25] !== isTransferring || $[26] !== labels || $[27] !== onOpen) {
+-      t13 = isExternal && !isTransferring && <Pressable {...suppressPressAfterHold} accessibilityRole="button" accessibilityLabel={labels.video} onPress={() => onOpen(currentMessage)} style={[StyleSheet.absoluteFill, styles.noteButton]}><RadialProgress icon="play" size={MEDIA_BUTTON_SIZE} color={MEDIA_LOADER_ICON} backgroundColor={MEDIA_LOADER_BACKGROUND} /></Pressable>;
+-      $[23] = currentMessage;
+-      $[24] = isExternal;
+-      $[25] = isTransferring;
+-      $[26] = labels;
+-      $[27] = onOpen;
+-      $[28] = t13;
+-    } else {
+-      t13 = $[28];
+-    }
+-    let t14;
+-    if ($[29] !== t11 || $[30] !== t12 || $[31] !== t13) {
+-      t14 = <View style={t11}>{t12}{t13}</View>;
+-      $[29] = t11;
+-      $[30] = t12;
+-      $[31] = t13;
+-      $[32] = t14;
+-    } else {
+-      t14 = $[32];
+-    }
+-    let t15;
+-    if ($[33] !== currentMessage) {
+-      t15 = <VideoTransferOverlay message={currentMessage} />;
+-      $[33] = currentMessage;
+-      $[34] = t15;
+-    } else {
+-      t15 = $[34];
+-    }
+-    let t16;
+-    if ($[35] !== t14 || $[36] !== t15) {
+-      t16 = <View>{t14}{t15}</View>;
+-      $[35] = t14;
+-      $[36] = t15;
+-      $[37] = t16;
+-    } else {
+-      t16 = $[37];
+-    }
+-    let t17;
+-    if ($[38] !== messageStyle || $[39] !== t16) {
+-      t17 = <View style={messageStyle}>{t16}</View>;
+-      $[38] = messageStyle;
+-      $[39] = t16;
+-      $[40] = t17;
+-    } else {
+-      t17 = $[40];
+-    }
+-    return t17;
++  if (!uri || isExternal || (isNote && roundNotePlayback)) {
++    const action = retryAction?.onPress ?? (isExternal && !isPlaybackDisabled ? () => onOpen(currentMessage) : undefined);
++    const duration = currentMessage.duration;
++    const fallback = (
++      <View>
++        <View style={[isNote ? [styles.note, noteStyle] : styles.video, videoStyle, styles.poster]}>
++          <View style={StyleSheet.absoluteFill} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">{poster}</View>
++          {!isTransferring && (isPreparing ? (
++            <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.noteButton]}><ActivityIndicator color={MEDIA_LOADER_ICON} /></View>
++          ) : action ? (
++            <Pressable {...suppressPressAfterHold} accessibilityRole="button" accessibilityLabel={retryAction?.label ?? labels.video} onPress={action} style={[StyleSheet.absoluteFill, styles.noteButton]}>
++              <RadialProgress icon="play" center={retryAction?.icon} size={isNote ? ROUND_BUTTON_SIZE : MEDIA_BUTTON_SIZE} color={MEDIA_LOADER_ICON} backgroundColor={MEDIA_LOADER_BACKGROUND} />
++            </Pressable>
++          ) : null)}
++          <VideoTransferOverlay message={currentMessage} inFrame isRound={isNote} progressLabel={uploadProgressLabel} accessibilityLabel={transferAccessibilityLabel} />
++          {!isNote && !isTransferring && duration > 0 && (
++            <View pointerEvents="none" style={styles.videoPill}>
++              <MediaInfoPill label={Math.floor(duration / 60) + ':' + String(Math.floor(duration % 60)).padStart(2, '0')} />
++            </View>
++          )}
++        </View>
++        {isNote && <VideoNoteMeta duration={duration} isWatched={!currentMessage.isMediaUnread} isPlaying={false} isOutgoing={position === "right"} />}
++      </View>
++    );
++    return <View style={messageStyle}>
++      {isNote && !lifted && roundNotePlayback?.acquire && isRoundNotePlayerAvailable ? (
 +        <ManagedRoundNote
-+          key={String(currentMessage._id)}
++          key={String(messageId)}
 +          acquire={roundNotePlayback.acquire}
 +          claim={roundNotePlayback.claim}
 +          fallback={fallback}
 +          poster={poster}
 +          noteSize={noteSize}
 +          playingNoteSize={playingNoteSize}
++          sourceRef={sourceRef}
 +          videoProps={videoProps}
 +          videoStyle={videoStyle}
 +          messageId={roundNotePlayback.messageId}
-+          duration={currentMessage.duration}
++          duration={duration}
 +          message={currentMessage}
 +          isIncoming={position === "left"}
 +          isMediaUnread={currentMessage.isMediaUnread}
@@ -911,16 +759,57 @@ index 914db5f2d7e50377ed64603597c90334e5f6196d..37d6a2db99fc0ea1c661761105d2fb2f
 +        />
 +      ) : fallback}
 +    </View>;
-+  }
-+  if (!isNote && (onOpen || !uri)) {
-+    return <View style={[styles.container, containerStyle]}>
-+      <VideoPoster message={currentMessage} poster={poster} style={videoStyle} onOpen={onOpen && (() => onOpen(currentMessage))} isPreparing={isPreparing} isPlaybackDisabled={isPlaybackDisabled} uploadProgressLabel={uploadProgressLabel} transferAccessibilityLabel={transferAccessibilityLabel} retryAction={retryAction} />
-+    </View>;
-+  }
-+  if (!uri) return null;
-   const t6 = isNote && styles.noteContainer;
-   const t7 = isNote && (position === "right" ? styles.noteRight : styles.noteLeft);
-   let t8;
+   }
+   let t10;
+-  if ($[41] !== autoPlay || $[42] !== currentMessage || $[43] !== isNote || $[44] !== lifted || $[45] !== messageId || $[46] !== noteSize || $[47] !== noteStyle || $[48] !== playingNoteSize || $[49] !== position || $[50] !== uri || $[51] !== videoProps || $[52] !== videoStyle) {
++  if ($[15] !== autoPlay || $[16] !== currentMessage || $[17] !== isNote || $[18] !== lifted || $[19] !== messageId || $[20] !== noteSize || $[21] !== noteStyle || $[22] !== playingNoteSize || $[23] !== position || $[24] !== uri || $[25] !== videoProps || $[26] !== videoStyle) {
+     t10 = isExpoVideoAvailable && (!isNote || isRoundNotePlayerAvailable) ? isNote ? lifted && currentMessage?._id != null ? <MirroredRoundNote uri={uri} videoProps={videoProps} videoStyle={videoStyle} noteSize={noteSize} playingNoteSize={playingNoteSize} messageId={currentMessage._id} isIncoming={position === "left"} controller={lifted} /> : <RoundNotePlayer key={`${String(currentMessage?._id)}:${uri}`} uri={uri} autoPlay={autoPlay} sourceRef={sourceRef} videoProps={videoProps} videoStyle={videoStyle} duration={currentMessage?.duration} noteSize={noteSize} playingNoteSize={playingNoteSize} messageId={currentMessage?._id} isIncoming={position === "left"} isMediaUnread={currentMessage?.isMediaUnread} animateAppear={isFreshOutgoingNote(position, currentMessage?.createdAt)} message={currentMessage} isViewOnce={!!currentMessage?.isViewOnce} transcription={currentMessage?.transcription} /> : <View>{lifted && videoPlayerKey(currentMessage?._id, uri) ? <MirroredInlineVideo uri={uri} style={[styles.video, videoStyle]} videoProps={videoProps} playerKey={videoPlayerKey(currentMessage?._id, uri)} /> : <ExpoVideoPlayer messageId={messageId} autoPlay={autoPlay && !currentMessage?.isViewOnce && !currentMessage?.transfer && !currentMessage?.isDownloadRequired} uri={uri} style={[styles.video, videoStyle]} videoProps={videoProps} playerKey={videoPlayerKey(currentMessage?._id, uri)} />}{currentMessage && <VideoTransferOverlay message={currentMessage} />}</View> : <MediaCard kind="video" uri={uri} position={position} style={[isNote && noteStyle, videoStyle]} />;
+-    $[41] = autoPlay;
+-    $[42] = currentMessage;
+-    $[43] = isNote;
+-    $[44] = lifted;
+-    $[45] = messageId;
+-    $[46] = noteSize;
+-    $[47] = noteStyle;
+-    $[48] = playingNoteSize;
+-    $[49] = position;
+-    $[50] = uri;
+-    $[51] = videoProps;
+-    $[52] = videoStyle;
+-    $[53] = t10;
++    $[15] = autoPlay;
++    $[16] = currentMessage;
++    $[17] = isNote;
++    $[18] = lifted;
++    $[19] = messageId;
++    $[20] = noteSize;
++    $[21] = noteStyle;
++    $[22] = playingNoteSize;
++    $[23] = position;
++    $[24] = uri;
++    $[25] = videoProps;
++    $[26] = videoStyle;
++    $[27] = t10;
+   } else {
+-    t10 = $[53];
++    t10 = $[27];
+   }
+   let t11;
+-  if ($[54] !== messageStyle || $[55] !== t10) {
++  if ($[28] !== messageStyle || $[29] !== t10) {
+     t11 = <View style={messageStyle}>{t10}</View>;
+-    $[54] = messageStyle;
+-    $[55] = t10;
+-    $[56] = t11;
++    $[28] = messageStyle;
++    $[29] = t10;
++    $[30] = t11;
+   } else {
+-    t11 = $[56];
++    t11 = $[30];
+   }
+   return t11;
+ }
 diff --git a/lib/MessageVideo/useNotePlayer.js b/lib/MessageVideo/useNotePlayer.js
 index c3347a359aea152bcc57c54c5f97f3e4877f61dd..01201e980c1e73f1f7cc03739ea3bb0d3f6c0eae 100644
 --- a/lib/MessageVideo/useNotePlayer.js
@@ -1045,355 +934,35 @@ index d4b7ba4e911e3b0f60aa6ffa6759e2fa11296eaf..21b31dc8b119228b1e1637713bc084ff
        stopRaf();
        releasePlayback(playerId);
      };
-diff --git a/lib/MessagesContainer/components/Item/index.js b/lib/MessagesContainer/components/Item/index.js
-index 389c151ee515a14d2f7022de30008019b6cee0c2..f7c09dad8b58d30a6fa7aae0330a2181500bb0be 100644
---- a/lib/MessagesContainer/components/Item/index.js
-+++ b/lib/MessagesContainer/components/Item/index.js
-@@ -8,7 +8,7 @@ import { Day } from '../../../Day';
- import { Message } from '../../../Message';
- import { isSameDay } from '../../../utils';
- import { MessageRowConfigContext, useRowSettings } from '../../rowConfig';
--import { useRowEntry } from '../../rowStore';
-+import { messageRowKey, useRowEntry } from '../../rowStore';
- import { DAY_HANDOFF_OFFSET, dayPositionScreenTop, findDayPosition } from '../dayLayout';
- export * from './types';
- const DayWrapper = props => {
-@@ -214,7 +214,7 @@ const ItemComponent = props => {
-     t4 = $[18];
-   }
-   const unreadSeparator = t4;
--  const t5 = String(props.currentMessage._id);
-+  const t5 = messageRowKey(props.currentMessage);
-   let t6;
-   if ($[19] !== isDayAnimationEnabled || $[20] !== isDayBoundary || $[21] !== messageProps || $[22] !== props) {
-     t6 = isDayBoundary && (isDayAnimationEnabled ? <AnimatedDayWrapper {...props} /> : <DayWrapper {...messageProps} />);
-@@ -261,10 +261,11 @@ const MessageRowComponent = t0 => {
-     id
-   } = t0;
-   const entry = useRowEntry(id);
-+  const messageId = entry?.message._id;
-   let t1;
--  if ($[0] !== id) {
--    t1 = targets => targets.firstUnreadMessageId != null && String(targets.firstUnreadMessageId) === id;
--    $[0] = id;
-+  if ($[0] !== messageId) {
-+    t1 = targets => targets.firstUnreadMessageId != null && String(targets.firstUnreadMessageId) === String(messageId);
-+    $[0] = messageId;
-     $[1] = t1;
-   } else {
-     t1 = $[1];
-diff --git a/lib/MessagesContainer/components/ScrollToBottomButton.d.ts b/lib/MessagesContainer/components/ScrollToBottomButton.d.ts
-index 8259a718874e23b2fd6e04709f736484b70be57d..6c6f8faa402c1100da4e28a48d23432ab804363d 100644
---- a/lib/MessagesContainer/components/ScrollToBottomButton.d.ts
-+++ b/lib/MessagesContainer/components/ScrollToBottomButton.d.ts
-@@ -11,11 +11,12 @@ interface ScrollToBottomButtonProps {
-     style?: StyleProp<ViewStyle>;
-     contentStyle?: StyleProp<ViewStyle>;
-     scrollToBottomComponent?: () => React.ReactNode;
-+    renderPageDownUnreadCount?: (count: number, control: React.ReactNode) => { content: React.ReactNode; accessibilityLabel: string };
- }
- /**
-  * The page-down button over the list. Always mounted with the list, so its press animation
-  * outlives the button itself; it renders nothing while hidden.
-  */
--export declare function ScrollToBottomButton({ isEnabled, isVisible, opacity: scrollToBottomOpacity, unreadCount, onPress: handleScrollToBottomPress, style: scrollToBottomStyle, contentStyle: scrollToBottomContentStyle, scrollToBottomComponent: scrollToBottomComponentProp, }: ScrollToBottomButtonProps): React.JSX.Element | null;
-+export declare function ScrollToBottomButton({ isEnabled, isVisible, opacity: scrollToBottomOpacity, unreadCount, onPress: handleScrollToBottomPress, style: scrollToBottomStyle, contentStyle: scrollToBottomContentStyle, scrollToBottomComponent: scrollToBottomComponentProp, renderPageDownUnreadCount: renderPageDownUnreadCountProp, }: ScrollToBottomButtonProps): React.JSX.Element | null;
- export {};
- //# sourceMappingURL=ScrollToBottomButton.d.ts.map
-diff --git a/lib/MessagesContainer/components/ScrollToBottomButton.js b/lib/MessagesContainer/components/ScrollToBottomButton.js
-index ebf7db07027666acd95d234aee1d4da42a9aa800..20548a109049f4b25136175f456d63e30a888ee0 100644
---- a/lib/MessagesContainer/components/ScrollToBottomButton.js
-+++ b/lib/MessagesContainer/components/ScrollToBottomButton.js
-@@ -31,7 +31,7 @@ const SCROLL_BUTTON_PRESS_OUT = {
-  * outlives the button itself; it renders nothing while hidden.
-  */
- export function ScrollToBottomButton(t0) {
--  const $ = _c(41);
-+  const $ = _c(44);
-   const {
-     isEnabled,
-     isVisible,
-@@ -40,7 +40,8 @@ export function ScrollToBottomButton(t0) {
-     onPress: handleScrollToBottomPress,
-     style: scrollToBottomStyle,
-     contentStyle: scrollToBottomContentStyle,
--    scrollToBottomComponent: scrollToBottomComponentProp
-+    scrollToBottomComponent: scrollToBottomComponentProp,
-+    renderPageDownUnreadCount: renderPageDownUnreadCountProp
-   } = t0;
-   const themedStyles = useThemedStyles(createThemedStyles);
-   const theme = useTheme();
-@@ -145,18 +146,22 @@ export function ScrollToBottomButton(t0) {
-     t8 = $[22];
-   }
-   let t9;
--  if ($[23] !== t8 || $[24] !== themedStyles.scrollToBottomBadgeText || $[25] !== unreadCount) {
--    t9 = <PageDownCounter count={unreadCount} style={t8} textStyle={themedStyles.scrollToBottomBadgeText} />;
-+  if ($[23] !== t8 || $[24] !== themedStyles.scrollToBottomBadgeText || $[25] !== unreadCount || $[41] !== renderPageDownUnreadCountProp || $[42] !== t7) {
-+    t9 = renderPageDownUnreadCountProp ? renderPageDownUnreadCountProp(unreadCount, t7) : null;
-     $[23] = t8;
-     $[24] = themedStyles.scrollToBottomBadgeText;
-     $[25] = unreadCount;
-     $[26] = t9;
-+    $[41] = renderPageDownUnreadCountProp;
-+    $[42] = t7;
-   } else {
-     t9 = $[26];
-   }
-+  const pageDownContent = renderPageDownUnreadCountProp ? t9.content : <>{t7}<PageDownCounter count={unreadCount} style={t8} textStyle={themedStyles.scrollToBottomBadgeText} /></>;
-+  const pageDownAccessibilityLabel = renderPageDownUnreadCountProp ? t9.accessibilityLabel : undefined;
-   let t10;
--  if ($[27] !== t4 || $[28] !== t5 || $[29] !== t6 || $[30] !== t7 || $[31] !== t9) {
--    t10 = <Animated.View style={t4}>{t5}{t6}{t7}{t9}</Animated.View>;
-+  if ($[27] !== t4 || $[28] !== t5 || $[29] !== t6 || $[30] !== t7 || $[31] !== pageDownContent) {
-+    t10 = <Animated.View style={t4}>{t5}{t6}{pageDownContent}</Animated.View>;
-     $[27] = t4;
-     $[28] = t5;
-     $[29] = t6;
-@@ -179,13 +184,14 @@ export function ScrollToBottomButton(t0) {
-     t11 = $[34];
-   }
-   let t12;
--  if ($[35] !== handleScrollToBottomPress || $[36] !== handleScrollToBottomPressIn || $[37] !== handleScrollToBottomPressOut || $[38] !== scrollToBottomContent || $[39] !== t11) {
--    t12 = <Pressable style={t11} onPress={handleScrollToBottomPress} onPressIn={handleScrollToBottomPressIn} onPressOut={handleScrollToBottomPressOut} accessibilityRole="button" hitSlop={6}>{scrollToBottomContent}</Pressable>;
-+  if ($[35] !== handleScrollToBottomPress || $[36] !== handleScrollToBottomPressIn || $[37] !== handleScrollToBottomPressOut || $[38] !== scrollToBottomContent || $[39] !== t11 || $[43] !== pageDownAccessibilityLabel) {
-+    t12 = <Pressable style={t11} onPress={handleScrollToBottomPress} onPressIn={handleScrollToBottomPressIn} onPressOut={handleScrollToBottomPressOut} accessibilityRole="button" accessibilityLabel={pageDownAccessibilityLabel} hitSlop={6}>{scrollToBottomContent}</Pressable>;
-     $[35] = handleScrollToBottomPress;
-     $[36] = handleScrollToBottomPressIn;
-     $[37] = handleScrollToBottomPressOut;
-     $[38] = scrollToBottomContent;
-     $[39] = t11;
-+    $[43] = pageDownAccessibilityLabel;
-     $[40] = t12;
-   } else {
-     t12 = $[40];
-diff --git a/lib/MessagesContainer/index.js b/lib/MessagesContainer/index.js
-index 58ba750ce44c59af8350d2f5259187fc96a7d0ce..332405b1edad8f8cb1f1a813068d5a8b75e17618 100644
---- a/lib/MessagesContainer/index.js
-+++ b/lib/MessagesContainer/index.js
-@@ -33,7 +33,7 @@ import { useTapToClosePanels } from './useTapToClosePanels';
- import { useViewabilityPairs } from './viewability';
- export * from './types';
- export const MessagesContainer = props => {
--  const $ = _c(131);
-+  const $ = _c(132);
-   const {
-     messages: t0,
-     user,
-@@ -48,6 +48,7 @@ export const MessagesContainer = props => {
-     loadEarlierMessagesProps,
-     forwardRef,
-     scrollToBottomComponent: scrollToBottomComponentProp,
-+    renderPageDownUnreadCount,
-     renderDay: renderDayProp,
-     isDayAnimationEnabled: t6
-   } = props;
-@@ -367,8 +368,8 @@ export const MessagesContainer = props => {
-     t19 = $[90];
-   }
-   let t20;
--  if ($[91] !== handleScrollToBottomPress || $[92] !== isScrollToBottomEnabled || $[93] !== isScrollToBottomVisible || $[94] !== scrollToBottomComponentProp || $[95] !== scrollToBottomContentStyle || $[96] !== scrollToBottomOpacity || $[97] !== scrollToBottomStyle || $[98] !== unreadCount) {
--    t20 = <KeyboardLiftedOverlay><ScrollToBottomButton isEnabled={isScrollToBottomEnabled} isVisible={isScrollToBottomVisible} opacity={scrollToBottomOpacity} unreadCount={unreadCount} onPress={handleScrollToBottomPress} style={scrollToBottomStyle} contentStyle={scrollToBottomContentStyle} scrollToBottomComponent={scrollToBottomComponentProp} /></KeyboardLiftedOverlay>;
-+  if ($[91] !== handleScrollToBottomPress || $[92] !== isScrollToBottomEnabled || $[93] !== isScrollToBottomVisible || $[94] !== scrollToBottomComponentProp || $[95] !== scrollToBottomContentStyle || $[96] !== scrollToBottomOpacity || $[97] !== scrollToBottomStyle || $[98] !== unreadCount || $[131] !== renderPageDownUnreadCount) {
-+    t20 = <KeyboardLiftedOverlay><ScrollToBottomButton isEnabled={isScrollToBottomEnabled} isVisible={isScrollToBottomVisible} opacity={scrollToBottomOpacity} unreadCount={unreadCount} onPress={handleScrollToBottomPress} style={scrollToBottomStyle} contentStyle={scrollToBottomContentStyle} scrollToBottomComponent={scrollToBottomComponentProp} renderPageDownUnreadCount={renderPageDownUnreadCount} /></KeyboardLiftedOverlay>;
-     $[91] = handleScrollToBottomPress;
-     $[92] = isScrollToBottomEnabled;
-     $[93] = isScrollToBottomVisible;
-@@ -377,6 +378,7 @@ export const MessagesContainer = props => {
-     $[96] = scrollToBottomOpacity;
-     $[97] = scrollToBottomStyle;
-     $[98] = unreadCount;
-+    $[131] = renderPageDownUnreadCount;
-     $[99] = t20;
-   } else {
-     t20 = $[99];
-diff --git a/lib/MessagesContainer/rowStore.js b/lib/MessagesContainer/rowStore.js
-index 4aae41db7d5177de950717bbbed7717ff097f21c..e5a32e57b2f4d9fbe0acfabbd84df84d0a8b78eb 100644
---- a/lib/MessagesContainer/rowStore.js
-+++ b/lib/MessagesContainer/rowStore.js
-@@ -8,6 +8,7 @@ import { isSameDay, isSameGroup } from '../utils';
- 
- // Stable stand-in for the missing neighbour at either end of the list.
- const EMPTY_MESSAGE = Object.freeze({});
-+export const messageRowKey = (message) => message.rowKey ?? String(message._id);
- 
- /**
-  * Everything about a neighbour that changes how a row draws: whether there is one (quick
-@@ -47,7 +48,7 @@ export class MessageRowStore {
-           _id: 0
-         };
-       }
--      const id = String(message._id);
-+      const id = messageRowKey(message);
-       seen.add(id);
-       const previousMessage = isInverted ? messages[i + 1] : messages[i - 1];
-       const nextMessage = isInverted ? messages[i - 1] : messages[i + 1];
-@@ -136,7 +137,7 @@ export function useRowEntry(id) {
- function _temp() {}
- export function sameOrder(previous, messages) {
-   if (!previous || previous.length !== messages.length) return messages;
--  for (let i = 0; i < messages.length; i++) if (previous[i]._id !== messages[i]._id) return messages;
-+  for (let i = 0; i < messages.length; i++) if (previous[i]._id !== messages[i]._id || messageRowKey(previous[i]) !== messageRowKey(messages[i])) return messages;
-   return previous;
- }
- //# sourceMappingURL=rowStore.js.map
-\ No newline at end of file
-diff --git a/lib/MessagesContainer/types.d.ts b/lib/MessagesContainer/types.d.ts
-index 6d698baae13cdd7e2eca453d0e91707a8a4123d0..ca2e29bd679b8876f317e3623e66091f44deeb90 100644
---- a/lib/MessagesContainer/types.d.ts
-+++ b/lib/MessagesContainer/types.d.ts
-@@ -83,6 +83,8 @@ export interface MessagesContainerProps<TMessage extends IMessage = IMessage> ex
-     renderTypingIndicator?: () => React.ReactNode;
-     /** Scroll to bottom custom component */
-     scrollToBottomComponent?: () => React.ReactNode;
-+    /** Renders unread count around the existing page-down control; undefined keeps the animated default. */
-+    renderPageDownUnreadCount?: (count: number, control: React.ReactNode) => { content: React.ReactNode; accessibilityLabel: string };
-     /** Callback when quick reply is sent */
-     onQuickReply?: (replies: Reply[]) => void;
-     /** Props to pass to the LoadEarlierMessages component. The LoadEarlierMessages button is only visible when isAvailable is true. Includes isAvailable (controls button visibility), isInfiniteScrollEnabled (infinite scroll up when reach the top of messages container, automatically call onPress function if it exists - not yet supported for web), onPress (callback when button is pressed), isLoading (display loading indicator), label (override default "Load earlier messages" text), and styling props (containerStyle, wrapperStyle, textStyle, activityIndicatorStyle, activityIndicatorColor, activityIndicatorSize). */
-diff --git a/lib/MessagesContainer/useDaysPositions.js b/lib/MessagesContainer/useDaysPositions.js
-index 37dcbdcb418d162a1e2c320ab120b7a9a7515e67..cd342026e8a47f745a77e81139b2b447e858a90b 100644
---- a/lib/MessagesContainer/useDaysPositions.js
-+++ b/lib/MessagesContainer/useDaysPositions.js
-@@ -1,6 +1,7 @@
- import { c as _c } from "react/compiler-runtime";
- import { useEffect, useMemo } from 'react';
- import { isSameDay } from '../utils';
-+import { messageRowKey } from './rowStore';
- /** Feeds `daysPositions`, the floating day header's map of where each day starts. */
- export function useDaysPositions(t0) {
-   const $ = _c(11);
-@@ -19,7 +20,7 @@ export function useDaysPositions(t0) {
-     for (let i = 0; i < messages.length; i++) {
-       const previous = isInverted ? messages[i + 1] : messages[i - 1];
-       if (!previous || !isSameDay(messages[i], previous)) {
--        ids.push(String(messages[i]._id));
-+        ids.push(messageRowKey(messages[i]));
-       }
-     }
-     $[0] = isInverted;
-diff --git a/lib/MessagesContainer/useListMetrics.js b/lib/MessagesContainer/useListMetrics.js
-index 65835ea5acd03a7a46584c18b7d1ba3897d289cd..22264d5970c215f85b509463f87f73b546644f41 100644
---- a/lib/MessagesContainer/useListMetrics.js
-+++ b/lib/MessagesContainer/useListMetrics.js
-@@ -4,6 +4,7 @@ import { Platform } from 'react-native';
- import { useDerivedValue, useSharedValue } from 'react-native-reanimated';
- import { CONTENT_PADDING_BOTTOM } from './listState';
- import { createListCellTransition } from './listTransitions';
-+import { messageRowKey } from './rowStore';
- const LAYOUT_SETTLE_MS = 500;
- 
- // What keeps the list at the newest message while it is there. A resize is not among them off the
-@@ -173,7 +174,7 @@ export function useRowsHeight(isListLaidOut, listState, rowsHeight, orderedData)
-       }
-       const lastMessage = orderedData[orderedData.length - 1];
-       if (lastMessage) {
--        const lastId = String(lastMessage._id);
-+        const lastId = messageRowKey(lastMessage);
-         const position = state.positionByKey(lastId);
-         if (position != null) {
-           rowsHeight.set(position + (state.sizes.get(lastId) ?? 0));
-diff --git a/lib/MessagesContainer/useMessageRows.js b/lib/MessagesContainer/useMessageRows.js
-index bdc04ad931ab2aceb9f7b58e9d718dc96f3f3647..6c2efc1ac0c3265da32a67a2fd7521717e4b938c 100644
---- a/lib/MessagesContainer/useMessageRows.js
-+++ b/lib/MessagesContainer/useMessageRows.js
-@@ -3,7 +3,7 @@ import React, { useCallback, useLayoutEffect, useMemo, useState } from 'react';
- import { createStore } from '../store';
- import { MessageRow } from './components/Item';
- import { useStableRowConfig } from './rowConfig';
--import { MessageRowStore, sameOrder } from './rowStore';
-+import { MessageRowStore, messageRowKey, sameOrder } from './rowStore';
- 
- /** The list's shared values every row reads through the row config. */
- 
-@@ -190,7 +190,7 @@ export function useMessageRows(props, sharedValues) {
-   }
-   useLayoutEffect(t11, t12);
-   const renderItem = _temp2;
--  const keyExtractor = _temp3;
-+  const keyExtractor = messageRowKey;
-   let t13;
-   if ($[32] !== initialScroll || $[33] !== orderedData || $[34] !== rowConfig || $[35] !== rowStore || $[36] !== rowTargets) {
-     t13 = {
-@@ -213,14 +213,11 @@ export function useMessageRows(props, sharedValues) {
-   }
-   return t13;
- }
--function _temp3(item_0) {
--  return String(item_0._id);
--}
- function _temp2(t0) {
-   const {
-     item
-   } = t0;
--  return <MessageRow id={String(item._id)} />;
-+  return <MessageRow id={messageRowKey(item)} />;
- }
- function _temp() {
-   return new MessageRowStore();
 diff --git a/lib/MessagesContainer/viewability.js b/lib/MessagesContainer/viewability.js
-index a30f14448c784ff5d27b2d29246ee0314dd4c4d0..34873492dc1a51aa1362d6eb6439bdcd65dd31f4 100644
+index 45c944d41eae50d800bbecc0a32b04c16bec40ea..e07aa9fad19d8dcc4168cd040443883cb29ccf5d 100644
 --- a/lib/MessagesContainer/viewability.js
 +++ b/lib/MessagesContainer/viewability.js
-@@ -4,6 +4,7 @@ import { MediaPlaybackContext } from '../components/mediaPlayback';
- // Any pixel of a row on screen counts: the playing round note floats only once
- // its row has left the list entirely.
- const ROW_ON_SCREEN_CONFIG = {
-+  id: 'chat-kit-visible-messages',
-   itemVisiblePercentThreshold: 0
- };
- /**
-@@ -24,7 +25,8 @@ function createViewabilityRelay(initialMediaController, initialConsumer) {
-       const id = token.item?._id;
-       if (id != null) ids.push(id);
+@@ -23,7 +23,10 @@ function createViewabilityRelay(initialMediaController, initialConsumer, rowStor
+     const ids = [];
+     for (const key of visibleKeys) {
+       const message = rowStore.getMessageByKey(key);
+-      if (message) ids.push(message._id);
++      if (message) {
++        ids.push(message._id);
++        if (message.rowKey != null) ids.push(message.rowKey);
++      }
      }
--    mediaController?.setViewableMessages(ids);
-+    const stableKeys = viewableItems.flatMap(({ item }) => item?.rowKey == null ? [] : [item.rowKey]);
-+    mediaController?.setViewableMessages(stableKeys.length ? [...ids, ...stableKeys] : ids);
-     markRowsSeen(ids);
+     mediaController.setViewableMessages(ids);
    };
-   const onConsumerViewable = info => consumer?.(info);
-@@ -70,6 +72,7 @@ export function useViewabilityPairs(listProps, markRowsSeen) {
-         if (listProps?.onViewableItemsChanged) {
-           pairs.push({
-             viewabilityConfig: listProps.viewabilityConfig ?? {
-+              id: 'chat-kit-consumer-viewability',
-               viewAreaCoveragePercentThreshold: 0
-             },
-             onViewableItemsChanged: viewabilityRelay.onConsumerViewable
 diff --git a/lib/Models.d.ts b/lib/Models.d.ts
-index e846d39712e80249bf69ac0748c5afc86cd0c72f..ab89d1df664348fda4efd02d4438fab4123819dd 100644
+index 9a00a317bf6f9476de57e71d7912b40f15646575..1dca89d252775d024bcf87684e436c517ec257c8 100644
 --- a/lib/Models.d.ts
 +++ b/lib/Models.d.ts
-@@ -1,3 +1,4 @@
-+import type { ReactNode } from 'react';
- import { StyleProp, ViewStyle } from 'react-native';
- import { IconRenderer } from './Icons';
- export type Omit<T, K> = Pick<T, Exclude<keyof T, K>>;
-@@ -89,6 +90,8 @@ export interface LinkPreview {
-     imageSize?: 'large' | 'small';
- }
- export interface IMessage {
-+    /** Stable list identity when an optimistic message receives its canonical ID. */
-+    rowKey?: string;
-     _id: string | number;
-     text: string;
-     /** A Date, or a timestamp in milliseconds (as `Date.now()` gives). */
-@@ -185,6 +188,27 @@ export interface MediaTransferProps {
- }
- export type IChatMessage = IMessage;
- export interface MessageVideoProps<TMessage extends IMessage> {
-+    /** Open a regular video from its poster without creating an inline player. */
-+    onOpen?: (message: TMessage) => void;
-+    /** Content behind the play or transfer controls, such as a thumbnail. */
-+    poster?: ReactNode;
+@@ -200,6 +200,21 @@ export interface MessageVideoProps<TMessage extends IMessage> {
+     poster?: React.ReactNode;
+     /** Opens a regular video from its poster instead of mounting an inline player. */
+     onOpen?: (message: TMessage) => void;
 +    isPreparing?: boolean;
 +    isPlaybackDisabled?: boolean;
-+    /** Localized percentage shown inside an upload's progress ring. */
 +    uploadProgressLabel?: string;
 +    transferAccessibilityLabel?: string;
-+    /** Retry a failed transfer from the center of the preview. */
-+    retryAction?: { label: string; icon: ReactNode; onPress(): void };
++    retryAction?: { label: string; icon: React.ReactNode; onPress(): void };
 +    /** Optional verified, row-scoped source for a round note. */
 +    roundNotePlayback?: {
 +        messageId: TMessage['_id'];
@@ -1407,7 +976,7 @@ index e846d39712e80249bf69ac0748c5afc86cd0c72f..ab89d1df664348fda4efd02d4438fab4
      /**
       * Start playing, with sound, as soon as the video or round note is ready. Once per message
       * for the life of the chat. Pass it for the one message that should start, from
-@@ -237,6 +261,8 @@ export interface MessageLocationProps<TMessage extends IMessage> {
+@@ -252,6 +267,8 @@ export interface MessageLocationProps<TMessage extends IMessage> {
   * `expo-audio` peer dependency; when it is absent the mic button is hidden.
   */
  export interface AudioRecordingProps {
@@ -1432,103 +1001,58 @@ index f4aae019ebf4af5879de048e535374b4d449e7a5..ef89696970f17693652cbc5bc34b0eb1
  
  // Every row formats its time (twice: the visible label and the space it reserves on the last
 diff --git a/lib/attachments/AttachmentMenu/index.d.ts b/lib/attachments/AttachmentMenu/index.d.ts
-index 05e4340313b417c8724a942b6483fa7973cce308..02e438a25094096928749c1710d950a9e30dfb7a 100644
+index b3aa1d17ded033f45a425b09e31a2e1325842dfc..c983316fd34ea1f4432426eb9e7ea89b1498981b 100644
 --- a/lib/attachments/AttachmentMenu/index.d.ts
 +++ b/lib/attachments/AttachmentMenu/index.d.ts
-@@ -10,6 +10,10 @@ export interface AttachmentMenuProps {
-     pickers?: AttachmentPickers;
-     /** `false` leaves the Gallery tab to the system picker instead of the in-sheet grid. */
-     isGalleryGridEnabled?: boolean;
-+    /** Draw into a screen-sized host in the current native window. */
-+    inline?: boolean;
+@@ -3,6 +3,8 @@ import { AttachmentPickers, AttachmentTab, PickedAttachment } from '../types';
+ export interface AttachmentMenuProps {
+     /** Renders inside the host view instead of a native modal. */
+     inline?: boolean;
 +    /** Custom surface behind the sheet content and handle. */
 +    background?: React.ReactNode;
- }
- /**
-  * The attachment menu: a sheet with the newest photos (with `expo-media-library`)
+     visible: boolean;
+     tabs: AttachmentTab[];
+     onClose: () => void;
 diff --git a/lib/attachments/AttachmentMenu/index.js b/lib/attachments/AttachmentMenu/index.js
-index b34cb29046ed5fff6cb6ddf7e3025f40d673e2ef..709e3edcaac555b1427bb5da8ca8619b28bd856c 100644
+index a42decee388e040da7eb54dc772a06d5c5da9aa8..7ca7da35776eb878d9b4f30e01c8a12e044a7541 100644
 --- a/lib/attachments/AttachmentMenu/index.js
 +++ b/lib/attachments/AttachmentMenu/index.js
-@@ -1,6 +1,6 @@
- import { c as _c } from "react/compiler-runtime";
- import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
--import { Modal, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
-+import { BackHandler, Modal, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
- import { useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
- import Animated, { useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
- import { useWindowInsets } from '../../components/windowInsets';
-@@ -23,14 +23,14 @@ import { useSheetPresence } from './useSheetPresence';
-  * a "Send N" button; File, Camera and (without the grid) Gallery hand over to the system pickers.
-  */
- export function AttachmentMenu(t0) {
--  const $ = _c(128);
-+  const $ = _c(129);
-   const {
-     visible,
-     tabs,
-     onClose,
+@@ -31,7 +31,8 @@ export function AttachmentMenu(t0) {
      onSend,
      pickers,
--    isGalleryGridEnabled: t1
-+    isGalleryGridEnabled: t1, inline, background
+     isGalleryGridEnabled: t1,
+-    inline: t2
++    inline: t2,
++    background
    } = t0;
    const isGalleryGridEnabled = t1 === undefined ? true : t1;
-   const pickFile = pickers?.file ?? pickDocuments;
-@@ -115,7 +115,7 @@ export function AttachmentMenu(t0) {
-   }
-   useLayoutEffect(t6, t7);
-   const scrollY = useSharedValue(0);
--  const gridMode = useSharedValue(1);
-+  const gridMode = useSharedValue(inline && !hasGrid ? 0 : 1);
-   const captionShown = useSharedValue(0);
-   const contentShift = useSharedValue(0);
-   const {
-@@ -191,6 +191,14 @@ export function AttachmentMenu(t0) {
-     t12 = $[23];
-   }
-   const dismiss = t12;
-+  useEffect(() => {
-+    if (!inline || !isMounted) return;
-+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
-+      dismiss();
-+      return true;
-+    });
-+    return () => subscription.remove();
-+  }, [inline, isMounted, dismiss]);
-   let t13;
-   if ($[24] !== close || $[25] !== onClose) {
-     t13 = action => {
-@@ -439,7 +447,7 @@ export function AttachmentMenu(t0) {
+   const inline = t2 === undefined ? false : t2;
+@@ -490,7 +491,7 @@ export function AttachmentMenu(t0) {
    } else {
-     t25 = $[68];
+     t29 = $[74];
    }
--  const t26 = screenHeight + 100;
-+  const t26 = !inline || hasGrid ? screenHeight + 100 : bottomArea + PANEL_HEIGHT + HEADER;
-   let t27;
-   if ($[69] !== t26) {
-     t27 = {
-@@ -469,8 +477,9 @@ export function AttachmentMenu(t0) {
-     t29 = $[76];
-   }
-   let t30;
--  if ($[77] !== t28 || $[78] !== t29) {
--    t30 = <Animated.View style={t28} pointerEvents="none">{t29}</Animated.View>;
-+  if ($[77] !== t28 || $[78] !== t29 || $[128] !== background) {
-+    t30 = <Animated.View style={[t28, background != null && { backgroundColor: "transparent" }]} pointerEvents="none">{background}{t29}</Animated.View>;
-+    $[128] = background;
-     $[77] = t28;
-     $[78] = t29;
-     $[79] = t30;
-@@ -559,7 +568,7 @@ export function AttachmentMenu(t0) {
+-  const t30 = screenHeight + 100;
++  const t30 = inline && background != null && !hasGrid ? bottomArea + PANEL_HEIGHT + HEADER : screenHeight + 100;
+   let t31;
+   if ($[75] !== t30) {
+     t31 = {
+@@ -519,15 +520,7 @@ export function AttachmentMenu(t0) {
    } else {
-     t36 = $[127];
+     t33 = $[82];
    }
--  return t36;
-+  return inline ? <View style={StyleSheet.absoluteFill} accessibilityViewIsModal>{t23}{t35}</View> : t36;
- }
- function _temp2() {}
- function _temp(reason) {
+-  let t34;
+-  if ($[83] !== t32 || $[84] !== t33) {
+-    t34 = <Animated.View style={t32} pointerEvents="none">{t33}</Animated.View>;
+-    $[83] = t32;
+-    $[84] = t33;
+-    $[85] = t34;
+-  } else {
+-    t34 = $[85];
+-  }
++  const t34 = <Animated.View style={[t32, background != null && { backgroundColor: "transparent" }]} pointerEvents="none">{background}{t33}</Animated.View>;
+   let t35;
+   if ($[86] !== activeTab || $[87] !== bottomArea || $[88] !== cellSize || $[89] !== contentStyle || $[90] !== dismiss || $[91] !== fixedTop || $[92] !== gallery.assets || $[93] !== gallery.loadMore || $[94] !== gallery.status || $[95] !== hasGrid || $[96] !== isGridShown || $[97] !== location || $[98] !== pickCamera || $[99] !== pickers?.gallery || $[100] !== runPicker || $[101] !== scrollHandler || $[102] !== selected || $[103] !== sendLocation || $[104] !== spacer || $[105] !== styles.panel) {
+     t35 = isGridShown ? <Animated.View style={[StyleSheet.absoluteFill, contentStyle]} pointerEvents="box-none"><GalleryGrid assets={gallery.assets} selected={selected} cellSize={cellSize} spacer={spacer} bottomArea={bottomArea} onScroll={scrollHandler} onEndReached={gallery.loadMore} onDismiss={dismiss} onToggle={toggleAsset} runPicker={runPicker} pickCamera={pickCamera} /></Animated.View> : <Animated.View style={[styles.panel, {
 diff --git a/lib/attachments/buildMessages.js b/lib/attachments/buildMessages.js
 index e2d24225a1dbd342c6e644bccb0acf197127efe8..7a4541f1f555ad9addeb25e8fce745ca7b1529c0 100644
 --- a/lib/attachments/buildMessages.js
@@ -1632,10 +1156,10 @@ index 03f1e202b02bd9007f28e621e1ec4e98537cc748..05508ae3b24a9536125840ae3905b06a
      t21 = $[57];
    }
 diff --git a/lib/components/TranscribeButton.js b/lib/components/TranscribeButton.js
-index 88a94fe0b69c4a9da91c2894107de2e28e6d5e84..669bb81d568974ac4a7da5b7fc0a748792cb8a40 100644
+index 46e19931cee35c5b66bce9301d2a89a8b0909d06..0966f702ad708d0ad7a6e85972f13fa71a7e7749 100644
 --- a/lib/components/TranscribeButton.js
 +++ b/lib/components/TranscribeButton.js
-@@ -139,12 +139,13 @@ export const useTranscription = (message, messageId, transcription, onTranscribe
+@@ -140,12 +140,13 @@ export const useTranscription = (message, messageId, transcription, onTranscribe
   * text is open, so the button reads as "collapse".
   */
  export function TranscribeButton(t0) {
@@ -1651,7 +1175,7 @@ index 88a94fe0b69c4a9da91c2894107de2e28e6d5e84..669bb81d568974ac4a7da5b7fc0a7487
    } = t0;
    const turn = useSharedValue(isOpen ? 1 : 0);
    const loading = useSharedValue(isLoading ? 1 : 0);
-@@ -334,14 +335,15 @@ export function TranscribeButton(t0) {
+@@ -335,14 +336,15 @@ export function TranscribeButton(t0) {
      t17 = $[39];
    }
    let t18;
@@ -1669,48 +1193,35 @@ index 88a94fe0b69c4a9da91c2894107de2e28e6d5e84..669bb81d568974ac4a7da5b7fc0a7487
    } else {
      t18 = $[45];
    }
-@@ -357,7 +359,8 @@ export function TranscriptionText(t0) {
-   const {
-     text,
+@@ -360,7 +362,8 @@ export function TranscriptionText(t0) {
      isOpen,
--    color
-+    color,
+     color,
+     words,
+-    clock
++    clock,
 +    children
    } = t0;
    const open = useSharedValue(isOpen ? 1 : 0);
    const textHeight = useSharedValue(0);
-@@ -412,7 +415,7 @@ export function TranscriptionText(t0) {
+@@ -415,7 +418,7 @@ export function TranscriptionText(t0) {
      height: textHeight.value * open.value,
      opacity: open.value
    }));
 -  if (!isMounted || !text) {
-+  if (!isMounted || (!text && !children)) {
++  if (!isMounted || (!text && children == null)) {
      return null;
    }
    let t6;
-@@ -442,6 +445,9 @@ export function TranscriptionText(t0) {
+@@ -426,6 +429,9 @@ export function TranscriptionText(t0) {
    } else {
-     t8 = $[15];
+     t6 = $[10];
    }
-+  if (children) {
-+    return <Animated.View style={[textStyles.clip, style]}><View style={textStyles.measure} onLayout={onTextLayout}>{children}</View></Animated.View>;
++  if (children != null) {
++    return <Animated.View style={t6}><View style={textStyles.measure} onLayout={onTextLayout}>{children}</View></Animated.View>;
 +  }
-   let t9;
-   if ($[16] !== onTextLayout || $[17] !== t8) {
-     t9 = <View style={textStyles.measure} onLayout={onTextLayout}>{t8}</View>;
-diff --git a/lib/components/VoiceMessageInput/recorder.js b/lib/components/VoiceMessageInput/recorder.js
-index 15244685e9521177fa8a7e4d0b6c27f84e12e556..49b790f0b2fb6ca09917c6935c69b232bc5e287f 100644
---- a/lib/components/VoiceMessageInput/recorder.js
-+++ b/lib/components/VoiceMessageInput/recorder.js
-@@ -26,7 +26,7 @@ const WAVEFORM_MAX_LEVELS = 100;
-  */
- export const voiceMessageFields = (audio, durationMs, levels, isViewOnce) => ({
-   audio,
--  duration: Math.round(durationMs / 1000),
-+  duration: durationMs / 1000,
-   ...(levels.length ? {
-     waveform: levelsFromSamples(levels, Math.min(levels.length, WAVEFORM_MAX_LEVELS))
-   } : null),
+   let t7;
+   if ($[11] !== color) {
+     t7 = [textStyles.text, {
 diff --git a/lib/components/VoiceMessageInput/useVoiceTake.js b/lib/components/VoiceMessageInput/useVoiceTake.js
 index 5709a8acfec635bcff0d7aabba5b200db823f671..761f369e6a7b49cfee117571cb92fdecd3a98ad1 100644
 --- a/lib/components/VoiceMessageInput/useVoiceTake.js

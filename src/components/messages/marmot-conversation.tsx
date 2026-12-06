@@ -2175,16 +2175,12 @@ function MarmotConversationContent({
               }
               forceRTL={kit.rtl}
               firstUnreadMessageId={snapshot.firstUnread ?? undefined}
-              renderPageDownUnreadCount={(count, control) => ({
+              renderScrollToBottomUnreadCount={(count) => ({
                 accessibilityLabel:
                   count > 0
                     ? `${t("messages:jumpToLatest")}, ${t("messages:unreadCount", { count })}`
                     : t("messages:jumpToLatest"),
-                content: (
-                  <CountBadge count={count} tone="accent">
-                    {control}
-                  </CountBadge>
-                ),
+                content: <CountBadge count={count} tone="accent" />,
               })}
               text={draftText}
               textInputRef={composerRef}
