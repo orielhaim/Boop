@@ -1,5 +1,8 @@
 import type { PlaybackSource } from "@hzblj/expo-speech";
-import { MessageAudio, type IMessage } from "@kesha-antonov/react-native-chat";
+import {
+  VoiceMessageView,
+  type IMessage,
+} from "@kesha-antonov/react-native-chat";
 import { type ReactNode, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { ActivityIndicator, Pressable, View } from "react-native";
@@ -96,14 +99,12 @@ function AttachmentAction({
 }
 
 export function VoiceUploadAttachment({
-  message,
   duration,
   waveform,
   progress,
   label,
   retry,
 }: {
-  message: IMessage;
   duration?: number;
   waveform?: number[];
   progress: number;
@@ -112,11 +113,12 @@ export function VoiceUploadAttachment({
 }) {
   const { t } = useTranslation(["messages", "common"]);
   return (
-    <MessageAudio
-      currentMessage={{ ...message, duration, waveform }}
+    <VoiceMessageView
+      duration={duration}
+      waveform={waveform}
       position="right"
-      controlledPlayback={{
-        control: retry ? (
+      control={
+        retry ? (
           <AttachmentAction
             icon="refresh"
             label={t("common:retry")}
@@ -128,8 +130,8 @@ export function VoiceUploadAttachment({
             outgoing
             progress={progress}
           />
-        ),
-      }}
+        )
+      }
     />
   );
 }
@@ -245,23 +247,25 @@ export function VoiceMessageAttachment({
     />
   ) : undefined;
 
+  const seek = canSeek && !blocked ? audio.seek : undefined;
   return (
-    <MessageAudio
-      currentMessage={message}
+    <VoiceMessageView
       position={props.outgoing ? "right" : "left"}
-      transcriptionControl={transcript?.control}
-      controlledPlayback={{
-        playing,
-        currentTime: current?.position,
-        duration: current?.duration || message.duration,
-        disabled: blocked,
-        onPress: press,
-        label: t(playing ? "audio:pause" : "audio:play"),
-        control,
-        accessory: canSeek ? <SpeedControl compact /> : undefined,
-        seek: canSeek && !blocked ? audio.seek : undefined,
-        clock: canSeek ? (clock as PlaybackSource) : null,
-      }}
+      waveform={message.waveform}
+      isUnread={!props.outgoing && message.isMediaUnread}
+      transcription={transcript?.control(
+        canSeek ? (clock as PlaybackSource) : null,
+        seek,
+      )}
+      isPlaying={playing}
+      currentTime={current?.position}
+      duration={current?.duration || message.duration}
+      isDisabled={blocked}
+      onPress={press}
+      accessibilityLabel={t(playing ? "audio:pause" : "audio:play")}
+      control={control}
+      timeAccessory={canSeek ? <SpeedControl compact /> : undefined}
+      onSeek={seek}
     />
   );
 }

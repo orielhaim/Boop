@@ -19,7 +19,8 @@ import {
   MessageFile,
   MessageImage,
   MessageVideo,
-  type MessageVideoProps,
+  RoundVideoNote,
+  useIsMessageViewable,
   useTheme as useChatKitTheme,
   VideoTransferOverlay,
 } from "@kesha-antonov/react-native-chat";
@@ -31,13 +32,21 @@ import Transition from "react-native-screen-transitions";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useState,
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useDialog } from "@/components/ui/dialog";
-import { Modal, Platform, View, useWindowDimensions } from "react-native";
+import {
+  ActivityIndicator,
+  Pressable,
+  Modal,
+  Platform,
+  View,
+  useWindowDimensions,
+} from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { Icon, Ink } from "@/components/ui/kit";
 import { useGlassTheme } from "@/components/glassyui/glass-provider";
@@ -55,6 +64,8 @@ import type {
 import { speechSource } from "@/core/speech/service";
 import type { SpeechSource } from "@/core/speech/types";
 import { formatDuration } from "@/i18n/format";
+import { prepareRoundNote, type AcquireNote } from "@/core/video/round-note";
+import { createVideoEngine } from "@/core/video/engine";
 import { videoFile, videoOrigin } from "@/core/video/types";
 import type { VideoNeighbors } from "@/core/video/controller";
 import { useLocal } from "@/services/local-context";
@@ -69,9 +80,48 @@ type AttachmentProps = {
   presentation: AttachmentPresentation;
 };
 type GalleryItem = { asset: Asset; message: IMessage };
-type RoundNotePlayback = NonNullable<
-  MessageVideoProps<IMessage>["roundNotePlayback"]
->;
+function useRoundPlayer(acquire?: AcquireNote) {
+  const [loaded, setLoaded] = useState<{
+    acquire: AcquireNote;
+    player: ReturnType<typeof createVideoEngine>["player"];
+    signal: AbortSignal;
+  }>();
+  useLayoutEffect(() => {
+    if (!acquire) return;
+    const engine = createVideoEngine();
+    engine.player.muted = true;
+    const session = prepareRoundNote(engine, acquire);
+    const deadline = engine.player.addListener(
+      "playbackDeadlineExpired",
+      () => {
+        void session.close().catch(() => undefined);
+      },
+    );
+    session.signal.addEventListener(
+      "abort",
+      () => {
+        deadline.remove();
+        setLoaded((current) =>
+          current?.player === engine.player ? undefined : current,
+        );
+      },
+      { once: true },
+    );
+    void session.ready
+      .then(() => {
+        if (!session.signal.aborted)
+          setLoaded({ acquire, player: engine.player, signal: session.signal });
+      })
+      .catch(() => session.close())
+      .catch(() => undefined);
+    return () => {
+      void session.close().catch(() => undefined);
+    };
+  }, [acquire]);
+  return loaded && loaded.acquire === acquire && !loaded.signal.aborted
+    ? loaded
+    : undefined;
+}
 
 export function audioTrackForMessage(
   source: MarmotDownload,
@@ -773,7 +823,7 @@ function VideoAttachment({
       : new Intl.NumberFormat(i18n.language, { style: "percent" }).format(
           Math.floor(fraction * 100) / 100,
         );
-  const acquire = useCallback<NonNullable<RoundNotePlayback["acquire"]>>(
+  const acquire = useCallback<AcquireNote>(
     (options) => {
       if (
         group === undefined ||
@@ -789,6 +839,29 @@ function VideoAttachment({
     [event, group, id, index, presentation, roundNotes],
   );
 
+  const visible = useIsMessageViewable(message._id, message.rowKey);
+  const loaded = useRoundPlayer(
+    round && foreground && ready && visible === true ? acquire : undefined,
+  );
+  const thumbnail = (
+    <Poster
+      item={metadata}
+      source={preview}
+      timestampBackdrop={timestampBackdrop}
+    />
+  );
+  const videoMessage: IMessage = {
+    ...shown,
+    video: undefined,
+    _id: upload?.id ?? shown._id,
+    duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
+    videoNote: round,
+    isDownloadRequired: target !== undefined && shown.isDownloadRequired,
+    transfer:
+      fraction === undefined
+        ? shown.transfer
+        : { type: "upload", progress: fraction },
+  };
   async function play() {
     if (!target || busy || !ready) return;
     const source = presentation.authorize(target);
@@ -828,55 +901,64 @@ function VideoAttachment({
         enabled={target !== undefined && !round && !reduceMotion && !onOpen}
         style={round || onOpen ? undefined : styles.videoOrigin}
       >
-        <MessageVideo
-          currentMessage={{
-            ...shown,
-            _id: upload?.id ?? shown._id,
-            duration:
-              Number.isFinite(duration) && duration > 0 ? duration : undefined,
-            videoNote: round,
-            isDownloadRequired:
-              target !== undefined && shown.isDownloadRequired,
-            transfer:
-              fraction === undefined
-                ? shown.transfer
-                : { type: "upload", progress: fraction },
-          }}
-          position={position}
-          poster={
-            <Poster
-              item={metadata}
-              source={preview}
-              timestampBackdrop={timestampBackdrop}
-            />
-          }
-          videoStyle={round ? undefined : [videoStyle, frame]}
-          onOpen={!round && target ? () => void play() : undefined}
-          isPreparing={busy}
-          isPlaybackDisabled={!ready}
-          roundNotePlayback={
-            round
-              ? {
-                  messageId: message._id,
-                  acquire: foreground && ready ? acquire : undefined,
-                  claim: (stop) =>
-                    Boolean(target && presentation.authorize(target)) &&
-                    roundNotes.claim(stop),
-                }
-              : undefined
-          }
-          uploadProgressLabel={percent}
-          retryAction={
-            upload?.retry && {
-              label: t("common:retry"),
-              icon: <Icon name="refresh" size={22} color="#fff" />,
-              onPress: upload.retry,
+        {loaded ? (
+          <RoundVideoNote
+            player={loaded.player}
+            message={videoMessage}
+            position={position}
+            poster={thumbnail}
+            onRequestPlay={(stop) =>
+              !loaded.signal.aborted &&
+              Boolean(target && presentation.authorize(target)) &&
+              roundNotes.claim(stop)
             }
-          }
-          transferAccessibilityLabel={
-            percent == null ? undefined : t("common:cancel") + ", " + percent
-          }
-        />
+          />
+        ) : (
+          <MessageVideo
+            currentMessage={videoMessage}
+            position={position}
+            poster={thumbnail}
+            videoStyle={round ? undefined : [videoStyle, frame]}
+            onOpen={!round && target && ready ? () => void play() : undefined}
+            renderPosterControls={({ playControl, transferControl }) => {
+              if (upload?.retry)
+                return (
+                  <Pressable
+                    style={styles.videoControl}
+                    accessibilityRole="button"
+                    accessibilityLabel={t("common:retry")}
+                    onPress={upload.retry}
+                  >
+                    <Icon name="refresh" size={22} color="#fff" />
+                  </Pressable>
+                );
+              if (percent != null)
+                return (
+                  <VideoTransferOverlay
+                    message={videoMessage}
+                    accessibilityLabel={t("common:cancel") + ", " + percent}
+                    renderProgress={() => (
+                      <Ink kind="caption" style={styles.percent}>
+                        {percent}
+                      </Ink>
+                    )}
+                  />
+                );
+              if (busy)
+                return (
+                  <View style={styles.videoControl}>
+                    <ActivityIndicator color="#fff" />
+                  </View>
+                );
+              return (
+                <>
+                  {playControl}
+                  {transferControl}
+                </>
+              );
+            }}
+          />
+        )}
       </Transition.Boundary>
       {notice && <Ink kind="caption">{t(`messages:${notice}`)}</Ink>}
     </View>
@@ -887,6 +969,13 @@ const styles = StyleSheet.create({
   stack: { gap: space.xs, padding: space.xs },
   item: { gap: space.xs },
   placeholder: { backgroundColor: "#333438", overflow: "hidden" },
+  videoControl: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#0004",
+  },
+  percent: { color: "#fff" },
   videoOrigin: { alignSelf: "flex-start" },
   timestampTint: { backgroundColor: "rgba(0,0,0,0.36)" },
   opaqueTimestamp: { backgroundColor: "#303035" },

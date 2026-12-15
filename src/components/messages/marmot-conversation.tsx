@@ -2226,8 +2226,18 @@ function MarmotConversationContent({
                   <Bubble
                     {...props}
                     isCustomViewBottom={overlayTime || props.isCustomViewBottom}
-                    mediaTimestampBackground={
-                      overlayTime ? <MediaTimestampBackground /> : undefined
+                    formatTimeLabel={(item, label) =>
+                      item.isEdited
+                        ? label.replace(
+                            kit.labels.edited + " ",
+                            kit.labels.edited + " · ",
+                          )
+                        : label
+                    }
+                    mediaOverlay={
+                      overlayTime
+                        ? { background: <MediaTimestampBackground /> }
+                        : undefined
                     }
                     renderTicks={
                       pendingSend
@@ -2909,11 +2919,8 @@ function MarmotConversationContent({
                   );
                 },
               }}
-              renderCustomView={({
-                currentMessage,
-                mediaTimestampBackground,
-              }) => {
-                const timestampBackdrop = Boolean(mediaTimestampBackground);
+              renderCustomView={({ currentMessage, mediaOverlay }) => {
+                const timestampBackdrop = Boolean(mediaOverlay);
                 const entry =
                   currentMessage && byUploadId.get(currentMessage._id);
                 const progress =
@@ -2928,7 +2935,6 @@ function MarmotConversationContent({
                       : undefined;
                   return (
                     <VoiceUploadAttachment
-                      message={currentMessage}
                       duration={
                         file?.duration
                           ? Number(file.duration)
@@ -3029,7 +3035,6 @@ function MarmotConversationContent({
                 if (failedVoice)
                   return (
                     <VoiceUploadAttachment
-                      message={currentMessage}
                       duration={failedVoice.duration ?? undefined}
                       waveform={failedVoice.waveform ?? undefined}
                       progress={0}
@@ -3109,13 +3114,13 @@ function MarmotConversationContent({
                   </>
                 ) : null;
               }}
+              onRecordingTakeChange={recordingChanged}
               audioRecording={{
                 isEnabled: canAttach,
                 isViewOnceEnabled: false,
                 canUseAudioSession: canRecord,
                 canReleaseAudioSession: canRecord,
                 onAudioSessionChange: recordingSessionChanged,
-                onActiveChange: recordingChanged,
               }}
               videoRecording={{
                 isEnabled: canAttach,

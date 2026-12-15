@@ -1,4 +1,4 @@
-import type { VoiceTranscriptionControl } from "@kesha-antonov/react-native-chat";
+import type { PlaybackSource } from "@hzblj/expo-speech";
 import * as Clipboard from "expo-clipboard";
 import { useRouter } from "expo-router";
 import {
@@ -73,11 +73,13 @@ export function useVoiceTranscript(
       });
     });
   }
-  const control: VoiceTranscriptionControl = {
-    isVisible: true,
+  const control = (
+    player: PlaybackSource | null,
+    seek?: (seconds: number) => void | Promise<void>,
+  ) => ({
     isOpen: expanded,
     isLoading: busy && !view.transcript,
-    label: view.transcript?.text
+    accessibilityLabel: view.transcript?.text
       ? t(expanded ? "collapse" : "expand")
       : t(status),
     onPress() {
@@ -87,7 +89,7 @@ export function useVoiceTranscript(
         if (status === "available") invoke(() => speech.request(source));
       }
     },
-    render({ player, seek, color }) {
+    renderContent(color: string) {
       const transcript = view.transcript;
       const timing = transcript?.words.some(
         (word) => word.timing === "estimated",
@@ -195,7 +197,7 @@ export function useVoiceTranscript(
         </View>
       );
     },
-  };
+  });
   return { control, text: view.transcript?.text };
 }
 

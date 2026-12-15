@@ -12,6 +12,7 @@ import {
 import { router, useIsFocused, useNavigation } from "expo-router";
 import {
   useCallback,
+  useLayoutEffect,
   useDeferredValue,
   useEffect,
   useMemo,
@@ -66,6 +67,7 @@ type ChatRow = ChatListItem & {
   id: string;
   peer?: string;
   avatarAsset?: MarmotChatRow["avatarAsset"];
+  emptyPreview?: string;
   previewContent?: Content | null;
   activity?: Extract<
     ReturnType<typeof presentChatPreview>,
@@ -282,12 +284,10 @@ export function MarmotInbox({
     });
   const showEmptyInbox =
     inboxEmpty && !search && !term && !archived && !invitations;
-  const updateFab = useCallback(
-    (visible: boolean) => {
-      setChatsFabVisible?.(visible);
-    },
-    [setChatsFabVisible],
-  );
+  const [selecting, setSelecting] = useState(false);
+  useLayoutEffect(() => {
+    if (!invitations) setChatsFabVisible?.(!archived && !selecting);
+  }, [archived, invitations, selecting, setChatsFabVisible]);
   const emptyInbox = showEmptyInbox ? (
     <EmptyInbox
       title={t("messages:inboxEmpty")}
@@ -486,7 +486,7 @@ export function MarmotInbox({
         title={
           invitations ? t("messages:marmot.invitations") : t("common:chats")
         }
-        onNewChatVisibilityChange={invitations ? undefined : updateFab}
+        onSelectionModeChange={setSelecting}
         onPinChats={
           invitations
             ? undefined
@@ -661,16 +661,27 @@ function MarmotChatCell({
       chat={{
         ...props.chat,
         avatar: avatar ?? groupAvatar,
-        avatarIdentity: props.chat.peer ?? props.chat.id,
+        avatarId: props.chat.peer ?? props.chat.id,
         title: props.chat.peer ? name : props.chat.title,
         draft: draft && projectMentions(draft, names).text,
         lastMessage: lastMessage && { ...lastMessage, text },
-        previewIcon: activity && (
-          <View style={styles.previewIcon}>
-            <Icon name={activity.icon} size={15} color={colors.muted} />
-          </View>
-        ),
       }}
+      renderPreview={(content) =>
+        lastMessage ? (
+          <>
+            {activity && (
+              <View style={styles.previewIcon}>
+                <Icon name={activity.icon} size={15} color={colors.muted} />
+              </View>
+            )}
+            {content}
+          </>
+        ) : (
+          <Ink muted numberOfLines={1}>
+            {props.chat.emptyPreview}
+          </Ink>
+        )
+      }
     />
   );
 }

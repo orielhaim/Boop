@@ -13,22 +13,22 @@
     "deploy": "bun run build && node ./node_modules/cf/bin/cf deploy ./dist"
   },
   "dependencies": {
-    "@astrojs/react": "^7.1.9",
-    "@fumadocs/astro": "0.3.0",
-    "astro": "^7.4.13",
-    "fumadocs-core": "16.19.7",
-    "fumadocs-ui": "npm:@fumadocs/base-ui@16.19.7",
+    "@astrojs/react": "^7.1.10",
+    "@fumadocs/astro": "0.5.0",
+    "astro": "^7.5.2",
+    "fumadocs-core": "17.0.1",
+    "fumadocs-ui": "npm:@fumadocs/base-ui@17.0.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "sharp": "^0.35.5",
-    "takumi-js": "^2.22.1"
+    "sharp": "^0.35.6",
+    "takumi-js": "^2.23.2"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
     "@types/mdx": "^2.0.14",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "cf": "^1.0.0-rc.6",
+    "cf": "^1.1.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2"
   }

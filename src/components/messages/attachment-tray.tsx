@@ -74,13 +74,14 @@ export function AttachmentTray({ tray }: { tray: AttachmentTrayStore }) {
           {...menu}
           inline
           isGalleryGridEnabled={false}
-          background={
+          galleryQuality={1}
+          renderBackground={() => (
             <GlassSurface
               preset="overlay"
               elevation="none"
               style={styles.background}
             />
-          }
+          )}
         />
       </View>
     </ChatContext.Provider>

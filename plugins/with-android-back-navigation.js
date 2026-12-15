@@ -5,6 +5,17 @@ const {
 
 module.exports = function withAndroidBackNavigation(config) {
   return withMainActivity(config, (mod) => {
+    // Expo SDK 58's template still passes the Fabric flag removed in RN 0.89.
+    mod.modResults.contents = mod.modResults.contents
+      .replace(
+        /^import com\.facebook\.react\.defaults\.DefaultNewArchitectureEntryPoint\.fabricEnabled\r?\n/m,
+        "",
+      )
+      .replace(/^ +\* .*?\[fabricEnabled\]\r?\n/m, "")
+      .replace(
+        /(DefaultReactActivityDelegate\(\s*this,\s*mainComponentName),\s*fabricEnabled(?=\s*\))/,
+        "$1",
+      );
     // Expo's template overrides back navigation for Android 11 and earlier.
     mod.modResults.contents = mod.modResults.contents.replace(
       /\r?\n  \/\*\*\r?\n +\* Align the back button behavior with Android S\b[\s\S]*?\r?\n  override fun invokeDefaultOnBackPressed\(\) \{[\s\S]*?\r?\n  \}\r?\n/,
