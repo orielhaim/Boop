@@ -182,7 +182,7 @@ export async function processOutgoingMedia({
   sdk,
   account,
   group,
-  source,
+  files,
   id,
   caption,
   reply,
@@ -195,8 +195,7 @@ export async function processOutgoingMedia({
   sdk: MediaSdk;
   account: string;
   group: string;
-  source:
-    { files: readonly StagedOutgoingFile[] } | { sizes: readonly number[] };
+  files: readonly StagedOutgoingFile[];
   id: string;
   caption: string | null;
   reply: string | null;
@@ -207,44 +206,32 @@ export async function processOutgoingMedia({
   mirrorFailed?: () => void;
 }) {
   checkOperation(signal, allowed);
-  const sizes =
-    "files" in source ? source.files.map(({ size }) => size) : source.sizes;
-  if (!sizes.length) throw new Error("InvalidMediaPath");
+  if (!files.length) throw new Error("InvalidMediaPath");
   const origins = () =>
     sdk.configured("attachment").map(({ origin }) => origin);
-  const maxCiphertext = Math.max(...sizes.map((size) => size + 16));
+  const maxCiphertext = Math.max(...files.map(({ size }) => size + 16));
   const accepted = await sendOnAttachmentServers({
     origins: origins(),
     isEnabled: (origin) => allowed() && origins().includes(origin),
     signal,
     check: (origin) => sdk.check(origin, "attachment", signal, maxCiphertext),
     send: (origin) =>
-      "files" in source
-        ? marmot.sendQueuedMedia(
-            account,
-            group,
-            source.files.map((item, index) => ({
-              ...item.file,
-              path: stagedPath(account, id, index),
-              size: item.size,
-              key: item.key,
-            })),
-            caption,
-            token,
-            origin,
-            reply,
-            progress,
-            signal,
-          )
-        : marmot.sendLegacyMediaDraft(
-            account,
-            group,
-            id,
-            token,
-            origin,
-            progress,
-            signal,
-          ),
+      marmot.sendQueuedMedia(
+        account,
+        group,
+        files.map((item, index) => ({
+          ...item.file,
+          path: stagedPath(account, id, index),
+          size: item.size,
+          key: item.key,
+        })),
+        caption,
+        token,
+        origin,
+        reply,
+        progress,
+        signal,
+      ),
   });
   if (accepted.blobs.length && !signal.aborted && allowed())
     void sdk

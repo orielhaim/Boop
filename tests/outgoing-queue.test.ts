@@ -109,7 +109,7 @@ test("offline sends are sealed in the migrated account SQLite database and resum
   expect(
     JSON.stringify(f.sqlite.query("SELECT * FROM outgoing_messages").all()),
   ).not.toContain("private identical message");
-  expect(f.sqlite.query("PRAGMA user_version").values()).toEqual([[6]]);
+  expect(f.sqlite.query("PRAGMA user_version").values()).toEqual([[7]]);
   expect(() =>
     outgoingMessageStore(f.db, "other-account", f.key, randomBytes).load(),
   ).toThrow();
@@ -390,25 +390,104 @@ test("an attachment without a configured server waits for manual retry", async (
   expect(f.admitted.get(id)).toBe("owned");
 });
 
-test("legacy recovery cannot silently attach a used token to different content", async () => {
+test("a queued Open Later send owns its draft through restart without exposing its contents", async () => {
   const f = fixture();
   f.permission.online = false;
-  const queue = f.open();
-  const token = randomUUID();
-  const draft = {
-    kind: "draft" as const,
-    token,
-    sizes: [1],
-    caption: "stored caption",
+  let queue = f.open();
+  const secret = "unpublished time-locked draft";
+  const token = await queue.enqueue(alpha, {
+    kind: "later",
+    text: secret,
+    requestedAt: 2_000_000_000_000,
+    reply: { id: gamma, text: "quoted", author: beta },
+  });
+  await queue.retire();
+  queue = f.open();
+  expect(queue.hasSubmittedDraft(alpha, "  " + secret + "  ", gamma)).toBe(
+    true,
+  );
+  expect(queue.hasSubmittedDraft(alpha, secret, null)).toBe(false);
+  expect(queue.hasSubmittedDraft(alpha, "different", gamma)).toBe(false);
+  expect(queue.hasSubmittedDraft(beta, secret, gamma)).toBe(false);
+  expect(JSON.stringify(queue.get(alpha))).not.toContain(secret);
+  expect(
+    JSON.stringify(f.sqlite.query("SELECT * FROM outgoing_messages").all()),
+  ).not.toContain(secret);
+  await queue.cancel(alpha, token);
+  expect(queue.hasSubmittedDraft(alpha, secret, gamma)).toBe(false);
+});
+
+test("an uncertain Open Later send reuses its ciphertext and token across a restart", async () => {
+  let encodes = 0;
+  const f = fixture({
+    encodeLater: async () => "ciphertext-" + ++encodes,
+  });
+  const queue = f.open({
+    send: async (row) => {
+      f.calls.push(row);
+      throw new Error("connection lost");
+    },
+    status: async () => {
+      throw new Error("receipt lost");
+    },
+  });
+  const id = await queue.enqueue(alpha, {
+    kind: "later",
+    text: "once only",
+    requestedAt: 2_000_000_000_000,
     reply: null,
-  };
-  expect(await queue.enqueue(alpha, draft)).toBe(token);
-  expect(await queue.enqueue(alpha, draft)).toBe(token);
-  expect(() =>
-    queue.enqueue(alpha, { ...draft, caption: "different caption" }),
-  ).toThrow("already been used");
+  });
+  await until(() => Boolean(f.store.load()[0]?.retryAt));
+  expect(JSON.stringify(queue.get(alpha))).not.toContain("ciphertext");
+  await queue.retire();
+  const reopened = f.open();
+  reopened.sync(true);
+  await until(() => f.store.load().length === 0);
+  expect(encodes).toBe(1);
+  expect(
+    f.calls.map((row) => [
+      row.token,
+      row.request.kind === "later" && row.request.body,
+    ]),
+  ).toEqual([
+    [id, "ciphertext-1"],
+    [id, "ciphertext-1"],
+  ]);
+});
+
+test("retiring the queue while a receipt is pending leaves the durable operation to its next owner", async () => {
+  const receipt = Promise.withResolvers<NativeSendStatus>();
+  const f = fixture();
+  let requested = false;
+  const queue = f.open({
+    status: () => {
+      requested = true;
+      return receipt.promise;
+    },
+  });
+  const id = await queue.enqueue(alpha, text("needs reconciliation"));
+  await until(() => requested);
+  const stopped = queue.retire();
+  receipt.resolve("owned");
+  await stopped;
+  expect(f.store.load().map((row) => row.id)).toEqual([id]);
+  const reopened = f.open();
+  reopened.sync();
+  await until(() => f.store.load().length === 0);
+  expect(f.calls).toHaveLength(1);
+});
+
+test("a reused operation ID cannot silently replace an earlier send", async () => {
+  const token = randomUUID();
+  const f = fixture({ id: () => token });
+  f.permission.online = false;
+  const queue = f.open();
+  await queue.enqueue(alpha, text("original"));
+  expect(() => queue.enqueue(alpha, text("unexpected"))).toThrow(
+    "already been used",
+  );
   expect(f.store.load().map(({ request }) => request)).toEqual([
-    { kind: "draft", sizes: [1], caption: "stored caption", reply: null },
+    text("original"),
   ]);
 });
 

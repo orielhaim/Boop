@@ -3,7 +3,11 @@ import type { DownloadFile } from "@/core/downloads/transport";
 
 export type VideoSource = (
   | { kind: "attachment"; source: DownloadSource }
-  | { kind: "local"; id: string; file: DownloadFile }
+  | {
+      kind: "local";
+      id: string;
+      file: DownloadFile;
+    }
 ) & {
   title: string;
   duration?: number;

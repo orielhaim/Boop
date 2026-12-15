@@ -96,7 +96,7 @@ export function downloadTransports(
               ? provider(source)
               : marmot;
         if (!transport) continue;
-        groups.set(transport, [...(groups.get(transport) ?? []), source]);
+        groups.get(transport)?.push(source);
       }
       await Promise.all(
         [...groups].map(([transport, rows]) => transport.recover?.(rows)),

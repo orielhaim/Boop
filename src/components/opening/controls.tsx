@@ -1,11 +1,6 @@
+import type { ComponentPropsWithRef } from "react";
 import { LinearGradient } from "expo-linear-gradient";
-import {
-  Pressable,
-  Text,
-  TextInput,
-  type TextInputProps,
-  View,
-} from "react-native";
+import { Pressable, Text, TextInput, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import Animated, {
   useAnimatedStyle,
@@ -103,7 +98,7 @@ export function OpeningButton({
 export function OpeningField({
   label,
   ...input
-}: TextInputProps & { label: string }) {
+}: ComponentPropsWithRef<typeof TextInput> & { label: string }) {
   const { colors, theme, reduceMotion } = useTheme();
   const focus = useSharedValue(0);
   const border = useAnimatedStyle(() => ({ opacity: focus.get() }));

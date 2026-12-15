@@ -81,6 +81,13 @@ export function createAvatars<Result>(
     { source: string; count: number; until: number }
   >();
   const listeners = new Map<string, Set<() => void>>();
+  const resolved = new Map<
+    string,
+    {
+      profile: ReturnType<typeof directory.profile>;
+      uri: string | undefined;
+    }
+  >();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let scheduledAt = 0;
   let active = false;
@@ -106,12 +113,14 @@ export function createAvatars<Result>(
     const peer = author(key);
     return isCurrent() && !privacy.isBlocked(peer);
   };
-  const autoLoads = (peer: string) =>
-    photoAllowed(
-      privacy.photoPolicy(),
+  const autoLoads = (peer: string) => {
+    const policy = privacy.photoPolicy();
+    return photoAllowed(
+      policy,
       privacy.isBlocked(peer),
-      privacy.isContact(peer),
+      policy === "contacts" && privacy.isContact(peer),
     );
+  };
   const grant = (key: string) =>
     policy === privacy.photoPolicy() ? consent[author(key)] : undefined;
   const sourceFor = (key: string) => {
@@ -151,8 +160,29 @@ export function createAvatars<Result>(
       ? disk.authored(banner(key) ? "banner" : "photo", cacheName(source))
       : undefined;
 
+  function clearResolution(peer: string) {
+    resolved.delete(peer);
+    resolved.delete(`${peer}:banner`);
+  }
   function changed(key: string) {
-    for (const listener of listeners.get(author(key)) ?? []) listener();
+    const peer = author(key);
+    clearResolution(peer);
+    for (const listener of listeners.get(peer) ?? []) listener();
+  }
+  function readLocal(key: string) {
+    const uri = override(key);
+    if (uri) return uri;
+    const previous = grant(key)?.[field(key)];
+    const source = sourceFor(key);
+    if (!source)
+      return previous && !directory.profile(author(key))
+        ? disk.cached(previous)
+        : undefined;
+    return (
+      authored(key, source) ??
+      disk.cached(cacheName(source)) ??
+      (previous ? disk.cached(previous) : undefined)
+    );
   }
   function schedule(delay = 100) {
     if (!active) return;
@@ -186,7 +216,6 @@ export function createAvatars<Result>(
     schedule();
   }
   function initializeFiles() {
-    disk.pruneCache();
     const localFiles = new Set(
       db
         .select({ filename: contacts.localAvatarFile })
@@ -196,6 +225,7 @@ export function createAvatars<Result>(
     );
     for (const filename of draftFiles()) localFiles.add(filename);
     disk.sweepLocal(localFiles);
+    disk.pruneCache();
   }
   let running = 0;
   async function fetchPhoto(key: string, source: string) {
@@ -233,8 +263,11 @@ export function createAvatars<Result>(
       retained = true;
       remember(key, source);
       failures.delete(key);
-      changed(key);
       disk.pruneCache();
+      // Different identities may share a URL, and eviction may have removed an
+      // earlier hit. No resolved path outlives its active subscription.
+      resolved.clear();
+      changed(key);
     } catch {
       if (current()) {
         const failure = failures.get(key);
@@ -401,26 +434,21 @@ export function createAvatars<Result>(
       listeners.set(key, callbacks);
       return () => {
         callbacks.delete(listener);
-        if (!callbacks.size) listeners.delete(key);
+        if (!callbacks.size) {
+          listeners.delete(key);
+          clearResolution(key);
+        }
       };
     },
     resolve(peer: string, wide = false) {
       if (!peer || !isCurrent() || privacy.isBlocked(peer)) return undefined;
       const key = wide ? `${peer}:banner` : peer;
-      const uri = override(key);
-      if (uri) return uri;
-      const previous = grant(key)?.[field(key)];
-      const source = sourceFor(key);
-      if (!source)
-        return previous && !directory.profile(peer)
-          ? disk.cached(previous)
-          : undefined;
-      const local = authored(key, source);
-      if (local) return local;
-      return (
-        disk.cached(cacheName(source)) ??
-        (previous ? disk.cached(previous) : undefined)
-      );
+      const profile = directory.profile(peer);
+      const cached = resolved.get(key);
+      if (cached && cached.profile === profile) return cached.uri;
+      const uri = readLocal(key);
+      if (listeners.has(peer)) resolved.set(key, { profile, uri });
+      return uri;
     },
     keepUploaded(
       field: "photo" | "banner",

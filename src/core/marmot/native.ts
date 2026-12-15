@@ -240,23 +240,6 @@ const conversationMetadata = windowRevision.extend({
     .object({
       text: z.string(),
       replyTo: z.string().nullish(),
-      attachments: z
-        .array(
-          z.object({
-            id: z.string(),
-            size: z.number().int().positive(),
-            name: z.string().optional(),
-            type: z.string().optional(),
-            dimensions: z.string().nullish(),
-            thumbhash: z.string().nullish(),
-            duration: z.number().positive().nullish(),
-            waveform: z
-              .array(z.number().int().min(0).max(31))
-              .max(64)
-              .optional(),
-          }),
-        )
-        .max(64),
     })
     .nullish(),
   identities: z.array(
@@ -414,11 +397,13 @@ const searchResult = z.object({
   sender: z.string(),
   text: z.string(),
   sentAt: z.number(),
+  expiresAt: z.number().nonnegative().nullish(),
 });
 const searchPage = z.object({
   rows: searchResult.array().max(40),
-  next: z.string().nullish(),
-  restart: z.boolean().catch(false),
+  next: z
+    .object({ at: z.number().int().nonnegative(), id: z.string().min(1) })
+    .nullable(),
 });
 const voiceNote = z.object({
   target: z.tuple([
@@ -710,7 +695,12 @@ type Bridge = {
   ): Promise<unknown>;
   sharedMediaChanges(baseline: string): Promise<unknown>;
   sharedMediaRelease(handle: string): Promise<void>;
-  searchConversation(group: string, text: string): Promise<unknown>;
+  searchConversation(
+    group: string,
+    text: string,
+    before: number | null,
+    id: string | null,
+  ): Promise<unknown>;
   releaseAttachmentHistoryCursor(token: string): Promise<void>;
   editHistory(
     group: string,
@@ -781,7 +771,6 @@ type Bridge = {
     text: string,
     reply: string | null,
   ): Promise<void>;
-  discardMediaDraft(group: string): Promise<void>;
   sendSpecial(
     group: string,
     kind: 24884,
@@ -789,13 +778,6 @@ type Bridge = {
     reply: string | null,
     token: string,
   ): Promise<string>;
-  sendLegacyMediaDraft(
-    account: string,
-    group: string,
-    draftToken: string,
-    token: string,
-    server: string,
-  ): Promise<unknown>;
   cancelUpload(token: string): Promise<boolean>;
   audioMetadata(path: string): Promise<unknown>;
   inspectMediaFile(
@@ -1598,8 +1580,19 @@ export const marmot = {
   },
   viewGroupImage: (group: string, hash: string) =>
     native().viewGroupImage(group, hash),
-  async searchConversation(group: string, text: string) {
-    return searchPage.parse(await native().searchConversation(group, text));
+  async searchConversation(
+    group: string,
+    text: string,
+    before?: { at: number; id: string },
+  ) {
+    return searchPage.parse(
+      await native().searchConversation(
+        group,
+        text,
+        before?.at ?? null,
+        before?.id ?? null,
+      ),
+    );
   },
   releaseAttachmentHistoryCursor: (token: string) =>
     native().releaseAttachmentHistoryCursor(token),
@@ -1745,20 +1738,6 @@ export const marmot = {
       ),
     );
   },
-  async sendLegacyMediaDraft(
-    account: string,
-    group: string,
-    draftToken: string,
-    token: string,
-    server: string,
-    progress: (fraction: number) => void,
-    signal: AbortSignal,
-  ) {
-    return observeUpload(token, progress, signal, (bridge) =>
-      bridge.sendLegacyMediaDraft(account, group, draftToken, token, server),
-    );
-  },
-  discardMediaDraft: (group: string) => native().discardMediaDraft(group),
   audioMetadata: async (path: string) =>
     z
       .object({

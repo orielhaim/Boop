@@ -7,17 +7,12 @@ import {
   type OpenLaterState,
 } from "@/core/messaging/special-messages/open-conversation";
 import { timeLockKind } from "@/core/messaging/special-messages/timelock";
-import {
-  purgeExpiredOpenedMessages,
-  readOpenedMessage,
-  removeOpenedMessage,
-  saveOpenedMessage,
-} from "@/db/open-later";
 import { useLocal } from "@/services/local-context";
 
 type Window = MarmotWindow<MarmotConversation, "older" | "newer">;
 
 export function useOpenLater(
+  group: string,
   window: Window | undefined,
   snapshot: MarmotConversation | undefined,
   { active, canPresent }: { active: boolean; canPresent: boolean },
@@ -25,7 +20,7 @@ export function useOpenLater(
   blockState: ReturnType<BlockedUsers["snapshot"]>,
   isFocused: () => boolean,
 ) {
-  const { db, isCurrent, lock, privacy } = useLocal();
+  const { derivedText, isCurrent, lock, privacy } = useLocal();
   const resolver = useRef<ReturnType<typeof createOpenLaterResolver>>(null);
   const [result, setResult] = useState<{
     window: Window;
@@ -36,9 +31,9 @@ export function useOpenLater(
     if (!window || !active) return;
     const omitted = new Set(hidden);
     const instance = createOpenLaterResolver({
-      read: ({ id, expiresAt }) => readOpenedMessage(db, id, expiresAt),
-      save: ({ id, expiresAt }, text) =>
-        saveOpenedMessage(db, id, text, expiresAt),
+      read: (row) =>
+        derivedText.read("opened", [{ ...row, group }]).get(row.id) ?? null,
+      save: (row, text) => derivedText.save("opened", { ...row, group }, text),
       allowed: ({ id, text }) => {
         const status = window.getState();
         const app = lock.getState();
@@ -67,24 +62,29 @@ export function useOpenLater(
       publish: (states) => setResult({ window, states }),
     });
     resolver.current = instance;
-    purgeExpiredOpenedMessages(db);
     return () => {
       instance.stop();
       omitted.clear();
       resolver.current = null;
     };
-  }, [active, db, hidden, isCurrent, isFocused, lock, privacy, window]);
+  }, [
+    active,
+    derivedText,
+    group,
+    hidden,
+    isCurrent,
+    isFocused,
+    lock,
+    privacy,
+    window,
+  ]);
 
   useLayoutEffect(() => {
     const rows = snapshot?.messages.filter(
       (row) => row.eventKind === timeLockKind,
     );
-    for (const row of rows ?? []) {
-      if (row.deleted || row.invalidationStatus)
-        removeOpenedMessage(db, row.id);
-    }
     resolver.current?.scan(rows ?? []);
-  }, [active, blockState, db, hidden, snapshot, window]);
+  }, [active, blockState, group, hidden, snapshot, window]);
 
   return {
     states:

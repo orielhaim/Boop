@@ -9,7 +9,6 @@ export type ActionMenuProps = {
   value?: string;
   style?: StyleProp<ViewStyle>;
   actions: (MenuAction & { icon?: IconName })[];
-  mountOnOpen?: boolean;
   onSelect: (id: string) => void;
   children: ReactNode;
 };

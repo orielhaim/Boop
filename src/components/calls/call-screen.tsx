@@ -6,6 +6,7 @@ import { StatusBar } from "expo-status-bar";
 import { type ComponentProps, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  AppState,
   Pressable,
   ScrollView,
   Text,
@@ -612,8 +613,27 @@ export function CallScreen({
 function Elapsed({ since, compact }: { since: number; compact?: boolean }) {
   const [now, update] = useState(Date.now);
   useEffect(() => {
-    const interval = setInterval(() => update(Date.now()), 1_000);
-    return () => clearInterval(interval);
+    let interval: ReturnType<typeof setInterval> | undefined;
+    const stop = () => {
+      if (interval === undefined) return;
+      clearInterval(interval);
+      interval = undefined;
+    };
+    const start = () => {
+      if (interval === undefined && AppState.currentState === "active") {
+        update(Date.now());
+        interval = setInterval(() => update(Date.now()), 1_000);
+      }
+    };
+    const appState = AppState.addEventListener("change", (state) => {
+      if (state === "active") start();
+      else stop();
+    });
+    start();
+    return () => {
+      stop();
+      appState.remove();
+    };
   }, []);
   const seconds = Math.max(0, Math.floor((now - since) / 1_000));
   return (

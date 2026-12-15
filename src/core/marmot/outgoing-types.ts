@@ -56,12 +56,6 @@ const request = z.discriminatedUnion("kind", [
     caption: z.string().nullable(),
     reply: replySchema,
   }),
-  z.object({
-    kind: z.literal("draft"),
-    sizes: z.array(z.number().int().positive()).min(1).max(64),
-    caption: z.string().nullable(),
-    reply: replySchema,
-  }),
 ]);
 
 export const outgoingRecord = z.object({
@@ -82,17 +76,11 @@ export const outgoingRecord = z.object({
 export type StagedOutgoingFile = z.infer<typeof attachment>;
 export type OutgoingRecord = z.infer<typeof outgoingRecord>;
 type Request = OutgoingRecord["request"];
-type LegacyInput = Extract<Request, { kind: "later" | "draft" }> & {
-  token?: string;
-};
 export type OutgoingInput = (
-  | (Exclude<Request, { kind: "media" | "later" | "draft" }> & {
-      token?: never;
-    })
-  | LegacyInput
+  | Exclude<Request, { kind: "media" | "later" }>
+  | Omit<Extract<Request, { kind: "later" }>, "body">
   | (Omit<Extract<Request, { kind: "media" }>, "files"> & {
       files: MarmotUpload[];
-      token?: never;
     })
 ) & { peer?: string; sourcePeer?: string };
 

@@ -11,7 +11,7 @@ import {
   AttachmentTrayTrigger,
   createAttachmentTray,
 } from "./attachment-tray";
-import { useContacts } from "@/db/contacts";
+import { useContactDirectory } from "@/db/contacts";
 import { useAudioActions } from "@/components/audio/actions";
 import { VoiceUploadAttachment } from "@/components/audio/attachment";
 import { usePlayerPresentation } from "@/components/audio/presentation";
@@ -37,6 +37,9 @@ import {
   Send,
 } from "@kesha-antonov/react-native-chat";
 import { randomUUID } from "expo-crypto";
+import { File, Paths } from "expo-file-system";
+import { removeMediaFile } from "@/core/media/files";
+import { submitRecording, voiceClipName } from "@/core/marmot/recording";
 import { LinearGradient } from "expo-linear-gradient";
 import { router, useIsFocused, useNavigation, useRoute } from "expo-router";
 import { useBlankStackStore } from "react-native-screen-transitions";
@@ -56,6 +59,9 @@ import {
   BackHandler,
   Image as BackgroundImage,
   Keyboard,
+  Linking,
+  Platform,
+  ToastAndroid,
   type LayoutChangeEvent,
   type LayoutRectangle,
   type NativeScrollEvent,
@@ -114,18 +120,9 @@ import {
   type MarmotMessage,
   type MarmotUpload,
 } from "@/core/marmot/native";
-import {
-  localAttachmentUpload,
-  pendingMediaDraft,
-} from "@/core/marmot/media-send";
+import { localAttachmentUpload } from "@/core/marmot/media-send";
 import { marmotErrorCode } from "@/core/marmot/errors";
 import { videoFile } from "@/core/video/types";
-import {
-  openLaterDraftKey,
-  readOpenLaterSubmission,
-  removeOpenedMessage,
-  removeOpenLaterSubmission,
-} from "@/db/open-later";
 import { namespaces } from "@/i18n";
 import {
   useChatPresentation,
@@ -331,7 +328,6 @@ function outgoingText({ request }: OutgoingMessage) {
     case "special":
       return request.eventKind === locationKind ? "" : request.body;
     case "media":
-    case "draft":
       return request.caption ?? "";
     case "later":
       return "";
@@ -407,8 +403,8 @@ function MarmotConversationContent({
     features,
     lock,
     marmotViewport,
+    derivedText,
     chatPreferences,
-    db,
     marmotSession,
     conversations,
     outgoingMessages,
@@ -421,10 +417,19 @@ function MarmotConversationContent({
   const { open: openAudio, queue: queueAudio } = useAudioActions();
   const recordingOwner = useRef(Symbol("chat recording")).current;
   const audioSessionOwner = useRef(Symbol("recorder audio session")).current;
-  const canRecord = useCallback(() => {
+  const audioSessionAvailable = useCallback(() => {
     const call = calling.store.getState().call;
     return !call || call.phase === "ended";
   }, [calling]);
+  const canRecord = useCallback(
+    () =>
+      isCurrent() &&
+      navigation.isFocused() &&
+      isForeground() &&
+      !lock.getState().locked &&
+      audioSessionAvailable(),
+    [audioSessionAvailable, isCurrent, lock, navigation],
+  );
   const recordingSessionChanged = useCallback(
     (active: boolean) => audio.recording(active, audioSessionOwner),
     [audio, audioSessionOwner],
@@ -528,7 +533,6 @@ function MarmotConversationContent({
     useState<typeof window>(undefined);
   const historyFailed = Boolean(window && failedHistoryWindow === window);
   const pagingWindow = useRef<typeof window>(undefined);
-  const [busy, setBusy] = useState(false);
   const [attachmentTray] = useState(createAttachmentTray);
   const [composer, setComposer] = useState<string>();
   const [composerFocused, setComposerFocused] = useState(false);
@@ -548,7 +552,6 @@ function MarmotConversationContent({
   const [selection, setSelection] = useState({ start: 0, end: 0 });
   const composerRef = useRef<ComponentRef<typeof TextInput>>(null);
   const [later, setLater] = useState<number | null>(null);
-  const [laterRetryAt, setLaterRetryAt] = useState<number>();
   useLayoutEffect(() => {
     if (!focused || !foreground || locked) setLater(null);
   }, [focused, foreground, locked]);
@@ -578,7 +581,7 @@ function MarmotConversationContent({
     });
     return () => back.remove();
   }, [closeSearch, focused, searching]);
-  const [selected, setSelected] = useState<MarmotMessage>();
+  const [selectedId, setSelectedId] = useState<string>();
   const [jump, setJump] = useState<{ message: string } | { latest: true }>();
   const [highlight, setHighlight] = useState("");
   const [resolvedTarget, setResolvedTarget] = useState(false);
@@ -655,20 +658,20 @@ function MarmotConversationContent({
     setJump({ message: target });
   }, [resolvedTarget, snapshot?.authorityReady, target, targetAvailable]);
   const people = snapshot?.identities;
-  const contacts = useContacts();
+  const { byKey: contacts } = useContactDirectory();
   const mentionRoster = useMentionMembers(
     id,
     Boolean(snapshot && !snapshot.invited && !peer && composerFocused),
   );
   const mentionNames = useMemo(() => {
     const names = new Map<string, string>(
-      people?.map((person) => [toNpub(person.id), person.name]),
+      people?.map((person) => [
+        toNpub(person.id),
+        contacts.get(person.id)?.name || person.name,
+      ]),
     );
     for (const member of mentionRoster.members ?? [])
       names.set(member.npub, member.label);
-    for (const contact of contacts)
-      if (contact.name && names.has(toNpub(contact.publicKey)))
-        names.set(toNpub(contact.publicKey), contact.name);
     return names;
   }, [contacts, mentionRoster.members, people]);
   const pins = useSyncExternalStore(chatPreferences.subscribe, () =>
@@ -784,6 +787,7 @@ function MarmotConversationContent({
     foreground && !locked && snapshot?.canSend && !snapshot.invited && !blocked,
   );
   const openLater = useOpenLater(
+    id,
     window,
     snapshot,
     { active: focused && canPresentOpenLater, canPresent: canPresentOpenLater },
@@ -799,9 +803,8 @@ function MarmotConversationContent({
     const played = new Set(listened);
     const names = new Map(people?.map((person) => [person.id, person.name]));
     const loaded = new Map(rows?.map((row) => [row.id, row]));
-    for (const contact of contacts)
-      if (contact.name) names.set(contact.publicKey, contact.name);
-    const user = (key: string) => ({ _id: key, name: names.get(key) });
+    const nameFor = (key: string) => contacts.get(key)?.name || names.get(key);
+    const user = (key: string) => ({ _id: key, name: nameFor(key) });
     const deletionLabel = (source: MarmotMessage["deletionSource"]) =>
       t(
         source === "admin"
@@ -816,13 +819,13 @@ function MarmotConversationContent({
         return false;
       })
       .map((row): ChatMessage => {
-        const sender = names.get(row.sender);
+        const sender = nameFor(row.sender);
         const pinned = pins.includes(row.id);
         const unheard = !played.has(row.id);
         const subject = row.system?.subject ?? row.system?.actor;
         const eventName =
           row.system?.name ||
-          (subject && !blocked(subject) && names.get(subject));
+          (subject && !blocked(subject) && nameFor(subject));
         const quote =
           row.replyPreview ??
           (row.eventKind === timeLockKind && row.replyTo
@@ -1006,7 +1009,6 @@ function MarmotConversationContent({
   const translated = useMessageTranslations(
     messages,
     visibleIds,
-    kit.locale,
     focused && !snapshot?.invited && !blocked,
   );
 
@@ -1048,15 +1050,16 @@ function MarmotConversationContent({
     id,
     callsEnabled && keepChatWindow && !peer && canSend,
   );
-  const pendingMedia = pendingMediaDraft(snapshot?.draft);
+  const savedText = snapshot?.draft?.text ?? "";
+  const savedReply = snapshot?.draft?.replyTo ?? null;
+  const savedTextQueued =
+    composer === undefined &&
+    outgoingMessages.hasSubmittedDraft(id, savedText, savedReply);
+  const draftText = composer ?? (savedTextQueued ? "" : savedText);
   const canInteract = canSend && focused && foreground && !locked;
   const canEditText = canQueueText && focused && foreground && !locked;
-  const canPersistDraft = canEditText && !pendingMedia;
   const canCompose = canEditText;
   const canAttach = canEditText;
-  const existingDraftQueued =
-    pendingMedia?.kind === "ready" &&
-    queuedSends.some((row) => row.id === pendingMedia.token);
   const groupCreatedAt = useMemo(
     () => chatPreferences.groupCreatedAt(id),
     [chatPreferences, id],
@@ -1123,20 +1126,11 @@ function MarmotConversationContent({
     localSends.flatMap((message): [string, InlineUpload][] => {
       if (sourceUnavailable(message)) return [];
       const { request } = message;
-      const files =
-        request.kind === "media"
-          ? request.files.map(({ file }) => ({ file }))
-          : request.kind === "draft" && pendingMedia?.kind === "ready"
-            ? (pendingMedia.videoFiles ?? []).map((file) => ({ file }))
-            : undefined;
-      if (!files) return [];
-      const first = files[0]?.file;
+      if (request.kind !== "media") return [];
+      const { files } = request;
       const kind = files.some(({ file }) => videoFile(file.name, file.type))
         ? "video"
-        : (files.length === 1 && first?.presentation === "voice") ||
-            (request.kind === "draft" &&
-              pendingMedia?.kind === "ready" &&
-              pendingMedia.voice)
+        : files.length === 1 && files[0]?.file.presentation === "voice"
           ? "voice"
           : "file";
       return [[outgoingRowKey(message.id), { message, files, kind }]];
@@ -1315,8 +1309,7 @@ function MarmotConversationContent({
               } else chatPreferences.hide(id, row.id);
               speech.invalidateMessage(id, row.id);
               downloads.invalidate(id, row.id);
-              if (row.eventKind === timeLockKind)
-                removeOpenedMessage(db, row.id);
+              derivedText.remove(id, [row.id]);
             }
           })().catch(showError);
         },
@@ -1335,6 +1328,7 @@ function MarmotConversationContent({
               const current = deletionTargets(new Set([row.id]))?.[0];
               if (!current || !canDeleteForEveryone(current)) continue;
               await marmot.deleteMessage(id, row.id);
+              derivedText.remove(id, [row.id]);
               speech.invalidateMessage(id, row.id);
               downloads.invalidate(id, row.id);
             }
@@ -1416,20 +1410,16 @@ function MarmotConversationContent({
       deferredDraft.current = { text, target };
       return;
     }
-    if (pendingMedia) {
-      deferredDraft.current = { text, target };
-      return;
-    }
     deferredDraft.current = undefined;
     writeDraft(text, target);
   }
   useEffect(() => {
-    if (!canPersistDraft) return;
+    if (!canEditText) return;
     const deferred = deferredDraft.current;
     if (!deferred) return;
     deferredDraft.current = undefined;
     writeDraft(deferred.text, deferred.target);
-  }, [canPersistDraft, snapshot?.generation, writeDraft]);
+  }, [canEditText, snapshot?.generation, writeDraft]);
   function canEnqueueText() {
     if (
       !canEditText ||
@@ -1448,9 +1438,9 @@ function MarmotConversationContent({
   function composerReply() {
     return reply
       ? { id: reply._id, text: reply.text, author: String(reply.user._id) }
-      : pendingMedia
-        ? null
-        : (snapshot?.draft?.replyTo ?? null);
+      : composer === undefined && !savedTextQueued
+        ? savedReply
+        : null;
   }
   function submitText(text: string) {
     if (!canEnqueueText() || textDraftSubmitted.current) return;
@@ -1577,16 +1567,7 @@ function MarmotConversationContent({
   }
 
   function cancelOutgoing(key: string) {
-    const legacy =
-      outgoingMessages.get(id).find((row) => row.id === key)?.request.kind ===
-      "draft";
-    void outgoingMessages
-      .cancel(id, key)
-      .then(async (removed) => {
-        if (removed && legacy && canDispatchText())
-          await marmot.discardMediaDraft(id);
-      })
-      .catch(showError);
+    void outgoingMessages.cancel(id, key).catch(showError);
   }
 
   function retryOutgoing(key: string) {
@@ -1604,6 +1585,32 @@ function MarmotConversationContent({
     return t("messages:messageSending");
   }
 
+  function recordingPermission(title: string) {
+    void dialog.show({
+      title,
+      actions: [
+        { label: t("common:cancel"), tone: "cancel" },
+        {
+          label: t("common:openDeviceSettings"),
+          tone: "primary",
+          run: () => Linking.openSettings(),
+        },
+      ],
+    });
+  }
+  function recordingTooShort(title: string) {
+    if (!canRecord()) return;
+    if (Platform.OS === "android") ToastAndroid.show(title, ToastAndroid.SHORT);
+    else void dialog.show({ title });
+  }
+  function recordingFailed() {
+    if (canRecord())
+      void dialog.show({
+        title: t("messages:voiceRecordingFailed"),
+        tone: "error",
+      });
+  }
+
   async function sendMedia(files: MarmotUpload[], caption?: string) {
     if (!canAttach || !canEnqueueText() || !files.length) return;
     const revision = draftWriteRevision.current;
@@ -1612,10 +1619,7 @@ function MarmotConversationContent({
       await outgoingMessages.enqueue(id, {
         kind: "media",
         files,
-        caption:
-          caption?.trim() ||
-          (composer ?? (pendingMedia ? "" : snapshot?.draft?.text))?.trim() ||
-          null,
+        caption: caption?.trim() || draftText.trim() || null,
         reply: composerReply(),
         peer: peer ?? undefined,
       });
@@ -1639,47 +1643,18 @@ function MarmotConversationContent({
     }
   }
 
-  async function resumeMediaDraft() {
-    if (
-      pendingMedia?.kind !== "ready" ||
-      existingDraftQueued ||
-      !canDispatchText()
-    )
-      return;
-    try {
-      await outgoingMessages.enqueue(id, {
-        kind: "draft",
-        sizes: [...pendingMedia.sizes],
-        caption: snapshot?.draft?.text ?? null,
-        reply: snapshot?.draft?.replyTo ?? null,
-        token: pendingMedia.token,
-        peer: peer ?? undefined,
-      });
-    } catch (reason) {
-      showError(reason);
-    }
-  }
-
   function sendLater(time: number) {
     const text = draftText.trim();
-    if (!canEnqueueText() || !canCompose || !text) return;
-    const reply = composerReply();
-    const saved = readOpenLaterSubmission(
-      db,
-      id,
-      openLaterDraftKey(text, outgoingReplyId(reply)),
-    );
+    if (!canEnqueueText() || textDraftSubmitted.current || !text) return;
     try {
       void outgoingMessages.enqueue(id, {
         kind: "later",
         text,
-        requestedAt: saved?.time ?? time,
-        body: saved?.body,
-        token: saved?.token,
-        reply,
+        requestedAt: time,
+        reply: composerReply(),
         peer: peer ?? undefined,
       });
-      if (saved) removeOpenLaterSubmission(db, id, saved.token);
+      textDraftSubmitted.current = true;
       setLater(null);
       setReply(null);
       saveDraft("", null);
@@ -1689,25 +1664,8 @@ function MarmotConversationContent({
   }
 
   function openLaterPicker() {
-    if (
-      !isCurrent() ||
-      !canEnqueueText() ||
-      !canCompose ||
-      busy ||
-      !draftText.trim()
-    )
-      return;
+    if (!isCurrent() || !canEnqueueText() || !draftText.trim()) return;
     Keyboard.dismiss();
-    setLaterRetryAt(
-      readOpenLaterSubmission(
-        db,
-        id,
-        openLaterDraftKey(
-          draftText.trim(),
-          reply?._id ?? snapshot?.draft?.replyTo ?? null,
-        ),
-      )?.time,
-    );
     setLater(Date.now());
   }
 
@@ -1855,8 +1813,7 @@ function MarmotConversationContent({
     ...(!peer && canQueueText
       ? [{ id: "poll", title: t("messages:marmot.newPoll") }]
       : []),
-    ...(canCompose &&
-    (composer ?? (pendingMedia ? "" : snapshot.draft?.text))?.trim()
+    ...(canCompose && draftText.trim()
       ? [{ id: "openLater", title: t("messages:openLater") }]
       : []),
   ];
@@ -1890,16 +1847,6 @@ function MarmotConversationContent({
     }
   }
 
-  const savedText = snapshot.draft?.text ?? "";
-  const savedTextQueued = queuedSends.some(
-    (send) =>
-      send.status !== "failed" &&
-      send.request.kind === "text" &&
-      send.request.text === savedText.trim() &&
-      outgoingReplyId(send.request.reply) === (snapshot.draft?.replyTo ?? null),
-  );
-  const draftText =
-    composer ?? (pendingMedia || savedTextQueued ? "" : savedText);
   const draftPresentation = projectMentions(draftText, mentionNames);
   const candidate =
     !peer && canSend && composerFocused && !searching
@@ -1913,6 +1860,17 @@ function MarmotConversationContent({
       ? candidate
       : undefined;
 
+  const toolsActive = focused && foreground && !locked && !blocked;
+  const selected =
+    toolsActive && selectedId && !hidden.includes(selectedId)
+      ? snapshot.messages.find(
+          (row) =>
+            row.id === selectedId &&
+            !row.deleted &&
+            !row.invalidationStatus &&
+            !privacy.isBlocked(row.sender),
+        )
+      : undefined;
   const searchLabel = t("messages:marmot.searchConversation");
 
   const header = (
@@ -2055,43 +2013,10 @@ function MarmotConversationContent({
       )}
       {!snapshot.invited && (
         <>
-          {pendingMedia && !existingDraftQueued && canQueueText && (
-            <View style={styles.uploadStatus}>
-              <Ink kind="caption">
-                {t(
-                  pendingMedia.kind === "ready"
-                    ? "messages:mediaReadyToResume"
-                    : "messages:mediaDraftIncomplete",
-                )}
-              </Ink>
-              {pendingMedia.kind === "ready" && (
-                <Action
-                  size="sm"
-                  disabled={busy}
-                  onPress={() => void resumeMediaDraft()}
-                >
-                  {t("common:retry")}
-                </Action>
-              )}
-              <Action
-                size="sm"
-                disabled={busy}
-                onPress={() => {
-                  if (!canDispatch()) return;
-                  setBusy(true);
-                  void marmot
-                    .discardMediaDraft(id)
-                    .catch(showError)
-                    .finally(() => setBusy(false));
-                }}
-              >
-                {t("messages:mediaDiscardDraft")}
-              </Action>
-            </View>
-          )}
-          {searching && (
+          {searching && toolsActive && (
             <ConversationSearch
               group={id}
+              messages={snapshot.messages}
               query={searchQuery}
               onSelect={(message, term) => {
                 Keyboard.dismiss();
@@ -2101,6 +2026,7 @@ function MarmotConversationContent({
           )}
           {panel === "edits" && selected && (
             <MessageEditHistory
+              key={selected.id}
               group={id}
               message={selected.id}
               onClose={() => setPanel(null)}
@@ -2108,6 +2034,7 @@ function MarmotConversationContent({
           )}
           {panel === "forward" && selected && (
             <ForwardMessage
+              key={selected.id}
               group={id}
               row={selected}
               canDispatch={canDispatchText}
@@ -2553,52 +2480,13 @@ function MarmotConversationContent({
                   ? (batch) => {
                       for (const item of batch) {
                         if (item.audio || item.video) {
-                          if (!canAttach) continue;
-                          try {
-                            const file = item.audio
-                              ? localAttachmentUpload(
-                                  item.audio,
-                                  "voice.m4a",
-                                  "audio/mp4",
-                                  "file",
-                                )
-                              : localAttachmentUpload(
-                                  item.video ?? "",
-                                  item.videoNote
-                                    ? "video-note.mp4"
-                                    : "video.mp4",
-                                  "video/mp4",
-                                  "video",
-                                );
-                            file.presentation = item.audio
-                              ? "voice"
-                              : item.videoNote
-                                ? "round"
-                                : undefined;
-                            if (item.duration && Number.isFinite(item.duration))
-                              file.duration = String(item.duration);
-                            if (item.waveform?.length) {
-                              const waveform = item.waveform;
-                              const count = Math.min(waveform.length, 48);
-                              file.waveform = Array.from(
-                                { length: count },
-                                (_, index) => {
-                                  const level =
-                                    waveform[
-                                      Math.floor(
-                                        (index * waveform.length) / count,
-                                      )
-                                    ] ?? 0;
-                                  return Math.round(
-                                    Math.max(0, Math.min(1, level)) * 31,
-                                  );
-                                },
-                              ).join(",");
-                            }
-                            void sendMedia([file], item.text);
-                          } catch (reason) {
-                            showError(reason);
-                          }
+                          void submitRecording(
+                            item,
+                            Paths.cache.uri,
+                            (file) => sendMedia([file], item.text),
+                            (path) =>
+                              removeMediaFile(new File("file://" + path)),
+                          ).catch(recordingFailed);
                         } else if (item.text.trim()) {
                           submitText(item.text.trim());
                         }
@@ -2649,7 +2537,7 @@ function MarmotConversationContent({
                 }
               }}
               onForwardMessage={(message) => {
-                setSelected(message.row);
+                setSelectedId(message.row?.id);
                 setPanel("forward");
               }}
               messageActions={(message, defaults) => {
@@ -2796,7 +2684,7 @@ function MarmotConversationContent({
                       <Icon name="history" color={color} size={size} />
                     ),
                     onPress() {
-                      setSelected(row);
+                      setSelectedId(row.id);
                       setPanel("edits");
                     },
                   });
@@ -2929,23 +2817,14 @@ function MarmotConversationContent({
                     : (entry?.message.progress ?? 0);
                 if (currentMessage && entry?.kind === "voice") {
                   const file = entry.files[0]?.file;
-                  const legacy =
-                    pendingMedia?.kind === "ready"
-                      ? pendingMedia.voice
-                      : undefined;
                   return (
                     <VoiceUploadAttachment
                       duration={
-                        file?.duration
-                          ? Number(file.duration)
-                          : (legacy?.duration ?? undefined)
+                        file?.duration ? Number(file.duration) : undefined
                       }
-                      waveform={
-                        file?.waveform
-                          ?.split(",")
-                          .map((sample) => Number(sample) / 31) ??
-                        legacy?.waveform
-                      }
+                      waveform={file?.waveform
+                        ?.split(",")
+                        .map((sample) => Number(sample) / 31)}
                       progress={progress}
                       label={outgoingStatusLabel(entry.message.status)}
                       retry={
@@ -3119,13 +2998,24 @@ function MarmotConversationContent({
                 isEnabled: canAttach,
                 isViewOnceEnabled: false,
                 canUseAudioSession: canRecord,
-                canReleaseAudioSession: canRecord,
+                canReleaseAudioSession: audioSessionAvailable,
+                recordingFileName: () => voiceClipName(randomUUID()),
+                onPermissionDenied: () =>
+                  recordingPermission(t("messages:voiceMicrophone")),
+                onTooShort: () =>
+                  recordingTooShort(t("messages:voiceTooShort")),
+                onError: recordingFailed,
                 onAudioSessionChange: recordingSessionChanged,
               }}
               videoRecording={{
                 isEnabled: canAttach,
                 isViewOnceEnabled: false,
                 canUseCapture: canRecord,
+                onPermissionDenied: () =>
+                  recordingPermission(t("messages:mediaCameraPermission")),
+                onTooShort: () =>
+                  recordingTooShort(t("messages:mediaVideoTooShort")),
+                onError: recordingFailed,
                 targetResolution: roundNoteResolution,
                 targetBitRate: 2_000_000,
               }}
@@ -3147,7 +3037,6 @@ function MarmotConversationContent({
               openedAt={later}
               onCancel={() => setLater(null)}
               onSend={(time) => void sendLater(time)}
-              retryAt={laterRetryAt}
             />
           )}
         </>

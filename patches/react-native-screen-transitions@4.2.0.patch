@@ -52,8 +52,8 @@ index 3005e61..20e7ee6 100644
 -    pointerEvents: PointerEventsByActivity[scene.activity],
 +    style: [_reactNative.StyleSheet.absoluteFill, preloaded && styles.preloaded],
 +    pointerEvents: preloaded ? "none" : PointerEventsByActivity[activity],
-+    accessibilityElementsHidden: preloaded,
-+    importantForAccessibility: preloaded ? "no-hide-descendants" : undefined,
++    accessibilityElementsHidden: preloaded || activity !== "active",
++    importantForAccessibility: preloaded || activity !== "active" ? "no-hide-descendants" : "auto",
      collapsable: false,
      children: /*#__PURE__*/(0, _jsxRuntime.jsx)(_activityView.ActivityView, {
        mode: activityViewMode,
@@ -619,8 +619,8 @@ index a18712a..be7c85a 100644
 -    pointerEvents: PointerEventsByActivity[scene.activity],
 +    style: [StyleSheet.absoluteFill, preloaded && styles.preloaded],
 +    pointerEvents: preloaded ? "none" : PointerEventsByActivity[activity],
-+    accessibilityElementsHidden: preloaded,
-+    importantForAccessibility: preloaded ? "no-hide-descendants" : undefined,
++    accessibilityElementsHidden: preloaded || activity !== "active",
++    importantForAccessibility: preloaded || activity !== "active" ? "no-hide-descendants" : "auto",
      collapsable: false,
      children: /*#__PURE__*/_jsx(ActivityView, {
        mode: activityViewMode,
@@ -1371,8 +1371,8 @@ index 788b448..7b0e0af 100644
 -			pointerEvents={PointerEventsByActivity[scene.activity]}
 +			style={[StyleSheet.absoluteFill, preloaded && styles.preloaded]}
 +			pointerEvents={preloaded ? "none" : PointerEventsByActivity[activity]}
-+			accessibilityElementsHidden={preloaded}
-+			importantForAccessibility={preloaded ? "no-hide-descendants" : undefined}
++			accessibilityElementsHidden={preloaded || activity !== "active"}
++			importantForAccessibility={preloaded || activity !== "active" ? "no-hide-descendants" : "auto"}
  			collapsable={false}
  		>
  			<ActivityView mode={activityViewMode} visible={visible}>

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useLayoutEffect, useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   I18nManager,
@@ -116,7 +116,7 @@ export function useProfileChrome(tab: PersonProfileTab, customBanner: boolean) {
     identityProgress: groupsProgress,
   } = groups;
   const selected = useSharedValue(tab);
-  useEffect(() => selected.set(tab), [selected, tab]);
+  useLayoutEffect(() => selected.set(tab), [selected, tab]);
   const offset = useDerivedValue(() => {
     const page = selected.get();
     return Math.max(

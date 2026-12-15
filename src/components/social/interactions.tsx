@@ -1,4 +1,5 @@
 import { randomUUID } from "expo-crypto";
+import { useIsFocused } from "expo-router";
 import type { TFunction } from "i18next";
 import {
   createContext,
@@ -7,6 +8,7 @@ import {
   type ReactNode,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -49,6 +51,7 @@ import {
   type SocialPublication,
   type SocialReportReason,
 } from "@/core/social/mutations";
+import { createAuthorModeration } from "@/core/social/author-moderation-requests";
 import { SocialBridgeError } from "@/core/social/errors";
 import { browseSocial } from "@/core/social/native";
 import type {
@@ -774,7 +777,6 @@ function PostInteractions({
             },
             { id: "report", title: t("post.reportOnNostr"), icon: "report" },
           ]}
-          mountOnOpen
           onSelect={(id) => {
             if (id === "hideRecommendation" && canHide)
               void hideRecommendation();
@@ -1177,69 +1179,60 @@ export function useSocialAuthorModerationMenu(publicKey: string) {
   const { t } = useTranslation("social");
   const dialog = useDialog();
   const { session } = useSocialSession();
-  const identity = `${session?.generation ?? "inactive"}:${publicKey}`;
-  const [muteState, setMuteState] = useState<
-    { identity: string; muted: boolean } | undefined
-  >();
-  const [busyIdentity, setBusyIdentity] = useState<string>();
-  const muted = muteState?.identity === identity ? muteState.muted : undefined;
-  const busy = busyIdentity === identity;
-
-  useEffect(() => {
-    if (!session) return;
-    let current = true;
-    void socialAction(session, { kind: "moderation_settings" })
-      .then((settings) => {
-        if (current)
-          setMuteState({
-            identity,
-            muted: settings.muted_authors.includes(publicKey),
-          });
-      })
-      .catch(() => {});
-    return () => {
-      current = false;
-    };
-  }, [identity, publicKey, session]);
-
-  async function toggleMute() {
-    if (!session || muted === undefined || busy) return;
-    setBusyIdentity(identity);
-    try {
-      await socialAction(session, {
-        kind: "moderation_update",
-        change: {
-          kind: "list_entry",
-          list: "muted_authors",
-          value: publicKey,
-          present: !muted,
+  const focused = useIsFocused();
+  const { social } = useLocal();
+  const moderation = useMemo(
+    () =>
+      createAuthorModeration(
+        async (signal) => {
+          if (!session) throw new Error("AccountClosed");
+          const settings = await socialAction(
+            session,
+            { kind: "moderation_settings" },
+            signal,
+          );
+          return settings.muted_authors.includes(publicKey);
         },
-      });
-      setMuteState({ identity, muted: !muted });
-    } catch {
-      await dialog.show({
-        title: t("post.moderationSaveFailed"),
-        tone: "error",
-      });
-    } finally {
-      setBusyIdentity((current) =>
-        current === identity ? undefined : current,
-      );
-    }
-  }
-
+        async (muted, signal) => {
+          if (!session || social.getState().session !== session)
+            throw new Error("AccountClosed");
+          await socialAction(
+            session,
+            {
+              kind: "moderation_update",
+              change: {
+                kind: "list_entry",
+                list: "muted_authors",
+                value: publicKey,
+                present: muted,
+              },
+            },
+            signal,
+          );
+        },
+      ),
+    [publicKey, session, social],
+  );
+  useLayoutEffect(() => {
+    if (session && focused) return moderation.start();
+  }, [focused, moderation, session]);
+  const state = useSyncExternalStore(moderation.subscribe, moderation.snapshot);
   const actions: SocialAuthorMenuAction[] = session
     ? [
         {
           id: "mute",
           title:
-            muted === undefined
-              ? t("post.moderationSettingsUnavailable")
-              : muted
-                ? t("post.unmuteAuthor")
-                : t("post.muteAuthor"),
-          icon: "speakerOff",
-          attributes: { disabled: muted === undefined || busy },
+            state.status === "failed"
+              ? t("retry")
+              : state.status === "loading"
+                ? t("post.moderationSettingsUnavailable")
+                : "muted" in state && state.muted
+                  ? t("post.unmuteAuthor")
+                  : t("post.muteAuthor"),
+          icon: state.status === "failed" ? "refresh" : "speakerOff",
+          attributes: {
+            disabled: state.status === "loading" || state.status === "saving",
+          },
         },
         { id: "report", title: t("post.reportOnNostr"), icon: "report" },
       ]
@@ -1248,8 +1241,20 @@ export function useSocialAuthorModerationMenu(publicKey: string) {
     actions,
     label: t("post.moreActions"),
     onSelect(id: string) {
-      if (id === "mute") void toggleMute();
-      else if (id === "report" && session)
+      if (
+        !session ||
+        social.getState().session !== session ||
+        !moderation.active()
+      )
+        return;
+      if (id === "mute")
+        void moderation.select().catch(() =>
+          dialog.show({
+            title: t("post.moderationSaveFailed"),
+            tone: "error",
+          }),
+        );
+      else if (id === "report")
         reportOnNostr(dialog, t, session, { author: publicKey });
     },
     session,

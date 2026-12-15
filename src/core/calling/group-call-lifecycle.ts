@@ -19,7 +19,6 @@ export function attachGroupCallLifecycle({
 }) {
   let watching: string | undefined;
   let disposeWatch: (() => void) | undefined;
-  let watchRevision = 0;
   let stopped = false;
   let last:
     | { group: string; call: string; members: string[]; sent: number }
@@ -103,48 +102,65 @@ export function attachGroupCallLifecycle({
 
   function watch(group?: string) {
     if (watching === group) return;
-    watching = group;
-    const revision = ++watchRevision;
     disposeWatch?.();
     disposeWatch = undefined;
+    watching = group;
     if (!group) return;
-    void ready()
-      .then(() => client.openGroupRoster(group))
-      .then((window) => {
+
+    let disposed = false;
+    let closeWindow: (() => void) | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delay = 1_000;
+    disposeWatch = () => {
+      disposed = true;
+      clearTimeout(retry);
+      closeWindow?.();
+    };
+    const retryOpen = () => {
+      if (disposed) return;
+      closeWindow?.();
+      closeWindow = undefined;
+      retry = setTimeout(open, delay);
+      delay = Math.min(delay * 2, 30_000);
+    };
+    async function open() {
+      try {
+        await ready();
+        if (disposed || !group) return;
+        const window = await client.openGroupRoster(group);
         const close = () => void window.close().catch(() => undefined);
-        if (revision !== watchRevision || stopped) {
+        if (disposed) {
           close();
           return;
         }
         const onChange = () => {
-          if (revision !== watchRevision || stopped) return;
+          if (disposed || !group || closeWindow !== release) return;
           const state = window.getState();
-          if (state.status === "ready") {
-            const { lifecycle, membership, members } = state.snapshot.details;
-            if (
-              lifecycle === "disbanded" ||
-              ["removed", "device_removed", "left"].includes(membership)
-            ) {
-              calling.reconcileGroup(group, new Set());
-            } else if (membership === "member" && lifecycle === "stable") {
-              calling.reconcileGroup(
-                group,
-                new Set(members.map(({ id }) => id)),
-              );
-            }
-            schedule();
-          } else if (revision === watchRevision) watch(undefined);
+          if (state.status === "closed") {
+            retryOpen();
+            return;
+          }
+          delay = 1_000;
+          const { lifecycle, membership, members } = state.snapshot.details;
+          if (lifecycle === "disbanded" || membership !== "member") {
+            calling.reconcileGroup(group, new Set());
+          } else if (lifecycle === "stable") {
+            calling.reconcileGroup(group, new Set(members.map(({ id }) => id)));
+          }
+          schedule();
         };
         const unsubscribe = window.subscribe(onChange);
-        disposeWatch = () => {
+        function release() {
           unsubscribe();
           close();
-        };
+        }
+        closeWindow = release;
         onChange();
-      })
-      .catch(() => {
-        if (revision === watchRevision) watching = undefined;
-      });
+      } catch {
+        retryOpen();
+      }
+    }
+    void open();
   }
 
   let queued = false;

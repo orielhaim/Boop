@@ -115,6 +115,15 @@ export function createVideoController(deps: {
     );
   }
 
+  function sameSessionSource(left: VideoSource, right: VideoSource) {
+    if (mediaId(left) !== mediaId(right)) return false;
+    return (
+      left.kind !== "local" ||
+      right.kind !== "local" ||
+      left.file.path === right.file.path
+    );
+  }
+
   function checkpoint(session: Playback) {
     const { player, source } = session.view;
     if (
@@ -219,7 +228,7 @@ export function createVideoController(deps: {
     if (
       current &&
       !options.replace &&
-      mediaId(current.view.source) === mediaId(source) &&
+      sameSessionSource(current.view.source, source) &&
       (current.view.player || current.view.progressive) &&
       !(external && current.view.canExport)
     ) {

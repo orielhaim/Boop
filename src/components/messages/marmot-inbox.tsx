@@ -16,6 +16,7 @@ import {
   useDeferredValue,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -40,7 +41,7 @@ import {
   type Content,
 } from "@/core/marmot/message-content";
 import { projectMentions } from "@/core/messaging/mentions";
-import { contactByKey } from "@/db/queries";
+import { useContactDirectory } from "@/db/contacts";
 import { namespaces } from "@/i18n";
 import { useDialog } from "@/components/ui/dialog";
 import { useLocal } from "@/services/local-context";
@@ -139,15 +140,20 @@ export function MarmotInbox({
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
   const chooseMuteDuration = useMuteDuration();
-  const { identity, privacy, chatPreferences, conversations, db } = useLocal();
+  const { identity, privacy, chatPreferences, conversations } = useLocal();
+  const { byKey: contacts } = useContactDirectory(invitations);
   const focused = useIsFocused();
   const navigation = useNavigation();
   const messengerKey = useBlankStackStore((stack) => stack.navigatorKey);
   const setChatsFabVisible = useTabFabVisibility()?.setChatsVisible;
   const showIdentitySheet = useIdentitySheet();
-  const privacyRevision = useSyncExternalStore(
+  const visibility = useSyncExternalStore(
     privacy.subscribe,
-    privacy.revision,
+    privacy.inboxFilter,
+  );
+  const hidden = useSyncExternalStore(
+    chatPreferences.subscribe,
+    chatPreferences.hiddenSnapshot,
   );
   const cacheRevision = useSyncExternalStore(
     conversations.subscribe,
@@ -164,6 +170,7 @@ export function MarmotInbox({
     inboxEmpty,
     archive,
     invitations: pending,
+    inviters,
   } = useMarmotChatLists();
   const openSearch = useCallback(
     () =>
@@ -178,110 +185,106 @@ export function MarmotInbox({
       : archived
         ? archive
         : inbox;
+  const rows = useMemo(() => {
+    const primary = snapshot?.rows ?? [];
+    const extra =
+      !archived && !invitations && !term ? archive.snapshot?.rows : undefined;
+    return extra?.length ? [...primary, ...extra] : primary;
+  }, [archive.snapshot?.rows, archived, invitations, snapshot?.rows, term]);
   const deadlines = useMemo(
     () =>
-      [...(snapshot?.rows ?? []), ...(archive.snapshot?.rows ?? [])].flatMap(
-        ({ preview, mutedUntilMs }) => [
-          ...(preview?.expiresAt == null ? [] : [preview.expiresAt * 1000]),
-          ...(mutedUntilMs == null ? [] : [mutedUntilMs]),
-        ],
-      ),
-    [snapshot?.rows, archive.snapshot?.rows],
+      rows.flatMap(({ preview, mutedUntilMs }) => [
+        ...(preview?.expiresAt == null ? [] : [preview.expiresAt * 1000]),
+        ...(mutedUntilMs == null ? [] : [mutedUntilMs]),
+      ]),
+    [rows],
   );
   const now = useChatClock(deadlines, focused);
-  const [inviters, setInviters] = useState<Record<string, string>>();
-  const pendingIds = (invitations ? snapshot : pending.snapshot)?.rows
-    .map((row) => row.id)
-    .join(",");
-  useEffect(() => {
-    if (!pendingIds) return;
-    let live = true;
-    async function readInviters() {
-      const entries = await Promise.allSettled(
-        (pendingIds ?? "").split(",").map(async (group) => {
-          const details = await marmot.groupInvitation(group);
-          return [group, details.inviter ?? ""] as const;
-        }),
-      );
-      if (live)
-        setInviters(
-          Object.fromEntries(
-            entries.flatMap((entry) =>
-              entry.status === "fulfilled" ? [entry.value] : [],
-            ),
-          ),
-        );
+  const details = useSyncExternalStore(inviters.subscribe, inviters.snapshot);
+  const requests = useMemo(() => {
+    const allowed = new Map<MarmotChatRow, string>();
+    let loading = false;
+    let failed = false;
+    for (const row of pending.snapshot?.rows ?? []) {
+      if (!row.invited) continue;
+      const entry = details.get(row);
+      if (entry?.failed) failed = true;
+      else if (!entry?.result) loading = true;
+      const inviter = entry?.result?.inviter;
+      if (!inviter) continue;
+      if (visibility.showInvitation(inviter)) allowed.set(row, inviter);
     }
-    void readInviters();
-    return () => {
-      live = false;
-    };
-  }, [pendingIds]);
-  function invitationAllowed(id: string) {
-    const inviter = inviters?.[id];
-    if (!inviter) return false;
-    const permission = privacy.messagePermission(inviter);
-    return permission === "allow" || permission === "request";
-  }
-  const invitationCount =
-    pending.snapshot?.rows.filter(
-      (row) => row.invited && invitationAllowed(row.id),
-    ).length ?? 0;
+    return { allowed, loading, failed };
+  }, [details, pending.snapshot?.rows, visibility]);
+  const invitationCount = requests.allowed.size;
   const invitationBadge = new Intl.NumberFormat(kit.locale).format(
     invitationCount,
   );
   const fallback = t("messages:marmot.group");
   const invitationTitle = t("messages:marmot.inviteRequired");
-  const chats = [
-    ...(snapshot?.rows ?? []),
-    ...(!archived && !invitations ? (archive.snapshot?.rows ?? []) : []),
-  ]
-    .filter((row) =>
-      row.invited
-        ? invitations && invitationAllowed(row.id)
-        : row.kind !== "direct" || !row.peer || !privacy.isBlocked(row.peer),
-    )
-    .map((row) => {
-      const preview =
-        (row.preview?.sender && privacy.isBlocked(row.preview?.sender)) ||
-        (row.preview?.id &&
-          chatPreferences.hidden(row.id).includes(row.preview?.id))
-          ? undefined
-          : row.preview?.expiresAt != null &&
-              row.preview.expiresAt * 1000 <= now
-            ? undefined
-            : row.preview && presentChatPreview(row.preview);
-      if (row.invited) {
-        const inviter = inviters?.[row.id];
-        if (inviter) {
-          const name =
-            contactByKey(db, inviter).get()?.name ??
-            toNpub(inviter).slice(0, 16) + "…";
+  const chats = useMemo(
+    () =>
+      rows
+        .filter((row) =>
+          row.invited
+            ? invitations && requests.allowed.has(row)
+            : row.kind !== "direct" ||
+              !row.peer ||
+              !visibility.isBlocked(row.peer),
+        )
+        .map((row) => {
+          const preview =
+            (row.preview?.sender && visibility.isBlocked(row.preview.sender)) ||
+            (row.preview?.id && hidden.get(row.id)?.includes(row.preview.id))
+              ? undefined
+              : row.preview?.expiresAt != null &&
+                  row.preview.expiresAt * 1000 <= now
+                ? undefined
+                : row.preview && presentChatPreview(row.preview);
+          if (row.invited) {
+            const inviter = requests.allowed.get(row);
+            if (inviter) {
+              const name =
+                contacts.get(inviter)?.name ||
+                toNpub(inviter).slice(0, 16) + "…";
+              return asChat(
+                row,
+                fallback,
+                row.title || t("messages:marmot.invitedBy", { name }),
+                undefined,
+                now,
+              );
+            }
+          }
+          const emptyPreview =
+            !row.invited &&
+            row.membership === "member" &&
+            row.kind !== "unknown" &&
+            row.previewSelection === "empty"
+              ? t("messages:sayHello")
+              : undefined;
           return asChat(
             row,
             fallback,
-            row.title || t("messages:marmot.invitedBy", { name }),
-            undefined,
+            invitationTitle,
+            preview ?? undefined,
             now,
+            emptyPreview,
           );
-        }
-      }
-      const emptyPreview =
-        !row.invited &&
-        row.membership === "member" &&
-        row.kind !== "unknown" &&
-        row.previewSelection === "empty"
-          ? t("messages:sayHello")
-          : undefined;
-      return asChat(
-        row,
-        fallback,
-        invitationTitle,
-        preview ?? undefined,
-        now,
-        emptyPreview,
-      );
-    });
+        }),
+    [
+      contacts,
+      fallback,
+      hidden,
+      invitationTitle,
+      invitations,
+      now,
+      requests.allowed,
+      rows,
+      t,
+      visibility,
+    ],
+  );
   const showEmptyInbox =
     inboxEmpty && !search && !term && !archived && !invitations;
   const [selecting, setSelecting] = useState(false);
@@ -297,9 +300,26 @@ export function MarmotInbox({
       onAction={() => showIdentitySheet("newConversation")}
     />
   ) : undefined;
-  const page = () => {
-    if (snapshot?.hasMoreAfter)
-      void window?.page("forward").catch(() => undefined);
+  const paging = useRef<typeof window>(undefined);
+  const [pageFailure, setPageFailure] = useState<typeof window>();
+  const page = (manual = false) => {
+    if (
+      !window ||
+      !snapshot?.hasMoreAfter ||
+      paging.current === window ||
+      (!manual && pageFailure === window)
+    )
+      return;
+    paging.current = window;
+    setPageFailure(undefined);
+    void window
+      .page("forward")
+      .catch(() => {
+        if (paging.current === window) setPageFailure(window);
+      })
+      .finally(() => {
+        if (paging.current === window) paging.current = undefined;
+      });
   };
 
   function update(task: Promise<unknown>) {
@@ -339,7 +359,7 @@ export function MarmotInbox({
         visibleRows.has(row.id) &&
         !row.invited &&
         row.membership === "member" &&
-        (!row.peer || !privacy.isBlocked(row.peer)) &&
+        (!row.peer || !visibility.isBlocked(row.peer)) &&
         conversations.get(row.id)?.snapshot,
     )?.id;
   });
@@ -367,7 +387,7 @@ export function MarmotInbox({
         (row) =>
           !row.invited &&
           row.membership === "member" &&
-          (!row.peer || !privacy.isBlocked(row.peer)),
+          (!row.peer || !visibility.isBlocked(row.peer)),
       ),
       visibleRows,
     );
@@ -375,8 +395,7 @@ export function MarmotInbox({
     cacheRevision,
     canPrepare,
     conversations,
-    privacy,
-    privacyRevision,
+    visibility,
     snapshot,
     visibleRows,
   ]);
@@ -433,7 +452,7 @@ export function MarmotInbox({
           <MarmotChatCell {...props} visible={visibleRows.has(props.chat.id)} />
         )}
         renderEmpty={(searching) =>
-          !snapshot ? (
+          !snapshot || (invitations && requests.loading) ? (
             error ? (
               <View style={styles.syncStatus}>
                 <Ink kind="caption" muted accessibilityLiveRegion="polite">
@@ -446,7 +465,8 @@ export function MarmotInbox({
             ) : (
               <ChatSyncNotice />
             )
-          ) : !searching && emptyInbox ? (
+          ) : invitations && requests.failed ? null : !searching &&
+            emptyInbox ? (
             emptyInbox
           ) : (
             <View style={styles.empty}>
@@ -535,16 +555,39 @@ export function MarmotInbox({
                 showEmptyInbox && styles.grow,
               ],
           // Chat Kit inserts a synthetic Archive row when only archived chats exist.
-          ListFooterComponent: chats.length > 0 ? emptyInbox : undefined,
+          ListFooterComponent:
+            window && pageFailure === window ? (
+              <Action size="sm" variant="soft" onPress={() => page(true)}>
+                {t("common:retry")}
+              </Action>
+            ) : chats.length > 0 ? (
+              emptyInbox
+            ) : undefined,
           ListFooterComponentStyle:
             emptyInbox && chats.length > 0 ? styles.grow : undefined,
           onScroll: invitations ? undefined : onScroll,
-          onEndReached: page,
+          onEndReached: () => page(),
           ListHeaderComponent:
-            !invitations &&
+            (requests.failed || (!invitations && pending.error)) &&
+            (invitations || !invitationCount) &&
             !archived &&
-            search === null &&
-            invitationCount > 0 ? (
+            search === null ? (
+              <View style={styles.syncStatus}>
+                <Ink kind="caption" accessibilityLiveRegion="polite">
+                  {t("messages:marmot.invitationReadFailed")}
+                </Ink>
+                <Action
+                  size="sm"
+                  variant="soft"
+                  onPress={pending.error ? pending.retry : inviters.retry}
+                >
+                  {t("common:retry")}
+                </Action>
+              </View>
+            ) : !invitations &&
+              !archived &&
+              search === null &&
+              invitationCount > 0 ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={t("messages:marmot.invitations")}

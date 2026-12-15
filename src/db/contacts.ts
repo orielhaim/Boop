@@ -1,25 +1,29 @@
-import { asc } from "drizzle-orm";
-import { useLiveQuery } from "drizzle-orm/expo-sqlite";
-import { useMemo } from "react";
+import { useSyncExternalStore } from "react";
 import { toNpub } from "@/core/identity/keys";
 import { useLocal } from "@/services/local-context";
-import { contactByKey } from "./queries";
-import { contacts } from "./schema";
+import type { ContactDirectorySnapshot } from "./contact-directory";
+
+const emptyDirectory: ContactDirectorySnapshot = { all: [], byKey: new Map() };
+const inactiveDirectory = () => emptyDirectory;
+const subscribeNever = () => () => {};
+
+export function useContactDirectory(enabled = true) {
+  const { contacts } = useLocal();
+  return useSyncExternalStore(
+    enabled ? contacts.subscribe : subscribeNever,
+    enabled ? contacts.snapshot : inactiveDirectory,
+  );
+}
 
 export function useContacts() {
-  const { db } = useLocal();
-  const query = useMemo(
-    () => db.select().from(contacts).orderBy(asc(contacts.name)),
-    [db],
-  );
-  const stored = useMemo(() => query.all(), [query]);
-  const live = useLiveQuery(query, [query]);
-  return live.updatedAt ? live.data : stored;
+  return useContactDirectory().all;
 }
 
 export function useContact(publicKey: string) {
-  const { db } = useLocal();
-  return useLiveQuery(contactByKey(db, publicKey), [db, publicKey]).data[0];
+  const { contacts } = useLocal();
+  return useSyncExternalStore(contacts.subscribe, () =>
+    contacts.get(publicKey),
+  );
 }
 
 export function nameOrAddress(name: string | undefined | null, key: string) {

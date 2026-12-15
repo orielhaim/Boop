@@ -932,8 +932,21 @@ class MarmotRelayTest {
           assertTrue(rows.orEmpty().filterIsInstance<Map<*, *>>().any {
             it["sender"] == alice.key && it["text"] == announcement
           })
-          val latest = carol.kit.timelineMessages(carol.key, latestTimeline(group))
-          assertEquals("hello group", latest.messages.single().plaintext)
+          // The raw timeline contains both events. Exercise the actual chat
+          // projection and search, independently of same-second ID ordering.
+          val conversation = ConversationWindow(carol.kit.openConversationWindow(
+            carol.key, group, ConversationOpenModeFfi.LATEST, null, 30u, 15_000u,
+          ))
+          try {
+            val chat = (checkNotNull(conversation.initial())["messages"] as List<*>)
+              .filterIsInstance<Map<*, *>>()
+            assertTrue(chat.any { it["text"] == "hello group" })
+            assertFalse(chat.any { it["eventKind"] == 24884 || it["text"] == announcement })
+          } finally { conversation.stop() }
+          val page = carol.kit.timelineMessages(carol.key, latestTimeline(group).copy(limit = 30u))
+          assertTrue(page.messages.any { it.kind == 24884uL })
+          val hits = (conversationSearchPage(page)["rows"] as List<*>).filterIsInstance<Map<*, *>>()
+          assertEquals(listOf("hello group"), hits.map { it["text"] })
           val previewAfter = carol.kit.chatList(carol.key, false).single { it.groupIdHex == group }
           assertEquals(previewBefore.lastMessage?.messageIdHex, previewAfter.lastMessage?.messageIdHex)
           assertEquals(previewBefore.unreadCount, previewAfter.unreadCount)
@@ -1485,7 +1498,7 @@ class MarmotRelayTest {
     if (fixture) assertEquals(afterDownload, fixtureCall("stats"))
     // Four native slots reserve up to two 900 MiB copies each. Devices
     // below the reserve exercise the serial path above.
-    if (fixture && android.os.StatFs(recipient.directory.path).availableBytes > 8_000_000_000L) {
+    val previousMediaAt = if (fixture && android.os.StatFs(recipient.directory.path).availableBytes > 8_000_000_000L) {
       val parallelCaption = "Parallel download fixture"
       val paths = (0..1).map { index ->
         File(sender.directory, "parallel-$index.txt").apply { writeText("Parallel fixture ${UUID.randomUUID()}") }
@@ -1520,91 +1533,80 @@ class MarmotRelayTest {
       await("parallel attachments are both verified and retained") {
         recipient.kit.attachmentTransferSnapshot(recipient.key, group, targets).items.all { it.state == AttachmentTransferStateFfi.READY }
       }
-    }
-    val draftToken = "fixture-resumed-upload"
+      parallelRow.timelineAt
+    } else row.timelineAt
     val voice = File(sender.directory, "fixture-voice.m4a").apply { writeBytes("voice fixture".toByteArray()) }
     val video = File(sender.directory, "arbitrary-filename.mp4").apply { writeBytes("round fixture".toByteArray()) }
-    val discarded = File(sender.directory, "discarded-fixture.txt").apply { writeText("Removed before send") }
-    val draftIds = listOf("$draftToken:2:0:voice", "$draftToken:2:1:round")
+    val voiceSize = voice.length().toULong()
+    val videoSize = video.length().toULong()
+    val voiceStage = File(sender.directory, "fixture-voice.stage")
+    val videoStage = File(sender.directory, "fixture-video.stage")
+    val voiceKey = "31".repeat(32)
+    val videoKey = "32".repeat(32)
     val duration = 3.5
     val waveform = listOf(0.0, 15.0 / 31, 1.0)
-    val selected = sender.kit.selectedMessageDraft(sender.key, group)
-    val updated = try {
-      sender.kit.saveMessageDraftInputsIfRevision(sender.key, selected.revision, "Staging upload", row.messageIdHex, emptyList())
-    } finally { selected.destroy() }
-    try {
-      MediaFileTransferControlFfi().use { control ->
-        val first = sender.kit.stageMessageDraftAttachmentFile(sender.key, updated.revision,
-          MessageDraftAttachmentFileRequestFfi(draftIds[0], voice.canonicalPath, voice.length().toULong(),
-            voice.name, "audio/mp4", null, null, duration, waveform), control)
-        try {
-          val staleSave = runCatching {
-            sender.kit.saveMessageDraftInputsIfRevision(sender.key, updated.revision, "Stale", null, emptyList()).destroy()
-          }
-          assertTrue(staleSave.exceptionOrNull() is MarmotKitException.MessageDraftRevisionConflict)
-          val edited = sender.kit.saveMessageDraftInputsIfRevision(sender.key, first.revision, "Resumed upload", row.messageIdHex, emptyList())
-          try {
-            assertEquals(draftIds.take(1), edited.draft?.mediaAttachments?.map { it.id })
-            val staged = sender.kit.stageMessageDraftAttachmentFile(sender.key, edited.revision,
-              MessageDraftAttachmentFileRequestFfi(draftIds[1], video.canonicalPath, video.length().toULong(),
-                video.name, "video/mp4", "720x720", null, 5.0, emptyList()), control)
-            try {
-              val disposable = sender.kit.stageMessageDraftAttachmentFile(sender.key, staged.revision,
-                MessageDraftAttachmentFileRequestFfi("remove-me", discarded.canonicalPath, discarded.length().toULong(),
-                  discarded.name, "text/plain", null, null, null, emptyList()), control)
-              try {
-                val removed = sender.kit.saveMessageDraftInputsIfRevision(sender.key, disposable.revision,
-                  "Resumed upload", row.messageIdHex, listOf(MessageDraftAttachmentInputFfi.Removed("remove-me")))
-                try { assertEquals(draftIds, removed.draft?.mediaAttachments?.map { it.id }) }
-                finally { removed.destroy() }
-              } finally { disposable.destroy() }
-            } finally { staged.destroy() }
-          } finally { edited.destroy() }
-        } finally { first.destroy() }
-      }
-    } finally { updated.destroy() }
-    assertTrue(discarded.delete())
+    assertEquals(voiceSize, sender.kit.stageOutgoingFile(sender.key, voice.canonicalPath, voiceStage.canonicalPath, voiceKey))
+    assertEquals(videoSize, sender.kit.stageOutgoingFile(sender.key, video.canonicalPath, videoStage.canonicalPath, videoKey))
     assertTrue(voice.delete())
     assertTrue(video.delete())
     sender.close()
     sender.start()
-    val resumed = sender.kit.selectedMessageDraft(sender.key, group)
-    val accepted = try {
-      val files = checkNotNull(resumed.draft?.mediaAttachments)
-      assertEquals(draftIds, files.map { it.id })
-      MediaFileTransferControlFfi().use { cancelled ->
-        cancelled.cancel()
-        val cancelledUpload = runCatching {
-          sender.kit.uploadMessageDraftAttachments(sender.key, resumed.revision, draftIds, blossom, cancelled)
-        }
-        assertTrue(cancelledUpload.isFailure)
-      }
-      val prepared = MediaFileTransferControlFfi().use { control ->
-        sender.kit.uploadMessageDraftAttachments(sender.key, resumed.revision, draftIds, blossom, control)
-      }
-      val tags = files.mapIndexed { index, file ->
-        mediaMetadata(index, file.plaintextSize, file.durationSeconds, file.waveformSamples, file.id.substringAfterLast(":"))
-      }
-      val references = prepared.attachments.map { it.reference }
-      val first = sender.kit.sendMessageDraftWithClientToken(sender.key, resumed.revision, references, tags, draftToken)
-      val retry = sender.kit.sendMessageDraftWithClientToken(sender.key, resumed.revision, references, tags, draftToken)
-      assertEquals(first.messageIdHex, retry.messageIdHex)
-      assertEquals(draftToken, retry.clientToken)
-      assertTrue(runCatching {
-        sender.kit.sendMessageDraftWithClientToken(sender.key, resumed.revision, references, tags.reversed(), draftToken)
-      }.isFailure)
-      first
-    } finally { resumed.destroy() }
-    assertNotNull(sender.kit.localSendStatus(sender.key, group, draftToken))
-    val consumed = sender.kit.selectedMessageDraft(sender.key, group)
-    try { assertNull(consumed.draft) } finally { consumed.destroy() }
-    recipient.receives(group, sender.key, "Resumed upload")
-    val delivered = recipient.kit.messages(recipient.key, group, 25u, null).filter { it.plaintext == "Resumed upload" }
+    val queuedToken = "fixture-queued-media"
+    val recordingInputs = listOf(
+      SealedMediaFileUploadAttachmentRequestFfi(
+        sourcePath = voiceStage.canonicalPath,
+        keyHex = voiceKey,
+        expectedSize = voiceSize,
+        fileName = voice.name,
+        mediaType = "audio/mp4",
+        dim = null,
+        thumbhash = null,
+      ),
+      SealedMediaFileUploadAttachmentRequestFfi(
+        sourcePath = videoStage.canonicalPath,
+        keyHex = videoKey,
+        expectedSize = videoSize,
+        fileName = video.name,
+        mediaType = "video/mp4",
+        dim = "720x720",
+        thumbhash = null,
+      ),
+    )
+    val recordingTags = listOf(
+      mediaMetadata(0, voiceSize, duration, waveform, "voice"),
+      mediaMetadata(1, videoSize, 5.0, emptyList(), "round"),
+    )
+    // History is sorted by whole timeline seconds, with an opaque ID tie-break.
+    // Both the head and the exact-second query below must address this batch.
+    waitForNextTimelineSecond(previousMediaAt)
+    val receipt = MediaFileTransferControlFfi().use { control ->
+      sender.kit.sendQueuedMedia(
+        sender.key,
+        group,
+        recordingInputs,
+        "Queued upload",
+        blossom,
+        recordingTags,
+        row.messageIdHex,
+        control,
+        queuedToken,
+      )
+    }
+    val accepted = checkNotNull(receipt.acceptance)
+    assertNotNull(sender.kit.localSendStatus(sender.key, group, queuedToken))
+    assertTrue(voiceStage.delete())
+    assertTrue(videoStage.delete())
+    val selectedDraft = sender.kit.selectedMessageDraft(sender.key, group)
+    try { assertTrue(selectedDraft.draft?.mediaAttachments.orEmpty().isEmpty()) }
+    finally { selectedDraft.destroy() }
+    recipient.receives(group, sender.key, "Queued upload")
+    val delivered = recipient.kit.messages(recipient.key, group, 25u, null).filter { it.plaintext == "Queued upload" }
     assertEquals(listOf(accepted.messageIdHex), delivered.map { it.messageIdHex })
     recipient.close()
     recipient.start()
     val persisted = recipient.kit.timelineMessages(recipient.key,
-      latestTimeline(group, "Resumed upload")).messages.single()
+      latestTimeline(group, "Queued upload")).messages.single()
+    assertTrue(persisted.timelineAt > previousMediaAt)
     assertEquals(listOf(
       listOf("boop-media", "0", "13", "3.5", "0,15,31", "voice"),
       listOf("boop-media", "1", "13", "5.0", "", "round"),
@@ -1617,6 +1619,7 @@ class MarmotRelayTest {
       recipient.kit.attachmentHistoryPage(recipient.key, group, 1u, checkNotNull(first.nextCursor)).use { following ->
         val second = (following as AttachmentPageReadFfi.Page).page
         val entries = listOf(first.entries.single(), second.entries.single())
+        assertEquals(listOf(persisted.messageIdHex, persisted.messageIdHex), entries.map { it.messageIdHex })
         assertEquals(listOf(AttachmentCategoryFfi.AUDIO, AttachmentCategoryFfi.VIDEO), entries.map { it.category })
         assertEquals(listOf(0u, 1u), entries.map { (it.attachment as MediaAttachmentOutcomeFfi.Accepted).attachmentIndex })
         assertTrue(entries.all { it.messageIdHex == persisted.messageIdHex && it.sourceMessageIdHex == persisted.sourceMessageIdHex })
@@ -1673,7 +1676,7 @@ class MarmotRelayTest {
       assertEquals(listOf("13", "5.0", "", "round"), attachments[1]["metadata"])
       val content = checkNotNull(message["content"] as? Document)
       assertEquals(
-        listOf(mapOf("kind" to "paragraph", "children" to listOf(mapOf("kind" to "text", "text" to "Resumed upload")))),
+        listOf(mapOf("kind" to "paragraph", "children" to listOf(mapOf("kind" to "text", "text" to "Queued upload")))),
         content["blocks"],
       )
       assertEquals(row.messageIdHex, (message["replyPreview"] as? Map<*, *>)?.get("id"))

@@ -12,7 +12,6 @@ import {
 } from "@/components/shared-media/profile-tabs";
 import { router, useIsFocused, usePreventRemove } from "expo-router";
 import type { File } from "expo-file-system";
-import { asc } from "drizzle-orm";
 import {
   type ReactNode,
   useCallback,
@@ -55,6 +54,7 @@ import type { MenuAction } from "@expo/ui/community/menu";
 
 import { useAvatarVisibility } from "@/core/avatars/use-avatar";
 import { useDirectorySearch } from "@/core/profiles/use-directory-search";
+import { matchesContact } from "@/core/profiles/contact-search";
 import { parsePublicKey, toNpub } from "@/core/identity/keys";
 import { blossomServer } from "@/core/media/blossom";
 import { isChatMuted } from "@/core/marmot/chat-mute";
@@ -66,8 +66,7 @@ import {
   type MarmotMemberOutcome,
 } from "@/core/marmot/native";
 import type { AccountDevicesActivation } from "@/core/marmot/device-contract";
-import { contactByKey } from "@/db/queries";
-import { contacts } from "@/db/schema";
+import { useContactDirectory, useContacts } from "@/db/contacts";
 import { namespaces, resolveLanguage } from "@/i18n";
 import { formatDateTime, isolateText } from "@/i18n/format";
 import { useFeatureEnabled, useLocal } from "@/services/local-context";
@@ -135,7 +134,6 @@ export function NewMarmotGroup() {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
   const {
-    db,
     features,
     identity,
     marmotSession,
@@ -147,9 +145,7 @@ export function NewMarmotGroup() {
   } = useLocal();
   const { colors } = useTheme();
   const translateError = useMarmotError();
-  const [saved] = useState(() =>
-    db.select().from(contacts).orderBy(asc(contacts.name)).all(),
-  );
+  const saved = useContacts();
   useSyncExternalStore(privacy.subscribe, privacy.revision);
   const eligible = saved.filter(
     ({ publicKey }) =>
@@ -162,18 +158,13 @@ export function NewMarmotGroup() {
     query,
     focused && step === "people",
   );
-  const candidates = query.trim()
+  const term = query.trim().toLowerCase();
+  const candidates = term
     ? [
         ...new Set([
           ...(exactKey ? [exactKey] : (results?.keys ?? [])),
           ...eligible
-            .filter(
-              ({ name, publicKey }) =>
-                name
-                  .toLocaleLowerCase()
-                  .includes(query.trim().toLocaleLowerCase()) ||
-                toNpub(publicKey).startsWith(query.trim().toLowerCase()),
-            )
+            .filter((person) => matchesContact(person, term))
             .map(({ publicKey }) => publicKey),
         ]),
       ]
@@ -590,16 +581,17 @@ export function MarmotGroupDetailsScreen({
   const chooseMuteDuration = useMuteDuration();
   const { colors } = useTheme();
   const {
-    db,
     identity,
     privacy,
     lock,
     isCurrent,
+    derivedText,
     chatPreferences,
     conversations,
     deviceController,
   } = useLocal();
   const translateError = useMarmotError();
+  const { byKey: contacts } = useContactDirectory();
   const [busy, setBusy] = useState(false);
   const [loadedPhoto, setLoadedPhoto] = useState<{
     hash: string;
@@ -852,7 +844,7 @@ export function MarmotGroupDetailsScreen({
     ? undefined
     : details?.members.find((person) => !person.self);
   const groupName = peer
-    ? contactByKey(db, peer.id).get()?.name || peer.name || peer.npub
+    ? contacts.get(peer.id)?.name || peer.name || peer.npub
     : details?.name || chatHeader?.title || t("messages:marmot.group");
   const avatar = (
     <GlassAvatar
@@ -1172,7 +1164,7 @@ export function MarmotGroupDetailsScreen({
       )}
       {details.members.map((person) => {
         const name =
-          contactByKey(db, person.id).get()?.name || person.name || person.npub;
+          contacts.get(person.id)?.name || person.name || person.npub;
         const actions: MenuAction[] = [];
         if (editing && !busy) {
           if (person.canPromote)
@@ -1374,7 +1366,7 @@ export function MarmotGroupDetailsScreen({
         <View key={welcome}>
           <Ink kind="caption">
             {t("messages:marmot.rejoinOffer", {
-              name: contactByKey(db, inviter).get()?.name || toNpub(inviter),
+              name: contacts.get(inviter)?.name || toNpub(inviter),
             })}
           </Ink>
           <Action
@@ -1637,6 +1629,7 @@ export function MarmotGroupDetailsScreen({
                     await state.window?.close();
                     try {
                       await marmot.changeMembership(id, "deleteLocal");
+                      derivedText.remove(id);
                     } catch (error) {
                       state.retry();
                       throw error;
@@ -1920,6 +1913,7 @@ export function MarmotGroupDetailsScreen({
                         await state.window?.close();
                         try {
                           await marmot.changeMembership(id, "deleteLocal");
+                          derivedText.remove(id);
                         } catch (error) {
                           state.retry();
                           throw error;

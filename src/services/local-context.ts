@@ -51,3 +51,11 @@ export function useChatPresentation() {
     chatPreferences.presentation,
   );
 }
+
+export function useTranslationPreferences() {
+  const { translationPreferences } = useLocal();
+  return useSyncExternalStore(
+    translationPreferences.subscribe,
+    translationPreferences.getState,
+  );
+}

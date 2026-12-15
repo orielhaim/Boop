@@ -907,13 +907,23 @@ public final class BoopMarmotModule: Module {
         return "data:\(mime);base64,\(bytes.base64EncodedString())"
       }
     }
-    AsyncFunction("searchConversation") { (group: String, text: String?) async throws -> Document in
+    AsyncFunction("searchConversation") { (group: String, text: String, before: Double?, id: String?) async throws -> Document in
       try await self.withAccount { kit, account in
-        let query = TimelineMessageQueryFfi(groupIdHex: group, search: text, sender: nil, since: nil, until: nil, attachmentType: 0, cursorGroupId: nil, before: nil, beforeMessageId: nil, after: nil, afterMessageId: nil, limit: 40)
-        let rows: [Document] = try kit.timelineMessages(accountRef: account, query: query).messages.filter { !$0.deleted }.map {
-          ["id": $0.messageIdHex, "sender": $0.sender, "text": $0.plaintext, "sentAt": Double($0.timelineAt)]
+        let query = TimelineMessageQueryFfi(groupIdHex: group, search: text, sender: nil, since: nil, until: nil, attachmentType: 0, cursorGroupId: nil, before: before.flatMap(UInt64.init(exactly:)), beforeMessageId: id, after: nil, afterMessageId: nil, limit: 40)
+        let page = try kit.timelineMessages(accountRef: account, query: query)
+        let now = UInt64(Date().timeIntervalSince1970)
+        let rows: [Document] = page.messages.reversed().compactMap { row in
+          guard !row.deleted, row.invalidationStatus == nil,
+                row.retentionExpiresAt.map({ $0 > now }) ?? true,
+                let body = (row.kind == 9 || row.kind == 1111) ? row.plaintext : row.poll?.question
+          else { return nil }
+          return ["id": row.messageIdHex, "sender": row.sender, "text": body, "sentAt": Double(row.timelineAt),
+                  "expiresAt": bridgeValue(row.retentionExpiresAt.map(Double.init))]
         }
-        return ["rows": rows, "next": NSNull()]
+        let next: Document? = page.hasMoreBefore ? page.messages.first.map {
+          ["at": Double($0.timelineAt), "id": $0.messageIdHex]
+        } : nil
+        return ["rows": rows, "next": bridgeValue(next)]
       }
     }
     AsyncFunction("releaseAttachmentHistoryCursor") { (token: String) in
@@ -1098,82 +1108,6 @@ public final class BoopMarmotModule: Module {
         let tags = reply.map { [["e", $0, "", "reply"]] } ?? []
         _ = try await kit.sendCustomEvent(accountRef: account, groupIdHex: group, kind: kind, tags: tags, content: body)
         return ""
-      }
-    }
-    AsyncFunction("discardMediaDraft") { (group: String) async throws in
-      try await self.withAccount { kit, account in
-        var idsToRemove: Set<String>?
-        try retryDraftEdit {
-          let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
-          guard let draft = selected.draft else { return }
-          let ids = idsToRemove ?? Set(draft.mediaAttachments.map(\.id))
-          idsToRemove = ids
-          let removed = draft.mediaAttachments.filter { ids.contains($0.id) }.map {
-            MessageDraftAttachmentInputFfi.removed(id: $0.id)
-          }
-          guard !removed.isEmpty else { return }
-          _ = try kit.saveMessageDraftInputsIfRevision(accountRef: account, revision: selected.revision,
-            content: draft.content, replyToMessageIdHex: draft.replyToMessageIdHex, mediaAttachments: removed)
-        }
-      }
-    }
-    AsyncFunction("sendLegacyMediaDraft") { (expectedAccount: String, group: String, draftToken: String, token: String, server: String) async throws -> Document in
-      try await self.withAccount { kit, account in
-        guard account == expectedAccount else { throw problem("AccountClosed") }
-        switch try kit.localSendStatus(accountRef: account, groupIdHex: group, clientToken: token) {
-        case .completed(let summary): return ["id": summary.messageIds.first ?? "", "blobs": []]
-        case .queued, .engineOwned: return ["id": "", "blobs": []]
-        case .rejected: throw problem("MediaSendNotAccepted")
-        case nil: break
-        }
-        let state = try await kit.groupDetails(accountRef: account, groupIdHex: group)
-        guard state.group.encryptedMedia.version == .v2 else { throw problem("MediaNotConfigured") }
-        let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
-        let draftFiles = selected.draft?.mediaAttachments ?? []
-        guard !draftFiles.isEmpty, draftFiles.enumerated().allSatisfy({ index, item in
-          item.fileBacked && item.id.hasPrefix("\(draftToken):\(draftFiles.count):\(index):")
-        }) else { throw problem("MediaDraftPending") }
-        let control = MediaFileTransferControlFfi()
-        let registered = self.uploadLock.withLock {
-          guard self.uploads[token] == nil else { return false }
-          self.uploads[token] = control
-          return true
-        }
-        guard registered else { throw problem("TransferInProgress") }
-        let total = draftFiles.reduce(0.0) { $0 + Double($1.plaintextSize) } * 3
-        let progress = Task { [weak self] in
-          while !Task.isCancelled {
-            self?.sendEvent("attachmentProgress", ["transfer": token, "received": Double(control.processedBytes()),
-              "total": total, "state": "uploading"])
-            try await Task.sleep(for: .milliseconds(250))
-          }
-        }
-        defer {
-          progress.cancel()
-          _ = self.uploadLock.withLock { self.uploads.removeValue(forKey: token) }
-        }
-        do {
-          let uploaded = try await kit.uploadMessageDraftAttachments(
-            accountRef: account, revision: selected.revision, attachmentIds: draftFiles.map(\.id),
-            blossomServer: server, control: control)
-          if control.isCancelled() { throw problem("MediaCancelled") }
-          let metadata = draftFiles.enumerated().map { index, item in
-            mediaMetadata(index, item.plaintextSize, item.durationSeconds, item.waveformSamples,
-              item.id.split(separator: ":").last.map(String.init) ?? "file")
-          }
-          let id = try await kit.sendMessageDraftWithClientToken(accountRef: account, revision: selected.revision,
-            attachments: uploaded.attachments.map(\.reference), tags: metadata, clientToken: token).messageIdHex
-          return ["id": id, "blobs": uploaded.attachments.compactMap { item -> Document? in
-            guard let locator = item.reference.locators.first else { return nil }
-            return ["url": locator.value, "hash": item.reference.ciphertextSha256, "size": Double(item.encryptedSizeBytes)]
-          }]
-        } catch MarmotKitError.Runtime(let details) {
-          if control.isCancelled() { throw problem("MediaCancelled") }
-          if details == "media upload timed out" || details.hasPrefix("blob store request failed: upload failed for all Blossom servers:") {
-            throw problem("UploadEndpointFailed")
-          }
-          throw MarmotKitError.Runtime(details: details)
-        }
       }
     }
     AsyncFunction("cancelUpload") { (token: String) -> Bool in

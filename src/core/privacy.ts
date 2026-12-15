@@ -41,8 +41,10 @@ export function createPrivacy<Result>(
     requests: preference(db, "privacy.requests") === "true",
   };
   let revision = 0;
+  let inbox = inboxFilter();
   function notify() {
     revision++;
+    inbox = inboxFilter();
     for (const listener of listeners) listener();
   }
   blocks.subscribe(notify);
@@ -56,15 +58,48 @@ export function createPrivacy<Result>(
         .get(),
     );
   function noteInitiation(key: string) {
-    db.insert(peerPermissions)
+    const changed = db
+      .insert(peerPermissions)
       .values({ publicKey: key, initiated: true })
       .onConflictDoUpdate({
         target: peerPermissions.publicKey,
         set: { initiated: true },
+        setWhere: eq(peerPermissions.initiated, false),
       })
-      .run();
+      .returning({ key: peerPermissions.publicKey })
+      .get();
+    if (changed) notify();
   }
 
+  function messagePermission(
+    key: string,
+  ): "blocked" | "allow" | "request" | "reject" {
+    if (isBlocked(key)) return "blocked";
+    if (preferences.messages === "everyone" && !preferences.requests)
+      return "allow";
+    const grant = db
+      .select()
+      .from(peerPermissions)
+      .where(eq(peerPermissions.publicKey, key))
+      .get();
+    if (grant?.initiated) return "allow";
+    if (preferences.messages === "initiated") return "reject";
+    if (grant?.approved || isContact(key)) return "allow";
+    return preferences.requests ? "request" : "reject";
+  }
+  function inboxFilter() {
+    const visible = new Map<string, boolean>();
+    function showInvitation(key: string) {
+      const cached = visible.get(key);
+      if (cached !== undefined) return cached;
+      const permission = messagePermission(key);
+      const allowed = permission === "allow" || permission === "request";
+      if (visible.size >= 200) visible.clear();
+      visible.set(key, allowed);
+      return allowed;
+    }
+    return { showInvitation, isBlocked: blocks.isBlocked };
+  }
   return {
     blocks,
     isBlocked,
@@ -98,23 +133,9 @@ export function createPrivacy<Result>(
           (preferences.calls === "contacts" && isContact(key)))
       );
     },
-    messagePermission(key: string): "blocked" | "allow" | "request" | "reject" {
-      if (isBlocked(key)) return "blocked";
-      const grant = db
-        .select()
-        .from(peerPermissions)
-        .where(eq(peerPermissions.publicKey, key))
-        .get();
-      if (grant?.initiated) return "allow";
-      if (preferences.messages === "initiated") return "reject";
-      if (
-        grant?.approved ||
-        (preferences.messages === "everyone" && !preferences.requests) ||
-        isContact(key)
-      )
-        return "allow";
-      return preferences.requests ? "request" : "reject";
-    },
+    messagePermission,
+    contactsChanged: notify,
+    inboxFilter: () => inbox,
     noteCompletedCall: noteInitiation,
     noteInitiatedMessage: noteInitiation,
     approveInvitation(key: string) {
@@ -126,6 +147,7 @@ export function createPrivacy<Result>(
           set: { approved: true },
         })
         .run();
+      notify();
     },
   };
 }

@@ -2,9 +2,12 @@ import {
   createContext,
   type ReactNode,
   useContext,
+  useEffect,
+  useState,
   useSyncExternalStore,
 } from "react";
 import { marmot, type MarmotChatList } from "@/core/marmot/native";
+import { createInvitationLookup } from "@/core/marmot/invitations";
 import { useLocal } from "@/services/local-context";
 import { useAccountMarmotWindow } from "./marmot-window";
 
@@ -17,6 +20,7 @@ const ChatLists = createContext<{
   inboxEmpty: boolean;
   archive: ListWindow;
   invitations: ListWindow;
+  inviters: ReturnType<typeof createInvitationLookup>;
 } | null>(null);
 
 const openInbox = () => marmot.openChatList("chats");
@@ -34,7 +38,19 @@ export function MarmotChatLists({
   const inbox = useAccountMarmotWindow(openInbox, enabled);
   const archive = useAccountMarmotWindow(openArchive, enabled);
   const invitations = useAccountMarmotWindow(openInvitations, enabled);
-  const { privacy } = useLocal();
+  const { privacy, lock, isCurrent } = useLocal();
+  const active = useSyncExternalStore(lock.subscribe, () => {
+    const state = lock.getState();
+    return state.active && !state.locked;
+  });
+  const [inviters] = useState(() =>
+    createInvitationLookup(marmot.groupInvitation),
+  );
+  const requests = invitations.snapshot?.rows;
+  useEffect(() => {
+    inviters.sync(requests ?? [], enabled && active && isCurrent());
+    return inviters.pause;
+  }, [active, enabled, inviters, isCurrent, requests]);
   useSyncExternalStore(privacy.subscribe, privacy.revision);
   const snapshot = inbox.snapshot;
   const inboxEmpty = Boolean(
@@ -48,7 +64,9 @@ export function MarmotChatLists({
     ),
   );
   return (
-    <ChatLists.Provider value={{ inbox, inboxEmpty, archive, invitations }}>
+    <ChatLists.Provider
+      value={{ inbox, inboxEmpty, archive, invitations, inviters }}
+    >
       {children}
     </ChatLists.Provider>
   );

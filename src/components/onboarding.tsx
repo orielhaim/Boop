@@ -3,6 +3,7 @@ import { getDocumentAsync } from "expo-document-picker";
 import { File } from "expo-file-system";
 import * as ScreenCapture from "expo-screen-capture";
 import {
+  type ComponentRef,
   useEffect,
   useId,
   useRef,
@@ -18,9 +19,13 @@ import {
   Pressable,
   ScrollView,
   Text,
+  type TextInput,
   View,
 } from "react-native";
-import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
+import {
+  KeyboardAwareScrollView,
+  KeyboardStickyView,
+} from "react-native-keyboard-controller";
 import { StyleSheet } from "react-native-unistyles";
 import Animated, {
   cancelAnimation,
@@ -40,7 +45,8 @@ import { OpeningScene } from "@/components/opening/scene";
 import { AccountSetup } from "@/components/account-setup";
 import { LockScreen } from "@/components/settings/lock-screen";
 import { Icon } from "@/components/ui/kit";
-import { backupKind, createOrImportIdentity } from "@/core/identity";
+import { createOrImportIdentity } from "@/core/identity";
+import { backupKind, readIdentityBackup } from "@/core/identity/backup";
 import { toNpub } from "@/core/identity/keys";
 import { marmotAccounts } from "@/core/marmot/native";
 import { preference, setPreference } from "@/db/queries";
@@ -137,8 +143,12 @@ function WelcomeForm({
   >();
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [protectedWindow, setProtectedWindow] = useState(false);
   const [height, setHeight] = useState(0);
+  const [actionsHeight, setActionsHeight] = useState(0);
+  const aboutField = useRef<ComponentRef<typeof TextInput>>(null);
+  const passwordField = useRef<ComponentRef<typeof TextInput>>(null);
   const [hero, setHero] = useState({ center: 0, size: 0.86 });
   const [formTop, setFormTop] = useState(0);
   const working = useRef(false);
@@ -317,8 +327,16 @@ function WelcomeForm({
   }
 
   async function review() {
-    if (!protectedWindow || !canUseIdentity() || working.current) return;
+    if (
+      !input.trim() ||
+      !protectedWindow ||
+      !canUseIdentity() ||
+      working.current ||
+      picking
+    )
+      return;
     working.current = true;
+    setChecking(true);
     Keyboard.dismiss();
     const token = randomUUID();
     importToken.current = token;
@@ -331,17 +349,25 @@ function WelcomeForm({
         input,
         password,
       );
-      if (importToken.current === token && canUseIdentity())
+      if (importToken.current === token && canUseIdentity()) {
         setCandidate({ token, publicKey });
+      } else {
+        await marmotAccounts.discardImport(token).catch(() => undefined);
+      }
     } catch {
-      if (importToken.current === token) setNotice("invalidKey");
+      if (importToken.current === token) {
+        importToken.current = undefined;
+        setNotice("invalidKey");
+      }
     } finally {
       working.current = false;
+      setChecking(false);
     }
   }
 
   async function chooseFile() {
-    if (picking || !protectedWindow || !canUseIdentity()) return;
+    if (picking || working.current || !protectedWindow || !canUseIdentity())
+      return;
     const generation = ++pickerGeneration.current;
     setPicking(true);
     setNotice(undefined);
@@ -354,23 +380,15 @@ function WelcomeForm({
       if (selected.canceled || generation !== pickerGeneration.current) return;
       const asset = selected.assets[0];
       if (!asset || (asset.size ?? 0) > 512) throw new Error("Invalid backup");
-      const handle = new File(asset.uri).open();
-      try {
-        const bytes = await handle.readBytes(513);
-        try {
-          if (!bytes.length || bytes.length > 512)
-            throw new Error("Invalid backup");
-          const value = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-          if (backupKind(value) !== "encrypted")
-            throw new Error("Invalid backup");
-          if (generation === pickerGeneration.current && canUseIdentity())
-            setInput(value);
-        } finally {
-          bytes.fill(0);
-        }
-      } finally {
-        handle.close();
-      }
+      const foreground = data.lock.foregroundGuard();
+      const live = () =>
+        generation === pickerGeneration.current &&
+        foreground() &&
+        canUseIdentity();
+      const value = await readIdentityBackup(new File(asset.uri), live);
+      if (value === undefined || !live()) return;
+      if (backupKind(value) !== "encrypted") throw new Error("Invalid backup");
+      setInput(value);
     } catch {
       if (generation === pickerGeneration.current) setNotice("invalidFile");
     } finally {
@@ -424,6 +442,7 @@ function WelcomeForm({
     ? undefined
     : FadeIn.duration(230).easing(openingMotion.glide);
   const showSecrets = protectedWindow && active && !hold;
+  const encrypted = backupKind(input) === "encrypted";
 
   return (
     <View
@@ -515,146 +534,177 @@ function WelcomeForm({
         </View>
       )}
       {isForm ? (
-        <KeyboardAwareScrollView
-          style={styles.fill}
-          bottomOffset={18}
-          onScroll={scrollForm}
-          scrollEventThrottle={16}
-          contentContainerStyle={[
-            styles.formScroll,
-            {
-              paddingHorizontal: sidePadding,
-              paddingTop: insets.top + 7,
-              paddingBottom: insets.bottom + 18,
-            },
-          ]}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "none"}
+        <Animated.View
+          style={[styles.fill, formEntry]}
           pointerEvents={hold ? "none" : "auto"}
           accessibilityElementsHidden={hold}
           importantForAccessibility={hold ? "no-hide-descendants" : "auto"}
         >
-          <Animated.View style={[styles.formFrame, formEntry]}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("common:back")}
-              onPress={back}
-              style={({ pressed }) => [
-                styles.back,
-                {
-                  backgroundColor: pressed ? colors.selected : colors.raised,
-                  borderColor: colors.line,
-                },
-              ]}
-            >
-              <Icon name="back" size={21} color={palette.ink} />
-            </Pressable>
-            <View style={styles.formLead} />
-            <View
-              style={styles.formArt}
-              onLayout={({ nativeEvent: { layout } }) =>
-                setFormTop(insets.top + 7 + layout.y + layout.height / 2)
-              }
-            />
-            {!hold && (
-              <Animated.View
-                key={candidate ? "review" : mode}
-                entering={enter}
-                style={styles.formBody}
+          <KeyboardAwareScrollView
+            style={styles.fill}
+            bottomOffset={Math.max(18, actionsHeight - insets.bottom + 12)}
+            onScroll={scrollForm}
+            scrollEventThrottle={16}
+            contentContainerStyle={[
+              styles.formScroll,
+              {
+                paddingHorizontal: sidePadding,
+                paddingTop: insets.top + 7,
+              },
+            ]}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode={
+              Platform.OS === "ios" ? "interactive" : "on-drag"
+            }
+          >
+            <View style={styles.formFrame}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("common:back")}
+                onPress={back}
+                style={({ pressed }) => [
+                  styles.back,
+                  {
+                    backgroundColor: pressed ? colors.selected : colors.raised,
+                    borderColor: colors.line,
+                  },
+                ]}
               >
-                <Text
-                  accessibilityRole="header"
-                  style={[styles.heading, { color: palette.ink }]}
+                <Icon name="back" size={21} color={palette.ink} />
+              </Pressable>
+              <View style={styles.formLead} />
+              <View
+                style={styles.formArt}
+                onLayout={({ nativeEvent: { layout } }) =>
+                  setFormTop(insets.top + 7 + layout.y + layout.height / 2)
+                }
+              />
+              {!hold && (
+                <Animated.View
+                  key={candidate ? "review" : mode}
+                  entering={enter}
+                  style={styles.formBody}
                 >
-                  {formTitle}
-                </Text>
-                <Text style={[styles.description, { color: colors.muted }]}>
-                  {t(
-                    candidate
-                      ? "messenger:reviewAddressHint"
-                      : mode === "create"
-                        ? "messenger:publicIntro"
-                        : "messenger:privateKeyHelp",
-                  )}
-                </Text>
-                {mode === "create" ? (
-                  <>
-                    <OpeningField
-                      label={t("messenger:publicName")}
-                      autoCapitalize="words"
-                      value={name}
-                      maxLength={128}
-                      onChangeText={setName}
-                    />
-                    <OpeningField
-                      label={t("messenger:optionalAbout")}
-                      value={about}
-                      maxLength={1000}
-                      multiline
-                      onChangeText={setAbout}
-                    />
-                  </>
-                ) : candidate && active ? (
-                  <View
-                    style={[
-                      styles.addressPanel,
-                      {
-                        borderColor: colors.line,
-                        backgroundColor: colors.raised,
-                      },
-                    ]}
+                  <Text
+                    accessibilityRole="header"
+                    style={[styles.heading, { color: palette.ink }]}
                   >
-                    <Icon name="key" size={22} color={colors.accent} />
-                    <Text
-                      selectable
-                      style={[styles.address, { color: palette.ink }]}
-                    >
-                      {toNpub(candidate.publicKey)}
-                    </Text>
-                  </View>
-                ) : showSecrets ? (
-                  <>
-                    <OpeningField
-                      label={t("messenger:privateKey")}
-                      {...secureInput}
-                      maxLength={168}
-                      value={input}
-                      onChangeText={(value) => {
-                        setInput(value);
-                        setPassword("");
-                        setNotice(undefined);
-                      }}
-                    />
-                    {backupKind(input) === "encrypted" && (
-                      <Animated.View entering={enter}>
-                        <OpeningField
-                          label={t("security:backupPassword")}
-                          {...secureInput}
-                          maxLength={512}
-                          value={password}
-                          onChangeText={setPassword}
-                        />
-                      </Animated.View>
-                    )}
-                  </>
-                ) : null}
-                {notice && (
-                  <Animated.Text
-                    entering={enter}
-                    accessibilityLiveRegion="polite"
-                    style={[styles.notice, { color: colors.danger }]}
-                  >
+                    {formTitle}
+                  </Text>
+                  <Text style={[styles.description, { color: colors.muted }]}>
                     {t(
-                      notice === "protection"
-                        ? "security:backupFailed"
-                        : `messenger:${notice}`,
+                      candidate
+                        ? "messenger:reviewAddressHint"
+                        : mode === "create"
+                          ? "messenger:publicIntro"
+                          : "messenger:privateKeyHelp",
                     )}
-                  </Animated.Text>
-                )}
-              </Animated.View>
-            )}
-            <View style={styles.spacer} />
-            {!hold && (
+                  </Text>
+                  {mode === "create" ? (
+                    <>
+                      <OpeningField
+                        label={t("messenger:publicName")}
+                        autoCapitalize="words"
+                        returnKeyType="next"
+                        onSubmitEditing={() => aboutField.current?.focus()}
+                        value={name}
+                        maxLength={128}
+                        onChangeText={setName}
+                      />
+                      <OpeningField
+                        ref={aboutField}
+                        label={t("messenger:optionalAbout")}
+                        value={about}
+                        maxLength={1000}
+                        multiline
+                        onChangeText={setAbout}
+                      />
+                    </>
+                  ) : candidate && active ? (
+                    <View
+                      style={[
+                        styles.addressPanel,
+                        {
+                          borderColor: colors.line,
+                          backgroundColor: colors.raised,
+                        },
+                      ]}
+                    >
+                      <Icon name="key" size={22} color={colors.accent} />
+                      <Text
+                        selectable
+                        style={[styles.address, { color: palette.ink }]}
+                      >
+                        {toNpub(candidate.publicKey)}
+                      </Text>
+                    </View>
+                  ) : showSecrets ? (
+                    <>
+                      <OpeningField
+                        label={t("messenger:privateKey")}
+                        {...secureInput}
+                        editable={!picking && !checking}
+                        maxLength={512}
+                        value={input}
+                        returnKeyType={encrypted ? "next" : "done"}
+                        onSubmitEditing={() => {
+                          if (encrypted) passwordField.current?.focus();
+                          else void review();
+                        }}
+                        onChangeText={(value) => {
+                          setInput(value);
+                          setPassword("");
+                          setNotice(undefined);
+                        }}
+                      />
+                      {encrypted && (
+                        <Animated.View entering={enter}>
+                          <OpeningField
+                            ref={passwordField}
+                            label={t("security:backupPassword")}
+                            returnKeyType="done"
+                            onSubmitEditing={() => void review()}
+                            {...secureInput}
+                            editable={!picking && !checking}
+                            maxLength={512}
+                            value={password}
+                            onChangeText={setPassword}
+                          />
+                        </Animated.View>
+                      )}
+                    </>
+                  ) : null}
+                  {notice && (
+                    <Animated.Text
+                      entering={enter}
+                      accessibilityLiveRegion="polite"
+                      style={[styles.notice, { color: colors.danger }]}
+                    >
+                      {t(
+                        notice === "protection"
+                          ? "security:backupFailed"
+                          : `messenger:${notice}`,
+                      )}
+                    </Animated.Text>
+                  )}
+                </Animated.View>
+              )}
+              <View style={styles.spacer} />
+            </View>
+          </KeyboardAwareScrollView>
+          {!hold && (
+            <KeyboardStickyView
+              offset={{ opened: insets.bottom }}
+              onLayout={({ nativeEvent }) =>
+                setActionsHeight(nativeEvent.layout.height)
+              }
+              style={{
+                backgroundColor: palette.base,
+                paddingTop: 10,
+                paddingBottom: insets.bottom + 18,
+                paddingHorizontal: sidePadding,
+              }}
+            >
               <View style={styles.actions}>
                 {notice === "saveFailed" ? (
                   <OpeningButton
@@ -685,21 +735,21 @@ function WelcomeForm({
                     <OpeningButton
                       primary
                       label={t("messenger:reviewIdentity")}
-                      disabled={picking || !input.trim()}
+                      disabled={checking || picking || !input.trim()}
                       onPress={() => void review()}
                     />
                     <OpeningButton
                       label={t("messenger:importFile")}
                       icon="download"
-                      disabled={picking}
+                      disabled={checking || picking}
                       onPress={() => void chooseFile()}
                     />
                   </>
                 ) : null}
               </View>
-            )}
-          </Animated.View>
-        </KeyboardAwareScrollView>
+            </KeyboardStickyView>
+          )}
+        </Animated.View>
       ) : null}
       {hold && (
         <Animated.View
@@ -762,7 +812,7 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
   description: { fontSize: 16, lineHeight: 23 },
-  spacer: { minHeight: 27, flexGrow: 1 },
+  spacer: { minHeight: 17, flexGrow: 1 },
   center: { textAlign: "center" },
   notice: { fontSize: 14, lineHeight: 20, fontWeight: "600" },
   addressPanel: {

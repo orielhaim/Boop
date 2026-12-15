@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AppState } from "react-native";
 import { useDialog, type DialogAction } from "@/components/ui/dialog";
@@ -38,19 +38,23 @@ export function useMuteDuration() {
 /** Update mounted UI at the next deadline and recheck the wall clock on resume. */
 export function useChatClock(deadlines: readonly number[], enabled: boolean) {
   const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!enabled) return;
+  useLayoutEffect(() => {
+    if (!enabled || !deadlines.length) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     function update() {
       clearTimeout(timer);
-      const current = Date.now();
-      setNow(current);
       if (AppState.currentState !== "active") return;
-      const next = deadlines.reduce(
-        (earliest, deadline) =>
-          deadline > current ? Math.min(earliest, deadline) : earliest,
-        Infinity,
-      );
+      const current = Date.now();
+      // A new window snapshot can contain exactly the same deadlines. Avoid
+      // another render unless a boundary actually changed sides.
+      let next = Infinity;
+      for (const deadline of deadlines) {
+        if (deadline > current !== deadline > now) {
+          setNow(current);
+          return;
+        }
+        if (deadline > current) next = Math.min(next, deadline);
+      }
       if (Number.isFinite(next))
         timer = setTimeout(update, Math.min(next - current, 2_147_483_647));
     }
@@ -60,6 +64,6 @@ export function useChatClock(deadlines: readonly number[], enabled: boolean) {
       clearTimeout(timer);
       subscription.remove();
     };
-  }, [deadlines, enabled]);
+  }, [deadlines, enabled, now]);
   return now;
 }

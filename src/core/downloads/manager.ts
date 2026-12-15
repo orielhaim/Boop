@@ -54,24 +54,20 @@ export function createDownloadManager({
   now?: () => number;
   random?: () => number;
 }) {
-  const jobs = new Map<string, DownloadItem>(
-    store
-      .load()
-      .map((job) => [
-        job.id,
-        { ...job, speed: 0, verifying: false } satisfies DownloadItem,
-      ]),
-  );
-  const recovered = new Set(
-    [...jobs.values()]
-      .filter((job) => job.kind === "provider" && job.state === "active")
-      .map((job) => job.id),
-  );
-  for (const job of jobs.values()) {
-    if (job.kind === "provider" && !transport.available?.(job)) {
-      job.state = "failed";
-      job.issue = "unavailable";
+  const jobs = new Map<string, DownloadItem>();
+  const recovered = new Set<string>();
+  let order = 0;
+  for (const row of store.load()) {
+    const job: DownloadItem = { ...row, speed: 0, verifying: false };
+    if (job.kind === "provider") {
+      if (job.state === "active") recovered.add(job.id);
+      if (!transport.available?.(job)) {
+        job.state = "failed";
+        job.issue = "unavailable";
+      }
     }
+    jobs.set(job.id, job);
+    order = Math.max(order, job.order);
   }
   const listeners = new Set<() => void>();
   const playback = new Map<string, Set<() => Promise<void>>>();
@@ -81,17 +77,12 @@ export function createDownloadManager({
     { abort: AbortController; started: Promise<void>; done: Promise<void> }
   >();
   const commands = new Map<string, Promise<void>>();
-  const read = () =>
-    [...jobs.values()].sort(
-      (a, b) => a.order - b.order || a.createdAt - b.createdAt,
-    );
+  const byOrder = (a: DownloadItem, b: DownloadItem) =>
+    a.order - b.order || a.createdAt - b.createdAt;
+  const read = () => [...jobs.values()].sort(byOrder);
   let snapshot = read();
   let layout = snapshot;
   let indicator = summarize();
-  let order = snapshot.reduce(
-    (maximum, job) => Math.max(maximum, job.order),
-    0,
-  );
   let phase: "stopped" | "recovering" | "ready" = "stopped";
   let wasEligible = false;
   let lifecycle = 0;
@@ -99,6 +90,7 @@ export function createDownloadManager({
   let marmotClosing = false;
   let discovery: Promise<void> | undefined;
   let recovery: Promise<void> | undefined;
+  let verifyingFiles = false;
   let clearing: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let progressTimer: ReturnType<typeof setTimeout> | undefined;
@@ -123,18 +115,25 @@ export function createDownloadManager({
   }
 
   function summarize(): { selected: DownloadItem | undefined; count: number } {
-    const pending = snapshot.filter(isPending);
-    const runnable = pending.filter((job) => job.state !== "paused");
-    const active = runnable.filter((job) => job.state === "active");
-    return {
-      selected:
-        active.find(
-          (job) => job.nativeState === "downloading" || job.verifying,
-        ) ??
-        active[0] ??
-        runnable[0],
-      count: runnable.length ? pending.length : 0,
-    };
+    let count = 0;
+    let selected: DownloadItem | undefined;
+    let priority = 0;
+    for (const job of snapshot) {
+      if (!isPending(job)) continue;
+      count++;
+      if (job.state === "paused") continue;
+      const rank =
+        job.state !== "active"
+          ? 1
+          : job.nativeState === "downloading" || job.verifying
+            ? 3
+            : 2;
+      if (rank > priority) {
+        priority = rank;
+        selected = job;
+      }
+    }
+    return { selected, count: selected ? count : 0 };
   }
 
   function publish() {
@@ -221,13 +220,22 @@ export function createDownloadManager({
     const capacity = online
       ? Math.max(0, (metered ? 1 : concurrency) - running.size)
       : 0;
+    const instant = now();
+    const occupied = new Set([...running.keys(), ...commands.keys()]);
+    let deadline = Infinity;
+    const candidates = [];
+    for (const job of jobs.values()) {
+      if (job.expiresAt !== null && job.expiresAt > instant)
+        deadline = Math.min(deadline, job.expiresAt);
+      if (!canReorder(job) && !occupied.has(job.id)) continue;
+      if (allowed(job) && usable(job) && transferAvailable(job))
+        candidates.push(job);
+    }
     const { ready, wakeAt } = selectDownloads(
-      read().filter(
-        (job) => allowed(job) && usable(job) && transferAvailable(job),
-      ),
-      new Set([...running.keys(), ...commands.keys()]),
+      candidates.sort(byOrder),
+      occupied,
       capacity,
-      now(),
+      instant,
       playbackPriority,
     );
     for (const job of ready) {
@@ -238,13 +246,7 @@ export function createDownloadManager({
         publish();
       }
     }
-    const deadline = read().reduce(
-      (minimum, job) =>
-        job.expiresAt !== null && job.expiresAt > now()
-          ? Math.min(minimum, job.expiresAt)
-          : minimum,
-      wakeAt,
-    );
+    deadline = Math.min(deadline, wakeAt);
     if (Number.isFinite(deadline))
       timer = setTimeout(
         () => void reconcile(),
@@ -521,10 +523,15 @@ export function createDownloadManager({
     return command;
   }
 
-  function reconcile(): Promise<void> {
-    if (recovery) return recovery;
+  function reconcile(verifyFiles = false): Promise<void> {
+    if (recovery) {
+      if (verifyFiles && !verifyingFiles)
+        return recovery.then(() => reconcile(true));
+      return recovery;
+    }
     if (!eligible() || phase === "stopped" || clearing)
       return Promise.resolve();
+    verifyingFiles = verifyFiles;
     const generation = lifecycle;
     const currentSession = () =>
       runningSession() && eligible() && generation === lifecycle;
@@ -553,6 +560,15 @@ export function createDownloadManager({
           await control(job.id, "remove").catch(() => undefined);
         } else if (job.intent) {
           await control(job.id, job.intent).catch(() => undefined);
+        } else if (
+          job.state === "completed" &&
+          job.kind === "http" &&
+          !verifyFiles
+        ) {
+          // An open verifies the local bytes before handing them off. Full
+          // library verification belongs to a requested refresh, never to a
+          // foreground transition or a queue retry deadline.
+          continue;
         } else if (
           !running.has(job.id) &&
           (recovering || job.state === "active" || job.state === "completed")
@@ -779,7 +795,7 @@ export function createDownloadManager({
       void reconcile();
     },
     sync,
-    reconcile,
+    reconcile: () => reconcile(true),
     setReordering(value: boolean) {
       reordering = value;
       if (!value) pump();

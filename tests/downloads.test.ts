@@ -517,6 +517,7 @@ function fixture(sqlite: Database) {
   const key = new Uint8Array(32).fill(7);
   const store = downloadStore(db, "account", key, nonce);
   const calls: string[] = [];
+  const controls: string[] = [];
   const statuses = new Map<string, string>();
   const held = new Map<
     string,
@@ -548,6 +549,7 @@ function fixture(sqlite: Database) {
         async control(item, action) {
           if (item.kind !== "marmot") throw new Error("Unexpected transport");
           const name = item.target[1];
+          controls.push(`${name}:${action}`);
           if (statuses.get(name) === "ready" && action !== "remove") return;
           statuses.set(name, action === "remove" ? "removed" : "cancelled");
         },
@@ -579,6 +581,7 @@ function fixture(sqlite: Database) {
     key,
     nonce,
     calls,
+    controls,
     statuses,
     held,
     create,
@@ -847,6 +850,119 @@ test("chat mounting requests no bytes, leaving chat keeps the transfer, and reop
   stop();
 });
 
+test("shared media removal waits for its handoff lease to be deleted", async () => {
+  using sqlite = new Database(":memory:");
+  const f = fixture(sqlite);
+  const manager = f.create();
+  const stop = manager.start();
+  const attachment = source("leased");
+  const lease = {
+    path: "/private/handoff/lease/file.jpg",
+    lease: "lease",
+    name: "file.jpg",
+    type: "image/jpeg",
+  };
+  const opened = Promise.withResolvers<typeof lease | null>();
+  const released = Promise.withResolvers<void>();
+  let releaseStarted = false;
+  const presentation = createAttachmentPresentation(
+    {
+      retainedAttachmentBytes: async () => 400,
+      openAttachment: () => opened.promise,
+      releaseAttachment: async () => {
+        releaseStarted = true;
+        await released.promise;
+      },
+    },
+    manager,
+    () => attachment,
+    () => true,
+  );
+  const states: string[] = [];
+  const unsubscribe = presentation.subscribe(attachment.target, () => {
+    states.push(presentation.state(id("leased")).kind);
+  });
+  try {
+    await tick();
+    presentation.prepare(id("leased"));
+    await tick();
+    expect(presentation.state(id("leased")).kind).toBe("preparing");
+
+    const removing = manager.removeRetainedMarmot(attachment);
+    await tick();
+    expect(f.controls).toEqual([]);
+    expect(presentation.hasLocalFile(attachment.target)).toBe(false);
+
+    opened.resolve(lease);
+    await tick();
+    expect(releaseStarted).toBe(true);
+    expect(f.controls).toEqual([]);
+    expect(states).not.toContain("local");
+
+    released.resolve();
+    await removing;
+    expect(f.controls).toEqual(["leased:remove"]);
+    expect(presentation.state(id("leased")).kind).toBe("remote");
+  } finally {
+    released.resolve();
+    unsubscribe();
+    presentation.stop();
+    stop();
+  }
+});
+
+test("removing retained content waits for an active export and blocks new opens", async () => {
+  using sqlite = new Database(":memory:");
+  const f = fixture(sqlite);
+  const manager = f.create();
+  const stop = manager.start();
+  const attachment = source("export");
+  const exported = Promise.withResolvers<void>();
+  const consuming = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const presentation = createAttachmentPresentation(
+    {
+      retainedAttachmentBytes: async () => 400,
+      openAttachment: async () => {
+        order.push("opened");
+        return {
+          path: "/handoff/name",
+          name: "name",
+          type: "image/jpeg",
+          lease: "export",
+        };
+      },
+      releaseAttachment: async () => {
+        order.push("released");
+      },
+    },
+    manager,
+    () => attachment,
+    () => true,
+  );
+  try {
+    const use = presentation.useLocalFile(attachment.target, async () => {
+      consuming.resolve();
+      await exported.promise;
+      order.push("consumed");
+    });
+    await consuming.promise;
+    const removing = manager.removeRetainedMarmot(attachment);
+    await tick();
+    expect(f.controls).toEqual([]);
+    await expect(
+      presentation.useLocalFile(attachment.target, async () => {}),
+    ).rejects.toThrow("MediaUnavailable");
+    exported.resolve();
+    await Promise.all([use, removing]);
+    expect(order).toEqual(["opened", "consumed", "released"]);
+    expect(f.controls).toEqual(["export:remove"]);
+  } finally {
+    exported.resolve();
+    stop();
+  }
+});
+
 test("an observed download completion is immediately available while retained checks are pending", async () => {
   using sqlite = new Database(":memory:");
   const f = fixture(sqlite);
@@ -1043,6 +1159,81 @@ test("storage clear stops active work before clearing retained files and deletes
   expect(f.store.load()).toEqual([]);
   expect(manager.snapshot()).toEqual([]);
   stop();
+});
+
+test("a retained Blossom history never delays recovery of queued jobs or bypasses verification on open", async () => {
+  using sqlite = new Database(":memory:");
+  const { store } = fixture(sqlite);
+  const http: BlossomDownload = {
+    kind: "http",
+    artifact: "blossom",
+    hash: "e".repeat(64),
+    expectedSize: 100,
+    total: 100,
+    name: "saved.bin",
+    type: "application/octet-stream",
+    urls: [],
+    authors: [],
+    expiresAt: null,
+  };
+  const completed = {
+    ...http,
+    id: sourceId(http),
+    state: "completed",
+    received: 100,
+    retries: 0,
+    retryAt: 0,
+    order: 1,
+    createdAt: 1,
+    changedAt: 1,
+  } as const;
+  store.save([completed]);
+  const check = Promise.withResolvers<string>();
+  const calls: string[] = [];
+  const manager = createDownloadManager({
+    store,
+    eligible: () => true,
+    authorized: () => true,
+    transport: {
+      async recover(items) {
+        calls.push("recover:" + items.length);
+      },
+      async status(item) {
+        if (item.kind !== "http") return "unavailable";
+        calls.push("verify");
+        return check.promise;
+      },
+      async open() {
+        calls.push("open");
+        throw new Error("MediaUnavailable");
+      },
+      async transfer() {
+        calls.push("transfer");
+        return "ready";
+      },
+      async control() {},
+    },
+  });
+  const stop = manager.start();
+  try {
+    manager.enqueue(source("queued"));
+    await tick();
+    expect(calls).toEqual(["recover:2", "transfer"]);
+    await expect(
+      manager.open(completed.id, async () => {
+        throw new Error("unverified file escaped");
+      }),
+    ).rejects.toThrow("MediaUnavailable");
+    const validation = manager.reconcile();
+    await tick();
+    expect(calls).toEqual(["recover:2", "transfer", "open", "verify"]);
+    check.resolve("unavailable");
+    await validation;
+    expect(manager.get(completed.id)).toBeUndefined();
+  } finally {
+    check.resolve("unavailable");
+    stop();
+  }
 });
 
 test("startup restarts retained Blossom work in foreground and recovers completed files", async () => {

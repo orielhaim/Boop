@@ -24,6 +24,7 @@ import { nextTabTravel, type TabFrame } from "./tab-travel";
 
 export function DirectionalTabs({
   active,
+  focused,
   order,
   warmRoutes,
   style,
@@ -32,6 +33,7 @@ export function DirectionalTabs({
   progress,
 }: {
   active: string | undefined;
+  focused: boolean;
   order: string[];
   warmRoutes: readonly string[];
   style: ViewStyle;
@@ -142,7 +144,7 @@ export function DirectionalTabs({
         <TabScene
           key={descriptor.route.key}
           name={name}
-          focused={isFocused}
+          focused={focused && isFocused}
           frame={frame}
           progress={progress}
           markReady={markReady}
@@ -151,7 +153,7 @@ export function DirectionalTabs({
         </TabScene>
       );
     },
-    [frame, markReady, order, progress, warm, warmRoutes],
+    [focused, frame, markReady, order, progress, warm, warmRoutes],
   );
 
   return (

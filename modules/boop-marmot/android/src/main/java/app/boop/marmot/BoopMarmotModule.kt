@@ -1475,14 +1475,12 @@ class BoopMarmotModule : Module() {
       withSession { it.kit.editLocalMessageWithClientToken(it.account, group, originalToken, content, editToken).messageIdHex }
     }
     defineSharedMedia()
-    AsyncFunction("searchConversation") Coroutine { group: String, text: String? ->
+    AsyncFunction("searchConversation") Coroutine { group: String, text: String, before: Double?, id: String? ->
       withSession {
         val query = TimelineMessageQueryFfi(group, text, null, null, null,
-          attachmentType = 0u, cursorGroupId = null, before = null,
-          beforeMessageId = null, after = null, afterMessageId = null, limit = 40u)
-        mapOf("rows" to it.kit.timelineMessages(it.account, query).messages.filterNot { row -> row.deleted }.map { row ->
-          mapOf("id" to row.messageIdHex, "sender" to row.sender, "text" to row.plaintext, "sentAt" to row.timelineAt.toDouble())
-        }, "next" to null)
+          attachmentType = 0u, cursorGroupId = null, before = before?.toULong(),
+          beforeMessageId = id, after = null, afterMessageId = null, limit = 40u)
+        conversationSearchPage(it.kit.timelineMessages(it.account, query))
       }
     }
     AsyncFunction("releaseAttachmentHistoryCursor") Coroutine { token: String ->
@@ -1698,77 +1696,6 @@ class BoopMarmotModule : Module() {
         ""
       }
     }
-    AsyncFunction("discardMediaDraft") Coroutine { group: String ->
-      withSession { active ->
-        var idsToRemove: Set<String>? = null
-        retryDraftEdit {
-          active.kit.selectedMessageDraft(active.account, group).use { selected ->
-            val draft = selected.draft ?: return@use
-            val ids = idsToRemove ?: draft.mediaAttachments.map { it.id }.toSet().also { idsToRemove = it }
-            val removed = draft.mediaAttachments.filter { it.id in ids }.map { MessageDraftAttachmentInputFfi.Removed(it.id) }
-            if (removed.isNotEmpty()) {
-              active.kit.saveMessageDraftInputsIfRevision(active.account, selected.revision, draft.content, draft.replyToMessageIdHex, removed).destroy()
-            }
-          }
-        }
-      }
-    }
-    AsyncFunction("sendLegacyMediaDraft") Coroutine { account: String, group: String, draftToken: String, token: String, server: String ->
-      withSession(account) { active ->
-        when (val status = active.kit.localSendStatus(active.account, group, token)) {
-          is LocalSendStatusFfi.Completed -> return@withSession mapOf("id" to status.summary.messageIds.firstOrNull().orEmpty(), "blobs" to emptyList<Any>())
-          LocalSendStatusFfi.Queued, LocalSendStatusFfi.EngineOwned -> return@withSession mapOf("id" to "", "blobs" to emptyList<Any>())
-          LocalSendStatusFfi.Rejected -> throw problem("MediaSendNotAccepted")
-          null -> Unit
-        }
-        if (active.kit.groupDetails(active.account, group).group.encryptedMedia.version != EncryptedMediaVersionFfi.V2) throw problem("MediaNotConfigured")
-        val selected = active.kit.selectedMessageDraft(active.account, group)
-        val draftFiles = selected.draft?.mediaAttachments.orEmpty()
-        if (!matchesDraftBatch(draftToken, draftFiles)) {
-          selected.destroy()
-          throw problem("MediaDraftPending")
-        }
-        MediaFileTransferControlFfi().use { control ->
-          registerUpload(active, token, control)
-          try {
-            coroutineScope {
-              val total = draftFiles.sumOf { it.plaintextSize.toLong() } * 3.0
-              val progress = launch {
-                while (isActive) {
-                  sendEvent("attachmentProgress", mapOf("transfer" to token, "received" to control.processedBytes().toDouble(),
-                    "total" to total, "state" to "uploading"))
-                  delay(250)
-                }
-              }
-              try {
-                val uploaded = active.kit.uploadMessageDraftAttachments(active.account, selected.revision, draftFiles.map { it.id }, server, control)
-                if (control.isCancelled()) throw problem("MediaCancelled")
-                val metadata = draftFiles.mapIndexed { index, item ->
-                  mediaMetadata(index, item.plaintextSize, item.durationSeconds, item.waveformSamples, item.id.substringAfterLast(":"))
-                }
-                val id = active.kit.sendMessageDraftWithClientToken(
-                  active.account, selected.revision, uploaded.attachments.map { it.reference }, metadata, token,
-                ).messageIdHex
-                mapOf("id" to id, "blobs" to uploaded.attachments.mapNotNull { item ->
-                  item.reference.locators.firstOrNull()?.let { locator ->
-                    mapOf("url" to locator.value, "hash" to item.reference.ciphertextSha256, "size" to item.encryptedSizeBytes.toDouble())
-                  }
-                })
-              } catch (error: MarmotKitException.Runtime) {
-                if (control.isCancelled()) throw problem("MediaCancelled")
-                if (error.details == "media upload timed out" ||
-                  error.details.startsWith("blob store request failed: upload failed for all Blossom servers:"))
-                  throw problem("UploadEndpointFailed")
-                throw error
-              } finally { progress.cancelAndJoin() }
-            }
-          } finally {
-            synchronized(uploads) { uploads.remove(token) }
-            selected.destroy()
-          }
-        }
-      }
-    }
     AsyncFunction("cancelUpload") Coroutine { token: String ->
       synchronized(uploads) { uploads[token]?.also { it.cancel() } != null }
     }
@@ -1885,11 +1812,6 @@ class BoopMarmotModule : Module() {
       !Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}").matches(operation) ||
       !Regex("[0-9]+\\.stage").matches(file.name)) throw problem("InvalidMediaPath")
   }
-
-  private fun matchesDraftBatch(token: String, draft: List<SelectedMessageDraftAttachmentFfi>) =
-    draft.isNotEmpty() && draft.withIndex().all { (index, item) ->
-      item.fileBacked && item.id.startsWith("$token:${draft.size}:$index:")
-    }
 
   private suspend fun install(owner: Session, id: String, window: NativeWindow): Document {
     try {

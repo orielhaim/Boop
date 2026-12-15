@@ -5,6 +5,27 @@ import kotlinx.coroutines.Job
 
 internal typealias Document = Map<String, Any?>
 
+// The SDK timeline includes custom events. Search exposes only readable chat
+// text, never a call announcement, location payload or Open Later envelope.
+internal fun conversationSearchPage(page: TimelinePageFfi): Document {
+  val now = (System.currentTimeMillis() / 1000).toULong()
+  val rows = page.messages.asReversed().mapNotNull { row ->
+    if (row.deleted || row.invalidationStatus != null ||
+        row.retentionExpiresAt?.let { it <= now } == true) return@mapNotNull null
+    val text = when (row.kind) {
+      9uL, 1111uL -> row.plaintext
+      else -> row.poll?.question ?: return@mapNotNull null
+    }
+    mapOf("id" to row.messageIdHex, "sender" to row.sender, "text" to text,
+      "sentAt" to row.timelineAt.toDouble(), "expiresAt" to row.retentionExpiresAt?.toDouble())
+  }
+  // The cursor belongs to the raw page, even if all its hits were excluded.
+  val next = page.messages.firstOrNull()?.takeIf { page.hasMoreBefore }?.let {
+    mapOf("at" to it.timelineAt.toDouble(), "id" to it.messageIdHex)
+  }
+  return mapOf("rows" to rows, "next" to next)
+}
+
 internal fun attachmentDocument(row: TimelineMessageRecordFfi, media: MediaAttachmentOutcomeFfi): Document =
   when (media) {
     is MediaAttachmentOutcomeFfi.Rejected -> mapOf(
@@ -333,13 +354,7 @@ private fun project(snapshot: ConversationWindowSnapshotFfi): Document = mapOf(
   "firstUnread" to snapshot.readState.firstUnreadMessageIdHex,
   "atTail" to (snapshot.anchor.kind == ConversationAnchorKindFfi.LATEST || snapshot.anchor.kind == ConversationAnchorKindFfi.EMPTY),
   "draft" to snapshot.draft.draft?.let { draft ->
-    mapOf("text" to draft.content, "replyTo" to draft.replyToMessageIdHex, "attachments" to draft.mediaAttachments.map { item ->
-      mapOf("id" to item.id, "size" to item.plaintextSize.toDouble(),
-        "name" to item.fileName, "type" to item.mediaType,
-        "dimensions" to item.dim, "thumbhash" to item.thumbhash,
-        "duration" to item.durationSeconds,
-        "waveform" to item.waveformSamples.take(64).map { kotlin.math.round(it.coerceIn(0.0, 1.0) * 31).toInt() })
-    })
+    mapOf("text" to draft.content, "replyTo" to draft.replyToMessageIdHex)
   },
   "identities" to snapshot.identities.map {
     mapOf("id" to it.accountIdHex, "name" to it.displayName, "avatarAsset" to it.avatarAsset?.document())

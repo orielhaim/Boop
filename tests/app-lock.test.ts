@@ -45,6 +45,23 @@ function device() {
   };
 }
 
+test("late secret results stay revoked after leaving and returning, even with App Lock off", async () => {
+  const lock = device().launch();
+  const exportKey = Promise.withResolvers<string>();
+  const live = lock.foregroundGuard();
+  const display = exportKey.promise.then((value) =>
+    live() ? value : undefined,
+  );
+  expect(live()).toBe(true);
+  lock.setActive(false);
+  const inactive = lock.foregroundGuard();
+  lock.setActive(true);
+  exportKey.resolve("test-only");
+  expect(await display).toBeUndefined();
+  expect(inactive()).toBe(false);
+  expect(lock.foregroundGuard()()).toBe(true);
+});
+
 test("enable requires successful authentication and the next process starts locked", async () => {
   const native = device();
   const lock = native.launch();

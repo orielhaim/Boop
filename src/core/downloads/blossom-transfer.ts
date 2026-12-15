@@ -36,8 +36,8 @@ export function createBlossomDownloads(
   configured: () => string[],
   discoverServers: (author: string) => Promise<string[]>,
 ): DownloadTransport<BlossomDownload> {
-  const root = new Directory(Paths.document, "blossom-downloads");
-  const directory = new Directory(root, scope);
+  if (!/^[a-f0-9]{64}$/u.test(scope)) throw new Error("InvalidBlossomScope");
+  const directory = new Directory(Paths.document, "blossom-downloads", scope);
   const file = (hash: string) => new File(directory, `${hash}.bin`);
   const partial = (hash: string) => new File(directory, `${hash}.bin.download`);
   const verified = new Map<string, { size: number; modified: number | null }>();
@@ -89,22 +89,12 @@ export function createBlossomDownloads(
   return {
     retainedSize: checkedSize,
     async recover(owned) {
-      if (!root.exists) return;
+      if (!directory.exists) return;
       const hashes = new Set(owned.map((source) => source.hash));
-      for (const folder of root.list()) {
-        if (
-          !(folder instanceof Directory) ||
-          !/^[a-f0-9]{64}$/u.test(folder.name)
-        )
-          continue;
-        if (folder.name !== scope) folder.delete();
-        else
-          for (const entry of folder.list()) {
-            const match = /^([a-f0-9]{64})\.bin(?:\.download)?$/u.exec(
-              entry.name,
-            );
-            if (match && !hashes.has(match[1])) entry.delete();
-          }
+      for (const entry of directory.list()) {
+        if (!(entry instanceof File)) continue;
+        const match = /^([a-f0-9]{64})\.bin(?:\.download)?$/u.exec(entry.name);
+        if (match && !hashes.has(match[1])) entry.delete();
       }
     },
     async status(source) {

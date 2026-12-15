@@ -1,4 +1,4 @@
-import { desc, eq, getTableColumns } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
 import * as schema from "./schema";
 
@@ -77,19 +77,15 @@ export function setPreference<TResult>(
     .run();
 }
 
-export function callList<TResult>(db: ReadyDatabase<TResult>) {
+export function callList<TResult>(db: ReadyDatabase<TResult>, peer?: string) {
   return db
-    .select({
-      ...getTableColumns(schema.callHistory),
-      name: schema.contacts.name,
-    })
+    .select()
     .from(schema.callHistory)
-    .leftJoin(
-      schema.contacts,
-      eq(schema.callHistory.peerKey, schema.contacts.publicKey),
+    .where(
+      peer === undefined ? undefined : eq(schema.callHistory.peerKey, peer),
     )
     .orderBy(desc(schema.callHistory.startedAt))
-    .limit(100);
+    .limit(peer === undefined ? 100 : 3);
 }
 
 export function callById<TResult>(db: ReadyDatabase<TResult>, id: string) {
@@ -117,6 +113,7 @@ export function saveCallRecord<TResult>(
       return;
     tx.update(schema.callHistory)
       .set({
+        groupId: prior.groupId ?? entry.groupId,
         invitationIds: [...prior.invitationIds, ...entry.invitationIds].slice(
           -32,
         ),

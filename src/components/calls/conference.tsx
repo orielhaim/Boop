@@ -1,5 +1,5 @@
 import { router } from "expo-router";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -22,7 +22,6 @@ import {
   watchedVideoLimit,
 } from "@/core/calling/conference";
 import type { VideoState } from "@/core/calling/video";
-import { toNpub } from "@/core/identity/keys";
 import { GlassAvatar } from "@/components/glassyui/glass-avatar";
 import { useMarmotWindow } from "@/components/messages/marmot-window";
 import { marmot } from "@/core/marmot/native";
@@ -31,7 +30,8 @@ import {
   useProjectedNames,
   usePublicProfile,
 } from "@/components/people/use-person";
-import { nameOrAddress, useContacts } from "@/db/contacts";
+import { nameOrAddress, useContactDirectory } from "@/db/contacts";
+import { matchesContact } from "@/core/profiles/contact-search";
 import { useLocal } from "@/services/local-context";
 import { VideoTile } from "./video-stage";
 
@@ -69,12 +69,8 @@ export function InvitationStatus({ onPress }: { onPress: () => void }) {
 export function useConferencePeers(video: VideoState | null) {
   const { calling } = useLocal();
   const participants = useStore(calling.store, (state) => state.participants);
-  const contacts = useContacts();
+  const { all: contacts, byKey } = useContactDirectory();
   const profile = useProjectedNames(participants.map(({ key }) => key));
-  const byKey = useMemo(
-    () => new Map(contacts.map((contact) => [contact.publicKey, contact])),
-    [contacts],
-  );
   return {
     byKey,
     contacts,
@@ -144,9 +140,7 @@ export function ConferenceSheet({
   const contacts = candidates.filter(
     (contact) =>
       !privacy.isBlocked(contact.publicKey) &&
-      (!matching ||
-        contact.name.toLocaleLowerCase().includes(matching) ||
-        toNpub(contact.publicKey).startsWith(matching)),
+      matchesContact(contact, matching),
   );
   const unavailable = (key: string) =>
     key === identity.publicKey ||

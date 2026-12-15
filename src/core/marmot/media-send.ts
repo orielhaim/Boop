@@ -1,6 +1,5 @@
 import { marmotErrorCode } from "./errors";
-import type { MarmotConversation, MarmotUpload } from "./native";
-import { videoFile } from "../video/types";
+import type { MarmotUpload } from "./native";
 
 export function localAttachmentUpload(
   uri: string,
@@ -59,52 +58,6 @@ export function mediaUploadArguments(files: readonly MarmotUpload[]) {
       ...(presentation !== undefined && { presentation }),
     }),
   );
-}
-
-export function pendingMediaDraft(draft: MarmotConversation["draft"]) {
-  const files = draft?.attachments;
-  if (!files?.length) return undefined;
-  const first = files[0];
-  const [token, count] = first?.id.split(":") ?? [];
-  if (
-    !first ||
-    !token ||
-    !/^[a-f0-9-]{36}$/i.test(token) ||
-    Number(count) !== files.length ||
-    !files.every((file, index) =>
-      file.id.startsWith(`${token}:${count}:${index}:`),
-    )
-  )
-    return { kind: "incomplete" } as const;
-  const videoFiles = files.flatMap((file) =>
-    file.name && file.type
-      ? [
-          {
-            name: file.name,
-            type: file.type,
-            dimensions: file.dimensions ?? undefined,
-            thumbhash: file.thumbhash ?? undefined,
-            duration: file.duration == null ? undefined : String(file.duration),
-            presentation: file.id.endsWith(":round")
-              ? ("round" as const)
-              : undefined,
-          },
-        ]
-      : [],
-  );
-  return {
-    kind: "ready",
-    token,
-    sizes: files.map(({ size }) => size),
-    ...(videoFiles.length === files.length &&
-      videoFiles.some(({ name, type }) => videoFile(name, type)) && {
-        videoFiles,
-      }),
-    ...(files.length === 1 &&
-      first.id === `${token}:1:0:voice` && {
-        voice: { duration: first.duration, waveform: first.waveform },
-      }),
-  } as const;
 }
 
 export async function sendOnAttachmentServers<Result>({

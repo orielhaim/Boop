@@ -10,20 +10,16 @@ import {
 } from "@/components/ui/list-group";
 import { useTranslationLanguages } from "@/components/settings/translation-languages";
 import { Action, Screen, Search } from "@/components/ui/kit";
-import {
-  toggleExcludedSource,
-  useTranslationPreferences,
-} from "@/core/translation/preferences";
 import { languageCode } from "@/core/translation/service";
 import { namespaces, resolveLanguage } from "@/i18n";
-import { useLocal } from "@/services/local-context";
+import { useLocal, useTranslationPreferences } from "@/services/local-context";
 
 export default function ExcludedLanguages() {
   const { t, i18n } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { db } = useLocal();
+  const { translationPreferences } = useLocal();
   const language = resolveLanguage(i18n.resolvedLanguage);
-  const { excludedSources } = useTranslationPreferences(db, language);
+  const { excludedSources } = useTranslationPreferences();
   const { catalog, error, retry } = useTranslationLanguages();
   const [search, setSearch] = useState("");
   const term = search.trim().toLocaleLowerCase();
@@ -73,7 +69,7 @@ export default function ExcludedLanguages() {
               selectionRole="checkbox"
               onPress={() => {
                 try {
-                  toggleExcludedSource(db, language, code);
+                  translationPreferences.toggleSource(code);
                 } catch {
                   void dialog.show({
                     title: t("translation:saveFailed"),

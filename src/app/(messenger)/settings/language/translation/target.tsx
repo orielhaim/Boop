@@ -12,22 +12,15 @@ import {
 } from "@/components/ui/list-group";
 import { useTranslationLanguages } from "@/components/settings/translation-languages";
 import { Action, Ink, Screen, Search } from "@/components/ui/kit";
-import {
-  setTranslationPreferences,
-  useTranslationPreferences,
-} from "@/core/translation/preferences";
-import { namespaces, resolveLanguage } from "@/i18n";
-import { useLocal } from "@/services/local-context";
+import { namespaces } from "@/i18n";
+import { useLocal, useTranslationPreferences } from "@/services/local-context";
 import { space } from "@/theme";
 
 export default function TranslationTarget() {
   const { t, i18n } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { db } = useLocal();
-  const preferences = useTranslationPreferences(
-    db,
-    resolveLanguage(i18n.resolvedLanguage),
-  );
+  const { translationPreferences } = useLocal();
+  const preferences = useTranslationPreferences();
   const { catalog, downloaded, error, retry } = useTranslationLanguages();
   const [search, setSearch] = useState("");
   const query = search.trim().toLocaleLowerCase();
@@ -88,10 +81,7 @@ export default function TranslationTarget() {
               }
               onPress={() => {
                 try {
-                  setTranslationPreferences(db, {
-                    ...preferences,
-                    target: code,
-                  });
+                  translationPreferences.setTarget(code);
                   router.back();
                 } catch {
                   void dialog.show({

@@ -32,6 +32,7 @@ export const callHistory = sqliteTable(
   {
     id: text().primaryKey().notNull(),
     peerKey: text("peer_key").notNull(),
+    groupId: text("group_id"),
     participantKeys: text("participant_keys", { mode: "json" })
       .$type<string[]>()
       .notNull()
@@ -59,7 +60,26 @@ export const callHistory = sqliteTable(
     endedAt: integer("ended_at"),
     durationSeconds: integer("duration_seconds").notNull().default(0),
   },
-  (table) => [index("call_history_recent").on(table.startedAt)],
+  (table) => [
+    index("call_history_recent").on(table.startedAt),
+    index("call_history_peer_recent").on(table.peerKey, table.startedAt),
+  ],
+);
+
+export const derivedText = sqliteTable(
+  "derived_text",
+  {
+    id: text().primaryKey().notNull(),
+    kind: text({ enum: ["opened", "translation"] }).notNull(),
+    conversation: text().notNull(),
+    message: text().notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    sealed: text().notNull(),
+  },
+  (table) => [
+    index("derived_text_source").on(table.conversation, table.message),
+    index("derived_text_expiry").on(table.expiresAt),
+  ],
 );
 
 export const settings = sqliteTable("settings", {

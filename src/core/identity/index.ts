@@ -12,6 +12,7 @@ import {
   type MarmotRelays,
 } from "../marmot/native";
 import { speechKeySlot } from "../speech/types";
+import { accountImageDirectories } from "../media/files";
 
 const selected = "account.selected";
 const previous = "account.previous";
@@ -21,6 +22,7 @@ const options = {
 };
 const downloadSlot = (account: string) => `boop.downloads.v2.${account}`;
 const outgoingSlot = (account: string) => `boop.outgoing.v1.${account}`;
+const textSlot = (account: string) => `boop.derived-text.v1.${account}`;
 
 export function copyInstallationPreferences(
   source: Database,
@@ -92,6 +94,10 @@ export async function accountOutgoingKey(account: string) {
   return accountStorageKey(outgoingSlot(account));
 }
 
+export async function accountTextKey(account: string) {
+  return accountStorageKey(textSlot(account));
+}
+
 async function accountStorageKey(slot: string) {
   const stored = await SecureStore.getItemAsync(slot, options);
   if (stored !== null) {
@@ -110,12 +116,15 @@ async function accountStorageKey(slot: string) {
 }
 
 export async function removeBoopAccountData(account: string) {
+  for (const directory of Object.values(accountImageDirectories(account))) {
+    if (directory.exists) directory.delete();
+  }
   const stored = await SecureStore.getItemAsync(downloadSlot(account), options);
   if (stored && /^[a-f0-9]{64}$/u.test(stored)) {
     const key = hexToBytes(stored);
     try {
       const scope = bytesToHex(sha256(key));
-      for (const kind of ["torrent-downloads", "blossom-downloads"]) {
+      for (const kind of ["torrent-downloads", "blossom-downloads", "audio"]) {
         const files = new Directory(Paths.document, kind, scope);
         if (files.exists) files.delete();
       }
@@ -125,6 +134,7 @@ export async function removeBoopAccountData(account: string) {
   }
   await Promise.all([
     SecureStore.deleteItemAsync(downloadSlot(account), options),
+    SecureStore.deleteItemAsync(textSlot(account), options),
     SecureStore.deleteItemAsync(speechKeySlot(account), options),
     removeAccountOutgoingFiles(account),
   ]);
@@ -190,12 +200,4 @@ export function accountSigner(
       throw new Error("Account signer cannot be serialized");
     },
   };
-}
-
-export function backupKind(input: string) {
-  const value = input
-    .trim()
-    .replace(/^nostr:/i, "")
-    .toLowerCase();
-  return value.startsWith("ncryptsec1") ? "encrypted" : "raw";
 }

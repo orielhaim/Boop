@@ -15,7 +15,7 @@ import { useDialog } from "@/components/ui/dialog";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import { Action, Ink, layout, Screen } from "@/components/ui/kit";
 import { marmotAccounts } from "@/core/marmot/native";
-import { backupKind } from "@/core/identity";
+import { backupKind, readIdentityBackup } from "@/core/identity/backup";
 import { marmotErrorCode } from "@/core/marmot/errors";
 import { toNpub } from "@/core/identity/keys";
 import { namespaces } from "@/i18n";
@@ -27,6 +27,8 @@ const secretInput = {
   autoCapitalize: "none",
   autoCorrect: false,
   spellCheck: false,
+  autoComplete: "off",
+  importantForAutofill: "no",
   maxLength: 512,
 } as const;
 
@@ -35,7 +37,7 @@ export default function IdentityKeys() {
   const dialog = useDialog();
   const { mode } = useLocalSearchParams<{ mode?: string }>();
   const exporting = mode === "export";
-  const { identity, lock, replaceIdentity } = useLocal();
+  const { identity, lock, isCurrent, replaceIdentity } = useLocal();
   const protection = useId();
   const [protectedWindow, setProtectedWindow] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -110,12 +112,19 @@ export default function IdentityKeys() {
   );
 
   async function perform(action: (live: () => boolean) => Promise<void>) {
-    if (working.current || !protectedWindow) return;
+    if (
+      working.current ||
+      !protectedWindow ||
+      !isCurrent() ||
+      !lock.getState().active ||
+      lock.getState().locked
+    )
+      return;
     working.current = true;
     setBusy(true);
     setStatus("");
     const token = focus.current;
-    const current = () => focus.current === token;
+    const current = () => focus.current === token && isCurrent();
     const live = () =>
       current() &&
       AppState.currentState === "active" &&
@@ -143,7 +152,9 @@ export default function IdentityKeys() {
       return;
     }
     void perform(async (live) => {
+      const foreground = lock.foregroundGuard();
       const level = await Authentication.getEnrolledLevelAsync();
+      if (!live() || !foreground()) return;
       if (level !== Authentication.SecurityLevel.NONE) {
         const confirmed = await lock.confirmSensitive(async () => {
           const result = await Authentication.authenticateAsync({
@@ -155,12 +166,13 @@ export default function IdentityKeys() {
         });
         if (!confirmed) return;
       }
+      const authorized = lock.foregroundGuard();
       await paint();
-      if (!live()) return;
+      if (!live() || !authorized()) return;
       const backup = await marmotAccounts.export(identity.publicKey, password);
+      if (!live() || !authorized()) return;
       setPassword("");
       setConfirmation("");
-      if (!live()) return;
       const file = new File(Paths.cache, `boop-${randomUUID()}.ncryptsec.txt`);
       try {
         file.create();
@@ -187,44 +199,36 @@ export default function IdentityKeys() {
         return result.success;
       });
       if (!confirmed || !live()) return;
+      const authorized = lock.foregroundGuard();
       const key = await marmotAccounts.export(identity.publicKey, null);
-      if (live()) setRawKey(key);
+      if (live() && authorized()) setRawKey(key);
     });
   }
 
   function chooseFile() {
     void perform(async (live) => {
+      setPassword("");
+      setScan(false);
       const picked = await getDocumentAsync({
         type: "*/*",
         copyToCacheDirectory: false,
       });
-      if (picked.canceled) return;
+      if (picked.canceled || !live()) return;
       const asset = picked.assets[0];
       if (!asset) return;
-      const file = new File(asset.uri);
-      const size = asset.size ?? file.size;
-      if (size > 512) throw new Error("invalid-backup");
-      const handle = file.open();
-      try {
-        const bytes = await handle.readBytes(513);
-        try {
-          if (bytes.length === 0 || bytes.length > 512)
-            throw new Error("invalid-backup");
-          if (live())
-            setInput(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-        } finally {
-          bytes.fill(0);
-        }
-      } finally {
-        handle.close();
-      }
+      if ((asset.size ?? 0) > 512) throw new Error("invalid-backup");
+      const foreground = lock.foregroundGuard();
+      const reading = () => live() && foreground();
+      const value = await readIdentityBackup(new File(asset.uri), reading);
+      if (value !== undefined && reading()) setInput(value);
     });
   }
 
   function check() {
     void perform(async (live) => {
+      const foreground = lock.foregroundGuard();
       await paint();
-      if (!live()) return;
+      if (!live() || !foreground()) return;
       const token = randomUUID();
       importToken.current = token;
       setInput("");
@@ -236,6 +240,7 @@ export default function IdentityKeys() {
       );
       if (
         !live() ||
+        !foreground() ||
         importToken.current !== token ||
         publicKey === identity.publicKey
       ) {
@@ -361,7 +366,10 @@ export default function IdentityKeys() {
               compact
               {...secretInput}
               value={input}
-              onChangeText={setInput}
+              onChangeText={(value) => {
+                setPassword("");
+                setInput(value);
+              }}
               label={t("security:backupInput")}
               editable={!busy}
             />
@@ -382,13 +390,12 @@ export default function IdentityKeys() {
               <Action
                 disabled={busy}
                 onPress={() => {
-                  void requestPermission()
-                    .then((result) => {
-                      setScan(result.granted);
-                      if (!result.granted)
-                        setStatus(t("contacts:cameraAccess"));
-                    })
-                    .catch(() => setStatus(t("security:backupFailed")));
+                  void perform(async (live) => {
+                    const result = await requestPermission();
+                    if (!live()) return;
+                    setScan(result.granted);
+                    if (!result.granted) setStatus(t("contacts:cameraAccess"));
+                  });
                 }}
               >
                 {t("contacts:scanTitle")}
@@ -399,8 +406,16 @@ export default function IdentityKeys() {
                 style={{ aspectRatio: 1 }}
                 barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
                 onBarcodeScanned={({ data }) => {
-                  if (data.length > 512) return;
+                  if (
+                    data.length > 512 ||
+                    working.current ||
+                    !isCurrent() ||
+                    !lock.getState().active ||
+                    lock.getState().locked
+                  )
+                    return;
                   setScan(false);
+                  setPassword("");
                   setInput(data);
                 }}
               />

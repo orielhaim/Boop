@@ -18,15 +18,13 @@ export function sweepFiles(directory: Directory, retained: Set<string>) {
       removeMediaFile(entry);
 }
 
-function sweepRetiredOwners(root: Directory, owner: string) {
-  if (!root.exists) return;
-  for (const entry of root.list())
-    if (
-      entry instanceof Directory &&
-      entry.name !== owner &&
-      /^[a-f0-9]{64}$/u.test(entry.name)
-    )
-      removeMediaFile(entry);
+export function accountImageDirectories(owner: string) {
+  if (!/^[a-f0-9]{64}$/u.test(owner)) throw new Error("InvalidAccount");
+  return {
+    cache: new Directory(Paths.document, "avatar-cache", owner),
+    localDirectory: new Directory(Paths.document, "avatar-local", owner),
+    previews: new Directory(Paths.cache, "link-previews", owner),
+  };
 }
 
 const localFilename = /^[a-f0-9-]{36}\.jpg$/u;
@@ -34,14 +32,39 @@ const cacheFilename = /^[a-f0-9]{64}\.jpg$/u;
 const authoredFilename = /^(photo|banner)-[a-f0-9]{64}\.jpg$/u;
 
 export function profileFiles(owner: string) {
-  const cacheRoot = new Directory(Paths.document, "avatar-cache");
-  const localRoot = new Directory(Paths.document, "avatar-local");
-  const cache = new Directory(cacheRoot, owner);
-  const localDirectory = new Directory(localRoot, owner);
+  const { cache, localDirectory, previews } = accountImageDirectories(owner);
+  type CachedImage = { file: File; size: number; accessedAt: number };
+  // Only this account's avatar service writes these named files. Rebuild the
+  // inventory once on activation, then update it as each staged file commits.
+  let inventory: Map<string, CachedImage> | undefined;
+
+  function remember(images: Map<string, CachedImage>, file: File) {
+    const { exists, size, modificationTime } = file.info();
+    if (exists && size) {
+      images.set(file.name, { file, size, accessedAt: modificationTime ?? 0 });
+    } else {
+      images.delete(file.name);
+      if (exists) removeMediaFile(file);
+    }
+  }
+
+  function scanCache(cleanStaging = false) {
+    const images = new Map<string, CachedImage>();
+    if (cache.exists) {
+      for (const file of cache.list()) {
+        if (!(file instanceof File)) continue;
+        if (cacheFilename.test(file.name)) remember(images, file);
+        else if (cleanStaging) removeMediaFile(file);
+      }
+    }
+    return images;
+  }
 
   function lookup(directory: Directory, name: string) {
     const file = new File(directory, name);
-    return file.exists && file.size > 0 ? file.uri : undefined;
+    if (file.exists && file.size > 0) return file.uri;
+    if (directory === cache) inventory?.delete(name);
+    return undefined;
   }
   const disk: AvatarDisk = {
     newId: randomUUID,
@@ -98,31 +121,27 @@ export function profileFiles(owner: string) {
         throw new Error("Invalid avatar cache name");
       const source = new File(cache, staged);
       const destination = new File(cache, name);
-      if (destination.exists) removeMediaFile(source);
-      else source.moveSync(destination);
+      if (destination.exists && destination.size > 0) removeMediaFile(source);
+      else {
+        if (destination.exists) destination.delete();
+        source.moveSync(destination);
+      }
+      if (inventory) remember(inventory, destination);
     },
     pruneCache() {
-      if (!cache.exists) return;
-      const files = cache.list().flatMap((file) =>
-        file instanceof File && cacheFilename.test(file.name)
-          ? [
-              {
-                file,
-                size: file.size,
-                accessedAt: file.modificationTime ?? 0,
-              },
-            ]
-          : [],
-      );
+      inventory ??= scanCache();
       const { evict } = cacheEvictions(
-        files.sort((a, b) => a.accessedAt - b.accessedAt),
+        [...inventory.values()].sort((a, b) => a.accessedAt - b.accessedAt),
         {
           maxBytes: 64 * 1024 * 1024,
           maxEntries: 512,
           expiresBefore: Date.now() - 60 * 86_400_000,
         },
       );
-      for (const { file } of evict) removeMediaFile(file);
+      for (const { file } of evict) {
+        removeMediaFile(file);
+        if (!file.exists) inventory.delete(file.name);
+      }
     },
     removeLocal(name) {
       if (localFilename.test(name))
@@ -130,22 +149,17 @@ export function profileFiles(owner: string) {
     },
     clearCache() {
       if (cache.exists) cache.delete();
+      inventory = new Map();
     },
     sweepLocal(localFiles) {
-      if (cache.exists)
-        for (const entry of cache.list()) {
-          if (entry instanceof File && !cacheFilename.test(entry.name))
-            removeMediaFile(entry);
-        }
+      inventory = scanCache(true);
       if (localDirectory.exists) {
         for (const entry of localDirectory.list())
           if (entry instanceof File && authoredFilename.test(entry.name))
             localFiles.add(entry.name);
         sweepFiles(localDirectory, localFiles);
       }
-      sweepRetiredOwners(cacheRoot, owner);
-      sweepRetiredOwners(localRoot, owner);
     },
   };
-  return { disk, localDirectory };
+  return { disk, localDirectory, previews };
 }

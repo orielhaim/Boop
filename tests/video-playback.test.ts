@@ -6,7 +6,7 @@ import { createVideoController } from "@/core/video/controller";
 import type { SubtitleInput } from "@/core/video/subtitles/tracks";
 import type { VideoSource } from "@/core/video/types";
 
-const clip = (id: string): VideoSource => ({
+const clip = (id: string): Extract<VideoSource, { kind: "local" }> => ({
   kind: "local",
   id,
   title: id,
@@ -293,6 +293,40 @@ test("a late source is released without creating another decoder after a rapid s
   expect(abandoned).toBe(true);
   expect(video.store.getState().current?.source.title).toBe("b");
   expect(actions).toEqual(["load", "play"]);
+  await video.close();
+});
+
+test("a new local import with a colliding resume key replaces the session and resumes position", async () => {
+  const opened: string[] = [];
+  const { video } = fixture(async (source) => {
+    if (source.kind !== "local") throw new Error("Expected local video");
+    opened.push(source.file.path);
+    return {
+      kind: "local",
+      file: source.file,
+      uri: `file://${source.file.path}`,
+      expiresAt: null,
+      async release() {},
+    };
+  });
+  const first = clip("sample-collision");
+  first.file.path = "/cache/video-imports/first.mp4";
+  const second = clip("sample-collision");
+  second.file.path = "/cache/video-imports/second.mp4";
+
+  expect(await video.open(first)).toBe(true);
+  const firstPlayer = video.store.getState().current?.player;
+  if (!firstPlayer) throw new Error("First video did not open");
+  firstPlayer.currentTime = 25;
+
+  expect(await video.open(second)).toBe(true);
+  const secondPlayer = video.store.getState().current?.player;
+  expect(opened).toEqual([
+    "/cache/video-imports/first.mp4",
+    "/cache/video-imports/second.mp4",
+  ]);
+  expect(secondPlayer).not.toBe(firstPlayer);
+  expect(secondPlayer?.currentTime).toBe(12);
   await video.close();
 });
 

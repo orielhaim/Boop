@@ -7,13 +7,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { AppState } from "react-native";
-import { useTranslationPreferences } from "@/core/translation/preferences";
 import {
   type TranslationOutcome,
   viewportMessages,
 } from "@/core/translation/service";
-import { resolveLanguage } from "@/i18n";
-import { useLocal } from "@/services/local-context";
+import { useLocal, useTranslationPreferences } from "@/services/local-context";
 type TranslationMessage = {
   _id: string;
   text: string;
@@ -35,11 +33,10 @@ function subscribeAppState(listener: () => void) {
 export function useMessageTranslations<T extends TranslationMessage>(
   items: T[],
   visibleIds: readonly string[],
-  language: string,
   focused: boolean,
 ) {
-  const { db, translation, lock } = useLocal();
-  const settings = useTranslationPreferences(db, resolveLanguage(language));
+  const { translation, lock } = useLocal();
+  const settings = useTranslationPreferences();
   const revision = useSyncExternalStore(
     translation.subscribe,
     translation.revision,
@@ -109,13 +106,22 @@ export function useMessageTranslations<T extends TranslationMessage>(
       });
     };
     void (async () => {
+      const pending = tasks.filter(({ id, text }) => {
+        const previous = outcomes.get(JSON.stringify([id, text]));
+        return (
+          !previous ||
+          previous.kind === "failed" ||
+          previous.kind === "unavailable"
+        );
+      });
+      if (!pending.length) return;
       const cached = new Map(
         translation
-          .cached(tasks, settings.target, excludedSources)
+          .cached(pending, settings.target, excludedSources)
           .map((row) => [row.messageId, row.translatedText]),
       );
       const hits = new Map<string, TranslationOutcome>();
-      for (const { id, text } of tasks) {
+      for (const { id, text } of pending) {
         const cachedText = cached.get(id);
         if (cachedText)
           hits.set(JSON.stringify([id, text]), {
@@ -124,17 +130,10 @@ export function useMessageTranslations<T extends TranslationMessage>(
           });
       }
       store(hits);
-      for (const task of tasks) {
+      for (const task of pending) {
         const key = JSON.stringify([task.id, task.text]);
         if (signal.aborted) break;
-        const previous = outcomes.get(key);
-        if (
-          hits.has(key) ||
-          (previous &&
-            previous.kind !== "failed" &&
-            previous.kind !== "unavailable")
-        )
-          continue;
+        if (hits.has(key)) continue;
         const result = await translation.translate(task, settings.target, {
           signal,
           excludedSources,

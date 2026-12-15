@@ -36,6 +36,10 @@ type Entry = {
   unsubscribe?: () => void;
   job?: DownloadItem;
   openAfterDownload: boolean;
+  access?: {
+    retire(): Promise<void>;
+    opening?: ReturnType<NativeMedia["openAttachment"]>;
+  };
 };
 const checking: State = { kind: "checking" };
 const isLocal = (state: State) =>
@@ -47,7 +51,13 @@ export function createAttachmentPresentation(
   native: NativeMedia,
   downloads: Pick<
     DownloadManager,
-    "get" | "subscribe" | "enqueue" | "resume" | "cancel" | "reconcile"
+    | "get"
+    | "subscribe"
+    | "enqueue"
+    | "resume"
+    | "cancel"
+    | "reconcile"
+    | "holdForPlayback"
   >,
   sourceFor: (target: AttachmentTarget) => MarmotDownload | undefined,
   interactive: () => boolean,
@@ -64,6 +74,11 @@ export function createAttachmentPresentation(
 
   function set(entry: Entry, state: State) {
     const availabilityChanged = isLocal(entry.state) !== isLocal(state);
+    if (!isLocal(state) && entry.access) {
+      const access = entry.access;
+      entry.access = undefined;
+      void access.retire().catch(() => undefined);
+    }
     entry.state = state;
     for (const notify of entry.listeners) notify();
     if (availabilityChanged) {
@@ -72,24 +87,60 @@ export function createAttachmentPresentation(
     }
   }
 
-  function release(lease: Lease) {
-    void native.releaseAttachment(lease.lease).catch(() => undefined);
-  }
-
   function dispose(entry: Entry) {
     entry.unsubscribe?.();
-    if (entry.state.kind === "local") release(entry.state.lease);
     set(entry, checking);
+  }
+
+  // All presentations share the manager's removal barrier, including a chat
+  // underneath Shared Media. Retire synchronously so a late native open can
+  // only release its file, never publish it after removal.
+  function hold(entry: Entry) {
+    if (entry.access) return entry.access;
+    const source = sourceFor(entry.target);
+    if (!source) return;
+    let retiring: Promise<void> | undefined;
+    const access: NonNullable<Entry["access"]> = {
+      retire() {
+        if (retiring) return retiring;
+        const opening = access.opening;
+        const current = entry.access === access;
+        const lease =
+          entry.state.kind === "local" ? entry.state.lease : undefined;
+        if (current) {
+          entry.access = undefined;
+          entry.openAfterDownload = false;
+          set(entry, { kind: "remote" });
+        }
+        const release = (file: Lease | null | undefined) =>
+          file ? native.releaseAttachment(file.lease) : Promise.resolve();
+        retiring = (
+          lease
+            ? release(lease)
+            : (opening?.then(release, () => undefined) ?? Promise.resolve())
+        ).finally(unpin);
+        return retiring;
+      },
+    };
+    const unpin = downloads.holdForPlayback(source, access.retire);
+    if (!unpin) return;
+    entry.access = access;
+    return access;
   }
 
   function prepare(entry: Entry) {
     if (!interactive() || !allowed(entry) || entry.state.kind !== "cached")
       return;
+    const access = hold(entry);
+    if (!access) return;
+    const opening = native.openAttachment(...entry.target);
+    access.opening = opening;
     set(entry, { kind: "preparing" });
-    void native.openAttachment(...entry.target).then(
+    void opening.then(
       (lease) => {
-        if (!allowed(entry) || entry.state.kind !== "preparing") {
-          if (lease) release(lease);
+        if (entry.access !== access) return;
+        if (!allowed(entry)) {
+          set(entry, checking);
           return;
         }
         if (!lease && entry.job?.state === "completed")
@@ -97,13 +148,17 @@ export function createAttachmentPresentation(
         set(entry, lease ? { kind: "local", lease } : { kind: "remote" });
       },
       () => {
-        if (allowed(entry) && entry.state.kind === "preparing")
-          set(entry, { kind: "failed" });
+        if (entry.access === access) set(entry, { kind: "failed" });
       },
     );
   }
 
   function confirmLocal(entry: Entry) {
+    if (interactive() && !hold(entry)) {
+      entry.openAfterDownload = false;
+      set(entry, { kind: "remote" });
+      return;
+    }
     set(entry, { kind: "cached" });
     if (entry.openAfterDownload) prepare(entry);
     entry.openAfterDownload = false;
@@ -138,7 +193,6 @@ export function createAttachmentPresentation(
     const before = entry.job;
     entry.job = job;
     if (!job) {
-      if (entry.state.kind === "local") release(entry.state.lease);
       set(entry, { kind: "remote" });
       return;
     }
@@ -189,7 +243,8 @@ export function createAttachmentPresentation(
         if (created.state === checking) {
           const retained = retainedAtDiscovery?.(target);
           if (retained === undefined) checkLocal(created);
-          else set(created, { kind: retained ? "cached" : "remote" });
+          else if (retained) confirmLocal(created);
+          else set(created, { kind: "remote" });
         }
       }
       entry.listeners.add(notify);
@@ -208,11 +263,7 @@ export function createAttachmentPresentation(
     },
     download(key: string, openAfterDownload = true) {
       const entry = entries.get(key);
-      if (
-        !entry ||
-        entry.state.kind === "local" ||
-        entry.state.kind === "cached"
-      )
+      if (!entry || isLocal(entry.state) || entry.state.kind === "downloading")
         return;
       const source = authorize(entry.target);
       if (!source) return;
@@ -233,19 +284,31 @@ export function createAttachmentPresentation(
       target: AttachmentTarget,
       consume: (lease: Lease) => Promise<void>,
     ) {
-      if (!authorize(target)) return;
-      const lease = await native.openAttachment(...target);
-      if (!lease) throw new Error("MediaUnavailable");
+      const source = authorize(target);
+      if (!source) return;
+      let removed = false;
+      const done = Promise.withResolvers<void>();
+      const unpin = downloads.holdForPlayback(source, () => {
+        removed = true;
+        return done.promise;
+      });
+      if (!unpin) throw new Error("MediaUnavailable");
       try {
-        if (authorize(target)) await consume(lease);
+        const lease = await native.openAttachment(...target);
+        if (!lease) throw new Error("MediaUnavailable");
+        try {
+          if (!removed && authorize(target)) await consume(lease);
+        } finally {
+          await native.releaseAttachment(lease.lease);
+        }
       } finally {
-        release(lease);
+        unpin();
+        done.resolve();
       }
     },
     reconcile() {
       for (const [key, entry] of entries) {
         if (!allowed(entry)) {
-          if (entry.state.kind === "local") release(entry.state.lease);
           entry.job = undefined;
           entry.openAfterDownload = false;
           if (entry.state !== checking) set(entry, checking);
@@ -254,13 +317,6 @@ export function createAttachmentPresentation(
           if (entry.state === checking) checkLocal(entry);
         }
       }
-    },
-    invalidateLocal(target: AttachmentTarget) {
-      const entry = entries.get(attachmentKey(target));
-      if (!entry) return;
-      if (entry.state.kind === "local") release(entry.state.lease);
-      entry.openAfterDownload = false;
-      set(entry, { kind: "remote" });
     },
     stop() {
       for (const entry of entries.values()) dispose(entry);

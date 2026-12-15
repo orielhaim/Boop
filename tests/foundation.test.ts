@@ -17,10 +17,10 @@ test("fresh baseline keeps application state and enforces contact uniqueness", (
   using db = new Database(":memory:");
   initializeTestDatabase(db);
   initializeTestDatabase(db);
-  expect(db.query("PRAGMA user_version").values()).toEqual([[6]]);
+  expect(db.query("PRAGMA user_version").values()).toEqual([[7]]);
   expect(
     db.query("SELECT count(*) FROM __drizzle_migrations").values(),
-  ).toEqual([[2]]);
+  ).toEqual([[3]]);
   expect(
     db
       .query(
@@ -31,6 +31,7 @@ test("fresh baseline keeps application state and enforces contact uniqueness", (
   ).toEqual([
     "call_history",
     "contacts",
+    "derived_text",
     "downloads",
     "link_preview_cache",
     "outgoing_messages",
@@ -66,7 +67,7 @@ test("queries local call history and preferences", () => {
     })
     .run();
   expect(callList(db).all()[0]).toMatchObject({
-    name: "Alice",
+    peerKey,
     outcome: "missed",
   });
   setPreference(db, "theme", "dark");

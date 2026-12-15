@@ -1073,15 +1073,31 @@ export function trysteroMedia(
       hasAudio = true;
 
       let sampling = false;
-      const meter = setInterval(() => {
+      let meterRevision = 0;
+      let meter: ReturnType<typeof setInterval> | undefined;
+      const stopMeter = () => {
+        if (meter === undefined) return;
+        clearInterval(meter);
+        meter = undefined;
+        meterRevision++;
+        sampling = false;
+      };
+      const sample = () => {
         const online = members();
         if (sampling || online.length < 2 || AppState.currentState !== "active")
           return;
         sampling = true;
+        const revision = meterRevision;
         void Promise.all(
           online.map(async (link) => {
             const stats = await link.connection.getStats().catch(() => null);
-            if (!isMember(link.id)) return false;
+            if (
+              revision !== meterRevision ||
+              AppState.currentState !== "active" ||
+              closed ||
+              !isMember(link.id)
+            )
+              return false;
             for (const value of stats?.values() ?? []) {
               if (
                 value.type === "inbound-rtp" &&
@@ -1100,13 +1116,35 @@ export function trysteroMedia(
           }),
         )
           .then((changes) => {
-            if (changes.some(Boolean) && !closed) showParticipants();
+            if (
+              revision === meterRevision &&
+              changes.some(Boolean) &&
+              !closed &&
+              AppState.currentState === "active"
+            )
+              showParticipants();
           })
           .finally(() => {
-            sampling = false;
+            if (revision === meterRevision) sampling = false;
           });
-      }, 350);
-      subscriptions.push(() => clearInterval(meter));
+      };
+      const startMeter = () => {
+        if (
+          meter === undefined &&
+          AppState.currentState === "active" &&
+          !closed
+        )
+          meter = setInterval(sample, 350);
+      };
+      const appState = AppState.addEventListener("change", (state) => {
+        if (state === "active") startMeter();
+        else stopMeter();
+      });
+      startMeter();
+      subscriptions.push(() => {
+        stopMeter();
+        appState.remove();
+      });
 
       function revokeSeat(id: string, issuer: string) {
         const seat = reservations.current();

@@ -59,6 +59,7 @@ export type ConversationCandidate = {
 export function createConversationCache({
   open,
   canOpen,
+  invalidateText,
   clock = () => performance.now(),
 }: {
   open: (
@@ -66,6 +67,7 @@ export function createConversationCache({
     options: { target?: string; speculative: boolean; signal: AbortSignal },
   ) => Promise<Window>;
   canOpen: () => boolean;
+  invalidateText?: (group: string, ids: string[]) => void;
   clock?: () => number;
 }) {
   const state = createStore(() => ({ available: false, revision: 0 }));
@@ -229,6 +231,7 @@ export function createConversationCache({
     const now = Date.now() / 1000;
     let expiry = Infinity;
     const expired = new Set<string>();
+    const revoked: string[] = [];
     function trackExpiry(id: string, expiresAt: number | null | undefined) {
       if (expiresAt == null) return;
       if (expiresAt <= now) expired.add(id);
@@ -236,9 +239,12 @@ export function createConversationCache({
     }
     for (const row of native.messages) {
       trackExpiry(row.id, row.expiresAt);
+      if (row.deleted || row.invalidationStatus || expired.has(row.id))
+        revoked.push(row.id);
       if (row.replyPreview)
         trackExpiry(row.replyPreview.id, row.replyPreview.expiresAt);
     }
+    if (revoked.length) invalidateText?.(entry.group, revoked);
     const messages = expired.size
       ? native.messages.flatMap((row) => {
           if (expired.has(row.id)) return [];

@@ -78,6 +78,8 @@ function fixture(
   saved?: SavedPlayback,
   acquire?: (track: Track, signal: AbortSignal) => Promise<AudioHandle>,
   ready?: (uri: string, signal: AbortSignal) => Promise<void>,
+  save?: (value: SavedPlayback) => void,
+  reconcileDeviceFiles?: (value: SavedPlayback) => void,
 ) {
   const events: string[] = [];
   const denied = new Set<string>();
@@ -88,8 +90,10 @@ function fixture(
   const audio = createAudioController({
     saved,
     save: (value) => {
+      save?.(value);
       state = structuredClone(value);
     },
+    reconcileDeviceFiles,
     preferences: { external: false, voiceSpeed: 1.2 },
     savePreferences: ({ voiceSpeed }) =>
       events.push(`saved-rate:${voiceSpeed}`),
@@ -161,6 +165,74 @@ function fixture(
     },
   };
 }
+
+test("device-file reconciliation follows only restored and successfully saved queue snapshots", () => {
+  const calls: SavedPlayback[] = [];
+  const item: Track = {
+    kind: "device",
+    file: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.mp3",
+    title: "Imported",
+    type: "audio/mpeg",
+    voice: false,
+  };
+  let failSave = false;
+  const { audio } = fixture(
+    {
+      upcoming: [],
+      history: [],
+      repeat: "off",
+      shuffle: false,
+    },
+    undefined,
+    undefined,
+    () => {
+      if (failSave) throw new Error("disk full");
+    },
+    (value) => calls.push(structuredClone(value)),
+  );
+  expect(calls).toEqual([
+    {
+      upcoming: [],
+      history: [],
+      repeat: "off",
+      shuffle: false,
+    },
+  ]);
+  failSave = true;
+  expect(() => audio.enqueue(item)).toThrow("disk full");
+  expect(calls).toHaveLength(1);
+  failSave = false;
+  audio.remove(trackId(item));
+  expect(calls.at(-1)?.upcoming).toEqual([]);
+  const untrustedCalls: SavedPlayback[] = [];
+  fixture(undefined, undefined, undefined, undefined, (value) =>
+    untrustedCalls.push(value),
+  );
+  expect(untrustedCalls).toEqual([]);
+});
+
+test("natural end keeps an imported track protected in persisted history", async () => {
+  const snapshots: SavedPlayback[] = [];
+  const item: Track = {
+    kind: "device",
+    file: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.mp3",
+    title: "Imported song",
+    type: "audio/mpeg",
+    voice: false,
+  };
+  const { audio, status } = fixture(
+    { upcoming: [], history: [], repeat: "off", shuffle: false },
+    undefined,
+    undefined,
+    undefined,
+    (value) => snapshots.push(structuredClone(value)),
+  );
+  await audio.play(item);
+  status(60, true, true);
+  await tick();
+  expect(snapshots.at(-1)?.history).toContainEqual(item);
+  await audio.close();
+});
 
 test("voice playback and pause stay synchronized across originating and unrelated routes", async () => {
   const { audio, events, status } = fixture();

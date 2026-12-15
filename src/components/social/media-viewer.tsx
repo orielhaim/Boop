@@ -225,7 +225,6 @@ function ViewerContent({
         {showChrome || !isImage ? (
           <ActionMenu
             label={t("post.moreActions")}
-            mountOnOpen
             actions={[
               { id: "copy", title: t("media.copyPostLink"), icon: "copy" },
               ...(attachment?.alt

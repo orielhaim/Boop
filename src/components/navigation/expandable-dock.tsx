@@ -451,10 +451,11 @@ export function ExpandableDock({
     };
   });
   const profileStyle = useAnimatedStyle(() => {
-    const { profile } = frame.get();
+    const { profile, focus } = frame.get();
     return {
       left: profile.x,
       width: profile.width,
+      opacity: focus > 0 ? 1 : 0,
     };
   });
   const socialStyle = useAnimatedStyle(() => {

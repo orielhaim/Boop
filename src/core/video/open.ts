@@ -7,7 +7,7 @@ import { torrentsSource } from "@/core/downloads/types";
 import { localMediaUri } from "@/core/media/open-local-attachment";
 import { initializeLocal } from "@/services/local";
 import type { AppLock } from "@/core/security/app-lock";
-import { videoImportDirectory } from "./import-cache";
+import { prepareVideoImportDirectory } from "./import-cache";
 import { videoFile } from "./types";
 import type { SubtitleInput } from "./subtitles/tracks";
 import { relatedSubtitle } from "./subtitles/tracks";
@@ -56,9 +56,12 @@ function waitForActive(lock: AppLock) {
   });
 }
 
-async function localVideoId(file: File, size: number) {
+async function localVideoId(file: File, size: number, name: string) {
   const sampleSize = Math.min(size, 64 * 1024);
-  const digest = sha256.create().update(utf8ToBytes(String(size)));
+  const basename = name.split(/[\\/]/u).at(-1)?.normalize("NFC") ?? "Video";
+  const digest = sha256
+    .create()
+    .update(utf8ToBytes(JSON.stringify(["local-video-v2", size, basename])));
   const handle = file.open();
   try {
     for (const offset of new Set([
@@ -69,7 +72,7 @@ async function localVideoId(file: File, size: number) {
       handle.offset = offset;
       digest.update(await handle.readBytes(sampleSize));
     }
-    return "local-video:" + bytesToHex(digest.digest());
+    return "local-video-v2:" + bytesToHex(digest.digest());
   } finally {
     handle.close();
   }
@@ -186,10 +189,10 @@ export async function openLocalVideo(
   if (!videoFile(title, type) && !videoFile(name ?? title, mimeType ?? type))
     return false;
   const size = imported.size;
-  if (!size || size > 1024 ** 3 || size > Paths.availableDiskSpace)
-    return false;
+  if (!size || size > 1024 ** 3) return false;
   // Keep the import in the private cache for the lifetime of its native decoder.
-  const directory = videoImportDirectory();
+  const directory = prepareVideoImportDirectory();
+  if (size > Paths.availableDiskSpace) return false;
   directory.create({ intermediates: true, idempotent: true });
   const extension =
     /\.[a-z0-9]{1,12}$/iu.exec(name ?? title)?.[0].toLowerCase() ?? "";
@@ -213,15 +216,14 @@ export async function openLocalVideo(
       .catch(() => undefined);
     if (!info?.dimensions || !local.isCurrent() || local.lock.getState().locked)
       return false;
-    const id = await localVideoId(file, size);
+    const id = await localVideoId(file, size, name ?? title);
     if (
       !local.isCurrent() ||
       !local.lock.getState().active ||
       local.lock.getState().locked
     )
       return false;
-    transferred = true;
-    return await local.video.open(
+    const opened = await local.video.open(
       {
         kind: "local",
         id,
@@ -236,6 +238,8 @@ export async function openLocalVideo(
       },
       { dispose, relatedSubtitles },
     );
+    transferred = opened;
+    return opened;
   } finally {
     importing = false;
     if (!transferred) dispose();

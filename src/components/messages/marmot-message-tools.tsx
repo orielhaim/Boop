@@ -1,7 +1,20 @@
 import { acceptedAttachments } from "@/core/marmot/message-projection";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
-import { ScrollView, View } from "react-native";
+import { AppState, FlatList, ScrollView, View } from "react-native";
+import { useNavigation } from "expo-router";
+import {
+  createConversationSearch,
+  visibleSearchResult,
+} from "@/core/marmot/conversation-search";
+import { useChatClock } from "./chat-mute";
 import { StyleSheet } from "react-native-unistyles";
 import { useDialog } from "@/components/ui/dialog";
 import { Action, Ink, Row } from "@/components/ui/kit";
@@ -78,67 +91,130 @@ const styles = StyleSheet.create({
 export function ConversationSearch({
   group,
   query,
+  messages,
   onSelect,
 }: {
   group: string;
   query: string;
+  messages: readonly MarmotMessage[];
   onSelect(id: string, query: string): void;
 }) {
-  const { t } = useTranslation(namespaces);
-  const { privacy, chatPreferences } = useLocal();
-  const [result, setResult] = useState<{
-    group: string;
-    term: string;
-    rows?: MarmotSearchResult[];
-    failed?: boolean;
-  }>();
+  const { t, i18n } = useTranslation(namespaces);
+  const { privacy, chatPreferences, isCurrent, lock, marmotSession } =
+    useLocal();
+  const navigation = useNavigation();
   const term = query.trim();
+  const revision = useSyncExternalStore(
+    marmotSession.subscribe,
+    marmotSession.revision,
+  );
+  const search = useMemo(
+    () =>
+      createConversationSearch(async (before) => {
+        if (
+          !isCurrent() ||
+          !navigation.isFocused() ||
+          AppState.currentState !== "active" ||
+          lock.getState().locked ||
+          revision !== marmotSession.revision()
+        )
+          throw new Error("AccountClosed");
+        return marmot.searchConversation(group, term, before);
+      }),
+    [group, isCurrent, lock, marmotSession, navigation, revision, term],
+  );
   useEffect(() => {
     if (!term) return;
-    let active = true;
-    const job = setTimeout(() => {
-      void marmot
-        .searchConversation(group, term)
-        .then((page) => {
-          if (active) setResult({ group, term, rows: page.rows });
-        })
-        .catch(() => {
-          if (active) setResult({ group, term, failed: true });
-        });
-    }, 220);
+    const job = setTimeout(() => void search.next(), 220);
     return () => {
-      active = false;
       clearTimeout(job);
+      search.reset();
     };
-  }, [group, term]);
-  const hidden = new Set(chatPreferences.hidden(group));
-  const latest =
-    result?.group === group && result.term === term ? result : undefined;
-  const visible = latest?.rows?.filter(
-    (row) => !hidden.has(row.id) && !privacy.isBlocked(row.sender),
+  }, [search, term]);
+  const result = useSyncExternalStore(search.subscribe, search.snapshot);
+  const hidden = useSyncExternalStore(chatPreferences.subscribe, () =>
+    chatPreferences.hidden(group),
   );
+  const deadlines = useMemo(
+    () =>
+      result.rows.flatMap((row) =>
+        row.expiresAt == null ? [] : [row.expiresAt * 1000],
+      ),
+    [result.rows],
+  );
+  const now = useChatClock(deadlines, true);
+  const date = useMemo(
+    () =>
+      new Intl.DateTimeFormat(i18n.language, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }),
+    [i18n.language],
+  );
+  if (!term) return null;
+
+  const excluded = new Set(hidden);
+  for (const message of messages) {
+    if (message.deleted || message.invalidationStatus) excluded.add(message.id);
+  }
+  const visible = result.rows.filter((row) =>
+    visibleSearchResult(row, now, excluded, privacy.isBlocked),
+  );
+  function select(row: MarmotSearchResult, pressedAt: number) {
+    if (
+      !isCurrent() ||
+      !navigation.isFocused() ||
+      AppState.currentState !== "active" ||
+      lock.getState().locked ||
+      revision !== marmotSession.revision() ||
+      chatPreferences.hidden(group).includes(row.id) ||
+      !visibleSearchResult(row, pressedAt, excluded, privacy.isBlocked)
+    )
+      return;
+    onSelect(row.id, term);
+  }
   return (
-    <View>
-      {latest?.failed && <Ink>{t("messages:marmot.operationError")}</Ink>}
-      {visible?.length === 0 && !latest?.failed && (
-        <Ink>{t("messages:marmot.noResults")}</Ink>
+    <FlatList
+      data={visible}
+      keyboardShouldPersistTaps="handled"
+      style={{ maxHeight: 240 }}
+      initialNumToRender={6}
+      keyExtractor={(row) => row.id}
+      renderItem={({ item }) => (
+        <Row
+          title={
+            item.text.trim().slice(0, 140) || t("messages:marmot.mediaAndFiles")
+          }
+          detail={date.format(item.sentAt * 1000)}
+          onPress={() => select(item, Date.now())}
+        />
       )}
-      <ScrollView
-        keyboardShouldPersistTaps="handled"
-        style={{ maxHeight: 240 }}
-      >
-        {visible?.map((row) => (
-          <Action
-            key={row.id}
-            size="sm"
-            onPress={() => onSelect(row.id, query.trim())}
-          >
-            {row.text.trim().slice(0, 140) ||
-              t("messages:marmot.mediaAndFiles")}
+      ListEmptyComponent={
+        result.status === "ready" && !result.next ? (
+          <Ink accessibilityLiveRegion="polite">
+            {t("messages:marmot.noResults")}
+          </Ink>
+        ) : undefined
+      }
+      ListFooterComponent={
+        result.status === "failed" ? (
+          <View>
+            <Ink accessibilityLiveRegion="polite">
+              {t("messages:marmot.operationError")}
+            </Ink>
+            <Action size="sm" onPress={() => void search.next()}>
+              {t("common:retry")}
+            </Action>
+          </View>
+        ) : result.status === "loading" ? (
+          <Ink accessibilityLiveRegion="polite">{t("common:checking")}</Ink>
+        ) : result.next ? (
+          <Action size="sm" onPress={() => void search.next()}>
+            {t("messages:marmot.loadMore")}
           </Action>
-        ))}
-      </ScrollView>
-    </View>
+        ) : undefined
+      }
+    />
   );
 }
 

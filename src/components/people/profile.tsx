@@ -40,7 +40,6 @@ import { AuraLift } from "@/components/ui/organisms/aura-lift";
 import { useAvatar } from "@/core/avatars/use-avatar";
 import { parsePublicIdentity, toNpub } from "@/core/identity/keys";
 import { marmot } from "@/core/marmot/native";
-import { nameOrAddress } from "@/db/contacts";
 import {
   contactByKey,
   removeContact,
@@ -125,7 +124,8 @@ function ProfileContent({
 }) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { avatars, db, lock, marmotSession, privacy, profiles } = useLocal();
+  const { avatars, contacts, db, lock, marmotSession, privacy, profiles } =
+    useLocal();
   const { reduceMotion, reduceTransparency } = useTheme();
   const focused = useIsFocused();
   const navigation = useNavigation();
@@ -133,15 +133,8 @@ function ProfileContent({
   const sharedBack = useSharedProfileBack(morph);
   const leaving = useRef(false);
   const lockState = useSyncExternalStore(lock.subscribe, lock.getState);
-  const privacyRevision = useSyncExternalStore(
-    privacy.subscribe,
-    privacy.revision,
-  );
-  const {
-    contact: observedContact,
-    profile,
-    name: observedName,
-  } = usePersonIdentity(publicKey);
+  useSyncExternalStore(privacy.subscribe, privacy.revision);
+  const { contact, profile, name } = usePersonIdentity(publicKey);
   const photo = useAvatar(publicKey, true, false, true);
   const banner = useAvatar(publicKey, true, true, true);
   const block = useBlockAction(publicKey);
@@ -168,31 +161,9 @@ function ProfileContent({
   );
   const [bioExpanded, setBioExpanded] = useState(false);
   const [contactEdit, setContactEdit] = useState<
-    | { kind: "rename"; name: string }
-    | {
-        kind: "saved";
-        added: boolean;
-        commit?: {
-          row: NonNullable<typeof observedContact>;
-          previous: typeof observedContact;
-        };
-      }
+    { kind: "rename"; name: string } | { kind: "saved"; added: boolean }
   >();
   const contactEditor = contactEdit?.kind === "saved" ? undefined : contactEdit;
-  // Use the committed row until the live query delivers its next snapshot.
-  const commit = contactEdit?.kind === "saved" ? contactEdit.commit : undefined;
-  if (
-    contactEdit?.kind === "saved" &&
-    contactEdit.commit &&
-    contactEdit.commit.previous !== observedContact
-  ) {
-    setContactEdit({ kind: "saved", added: contactEdit.added });
-  }
-  const committedContact = commit?.row;
-  const contact = committedContact ?? observedContact;
-  const name = committedContact
-    ? nameOrAddress(committedContact.name || profile?.name, publicKey)
-    : observedName;
   const [contactEditorError, setContactEditorError] = useState(false);
   const [picking, setPicking] = useState(false);
   const imagesRequested = useSyncExternalStore(
@@ -206,22 +177,22 @@ function ProfileContent({
   const [conversationRecord, setConversationRecord] = useState<{
     peer: string;
     revision: number;
-    privacyRevision: number;
-    id: string | null;
+    id?: string | null;
+    failed: boolean;
   }>();
+  const [mediaRetry, setMediaRetry] = useState(0);
   const [explicitTab, setSelectedTab] = useState<PersonProfileTab>();
-  const tabChoice = explicitTab ?? (morph ? "media" : "posts");
+  const tabChoice = explicitTab ?? (socialOrigin ? "posts" : "media");
   const mediaScrollPosition = useRef(0);
   const mediaConversation =
     conversationRecord?.peer === publicKey &&
     conversationRecord.revision === sessionRevision &&
-    conversationRecord.privacyRevision === privacyRevision &&
     !restricted
-      ? conversationRecord.id
+      ? conversationRecord
       : undefined;
   const mediaGroup =
     lockState.active && !lockState.locked && sessionStatus === "ready"
-      ? mediaConversation
+      ? mediaConversation?.id
       : undefined;
   const hasMediaTab = chatsEnabled && !restricted && !self;
   const hasSocialTab = socialEnabled && !restricted;
@@ -255,7 +226,7 @@ function ProfileContent({
 
   useEffect(() => {
     let current = true;
-    if (restricted) return;
+    if (!showingMedia || !hasMediaTab) return;
     if (
       !chatsEnabled ||
       !focused ||
@@ -284,7 +255,7 @@ function ProfileContent({
         setConversationRecord({
           peer: publicKey,
           revision: sessionRevision,
-          privacyRevision,
+          failed: false,
           id: conversation,
         });
       })
@@ -293,8 +264,7 @@ function ProfileContent({
           setConversationRecord({
             peer: publicKey,
             revision: sessionRevision,
-            privacyRevision,
-            id: null,
+            failed: true,
           });
       });
     return () => {
@@ -307,9 +277,10 @@ function ProfileContent({
     lockState.active,
     lockState.locked,
     privacy,
-    privacyRevision,
+    mediaRetry,
+    hasMediaTab,
+    showingMedia,
     publicKey,
-    restricted,
     sessionRevision,
     sessionStatus,
     marmotSession,
@@ -396,16 +367,14 @@ function ProfileContent({
           if (!previous) throw new Error("Contact was removed");
           updateContactPreferences(tx, publicKey, { name });
         }
-        const row = query.get();
-        if (!row) throw new Error("Missing saved contact");
-        return row;
+        return true;
       });
       if (!saved) return;
+      contacts.refresh();
       // Remove the tray in the same render that starts the profile's success effect.
       setContactEdit({
         kind: "saved",
         added: edit.kind === "add",
-        commit: { row: saved, previous: observedContact },
       });
     } catch {
       if (edit.kind === "rename") setContactEditorError(true);
@@ -761,7 +730,7 @@ function ProfileContent({
               {renderOverview("groups")}
               <View style={styles.body}>
                 {chatsEnabled && !restricted && canManageProfile && (
-                  <PersonGroups publicKey={publicKey} />
+                  <PersonGroups publicKey={publicKey} active={showingGroups} />
                 )}
                 {showingGroups && (!chatsEnabled || restricted) && (
                   <QuietState icon="people" title={t("common:unavailable")} />
@@ -772,7 +741,16 @@ function ProfileContent({
           {hasMediaTab && (
             <ProfilePage active={showingMedia}>
               <SharedMediaLibrary
-                scope={{ kind: "direct", group: mediaGroup }}
+                scope={{
+                  kind: "direct",
+                  group: mediaGroup,
+                  retry: mediaConversation?.failed
+                    ? () => {
+                        setConversationRecord(undefined);
+                        setMediaRetry((value) => value + 1);
+                      }
+                    : undefined,
+                }}
                 header={renderOverview("media")}
                 onAnimatedScroll={chrome.media.onScroll}
                 scrollPositionRef={mediaScrollPosition}

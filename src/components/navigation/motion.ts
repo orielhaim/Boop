@@ -20,9 +20,11 @@ const fade = { duration: motion.quickFade, easing: Easing.out(Easing.quad) };
 const detailRadius = radius.card;
 const stationaryOverlay = { opacity: 1, transform: [{ translateX: 0 }] };
 
-const dissolve: ScreenStyleInterpolator = ({ current, focused }) => {
+const dissolve: ScreenStyleInterpolator = ({ current, focused, progress }) => {
   "worklet";
-  return focused ? { content: { opacity: current.progress } } : null;
+  return {
+    content: { opacity: focused ? current.progress : progress >= 2 ? 0 : 1 },
+  };
 };
 const mediaControls = ({ current }: ScreenInterpolationProps) => {
   "worklet";
@@ -39,6 +41,9 @@ function horizontal(
   const { width } = layouts.screen;
   return {
     content: {
+      // Keep the previous scene mounted for back gestures. Hide its native
+      // surface only while the next opaque page covers the entire viewport.
+      opacity: progress >= 2 ? 0 : 1,
       transform: [
         {
           translateX:
@@ -150,7 +155,7 @@ function navigationMotion(rtl: boolean, reduceMotion: boolean) {
           );
           return {
             overlay: stationaryOverlay,
-            ...(focused ? { content: { opacity: progress } } : {}),
+            content: { opacity: focused ? progress : progress >= 1 ? 0 : 1 },
             ...(avatarBounds.link()?.status === "complete"
               ? { [avatar]: avatarBounds.styles({ scaleMode: "uniform" }) }
               : {}),

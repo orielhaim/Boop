@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { randomBytes } from "node:crypto";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +14,33 @@ import {
 import { initializeTestDatabase } from "./db-fixture";
 import * as schema from "../src/db/schema";
 import { createDerivedTranslations } from "../src/db/translations";
+import { createDerivedTextCache } from "../src/db/derived-text";
+import { createTranslationPreferences } from "../src/core/translation/preferences";
+import { setPreference } from "../src/db/queries";
+
+test("translation preferences load before first paint and retain unrelated edits", () => {
+  using sqlite = new Database(":memory:");
+  initializeTestDatabase(sqlite);
+  const db = drizzle(sqlite, { schema });
+  const prefs = createTranslationPreferences(db, "he");
+  let updates = 0;
+  const stop = prefs.subscribe(() => updates++);
+  prefs.setAutomatic(true);
+  prefs.setTarget("fr");
+  prefs.toggleSource("iw");
+  setPreference(db, "unrelated", "1");
+  expect(updates).toBe(3);
+  expect(createTranslationPreferences(db, "en").getState()).toEqual({
+    automatic: true,
+    target: "fr",
+    excludedSources: ["he"],
+  });
+  sqlite.run("PRAGMA query_only = ON");
+  expect(() => prefs.setTarget("en")).toThrow();
+  expect(prefs.getState().target).toBe("fr");
+  expect(updates).toBe(3);
+  stop();
+});
 
 const message = {
   id: "local",
@@ -26,7 +54,18 @@ function database(sqlite: Database, migrate = true) {
   const incoming = new Map<string, string>([[message.id, message.text]]);
   return {
     incoming,
-    cache: createDerivedTranslations(db, (id) => incoming.get(id)),
+    cache: createDerivedTranslations(
+      createDerivedTextCache(
+        db,
+        "account",
+        new Uint8Array(32).fill(8),
+        randomBytes,
+      ),
+      (id) => {
+        const text = incoming.get(id);
+        return text ? { group: "group", id, text } : undefined;
+      },
+    ),
   };
 }
 

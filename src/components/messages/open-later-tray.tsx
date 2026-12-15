@@ -20,17 +20,23 @@ import {
 import { directionFor, resolveLanguage } from "@/i18n";
 import { isolateText } from "@/i18n/format";
 
-export function OpenLaterTray({
-  openedAt,
-  onCancel,
-  onSend,
-  retryAt,
-}: {
+type TrayProps = {
   openedAt: number | null;
   onCancel: () => void;
   onSend: (time: number) => void;
-  retryAt?: number;
-}) {
+};
+
+export function OpenLaterTray(props: TrayProps) {
+  const [visited, setVisited] = useState(false);
+  if (!visited) {
+    if (props.openedAt === null) return null;
+    setVisited(true);
+  }
+  // Mount the calendar on first request and retain the tray through its closing animation.
+  return <UnlockPicker {...props} />;
+}
+
+function UnlockPicker({ openedAt, onCancel, onSend }: TrayProps) {
   const { t, i18n } = useTranslation(["messages", "common"]);
   const locale = resolveLanguage(i18n.resolvedLanguage);
   const rtl = directionFor(locale) === "rtl";
@@ -80,7 +86,7 @@ export function OpenLaterTray({
     });
   }, [end, locale, start, t, today]);
 
-  const requested = retryAt ?? resolveUnlockSelection(selection, clock);
+  const requested = resolveUnlockSelection(selection, clock);
   const scheduledDate = requested === null ? null : new Date(requested);
   let confirmation: string = t("messages:openLater");
   if (scheduledDate) {
@@ -109,7 +115,7 @@ export function OpenLaterTray({
     if (!open || settling.current.size) return;
     const now = Date.now();
     setClock(now);
-    const time = retryAt ?? resolveUnlockSelection(selection, now);
+    const time = resolveUnlockSelection(selection, now);
     // A timezone change between the last render and the tap updates the
     // confirmation before we send anything.
     if (time !== null && time === requested) onSend(time);
@@ -130,39 +136,35 @@ export function OpenLaterTray({
           scrollEnabled={height < 650 || fontScale > 1.3}
           contentContainerStyle={styles.body}
         >
-          {retryAt === undefined && (
-            <>
-              <TimeWheel
-                compact={height < 650 || fontScale > 1.3}
-                value={selection}
-                onChange={(change) =>
-                  setSelection((value) => ({ ...value, ...change }))
-                }
-                date={{
-                  label: t("messages:openDate"),
-                  items: dayNames,
-                  index: selection.day - start,
-                  onIndex: (index) =>
-                    setSelection((value) => ({ ...value, day: start + index })),
-                }}
-                locale={locale}
-                rtl={rtl}
-                labels={{
-                  hours: t("messages:openHours"),
-                  minutes: t("messages:openMinutes"),
-                }}
-                onSettlingChange={(column, active) => {
-                  if (active) settling.current.add(column);
-                  else settling.current.delete(column);
-                }}
-                disabled={!open}
-              />
-              <CalendarLink
-                label={t("messages:openCalendar")}
-                canOpen={() => settling.current.size === 0}
-              />
-            </>
-          )}
+          <TimeWheel
+            compact={height < 650 || fontScale > 1.3}
+            value={selection}
+            onChange={(change) =>
+              setSelection((value) => ({ ...value, ...change }))
+            }
+            date={{
+              label: t("messages:openDate"),
+              items: dayNames,
+              index: selection.day - start,
+              onIndex: (index) =>
+                setSelection((value) => ({ ...value, day: start + index })),
+            }}
+            locale={locale}
+            rtl={rtl}
+            labels={{
+              hours: t("messages:openHours"),
+              minutes: t("messages:openMinutes"),
+            }}
+            onSettlingChange={(column, active) => {
+              if (active) settling.current.add(column);
+              else settling.current.delete(column);
+            }}
+            disabled={!open}
+          />
+          <CalendarLink
+            label={t("messages:openCalendar")}
+            canOpen={() => settling.current.size === 0}
+          />
           {requested === null ? (
             <Ink
               kind="description"
@@ -179,9 +181,7 @@ export function OpenLaterTray({
             disabled={!open || requested === null}
             onPress={confirm}
           >
-            {retryAt !== undefined
-              ? t("messages:openRetryAt", { time: confirmation })
-              : confirmation}
+            {confirmation}
           </Action>
         </ScrollView>
       </GlassTrayScreen>

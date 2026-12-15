@@ -3,7 +3,14 @@ import type { MarmotMessage } from "./native";
 
 type VisibleMessage = Pick<
   MarmotMessage,
-  "id" | "sender" | "text" | "deleted" | "eventKind" | "attachments"
+  | "id"
+  | "sender"
+  | "text"
+  | "deleted"
+  | "eventKind"
+  | "attachments"
+  | "expiresAt"
+  | "invalidationStatus"
 >;
 
 // The active Chat Kit viewport is the authorization source for derived text
@@ -20,7 +27,13 @@ export function createMarmotViewport(
   };
   function message(id: string) {
     const item = allowed() ? live?.rows.get(id) : undefined;
-    if (item && !blocked(item.sender)) return item;
+    if (
+      item &&
+      !blocked(item.sender) &&
+      !item.invalidationStatus &&
+      (item.expiresAt == null || item.expiresAt * 1000 > Date.now())
+    )
+      return item;
   }
   return {
     update(group: string, rows: VisibleMessage[]) {
@@ -63,7 +76,9 @@ export function createMarmotViewport(
     },
     incomingText(id: string) {
       const row = message(id);
-      return row && row.sender !== localKey ? row.text : undefined;
+      return live && row && row.sender !== localKey
+        ? { id, text: row.text, group: live.group, expiresAt: row.expiresAt }
+        : undefined;
     },
   };
 }

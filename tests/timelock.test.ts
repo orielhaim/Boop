@@ -5,18 +5,8 @@ import { Buffer } from "node:buffer";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
-import {
-  openLaterDraftKey,
-  purgeExpiredOpenedMessages,
-  readOpenedMessage,
-  readOpenLaterSubmission,
-  removeOpenedMessage,
-  removeOpenLaterSubmission,
-  saveOpenedMessage,
-  saveOpenLaterSubmission,
-} from "../src/db/open-later";
-import { setPreference } from "../src/db/queries";
+import { randomBytes } from "node:crypto";
+import { createDerivedTextCache } from "../src/db/derived-text";
 import * as schema from "../src/db/schema";
 import { initializeTestDatabase } from "./db-fixture";
 import {
@@ -77,67 +67,46 @@ const historical = (() => {
   return content;
 })();
 
-test("opened plaintext survives a SQLite reopen and is removed on delete or expiration", () => {
+test("opened messages survive SQLite reopen sealed and are removed on delete or expiration", () => {
   const directory = mkdtempSync(join(tmpdir(), "boop-open-later-"));
   const path = join(directory, "cache.db");
+  const key = randomBytes(32);
+  const source = { group: "test-group", id: "opened", text: ciphertext };
+  const expiring = { ...source, id: "expired", expiresAt: 5 };
   try {
     {
       using sqlite = new Database(path);
       initializeTestDatabase(sqlite);
       const db = drizzle(sqlite, { schema });
-      saveOpenedMessage(db, "opened", body);
-      setPreference(
+      const cache = createDerivedTextCache(
         db,
-        "marmot.opened.expired",
-        JSON.stringify({ body, expiresAt: 1 }),
+        "account",
+        key,
+        randomBytes,
+        () => 1000,
       );
+      cache.save("opened", source, body);
+      cache.save("opened", expiring, body);
+      expect(
+        JSON.stringify(sqlite.query("SELECT * FROM derived_text").all()),
+      ).not.toContain(body);
     }
     using sqlite = new Database(path);
     const db = drizzle(sqlite, { schema });
-    expect(readOpenedMessage(db, "opened")).toBe(body);
-    expect(readOpenedMessage(db, "expired")).toBeNull();
-    removeOpenedMessage(db, "opened");
-    purgeExpiredOpenedMessages(db);
-    expect(sqlite.query("SELECT key FROM settings").all()).toEqual([]);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("an uncertain send reuses the same ciphertext and client token after reopening the account", () => {
-  const directory = mkdtempSync(join(tmpdir(), "boop-open-later-send-"));
-  const path = join(directory, "account.db");
-  const group = "test-group";
-  const target = "test-reply";
-  const draftKey = openLaterDraftKey(body, target);
-  const submission = {
-    draftKey,
-    time: historical.requestedAt,
-    body: JSON.stringify(historical),
-    token: randomUUID(),
-  };
-  try {
-    {
-      using sqlite = new Database(path);
-      initializeTestDatabase(sqlite);
-      saveOpenLaterSubmission(drizzle(sqlite, { schema }), group, submission);
-    }
-    using sqlite = new Database(path);
-    const db = drizzle(sqlite, { schema });
-    expect(readOpenLaterSubmission(db, group, draftKey)).toEqual(submission);
-    expect(
-      readOpenLaterSubmission(db, group, openLaterDraftKey(body, null)),
-    ).toBeNull();
-    expect(readOpenLaterSubmission(db, "other-group", draftKey)).toBeNull();
-    expect(
-      JSON.stringify(sqlite.query("SELECT value FROM settings").all()),
-    ).not.toContain(body);
-    removeOpenLaterSubmission(db, group, randomUUID());
-    expect(readOpenLaterSubmission(db, group, draftKey)?.token).toBe(
-      submission.token,
+    const cache = createDerivedTextCache(
+      db,
+      "account",
+      key,
+      randomBytes,
+      () => 5000,
     );
-    removeOpenLaterSubmission(db, group, submission.token);
-    expect(readOpenLaterSubmission(db, group, draftKey)).toBeNull();
+    expect(cache.read("opened", [source, expiring])).toEqual(
+      new Map([[source.id, body]]),
+    );
+    cache.remove(source.group, [source.id]);
+    cache.purge();
+    expect(sqlite.query("SELECT * FROM derived_text").all()).toEqual([]);
+    expect(sqlite.query("SELECT key FROM settings").all()).toEqual([]);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

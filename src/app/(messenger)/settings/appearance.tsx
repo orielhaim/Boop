@@ -1,9 +1,17 @@
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { Slider } from "@expo/ui/community/slider";
+import { useFocusEffect } from "expo-router";
 import { LinearGradient } from "expo-linear-gradient";
-import { lazy, Suspense, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
-import { View } from "react-native";
+import { AppState, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import {
   conversationMaterials,
@@ -13,10 +21,7 @@ import { SettingsDescription, ListGroup } from "@/components/ui/list-group";
 import { SettingsMenuRow } from "@/components/settings/menu-row";
 import { ThemePreference } from "@/components/settings/theme-preference";
 import { Ink, Screen } from "@/components/ui/kit";
-import {
-  type ChatPresentation,
-  chatPresentationControls,
-} from "@/core/marmot/chat-preferences";
+import { chatPresentationControls } from "@/core/marmot/chat-preferences";
 import { setPreference } from "@/db/queries";
 import { namespaces } from "@/i18n";
 import { useChatPresentation, useLocal } from "@/services/local-context";
@@ -42,21 +47,34 @@ export default function AppearanceSettings() {
   const { chatPreferences, db } = useLocal();
   const favoritesDisplay = useAppPreferences((state) => state.favoritesDisplay);
   const presentation = useChatPresentation();
-  const [failed, setFailed] = useState(false);
+  const saveFailed = useSyncExternalStore(
+    chatPreferences.subscribePresentation,
+    chatPreferences.presentationSaveFailed,
+  );
   const [favoritesFailed, setFavoritesFailed] = useState(false);
   const material = conversationMaterials[theme];
   const message = messagePresentation(presentation);
   const corners = { borderRadius: message.radii.bubble };
   const number = new Intl.NumberFormat(i18n.language);
 
-  function change(key: keyof ChatPresentation, value: number) {
-    try {
-      chatPreferences.setPresentation(key, value);
-      setFailed(false);
-    } catch {
-      setFailed(true);
-    }
-  }
+  const flushPresentation = useCallback(
+    () => chatPreferences.flushPresentation(),
+    [chatPreferences],
+  );
+  useFocusEffect(
+    useCallback(
+      () => () => {
+        flushPresentation();
+      },
+      [flushPresentation],
+    ),
+  );
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", () => {
+      flushPresentation();
+    });
+    return () => subscription.remove();
+  }, [flushPresentation]);
 
   return (
     <Screen
@@ -105,17 +123,24 @@ export default function AppearanceSettings() {
                   {number.format(presentation[key])}
                 </Ink>
               </View>
-              <Slider
-                accessibilityLabel={t(label)}
-                minimumValue={min}
-                maximumValue={max}
-                step={step}
-                value={presentation[key]}
-                minimumTrackTintColor={colors.accent}
-                maximumTrackTintColor={colors.selected}
-                thumbTintColor={colors.accent}
-                onValueChange={(value) => change(key, value)}
-              />
+              <View
+                onTouchEnd={flushPresentation}
+                onTouchCancel={flushPresentation}
+              >
+                <Slider
+                  accessibilityLabel={t(label)}
+                  minimumValue={min}
+                  maximumValue={max}
+                  step={step}
+                  value={presentation[key]}
+                  minimumTrackTintColor={colors.accent}
+                  maximumTrackTintColor={colors.selected}
+                  thumbTintColor={colors.accent}
+                  onValueChange={(value) =>
+                    chatPreferences.setPresentation(key, value)
+                  }
+                />
+              </View>
             </View>
           );
         })}
@@ -145,7 +170,7 @@ export default function AppearanceSettings() {
           </Ink>
         </LinearGradient>
       </LinearGradient>
-      {failed && (
+      {saveFailed && (
         <SettingsDescription>
           {t("settings:chatAppearanceSaveError")}
         </SettingsDescription>

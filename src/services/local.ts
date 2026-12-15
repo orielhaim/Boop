@@ -83,6 +83,7 @@ import {
 import {
   accountDownloadKey,
   accountOutgoingKey,
+  accountTextKey,
   accountSigner,
   clearSelectedAccount,
   copyInstallationPreferences,
@@ -158,10 +159,11 @@ import {
   sameRelays,
 } from "@/core/nostr/config";
 import { createPrivacy } from "@/core/privacy";
-import { type AppLock, createAppLock } from "@/core/security/app-lock";
+import { createAppLock } from "@/core/security/app-lock";
+import { createStartup } from "./startup";
 import { authenticateApp, protectAppWindow } from "@/core/security/native-auth";
 import { loadTranslationEngine } from "@/core/translation/native";
-import { initializeTranslationPreferences } from "@/core/translation/preferences";
+import { createTranslationPreferences } from "@/core/translation/preferences";
 import { createTranslationService } from "@/core/translation/service";
 import { createVoiceTranscription, speechSource } from "@/core/speech/service";
 import { accountDatabaseExists, openDatabase } from "@/db";
@@ -174,7 +176,9 @@ import {
   updateContactPreferences,
 } from "@/db/queries";
 import { createDerivedTranslations } from "@/db/translations";
-import { purgeExpiredOpenedMessages } from "@/db/open-later";
+import { createContactDirectory } from "@/db/contact-directory";
+import { createCallHistory } from "@/db/call-history";
+import { createDerivedTextCache } from "@/db/derived-text";
 import { i18n, preferredLanguage, resolveLanguage } from "@/i18n";
 import { readLanguagePreference } from "@/i18n/preference";
 
@@ -231,11 +235,14 @@ async function start() {
     if (ready) {
       selectAccount(installation, account.key);
       db = await openDatabase(account.key);
-      if (preference(db, "account.preferences.initialized") === null) {
-        copyInstallationPreferences(installation, db);
-        setPreference(db, "account.preferences.initialized", "1");
+      try {
+        if (preference(db, "account.preferences.initialized") === null) {
+          copyInstallationPreferences(installation, db);
+          setPreference(db, "account.preferences.initialized", "1");
+        }
+      } finally {
+        installation.$client.closeSync();
       }
-      installation.$client.closeSync();
     }
     const language = readLanguagePreference(db);
     await i18n.changeLanguage(
@@ -251,7 +258,6 @@ async function start() {
       authenticate: authenticateApp,
       protect: protectAppWindow,
     });
-    appLock = lock;
     if (!ready || !initialProfile) {
       return {
         status: "welcome" as const,
@@ -364,9 +370,10 @@ async function start() {
       AppState.currentState === "active" &&
       !lock.getState().locked;
     const signer = accountSigner(account.key, active);
-    const [downloadKey, outgoingKey] = await Promise.all([
+    const [downloadKey, outgoingKey, textKey] = await Promise.all([
       accountDownloadKey(account.key),
       accountOutgoingKey(account.key),
+      accountTextKey(account.key),
     ]);
     const deviceController = createDeviceController({
       account: account.key,
@@ -425,15 +432,38 @@ async function start() {
       await marmotAccounts.shutdown().catch(() => undefined);
       accountRetired.abort();
     }
-    initializeTranslationPreferences(db, resolveLanguage(i18n.language));
-    purgeExpiredOpenedMessages(db);
+    const translationPreferences = createTranslationPreferences(
+      db,
+      resolveLanguage(i18n.language),
+    );
+    const derivedText = createDerivedTextCache(
+      db,
+      account.key,
+      textKey,
+      (size) => getRandomValues(new Uint8Array(size)),
+    );
+    retirement.signal.addEventListener("abort", derivedText.retire, {
+      once: true,
+    });
+    derivedText.purge();
     const chatPreferences = createChatPreferences(db);
+    retirement.signal.addEventListener("abort", chatPreferences.retire, {
+      once: true,
+    });
     const blocks = createBlockedUsers(identity.publicKey, {
       observe: marmotBlocks.observe,
       set(owner, key, blocked) {
         if (!active()) throw new Error("AccountClosed");
         return marmotBlocks.set(owner, key, blocked);
       },
+    });
+    const contacts = createContactDirectory(db);
+    const callHistory = createCallHistory(db);
+    retirement.signal.addEventListener("abort", callHistory.retire, {
+      once: true,
+    });
+    retirement.signal.addEventListener("abort", contacts.retire, {
+      once: true,
     });
     const privacy = createPrivacy(db, blocks);
     const mediaSdk = createMediaSdk(db, signer);
@@ -567,6 +597,7 @@ async function start() {
     const conversations = createConversationCache({
       open: marmot.openConversation,
       canOpen: canReadConversations,
+      invalidateText: derivedText.remove,
     });
     const outgoingEligible = () =>
       active() &&
@@ -652,15 +683,11 @@ async function start() {
               token,
             );
           case "media":
-          case "draft":
             return processOutgoingMedia({
               sdk: mediaSdk,
               account: account.key,
               group,
-              source:
-                request.kind === "media"
-                  ? { files: request.files }
-                  : { sizes: request.sizes },
+              files: request.files,
               caption: request.caption,
               reply,
               id,
@@ -1131,6 +1158,7 @@ async function start() {
     const audio = createAudioController({
       saved: playback.load(),
       save: playback.save,
+      reconcileDeviceFiles: audioSources.reconcileDeviceFiles,
       preferences: {
         external: read("audio.open") === "external",
         voiceSpeed:
@@ -1630,13 +1658,26 @@ async function start() {
             void social.sync();
           }),
         );
+        const changedTables = new Set<string>();
         ownSubscription(
           addDatabaseChangeListener(({ databaseFilePath, tableName }) => {
-            if (databaseFilePath === databasePath && tableName === "contacts") {
-              queueMicrotask(() => {
-                if (mounted && isCurrent()) avatars.invalidate();
-              });
-            }
+            if (
+              databaseFilePath !== databasePath ||
+              (tableName !== "contacts" && tableName !== "call_history") ||
+              changedTables.has(tableName)
+            )
+              return;
+            changedTables.add(tableName);
+            // Read after the transaction, once for all of its changed rows.
+            queueMicrotask(() => {
+              changedTables.delete(tableName);
+              if (!mounted || !isCurrent()) return;
+              if (tableName === "call_history") callHistory.invalidate();
+              else {
+                contacts.refresh();
+                privacy.contactsChanged();
+              }
+            });
           }),
         );
         own(
@@ -1990,11 +2031,15 @@ async function start() {
           installation.$client.closeSync();
         }
       },
+      derivedText,
+      translationPreferences,
       translation: createTranslationService(
-        createDerivedTranslations(db, marmotViewport.incomingText),
+        createDerivedTranslations(derivedText, marmotViewport.incomingText),
         loadTranslationEngine,
       ),
       identity,
+      contacts,
+      callHistory,
       speech,
       downloads,
       torrents,
@@ -2042,26 +2087,8 @@ async function start() {
   }
 }
 
-let appLock: AppLock | undefined;
-let initialization: ReturnType<typeof start> | undefined;
-const finishedDatabases = new WeakSet<object>();
-
-export function acceptsLiveLink() {
-  const state = appLock?.getState();
-  return state && (!state.enabled || (state.active && !state.locked));
-}
-export function initializeLocal() {
-  initialization ??= start().catch((error) => {
-    initialization = undefined;
-    throw error;
-  });
-  return initialization;
-}
-
-export function finishOnboarding(db: Awaited<ReturnType<typeof openDatabase>>) {
-  if (!finishedDatabases.has(db)) {
-    db.$client.closeSync();
-    finishedDatabases.add(db);
-  }
-  initialization = undefined;
-}
+export const {
+  initialize: initializeLocal,
+  finish: finishOnboarding,
+  acceptsLiveLink,
+} = createStartup(start);

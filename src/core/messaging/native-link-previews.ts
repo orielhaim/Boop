@@ -1,5 +1,5 @@
 import { randomUUID } from "expo-crypto";
-import { Directory, File, Paths } from "expo-file-system";
+import { File } from "expo-file-system";
 import type { MediaSdk } from "@/core/media";
 import { removeMediaFile, sweepFiles } from "@/core/media/files";
 import type { Privacy } from "@/core/privacy";
@@ -22,7 +22,7 @@ export function createNativeLinkPreviews(
     subscribe(listener: () => void): () => void;
   },
 ) {
-  const root = new Directory(Paths.cache, "link-previews");
+  const root = media.profileFiles.previews;
   const removeImage = (name: string) => {
     if (imageName.test(name)) removeMediaFile(new File(root, name));
   };

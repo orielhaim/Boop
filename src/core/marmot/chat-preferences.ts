@@ -1,11 +1,15 @@
-import type { Database } from "@/db";
+import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
+import type * as schema from "@/db/schema";
 import { preference, setPreference } from "@/db/queries";
 import { settings } from "@/db/schema";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 
 const presentationKey = "chat.presentation";
+const hiddenPrefix = "chat.hidden.";
+const noMessages: readonly string[] = [];
 const groupCreationKey = (group: string) => `chat.created.${group}`;
+export const chatPresentationSaveDelayMs = 220;
 
 export const chatPresentationControls = {
   textSize: { min: 12, max: 28, step: 1, initial: 16 },
@@ -24,7 +28,9 @@ const chatPresentation = z.object({
 
 export type ChatPresentation = z.infer<typeof chatPresentation>;
 
-function readPresentation(db: Database): ChatPresentation {
+function readPresentation<Result>(
+  db: BaseSQLiteDatabase<"sync", Result, typeof schema>,
+): ChatPresentation {
   try {
     return chatPresentation.parse(
       JSON.parse(preference(db, presentationKey) ?? "{}"),
@@ -34,22 +40,88 @@ function readPresentation(db: Database): ChatPresentation {
   }
 }
 
-export function createChatPreferences(db: Database) {
+export function createChatPreferences<Result>(
+  db: BaseSQLiteDatabase<"sync", Result, typeof schema>,
+) {
   const listeners = new Set<() => void>();
   const presentationListeners = new Set<() => void>();
   let presentation = readPresentation(db);
+  let savedPresentation = presentation;
+  let presentationTimer: ReturnType<typeof setTimeout> | undefined;
+  let presentationDirty = false;
+  let presentationSaveFailed = false;
+  let retired = false;
   const messageLists = new Map<string, readonly string[]>();
   const messageIds = z.array(z.string());
+  let hiddenGroups: ReadonlyMap<string, readonly string[]> | undefined;
+  function notifyPresentation() {
+    for (const listener of presentationListeners) listener();
+  }
+  function samePresentation(a: ChatPresentation, b: ChatPresentation) {
+    return a.textSize === b.textSize && a.rounding === b.rounding;
+  }
+  function clearPresentationTimer() {
+    clearTimeout(presentationTimer);
+    presentationTimer = undefined;
+  }
+  function flushPresentation(): boolean {
+    clearPresentationTimer();
+    if (retired || !presentationDirty) return !presentationDirty;
+    try {
+      setPreference(db, presentationKey, JSON.stringify(presentation));
+      savedPresentation = presentation;
+      presentationDirty = false;
+      if (presentationSaveFailed) {
+        presentationSaveFailed = false;
+        notifyPresentation();
+      }
+      return true;
+    } catch {
+      if (!presentationSaveFailed) {
+        presentationSaveFailed = true;
+        notifyPresentation();
+      }
+      return false;
+    }
+  }
+  function schedulePresentationSave() {
+    clearPresentationTimer();
+    presentationTimer = setTimeout(() => {
+      presentationTimer = undefined;
+      flushPresentation();
+    }, chatPresentationSaveDelayMs);
+  }
+  function parseList(value: string): readonly string[] {
+    try {
+      return messageIds.parse(JSON.parse(value));
+    } catch {
+      // A corrupt presentation preference has no effect on native history.
+      return noMessages;
+    }
+  }
+  function hiddenSnapshot() {
+    if (!hiddenGroups) {
+      const rows = db
+        .select()
+        .from(settings)
+        .where(sql`${settings.key} GLOB ${hiddenPrefix + "*"}`)
+        .all();
+      hiddenGroups = new Map(
+        rows.map(({ key, value }) => [
+          key.slice(hiddenPrefix.length),
+          parseList(value),
+        ]),
+      );
+    }
+    return hiddenGroups;
+  }
   function list(group: string, kind: "pin" | "hidden" | "listened") {
+    if (retired) return noMessages;
+    if (kind === "hidden") return hiddenSnapshot().get(group) ?? noMessages;
     const key = `chat.${kind}.${group}`;
     const cached = messageLists.get(key);
     if (cached) return cached;
-    let items: readonly string[] = [];
-    try {
-      items = messageIds.parse(JSON.parse(preference(db, key) ?? "[]"));
-    } catch {
-      // A corrupt presentation preference has no effect on native history.
-    }
+    const items = parseList(preference(db, key) ?? "[]");
     messageLists.set(key, items);
     return items;
   }
@@ -59,6 +131,7 @@ export function createChatPreferences(db: Database) {
     id: string,
     present: boolean,
   ) {
+    if (retired) return;
     const current = list(group, kind);
     if (current.includes(id) === present) return;
     const next =
@@ -69,27 +142,49 @@ export function createChatPreferences(db: Database) {
           : current.filter((item) => item !== id);
     const key = `chat.${kind}.${group}`;
     setPreference(db, key, JSON.stringify(next));
-    messageLists.set(key, next);
+    if (kind === "hidden")
+      hiddenGroups = new Map(hiddenSnapshot()).set(group, next);
+    else messageLists.set(key, next);
     for (const listener of listeners) listener();
   }
   return {
     presentation: () => presentation,
     setPresentation(control: keyof ChatPresentation, value: number) {
+      if (retired) return false;
+      const { min, max, step } = chatPresentationControls[control];
+      const clamped = Math.max(min, Math.min(max, value));
+      const snapped = min + Math.round((clamped - min) / step) * step;
       const next = chatPresentation.parse({
         ...presentation,
-        [control]: Math.round(value),
+        [control]: snapped,
       });
-      if (next[control] === presentation[control]) return;
-      setPreference(db, presentationKey, JSON.stringify(next));
+      if (next[control] === presentation[control]) return true;
       presentation = next;
-      for (const listener of presentationListeners) listener();
+      presentationDirty = !samePresentation(next, savedPresentation);
+      presentationSaveFailed = false;
+      if (presentationDirty) schedulePresentationSave();
+      else clearPresentationTimer();
+      notifyPresentation();
+      return true;
     },
+    flushPresentation,
+    retire() {
+      if (retired) return !presentationDirty;
+      const saved = flushPresentation();
+      clearPresentationTimer();
+      retired = true;
+      messageLists.clear();
+      hiddenGroups = new Map();
+      return saved;
+    },
+    presentationSaveFailed: () => presentationSaveFailed,
     subscribePresentation(listener: () => void) {
       presentationListeners.add(listener);
       return () => {
         presentationListeners.delete(listener);
       };
     },
+    hiddenSnapshot,
     pinned: (group: string) => list(group, "pin"),
     hidden: (group: string) => list(group, "hidden"),
     listened: (group: string) => list(group, "listened"),
@@ -102,14 +197,17 @@ export function createChatPreferences(db: Database) {
       setMessage(group, "hidden", id, true);
     },
     recordGroupCreation(group: string, createdAt: number) {
+      if (retired) return;
       setPreference(db, groupCreationKey(group), String(createdAt));
     },
     clearGroupCreation(group: string) {
+      if (retired) return;
       db.delete(settings)
         .where(eq(settings.key, groupCreationKey(group)))
         .run();
     },
     groupCreatedAt(group: string) {
+      if (retired) return undefined;
       return z.coerce
         .number()
         .int()

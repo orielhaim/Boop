@@ -20,10 +20,10 @@ export function usePublicProfile(key: string, refresh = false) {
 }
 
 export function usePersonIdentity(key: string) {
-  const row = useContact(key);
+  const { identity, initialProfile } = useLocal();
+  const row = useContact(key === identity.publicKey ? "" : key);
   const contact = row?.publicKey === key ? row : undefined;
   const profile = usePublicProfile(key);
-  const { identity, initialProfile } = useLocal();
   const initialName =
     key === identity.publicKey ? initialProfile.name : undefined;
   return {

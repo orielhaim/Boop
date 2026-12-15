@@ -74,7 +74,15 @@ function fixture(
 ) {
   const sqlite = new Database(":memory:");
   initializeTestDatabase(sqlite);
-  const db = drizzle(sqlite, { schema });
+  let reads = 0;
+  const db = drizzle(sqlite, {
+    schema,
+    logger: {
+      logQuery(sql) {
+        if (sql.startsWith("select")) reads++;
+      },
+    },
+  });
   if (contact) saveContact(db, key, "My Name");
   const context = { policy, blocked };
   const cache = new Set<string>();
@@ -177,6 +185,7 @@ function fixture(
   }
   return {
     context,
+    reads: () => reads,
     cache,
     profile(next: typeof projection) {
       projection = next;
@@ -205,6 +214,33 @@ const matrix = [
   ["nobody", false, false, false, "unknown"],
   ["everyone", true, true, false, "blocked contact"],
 ] as const;
+
+test("subscribed avatar snapshots reuse local reads and revoke the result on contact or policy changes", () => {
+  const f = fixture("nobody", true);
+  const stop = f.avatars.subscribe(key, () => {});
+  try {
+    const before = f.reads();
+    for (let index = 0; index < 100; index++)
+      expect(f.avatars.resolve(key)).toBeUndefined();
+    expect(f.reads() - before).toBeLessThanOrEqual(1);
+    f.avatars.saveOverride(key, "file:///fixture.jpg");
+    const photo = f.avatars.resolve(key);
+    expect(photo).toStartWith("file:///local/");
+    const after = f.reads();
+    for (let index = 0; index < 100; index++)
+      expect(f.avatars.resolve(key)).toBe(photo);
+    expect(f.reads()).toBe(after);
+    f.context.blocked = true;
+    expect(f.avatars.resolve(key)).toBeUndefined();
+    f.context.blocked = false;
+    f.avatars.saveOverride(key, null);
+    expect(f.avatars.resolve(key)).toBeUndefined();
+    expect(f.requests).toHaveLength(0);
+  } finally {
+    stop();
+    f.close();
+  }
+});
 
 for (const [policy, contact, blocked, allowed, role] of matrix) {
   test(`${policy} policy controls HTTP dispatch for ${role}`, async () => {

@@ -1,6 +1,6 @@
 import { useIsFocused, router } from "expo-router";
 import { LegendList } from "@legendapp/list/react-native";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
@@ -16,7 +16,9 @@ import { useDialog } from "@/components/ui/dialog";
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { SocialEmptyState } from "@/components/social/empty-state";
 import { socialAction, type SocialPublication } from "@/core/social/mutations";
+import { createPublicationRefresh } from "@/core/social/publications-refresh";
 import { useSocialSession } from "@/components/social/use-window";
+import { useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
 
 function mayRetry(state: SocialPublication["state"]) {
@@ -44,65 +46,91 @@ const publicationKey = (item: SocialPublication) => item.token;
 const publicationItemType = () => "publication";
 
 export default function SocialPublicationsRoute() {
-  const { session, status } = useSocialSession();
+  const state = useSocialSession();
+  return (
+    <Publications key={state.session?.generation ?? state.status} {...state} />
+  );
+}
+
+function Publications({
+  session,
+  status,
+}: ReturnType<typeof useSocialSession>) {
+  const { social } = useLocal();
   const { t } = useTranslation("social");
   const { colors } = useTheme();
   const dialog = useDialog();
   const focused = useIsFocused();
   const [publications, setPublications] = useState<SocialPublication[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [failed, setFailed] = useState(false);
+  const [loading, setLoading] = useState(status !== "failed");
+  const [failed, setFailed] = useState(status === "failed");
   const [working, setWorking] = useState<string>();
-
-  const refresh = useCallback(
-    async ({ quiet = false }: { quiet?: boolean } = {}) => {
-      if (!session || status !== "active") {
-        setPublications([]);
-        setLoading(status !== "failed");
-        setFailed(status === "failed");
-        return;
-      }
-      if (!quiet) setLoading(true);
-      setFailed(false);
-      try {
-        setPublications(await socialAction(session, { kind: "publications" }));
-      } catch {
-        setFailed(true);
-      } finally {
-        if (!quiet) setLoading(false);
-      }
-    },
-    [session, status],
-  );
+  const refreshRef = useRef<
+    ReturnType<typeof createPublicationRefresh> | undefined
+  >(undefined);
+  const mutationRef = useRef<AbortController | undefined>(undefined);
 
   useEffect(() => {
-    if (!focused) return;
-    const start = setTimeout(() => void refresh(), 0);
-    const timer = setInterval(() => void refresh({ quiet: true }), 5000);
+    if (!focused || !session || status !== "active") return;
+    const refresh = createPublicationRefresh({
+      read: (signal) => socialAction(session, { kind: "publications" }, signal),
+      publish: setPublications,
+      loading: setLoading,
+      failure: setFailed,
+    });
+    refreshRef.current = refresh;
+    void refresh.start();
     return () => {
-      clearTimeout(start);
-      clearInterval(timer);
+      refresh.stop();
+      if (refreshRef.current === refresh) refreshRef.current = undefined;
+      mutationRef.current?.abort();
     };
-  }, [focused, refresh]);
+  }, [focused, session, status]);
+
+  const refresh = useCallback(() => {
+    if (!focused || mutationRef.current) return;
+    if (status === "failed") void social.sync();
+    else void refreshRef.current?.refresh();
+  }, [focused, social, status]);
 
   const update = useCallback(
     async (
       item: SocialPublication,
       kind: "retry_publication" | "cancel_publication",
     ) => {
-      if (!session || working) return;
+      if (
+        !focused ||
+        !session ||
+        status !== "active" ||
+        mutationRef.current ||
+        !refreshRef.current
+      )
+        return;
+      const controller = new AbortController();
+      mutationRef.current = controller;
+      const refresh = refreshRef.current;
+      refresh.pause();
       setWorking(item.token);
       setFailed(false);
+      let succeeded = false;
       try {
-        await socialAction(session, { kind, token: item.token });
-        setPublications(await socialAction(session, { kind: "publications" }));
+        await socialAction(
+          session,
+          { kind, token: item.token },
+          controller.signal,
+        );
+        succeeded = true;
       } catch {
-        setFailed(true);
+        if (!controller.signal.aborted) setFailed(true);
       } finally {
-        setWorking(undefined);
+        if (mutationRef.current === controller) {
+          mutationRef.current = undefined;
+          setWorking(undefined);
+          if (!controller.signal.aborted) void refresh.resume(succeeded);
+        }
       }
     },
-    [session, working],
+    [focused, session, status],
   );
 
   const confirmCancel = useCallback(
@@ -212,8 +240,8 @@ export default function SocialPublicationsRoute() {
             <IconButton
               icon="refresh"
               label={t("composer.refresh")}
-              disabled={loading}
-              onPress={() => void refresh()}
+              disabled={loading || working !== undefined}
+              onPress={refresh}
             />
           }
         />
@@ -227,7 +255,7 @@ export default function SocialPublicationsRoute() {
         recycleItems
         contentContainerStyle={styles.page}
         refreshing={loading}
-        onRefresh={() => void refresh()}
+        onRefresh={refresh}
         ListHeaderComponent={
           <Ink kind="caption" muted>
             {t("composer.publicationHelp")}
@@ -244,7 +272,7 @@ export default function SocialPublicationsRoute() {
               title={t("composer.loadFailed")}
               detail={t("composer.retryLoad")}
             >
-              <Action variant="soft" onPress={() => void refresh()}>
+              <Action variant="soft" onPress={refresh}>
                 {t("composer.refresh")}
               </Action>
             </Empty>

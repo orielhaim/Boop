@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { attachGroupCallLifecycle } from "../src/core/calling/group-call-lifecycle";
+import type { marmot } from "../src/core/marmot/native";
 import NDK, { NDKPrivateKeySigner } from "@nostr-dev-kit/ndk";
 import { finalizeEvent } from "nostr-tools/pure";
 import {
@@ -773,4 +775,88 @@ test("ongoing background audio keeps the authenticated session and records one s
     { durationSeconds: 12, outcome: "completed" },
   ]);
   expect(closed).toHaveLength(2);
+});
+
+test("a group lobby observes removal after a failed roster open and a later window closure", async () => {
+  const { a } = pair(undefined, undefined, undefined, false, async () => true);
+  const group = id(247);
+  type Roster = Awaited<ReturnType<typeof marmot.openGroupRoster>>;
+  const first = Promise.withResolvers<void>();
+  const revoked = Promise.withResolvers<void>();
+  const listeners = new Set<() => void>();
+  let attempts = 0;
+  let closes = 0;
+  let closed = false;
+  const unsubscribe = a.store.subscribe((state, previous) => {
+    if (previous.groupLobby && !state.groupLobby) revoked.resolve();
+  });
+  const stop = attachGroupCallLifecycle({
+    calling: a,
+    localKey: caller.pubkey,
+    ready: async () => undefined,
+    client: {
+      sendSpecial: async () => "announcement",
+      async openGroupRoster(): Promise<Roster> {
+        if (++attempts === 1) throw new Error("window unavailable");
+        return {
+          getState() {
+            if (attempts === 2) {
+              if (closed) return { status: "closed", code: "SessionRestarted" };
+              first.resolve();
+            }
+            return {
+              status: "ready",
+              snapshot: {
+                kind: "groupRoster",
+                sequence: "1",
+                generation: String(attempts),
+                hasMoreBefore: false,
+                hasMoreAfter: false,
+                details: {
+                  revision: "1",
+                  lifecycle: "stable",
+                  membership: attempts === 2 ? "member" : "removed",
+                  members: [
+                    {
+                      id: caller.pubkey,
+                      npub: "self",
+                      self: true,
+                      admin: false,
+                      devices: 1,
+                    },
+                  ],
+                },
+              },
+            };
+          },
+          subscribe(callback) {
+            listeners.add(callback);
+            return () => listeners.delete(callback);
+          },
+          refresh() {},
+          async page() {},
+          async anchor() {},
+          async jump() {},
+          async close() {
+            closes++;
+          },
+        };
+      },
+    },
+  });
+  try {
+    expect(await a.startGroup(group)).toBe(true);
+    await first.promise;
+    expect(a.store.getState().groupLobby?.groupId).toBe(group);
+    closed = true;
+    for (const notify of listeners) notify();
+    await revoked.promise;
+    expect(a.store.getState().groupLobby).toBeUndefined();
+    expect(attempts).toBe(3);
+    expect(closes).toBe(2);
+    expect(listeners.size).toBe(0);
+  } finally {
+    stop();
+    unsubscribe();
+  }
 });

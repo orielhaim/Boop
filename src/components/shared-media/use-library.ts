@@ -212,7 +212,7 @@ export function useLibrary(
   }, [chatPreferences, notify, privacy]);
 
   useEffect(() => {
-    if (!collection || !focused) return;
+    if (!collection || !focused || !active) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const revalidate = () => {
       void collection.revalidate();
@@ -232,7 +232,7 @@ export function useLibrary(
       clearTimeout(timer);
       clearInterval(interval);
     };
-  }, [browse, collection, focused]);
+  }, [active, browse, collection, focused]);
 
   const allowed = useCallback(
     (row: SharedMediaRow, at = Date.now()) => {

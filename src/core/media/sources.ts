@@ -18,6 +18,12 @@ export type AcquireOptions = {
   invalidate(): void;
 };
 
+export function isOwnedDeviceFileName(name: string) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?:\.[a-z0-9]{1,12})?$/u.test(
+    name,
+  );
+}
+
 export function createMediaSources<T extends MediaSource>({
   scope,
   downloads,
@@ -36,10 +42,9 @@ export function createMediaSources<T extends MediaSource>({
   subscribePrivacy(listener: () => void): () => void;
 }) {
   const directory = new Directory(Paths.document, "audio", scope);
-  const deviceFile = (track: Extract<MediaSource, { kind: "device" }>) => {
-    if (!/^[a-f0-9-]{36}(\.[a-z0-9]{1,12})?$/u.test(track.file))
-      throw new Error("InvalidMediaPath");
-    return new File(directory, track.file);
+  const deviceFile = (name: string) => {
+    if (!isOwnedDeviceFileName(name)) throw new Error("InvalidMediaPath");
+    return new File(directory, name);
   };
 
   function acquire(
@@ -75,7 +80,7 @@ export function createMediaSources<T extends MediaSource>({
     }
     try {
       if (track.kind === "device") {
-        const local = deviceFile(track);
+        const local = deviceFile(track.file);
         if (!local.exists) throw new Error("MediaUnavailable");
         file = {
           path: decodeURIComponent(local.uri.slice(7)),

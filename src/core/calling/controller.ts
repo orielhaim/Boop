@@ -48,6 +48,7 @@ export type Routing = { available: AudioRoute[]; selected: AudioRoute | null };
 export type CallRecord = {
   id: string;
   peerKey: string;
+  groupId?: string;
   direction: "incoming" | "outgoing";
   startedAt: number;
   answeredAt: number | null;
@@ -59,8 +60,9 @@ export type CallRecord = {
 };
 export type CallView = Pick<
   CallRecord,
-  "id" | "peerKey" | "direction" | "startedAt"
-> & { groupId?: string } & (
+  "id" | "peerKey" | "direction" | "startedAt" | "groupId"
+> &
+  (
     | {
         phase: "outgoing" | "ringing" | "incoming" | "connecting" | "ending";
         inviteCount?: number;

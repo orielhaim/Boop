@@ -85,7 +85,7 @@ type SenderFilter = SenderPreset | { key: string };
 export type SharedMediaScope =
   | { kind: "account" }
   | { kind: "group"; group: string }
-  | { kind: "direct"; group: string | null | undefined };
+  | { kind: "direct"; group: string | null | undefined; retry?: () => void };
 type ListRow =
   | { kind: "controls"; key: "controls" }
   | { kind: "month"; key: string; title: string }
@@ -787,7 +787,9 @@ export function SharedMediaLibrary({
             );
           }}
           ListFooterComponent={
-            unavailable || (interactive && state.phase === "error") ? (
+            unavailable ||
+            (scope.kind === "direct" && scope.retry) ||
+            (interactive && state.phase === "error") ? (
               <Empty
                 icon="warning"
                 detail=""
@@ -796,9 +798,11 @@ export function SharedMediaLibrary({
                 <Action
                   size="sm"
                   variant="soft"
-                  onPress={() =>
-                    void (collection?.next() ?? marmotSession.retry())
-                  }
+                  onPress={() => {
+                    if (scope.kind === "direct" && scope.retry && !unavailable)
+                      scope.retry();
+                    else void (collection?.next() ?? marmotSession.retry());
+                  }}
                 >
                   {t("common:retry")}
                 </Action>

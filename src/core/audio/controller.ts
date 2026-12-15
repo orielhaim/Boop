@@ -88,6 +88,7 @@ type AudioState = Pick<
 type Dependencies = {
   saved?: SavedPlayback;
   save(value: SavedPlayback): void;
+  reconcileDeviceFiles?(value: SavedPlayback): void;
   preferences: Preferences;
   savePreferences(value: Preferences): void;
   acquire(
@@ -109,7 +110,8 @@ type Dependencies = {
 };
 
 export function createAudioController(deps: Dependencies) {
-  const saved = deps.saved ?? initialPlayback;
+  const restored = deps.saved;
+  const saved = restored ?? initialPlayback;
   const store = createStore<AudioState>()(
     immer(() => ({
       current: saved.current
@@ -160,7 +162,7 @@ export function createAudioController(deps: Dependencies) {
   function persist() {
     const { current, upcoming, history, repeat, shuffle } = get();
     lastSavedPosition = current?.position ?? 0;
-    deps.save({
+    const value = {
       current: current && { track: current.track, position: current.position },
       music,
       voiceInterlude,
@@ -168,8 +170,14 @@ export function createAudioController(deps: Dependencies) {
       history,
       repeat,
       shuffle,
-    });
+    } satisfies SavedPlayback;
+    deps.save(value);
+    deps.reconcileDeviceFiles?.(value);
   }
+
+  // The supplied snapshot is the last successfully restored queue. Prune only
+  // after a newer snapshot has been saved successfully.
+  if (restored) deps.reconcileDeviceFiles?.(restored);
 
   function trackWork<T>(work: Promise<T>) {
     inFlight.add(work);

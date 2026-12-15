@@ -2,6 +2,7 @@ import type { MarmotUpload } from "./native";
 import { marmotErrorCode } from "./errors";
 import {
   outgoingRecord,
+  outgoingReplyId,
   type OutgoingInput,
   type OutgoingRecord,
   type StagedOutgoingFile,
@@ -29,10 +30,6 @@ export type OutgoingMessage = Pick<
 const empty: readonly OutgoingMessage[] = [];
 const maxActive = 3;
 const maxActiveMedia = 2;
-
-function sendsMedia(request: RecordedRequest) {
-  return request.kind === "media" || request.kind === "draft";
-}
 
 function failureOf(reason: unknown): OutgoingRecord["failure"] {
   const nativeCode = marmotErrorCode(reason);
@@ -261,6 +258,7 @@ export function createOutgoingQueue({
       save({ ...row, failure, attempted: false, retryAt: 0 });
     }
     function reconcile(native: NativeSendStatus) {
+      if (retired) return true;
       if (native === "owned") remove(row, true);
       else if (native === "rejected") fail("rejected");
       else if (native === "admitted") postpone(row, true, 4_000);
@@ -285,7 +283,7 @@ export function createOutgoingQueue({
       if (access(row) !== "ready") return;
       row = { ...row, attempted: true };
       save(row);
-      const media = sendsMedia(row.request);
+      const media = row.request.kind === "media";
       if (media) show(row.group, message(row, "uploading"), row.id);
       await send(row, signal, (progress) => {
         if (!signal.aborted && !retired)
@@ -299,6 +297,7 @@ export function createOutgoingQueue({
           if (reconcile(await status(row))) return;
           row = { ...row, attempted: false };
         } catch {
+          if (retired) return;
           postpone(row, true);
           return;
         }
@@ -347,7 +346,7 @@ export function createOutgoingQueue({
         access(row) === "wait"
       )
         continue;
-      const media = sendsMedia(row.request);
+      const media = row.request.kind === "media";
       if (media && mediaRunning >= maxActiveMedia) continue;
       const retryAt = deferred.get(row.id) === row.retryAt ? 0 : row.retryAt;
       if (retryAt > now()) {
@@ -383,6 +382,25 @@ export function createOutgoingQueue({
 
   return {
     get,
+    // Saving a native draft and persisting a send are separate operations.
+    // After a restart, inspect the private request without exposing a time-
+    // locked message's plaintext or ciphertext in the presentation snapshot.
+    hasSubmittedDraft(group: string, draft: string, reply: string | null) {
+      const text = draft.trim();
+      if (!text) return false;
+      return get(group).some((message) => {
+        if (message.status === "failed") return false;
+        const request =
+          message.request.kind === "later"
+            ? jobs.get(message.id)?.request
+            : message.request;
+        return (
+          (request?.kind === "text" || request?.kind === "later") &&
+          request.text === text &&
+          outgoingReplyId(request.reply) === reply
+        );
+      });
+    },
     echoId: store.echoId,
     subscribe(group: string, notify: () => void) {
       const groupListeners = listeners.get(group) ?? new Set();
@@ -404,28 +422,11 @@ export function createOutgoingQueue({
       ),
     sync,
     enqueue(group: string, input: OutgoingInput): Promise<string> {
-      const { token = id(), peer, sourcePeer, ...request } = input;
+      const { peer, sourcePeer, ...request } = input;
       requireAccess(peer, sourcePeer);
-      const existing = jobs.get(token);
-      if (
-        existing?.group === group &&
-        !existing.failure &&
-        existing.peer === peer &&
-        existing.sourcePeer === sourcePeer &&
-        (request.kind === "later" || request.kind === "draft")
-      ) {
-        const schema = outgoingRecord.shape.request;
-        if (
-          JSON.stringify(schema.parse(existing.request)) ===
-          JSON.stringify(schema.parse(request))
-        )
-          return Promise.resolve(existing.id);
-      }
-      if (existing || staging.has(token))
+      const token = id();
+      if (jobs.has(token) || staging.has(token))
         throw new Error("Outgoing operation has already been used");
-      const attempted =
-        request.kind === "draft" ||
-        (request.kind === "later" && Boolean(request.body));
       const base = {
         id: token,
         token,
@@ -434,7 +435,7 @@ export function createOutgoingQueue({
         createdAt: now(),
         peer,
         sourcePeer,
-        attempted,
+        attempted: false,
         retryAt: 0,
         attempts: 0,
       };

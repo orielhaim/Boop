@@ -41,6 +41,7 @@ export async function openDatabase(account?: string) {
     if (
       version?.user_version !== 5 &&
       version?.user_version !== 6 &&
+      version?.user_version !== 7 &&
       sqlite.getFirstSync(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1",
       )

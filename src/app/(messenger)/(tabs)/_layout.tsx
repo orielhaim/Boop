@@ -434,6 +434,7 @@ function DockNavigator() {
               <GlassBackdropTarget>
                 <DirectionalTabs
                   active={active}
+                  focused={focused}
                   frame={tabFrame}
                   progress={tabProgress}
                   order={order}

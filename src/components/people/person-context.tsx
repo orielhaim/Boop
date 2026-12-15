@@ -1,7 +1,12 @@
-import { desc, eq } from "drizzle-orm";
-import { useLiveQuery } from "drizzle-orm/expo-sqlite";
+import { useCallHistory } from "@/components/calls/use-call-history";
 import { router } from "expo-router";
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { ActivityIndicator } from "react-native";
 import { conversationRoute } from "@/components/messages/marmot-inbox";
@@ -10,22 +15,13 @@ import { Action } from "@/components/ui/kit";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
 import { QuietState } from "@/components/ui/messenger-ui";
 import { marmot, type MarmotChatList } from "@/core/marmot/native";
-import { callHistory } from "@/db/schema";
+import { createSharedGroupLookup } from "@/core/marmot/shared-groups";
 import { namespaces } from "@/i18n";
 import { useLocal } from "@/services/local-context";
 
 export function PersonCallHistory({ publicKey }: { publicKey: string }) {
   const { t, i18n } = useTranslation(namespaces);
-  const { db } = useLocal();
-  const { data: calls } = useLiveQuery(
-    db
-      .select()
-      .from(callHistory)
-      .where(eq(callHistory.peerKey, publicKey))
-      .orderBy(desc(callHistory.startedAt))
-      .limit(3),
-    [db, publicKey],
-  );
+  const calls = useCallHistory(publicKey);
   if (!calls.length) return null;
   const format = new Intl.DateTimeFormat(i18n.resolvedLanguage, {
     dateStyle: "medium",
@@ -49,19 +45,36 @@ export function PersonCallHistory({ publicKey }: { publicKey: string }) {
 
 const openInbox = () => marmot.openChatList("chats");
 const openArchive = () => marmot.openChatList("archived");
-const MEMBERSHIP_BATCH_SIZE = 16;
 type GroupRow = MarmotChatList["rows"][number];
 
-export function PersonGroups({ publicKey }: { publicKey: string }) {
+export function PersonGroups({
+  publicKey,
+  active,
+}: {
+  publicKey: string;
+  active: boolean;
+}) {
   const { t } = useTranslation(namespaces);
   const { identity, lock, marmotSession, privacy } = useLocal();
-  const inbox = useMarmotWindow(openInbox);
-  const archive = useMarmotWindow(openArchive);
+  const session = useSyncExternalStore(
+    marmotSession.subscribe,
+    marmotSession.revision,
+  );
+  const inbox = useMarmotWindow(openInbox, active);
+  const archive = useMarmotWindow(openArchive, active);
+  const lookup = useMemo(
+    () =>
+      createSharedGroupLookup(
+        identity.publicKey,
+        publicKey,
+        marmot.groupMemberIds,
+      ),
+    [identity.publicKey, publicKey],
+  );
   const inboxSnapshot = inbox.snapshot;
   const archiveSnapshot = archive.snapshot;
   const [result, setResult] = useState<{
-    inbox: MarmotChatList;
-    archive: MarmotChatList;
+    session: number;
     groups: GroupRow[];
   }>();
   const [failed, setFailed] = useState(false);
@@ -70,8 +83,7 @@ export function PersonGroups({ publicKey }: { publicKey: string }) {
   const [loadingMore, setLoadingMore] = useState(false);
 
   useEffect(() => {
-    if (!inboxSnapshot || !archiveSnapshot) return;
-    const session = marmotSession.revision();
+    if (!active || !inboxSnapshot || !archiveSnapshot) return;
     let cancelled = false;
     const isCurrent = () => {
       const state = lock.getState();
@@ -83,61 +95,29 @@ export function PersonGroups({ publicKey }: { publicKey: string }) {
         marmotSession.revision() === session
       );
     };
-    const rows = new Map<string, GroupRow>();
-    for (const row of [...inboxSnapshot.rows, ...archiveSnapshot.rows]) {
-      if (row.kind === "group" && row.membership === "member" && !row.invited)
-        rows.set(row.id, row);
-    }
-    const groups = [...rows.values()].sort((a, b) => b.updatedAt - a.updatedAt);
-    void (async () => {
-      const matches: GroupRow[] = [];
-      for (
-        let first = 0;
-        first < groups.length;
-        first += MEMBERSHIP_BATCH_SIZE
-      ) {
-        if (!isCurrent()) return;
-        const batch = groups.slice(first, first + MEMBERSHIP_BATCH_SIZE);
-        const ids = batch.map(({ id }) => id);
-        const members = await marmot
-          .groupMemberIds(ids)
-          .catch(async (): Promise<Record<string, string[]>> => {
-            if (!isCurrent()) return {};
-            const results = await Promise.allSettled(
-              ids.map((id) => marmot.groupMemberIds([id])),
-            );
-            return Object.assign(
-              {},
-              ...results.flatMap((entry) =>
-                entry.status === "fulfilled" ? [entry.value] : [],
-              ),
-            );
-          });
-        matches.push(
-          ...batch.filter(({ id }) => {
-            const roster = members[id];
-            return (
-              roster?.includes(identity.publicKey) && roster.includes(publicKey)
-            );
-          }),
+    void lookup([...inboxSnapshot.rows, ...archiveSnapshot.rows], isCurrent)
+      .then((groups) => {
+        if (!groups || !isCurrent()) return;
+        setResult((previous) =>
+          previous?.session === session &&
+          previous.groups.length === groups.length &&
+          groups.every((group, i) => group === previous.groups[i])
+            ? previous
+            : { session, groups },
         );
-      }
-      if (isCurrent()) {
-        setResult({
-          inbox: inboxSnapshot,
-          archive: archiveSnapshot,
-          groups: matches,
-        });
-      }
-    })().catch(() => {
-      if (isCurrent()) setFailed(true);
-    });
+        setFailed(false);
+      })
+      .catch(() => {
+        if (isCurrent()) setFailed(true);
+      });
     return () => {
       cancelled = true;
     };
   }, [
     archiveSnapshot,
-    identity.publicKey,
+    active,
+    session,
+    lookup,
     inboxSnapshot,
     lock,
     marmotSession,
@@ -146,10 +126,7 @@ export function PersonGroups({ publicKey }: { publicKey: string }) {
     retry,
   ]);
 
-  const groups =
-    result?.inbox === inboxSnapshot && result?.archive === archiveSnapshot
-      ? result?.groups
-      : undefined;
+  const groups = result?.session === session ? result.groups : undefined;
   const hasMore = inboxSnapshot?.hasMoreAfter || archiveSnapshot?.hasMoreAfter;
 
   async function loadMore() {
@@ -171,7 +148,7 @@ export function PersonGroups({ publicKey }: { publicKey: string }) {
     }
   }
 
-  if (failed || inbox.error || archive.error) {
+  if (active && (failed || inbox.error || archive.error)) {
     return (
       <>
         <QuietState icon="people" title={t("common:unavailable")} />
@@ -188,7 +165,10 @@ export function PersonGroups({ publicKey }: { publicKey: string }) {
       </>
     );
   }
-  if (!groups) return <ActivityIndicator />;
+  if (!groups)
+    return active ? (
+      <ActivityIndicator accessibilityLabel={t("common:checking")} />
+    ) : null;
   return (
     <>
       {groups.length > 0 ? (

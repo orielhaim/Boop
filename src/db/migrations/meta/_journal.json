@@ -15,6 +15,13 @@
       "when": 1796187684178,
       "tag": "0001_outgoing_messages",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797373942472,
+      "tag": "0002_account_views",
+      "breakpoints": true
     }
   ]
 }

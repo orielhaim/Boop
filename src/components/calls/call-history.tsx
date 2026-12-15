@@ -1,4 +1,3 @@
-import { useLiveQuery } from "drizzle-orm/expo-sqlite";
 import { useCalendars } from "expo-localization";
 import { router } from "expo-router";
 import { useTranslation } from "react-i18next";
@@ -11,11 +10,14 @@ import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { PersonAvatar } from "@/components/people/person-avatar";
 import { usePerson } from "@/components/people/use-person";
 import { useAvatarVisibility } from "@/core/avatars/use-avatar";
-import { callList } from "@/db/queries";
+import { useDialog } from "@/components/ui/dialog";
+import { recentCallDestination } from "@/core/calling/history";
+import { nameOrAddress } from "@/db/contacts";
 import type { callHistory } from "@/db/schema";
 import { namespaces, resolveLanguage } from "@/i18n";
 import { formatDateTime, isolateText } from "@/i18n/format";
-import { useLocal } from "@/services/local-context";
+import { useChatsEnabled, useLocal } from "@/services/local-context";
+import { useCallHistory } from "./use-call-history";
 import { space, useTheme } from "@/theme";
 import { CallSignalArtwork } from "./call-signal-artwork";
 
@@ -31,10 +33,6 @@ const outcomes = {
   "remote-disconnected": "calls:disconnected",
 } as const;
 
-function openCall(key: string) {
-  router.push({ pathname: "/call/[key]", params: { key } });
-}
-
 export function CallHistory({
   onScroll,
 }: {
@@ -43,10 +41,9 @@ export function CallHistory({
   const { t, i18n } = useTranslation(namespaces);
   const locale = resolveLanguage(i18n.resolvedLanguage);
   const calendar = useCalendars()[0];
-  const { db } = useLocal();
-  const calls = useLiveQuery(callList(db), [db]).data;
-  const visibleAvatars = useAvatarVisibility<(typeof calls)[number]>(
-    (entry) => entry.peerKey,
+  const calls = useCallHistory();
+  const visibleAvatars = useAvatarVisibility<(typeof calls)[number]>((entry) =>
+    entry.groupId || entry.participantKeys.length > 1 ? "" : entry.peerKey,
   );
   const { colors, reduceMotion } = useTheme();
   const dockClearance = useTabBarClearance();
@@ -87,7 +84,7 @@ export function CallHistory({
               : undefined,
           )}
           participantCount={t("calls:participantCount", {
-            count: entry.participantKeys.length + 1,
+            count: Math.max(1, entry.participantKeys.length) + 1,
           })}
           colors={colors}
         />
@@ -117,40 +114,94 @@ function CallHistoryRow({
   colors: ReturnType<typeof useTheme>["colors"];
 }) {
   const { t } = useTranslation(namespaces);
-  const { contact, profile, photo, name } = usePerson(entry.peerKey, false);
+  const dialog = useDialog();
+  const { contacts, profiles } = useLocal();
+  const destination = recentCallDestination(entry, useChatsEnabled());
+  const group = destination.kind !== "direct";
+  const { contact, profile, photo, name } = usePerson(
+    group ? "" : entry.peerKey,
+    false,
+  );
   const unsuccessful =
     entry.outcome !== "answered" && entry.outcome !== "completed";
-  const group = entry.participantKeys.length > 1;
   const detail = `${group ? `${participantCount} · ` : ""}${label} · ${isolateText(date)}`;
+  const open = () => {
+    tapFeedback();
+    switch (destination.kind) {
+      case "direct":
+        router.push({
+          pathname: "/call/[key]",
+          params: { key: destination.peer },
+        });
+        break;
+      case "group":
+        router.push({
+          pathname: "/chat/[key]",
+          params: { key: `marmot-${destination.group}`, view: "call" },
+        });
+        break;
+      case "participants":
+        void dialog.show({
+          title: t("calls:participants"),
+          actions: [
+            { label: t("common:cancel"), tone: "cancel" },
+            ...destination.keys.map((key) => ({
+              label: isolateText(
+                nameOrAddress(
+                  contacts.get(key)?.name || profiles.profile(key)?.name,
+                  key,
+                ),
+              ),
+              onSelect: () =>
+                router.push({ pathname: "/person/[key]", params: { key } }),
+            })),
+          ],
+        });
+        break;
+    }
+  };
 
   return (
     <Card>
       <Row
         title={group ? t("calls:groupCall") : name}
         leading={
-          <PersonAvatar
-            publicKey={entry.peerKey}
-            name={name}
-            photo={photo}
-            hasName={Boolean(contact?.name || profile?.name)}
-          />
+          group ? (
+            <Icon name="people" size={32} color={colors.accent} />
+          ) : (
+            <PersonAvatar
+              publicKey={entry.peerKey}
+              name={name}
+              photo={photo}
+              hasName={Boolean(contact?.name || profile?.name)}
+            />
+          )
         }
-        leadingAction={{
-          label: t("contacts:openProfile", { name: isolateText(name) }),
-          onPress: () =>
-            router.push({
-              pathname: "/person/[key]",
-              params: { key: entry.peerKey },
-            }),
-        }}
+        leadingAction={
+          group
+            ? undefined
+            : {
+                label: t("contacts:openProfile", { name: isolateText(name) }),
+                onPress: () =>
+                  router.push({
+                    pathname: "/person/[key]",
+                    params: { key: entry.peerKey },
+                  }),
+              }
+        }
         detail={detail}
-        accessibilityLabel={t("calls:callPerson", {
-          name: isolateText(name),
-        })}
-        onPress={() => {
-          tapFeedback();
-          openCall(entry.peerKey);
-        }}
+        accessibilityLabel={
+          group
+            ? t(
+                destination.kind === "group"
+                  ? "calls:openGroup"
+                  : "calls:viewParticipants",
+              )
+            : t("calls:callPerson", {
+                name: isolateText(name),
+              })
+        }
+        onPress={open}
         trailing={
           <Icon
             name={unsuccessful ? "missed" : entry.direction}

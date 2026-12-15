@@ -1,12 +1,12 @@
 import { ScreenHeader } from "@/components/navigation/screen-header";
-import { useState, useSyncExternalStore } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
 import { Action, Empty, Screen } from "@/components/ui/kit";
 import { useBlockAction } from "@/components/ui/privacy-actions";
 import { parsePublicKey, toNpub } from "@/core/identity/keys";
-import { contactByKey } from "@/db/queries";
+import { useContactDirectory } from "@/db/contacts";
 import { namespaces } from "@/i18n";
 import { useLocal } from "@/services/local-context";
 
@@ -31,7 +31,6 @@ function BlockedRow({
 export default function BlockedUsers() {
   const { t } = useTranslation(namespaces);
   const {
-    db,
     identity,
     privacy: { blocks },
   } = useLocal();
@@ -40,17 +39,22 @@ export default function BlockedUsers() {
   const action = useBlockAction(target ?? "");
   const query = filter.trim().toLowerCase();
   const snapshot = useSyncExternalStore(blocks.subscribe, blocks.snapshot);
-  const matches = (snapshot.status === "ready" ? [...snapshot.keys] : [])
-    .map((key) => {
-      const name = contactByKey(db, key).get()?.name;
-      return { key, name, address: toNpub(key) };
-    })
-    .filter(
-      ({ key, name, address }) =>
-        key.includes(query) ||
-        address.includes(query) ||
-        name?.toLowerCase().includes(query),
-    );
+  const { byKey } = useContactDirectory();
+  const people = useMemo(
+    () =>
+      (snapshot.status === "ready" ? [...snapshot.keys] : []).map((key) => ({
+        key,
+        name: byKey.get(key)?.name.trim(),
+        address: toNpub(key),
+      })),
+    [snapshot, byKey],
+  );
+  const matches = people.filter(
+    ({ key, name, address }) =>
+      key.includes(query) ||
+      address.includes(query) ||
+      name?.toLowerCase().includes(query),
+  );
   return (
     <Screen
       navigationHeader={<ScreenHeader title={t("security:blockedUsers")} />}
@@ -85,7 +89,7 @@ export default function BlockedUsers() {
             <BlockedRow
               key={key}
               publicKey={key}
-              title={name ?? `${address.slice(0, 23)}…`}
+              title={name || `${address.slice(0, 23)}…`}
             />
           ))}
         </ListGroup>

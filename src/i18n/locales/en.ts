@@ -359,6 +359,7 @@ export const en = {
       newDirect: "New direct message",
       invitations: "Invitations",
       noInvitations: "No pending invitations",
+      invitationReadFailed: "Some invitations couldn’t be loaded.",
       reviewInvitation: "Review invitation",
       group: "Group",
       groupName: "Group name",
@@ -530,7 +531,6 @@ export const en = {
     openDate: "Date",
     openHours: "Hours",
     openMinutes: "Minutes",
-    openRetryAt: "Retry · {{time}}",
     openTimeError: "Choose a valid date and time in the future.",
     mediaCamera: "Camera",
     mediaPlay: "Play video",
@@ -544,9 +544,6 @@ export const en = {
     mediaUploadPaused:
       "Upload paused. Restarting sends the file from the beginning.",
     mediaUploadFailed: "Could not upload the encrypted attachment.",
-    mediaReadyToResume: "Attachment ready to retry",
-    mediaDraftIncomplete: "Attachment preparation was interrupted",
-    mediaDiscardDraft: "Discard attachment",
     mediaMirrorFailed:
       "Attachment sent. The backup server did not save a copy.",
     mediaVideoTooShort: "Hold the camera button to record a longer video note.",
@@ -712,6 +709,8 @@ export const en = {
   },
   calls: {
     groupCall: "Group call",
+    openGroup: "Open group call details",
+    viewParticipants: "View call participants",
     participants: "Participants",
     addParticipant: "Add participant",
     findParticipant: "Search contacts or enter an address",

@@ -62,6 +62,7 @@ export function createAppLock({
   let protectedWindow = false;
   let autoPrompted = false;
   let returnBy: number | null = null;
+  let foreground = 0;
 
   function update(patch: Partial<LockState>) {
     store.setState((state) => {
@@ -111,8 +112,16 @@ export function createAppLock({
   return {
     getState: get,
     subscribe: store.subscribe,
+    // A delayed secret must not become presentable again on the next foreground.
+    foregroundGuard() {
+      const epoch = foreground;
+      const admitted = get().active && !get().locked;
+      return () =>
+        admitted && foreground === epoch && get().active && !get().locked;
+    },
     setActive(active: boolean) {
       if (active === get().active) return;
+      if (!active) foreground++;
       let locked = get().locked;
       if (active) {
         if (get().enabled && returnBy !== null) locked ||= now() > returnBy;

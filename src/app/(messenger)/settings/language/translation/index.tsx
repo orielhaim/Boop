@@ -14,22 +14,15 @@ import {
 import { TranslationAttribution } from "@/components/settings/translation-attribution";
 import { useTranslationLanguages } from "@/components/settings/translation-languages";
 import { Action, Icon, Ink, Screen } from "@/components/ui/kit";
-import {
-  setTranslationPreferences,
-  useTranslationPreferences,
-} from "@/core/translation/preferences";
-import { namespaces, resolveLanguage } from "@/i18n";
-import { useLocal } from "@/services/local-context";
+import { namespaces } from "@/i18n";
+import { useLocal, useTranslationPreferences } from "@/services/local-context";
 import { space } from "@/theme";
 
 export default function TranslationSettings() {
   const { i18n, t } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { db, translation } = useLocal();
-  const preferences = useTranslationPreferences(
-    db,
-    resolveLanguage(i18n.resolvedLanguage),
-  );
+  const { translationPreferences, translation } = useLocal();
+  const preferences = useTranslationPreferences();
   const { catalog, downloaded, error, retry } = useTranslationLanguages();
   const [notice, setNotice] = useState<string>();
   const target = catalog?.find(({ code }) => code === preferences.target);
@@ -74,7 +67,7 @@ export default function TranslationSettings() {
           disabled={!target && !preferences.automatic}
           onChange={(automatic) => {
             try {
-              setTranslationPreferences(db, { ...preferences, automatic });
+              translationPreferences.setAutomatic(automatic);
               setNotice(undefined);
             } catch {
               setNotice(t("translation:saveFailed"));

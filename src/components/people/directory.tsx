@@ -7,7 +7,14 @@ import {
   useIsFocused,
   useLocalSearchParams,
 } from "expo-router";
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Keyboard, View, useWindowDimensions } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -40,7 +47,8 @@ import { useAvatar, useAvatarVisibility } from "@/core/avatars/use-avatar";
 import { IllustratedEmptyState } from "@/components/ui/illustrated-empty-state";
 import { CompactHeader } from "@/components/ui/messenger-ui";
 import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
-import { toNpub } from "@/core/identity/keys";
+import { matchesContact } from "@/core/profiles/contact-search";
+import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
 import {
   contactByKey,
   removeContact,
@@ -71,9 +79,7 @@ export function PeopleDirectory() {
   const dockClearance = useTabBarClearance();
   const { t, i18n } = useTranslation(namespaces);
   const { colors } = useTheme();
-  const [favoritesDisplay, setFavoritesDisplay] = useState(
-    () => useAppPreferences.getState().favoritesDisplay,
-  );
+  const favoritesDisplay = useAppPreferences((state) => state.favoritesDisplay);
   const { callsInsidePeople } = useFeatureNavigation();
   const params = useLocalSearchParams<{ section?: string }>();
   const showCalls = callsInsidePeople && params.section === "calls";
@@ -83,7 +89,10 @@ export function PeopleDirectory() {
   const enabled = useChatsEnabled();
   const focused = useIsFocused() && !showCalls;
   const lockState = useSyncExternalStore(lock.subscribe, lock.getState);
-  useSyncExternalStore(privacy.subscribe, privacy.revision);
+  const blocks = useSyncExternalStore(
+    privacy.blocks.subscribe,
+    privacy.blocks.snapshot,
+  );
   const [query, setQuery] = useState("");
   const [carouselVisible, setCarouselVisible] = useState(false);
   const [contactMenu, setContactMenu] = useState<{
@@ -91,15 +100,6 @@ export function PeopleDirectory() {
     kind: "actions" | "confirmRemoval";
   }>();
   const [contactActionError, setContactActionError] = useState(false);
-  useFocusEffect(
-    useCallback(() => {
-      setFavoritesDisplay(useAppPreferences.getState().favoritesDisplay);
-      return useAppPreferences.subscribe((state, previous) => {
-        if (state.favoritesDisplay !== previous.favoritesDisplay)
-          setFavoritesDisplay(state.favoritesDisplay);
-      });
-    }, []),
-  );
   useFocusEffect(useCallback(() => () => setContactMenu(undefined), []));
   useEffect(
     () =>
@@ -109,24 +109,25 @@ export function PeopleDirectory() {
       }),
     [lock],
   );
-  const term = query.trim().toLowerCase();
-  const local = contacts.filter((row) => !privacy.isBlocked(row.publicKey));
-  const filtered = term
-    ? local.filter((row) => {
-        const profile = profiles.profile(row.publicKey);
-        return [
-          row.name,
-          profile?.name,
-          profile?.nip05,
-          row.publicKey,
-          toNpub(row.publicKey),
-        ].some((value) => value?.toLowerCase().includes(term));
-      })
-    : local;
-  filtered.sort(
-    (a, b) =>
-      Number(b.favorite) - Number(a.favorite) || a.name.localeCompare(b.name),
+  const term = useDeferredValue(query.trim().toLowerCase());
+  const local = useMemo(
+    () =>
+      blocks.status === "ready"
+        ? contacts
+            .filter((row) => !blocks.keys.has(row.publicKey))
+            .sort(
+              (a, b) =>
+                Number(b.favorite) - Number(a.favorite) ||
+                a.name.localeCompare(b.name),
+            )
+        : [],
+    [blocks, contacts],
   );
+  const filtered = term
+    ? local.filter((row) =>
+        matchesContact(row, term, profiles.profile(row.publicKey)),
+      )
+    : local;
   const favorites = term ? [] : filtered.filter(({ favorite }) => favorite);
   const savedPeople = term
     ? filtered
@@ -279,7 +280,21 @@ export function PeopleDirectory() {
               },
             ]}
             ListEmptyComponent={
-              term ? (
+              blocks.status === "unavailable" ? (
+                <View style={styles.header}>
+                  <Ink accessibilityRole="alert">
+                    {t("security:blockedUnavailable")}
+                  </Ink>
+                  <Action onPress={privacy.blocks.retry}>
+                    {t("common:retry")}
+                  </Action>
+                </View>
+              ) : blocks.status === "loading" ? (
+                <LoadingSkeleton
+                  label={t("security:loadingBlocked")}
+                  layout="person"
+                />
+              ) : term ? (
                 <Ink muted>{t("contacts:noResults")}</Ink>
               ) : (
                 <IllustratedEmptyState

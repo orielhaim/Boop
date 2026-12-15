@@ -130,7 +130,6 @@ export function useLibraryActions({
   }
   async function remove(row: SharedMediaRow) {
     await withAuthority(row, async () => {
-      presentation.invalidateLocal(mediaTarget(row));
       await downloads.removeRetainedMarmot(
         mediaDownload(row, identity.publicKey),
       );
