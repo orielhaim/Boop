@@ -25,6 +25,7 @@ import {
   addLowPowerModeListener,
   BatteryState,
   getBatteryStateAsync,
+  isLowPowerModeEnabledAsync,
 } from "expo-battery";
 import {
   addNetworkStateListener,
@@ -115,9 +116,15 @@ import {
   createMarmotSession,
 } from "@/core/marmot/account-session";
 import { createDeviceController } from "@/core/marmot/device-controller";
+import { createBackupConditions } from "@/core/marmot/backup-conditions";
+import { createGroupAvatarAccess } from "@/core/marmot/group-avatars";
 import { createMarmotViewport } from "@/core/marmot/viewport";
 import {
   marmot,
+  accountBackups,
+  accountChats,
+  accountMedia,
+  accountOutbox,
   marmotAccounts,
   marmotBlocks,
   marmotDirectory,
@@ -137,10 +144,7 @@ import {
   removeOutgoingMedia,
   sweepOutgoingMedia,
 } from "@/core/marmot/outgoing-media";
-import {
-  encryptTimeLock,
-  timeLockKind,
-} from "@/core/messaging/special-messages/timelock";
+import { encryptTimeLock } from "@/core/messaging/special-messages/timelock";
 import {
   outgoingMessageStore,
   purgeOutgoingMessages,
@@ -474,6 +478,9 @@ async function start() {
       (rows) => setPreference(db, callHandoffPreference, JSON.stringify(rows)),
     );
     relays.setCallsEnabled(featureEnabled("calls"));
+    const backups = accountBackups(account.key);
+    const marmotChats = accountChats(account.key);
+    const marmotMedia = accountMedia(account.key);
     const accountRelays = createAccountRelays({
       owner: account.key,
       source: marmotRelays,
@@ -583,7 +590,7 @@ async function start() {
           routes?.read ?? [],
         );
       },
-      close: marmot.closeAccount,
+      close: marmotChats.closeAccount,
       beforeClose: () => beforeAccountClose?.(),
       canOpen: () => isCurrent() && featureEnabled("chats"),
       canRetry: active,
@@ -594,8 +601,13 @@ async function start() {
       marmotSession.status() === "ready";
     const canReadConversations = () =>
       isCurrent() && !lock.getState().locked && messagingAvailable();
+    const watchGroupAvatar = createGroupAvatarAccess(
+      marmotMedia,
+      () =>
+        active() && messagingAvailable() && privacy.photoPolicy() !== "nobody",
+    );
     const conversations = createConversationCache({
-      open: marmot.openConversation,
+      open: marmotChats.openConversation,
       canOpen: canReadConversations,
       invalidateText: derivedText.remove,
     });
@@ -609,6 +621,7 @@ async function start() {
         (sourcePeer && privacy.isBlocked(sourcePeer)),
       );
     let outgoingNetworkAvailable: boolean | undefined;
+    const outbox = accountOutbox(account.key);
     const outgoingMessages = createOutgoingQueue({
       store: outgoingMessageStore(db, account.key, outgoingKey, (size) =>
         getRandomValues(new Uint8Array(size)),
@@ -624,7 +637,7 @@ async function start() {
       id: randomUUID,
       stage: (files, token, signal, allowed) =>
         stageOutgoingMedia({
-          account: account.key,
+          outbox,
           files,
           token,
           signal,
@@ -633,75 +646,35 @@ async function start() {
       cleanup: (id) => removeOutgoingMedia(account.key, id),
       encodeLater: async (text, time, createdAt) =>
         JSON.stringify(await encryptTimeLock(text, time, createdAt)),
-      status: ({ group, token }) =>
-        marmot.queuedSendStatus(account.key, group, token),
+      status: outbox.status,
       async send(row, signal, progress) {
         const { id, group, token, request, peer, sourcePeer } = row;
-        const reply = outgoingReplyId(request.reply);
         const allowed = () =>
           outgoingEligible() &&
           messagingAvailable() &&
           !sendBlocked(peer, sourcePeer);
         signal.throwIfAborted();
         if (!allowed()) throw new Error("AccountClosed");
-        switch (request.kind) {
-          case "text":
-            return marmot.sendQueuedText(
-              account.key,
-              group,
-              request.text,
-              token,
-              reply,
-            );
-          case "special":
-            return marmot.sendQueuedSpecial(
-              account.key,
-              group,
-              request.eventKind,
-              request.body,
-              reply,
-              token,
-            );
-          case "later":
-            if (!request.body) throw new Error("Missing Open Later ciphertext");
-            return marmot.sendQueuedSpecial(
-              account.key,
-              group,
-              timeLockKind,
-              request.body,
-              reply,
-              token,
-            );
-          case "poll":
-            return marmot.sendQueuedPoll(
-              account.key,
-              group,
-              request.question,
-              request.options,
-              request.multiple,
-              request.expiresAt,
-              token,
-            );
-          case "media":
-            return processOutgoingMedia({
-              sdk: mediaSdk,
-              account: account.key,
-              group,
-              files: request.files,
-              caption: request.caption,
-              reply,
-              id,
-              token,
-              signal,
-              allowed,
-              progress,
-            });
-        }
+        if (request.kind !== "media")
+          return outbox.submit(group, token, request);
+        return processOutgoingMedia({
+          sdk: mediaSdk,
+          outbox,
+          group,
+          files: request.files,
+          caption: request.caption,
+          reply: outgoingReplyId(request.reply),
+          id,
+          token,
+          signal,
+          allowed,
+          progress,
+        });
       },
     });
     sweepOutgoingMedia(account.key, outgoingMessages.storedMedia());
     const groupCallWindows = createGroupCallWindows(
-      marmot.openGroupCall,
+      marmotChats.openGroupCall,
       marmotSession.revision,
       () => canReadConversations() && featureEnabled("calls"),
     );
@@ -785,7 +758,7 @@ async function start() {
           !featureEnabled("chats")
         )
           return false;
-        const details = await marmot.groupAccess(group, true);
+        const details = await marmotChats.groupAccess(group, true);
         if (
           details.membership !== "member" ||
           details.kind !== "group" ||
@@ -858,6 +831,8 @@ async function start() {
     const callActive = ({ call }: ReturnType<typeof calling.store.getState>) =>
       Boolean(call && call.phase !== "ended");
     const speech = createVoiceTranscription({
+      groupAccess: marmotChats.groupAccess,
+      marmotMedia,
       db,
       account: identity.publicKey,
       appLocale: () => i18n.language,
@@ -933,7 +908,7 @@ async function start() {
     const downloads = createDownloadManager({
       store: downloadStore(db, identity.publicKey, downloadKey, random),
       transport: downloadTransports(
-        marmotDownloads,
+        marmotDownloads(marmotMedia),
         createBlossomDownloads(
           downloadScope,
           () => mediaSdk.configured("attachment").map(({ origin }) => origin),
@@ -982,7 +957,7 @@ async function start() {
       )
         throw new Error("TorrentUnavailable");
       torrentAuthorityWindows++;
-      const window = await marmot
+      const window = await marmotChats
         .openConversation(group, { target: message })
         .catch((error: unknown) => {
           torrentAuthorityWindows--;
@@ -1081,6 +1056,8 @@ async function start() {
               .includes(track.source.target[1]))));
     let closingAudioAttachments = false;
     const mediaSources = createMediaSources({
+      openConversation: marmotChats.openConversation,
+      marmotMedia,
       scope: downloadScope,
       downloads,
       ready: () => !closingAudioAttachments && messagingAvailable(),
@@ -1316,8 +1293,8 @@ async function start() {
           featureEnabled("chats") &&
           marmotSession.status() === "ready" &&
           lastNetwork?.connected !== false,
-        wake: marmot.notifyConnectivityRestored,
-        catchUp: marmot.catchUp,
+        wake: marmotChats.notifyConnectivityRestored,
+        catchUp: marmotChats.catchUp,
       });
       let closeRelayLiveness: (() => void) | undefined;
       function observeRelayLiveness() {
@@ -1351,37 +1328,53 @@ async function start() {
           accountRelays.setLiveness([]);
         }
       }
-      let conditionsRevision = 0;
+      const setBackupConditions = createBackupConditions(backups.conditions);
+      let wifi = false;
+      let charging = false;
+      let lowPower = true;
+      let batteryRevision = 0;
+      let powerRevision = 0;
       function updateBackupConditions() {
-        const revision = ++conditionsRevision;
-        if (!featureEnabled("chats")) return;
-        void marmotSession
-          .ready()
-          .then(async () => {
-            if (!mounted || revision !== conditionsRevision) return;
-            const eligible = AppState.currentState === "active";
-            if (!eligible) {
-              await marmot.backupConditions(false, false);
-              return;
-            }
-            const [network, battery] = await Promise.all([
-              getNetworkStateAsync(),
-              getBatteryStateAsync(),
-            ]);
-            if (
-              mounted &&
-              revision === conditionsRevision &&
-              AppState.currentState === "active"
-            ) {
-              await marmot.backupConditions(
-                network.type === NetworkStateType.WIFI &&
-                  network.isConnected === true,
-                battery === BatteryState.CHARGING ||
-                  battery === BatteryState.FULL,
-              );
-            }
-          })
-          .catch(() => undefined);
+        if (!mounted || marmotSession.status() !== "ready") {
+          setBackupConditions(undefined);
+          return;
+        }
+        const permitted =
+          active() && lock.getState().active && featureEnabled("chats");
+        setBackupConditions(
+          marmotSession.revision(),
+          permitted && wifi,
+          permitted && charging,
+        );
+      }
+      function updateBattery(state: BatteryState) {
+        if (!mounted) return;
+        batteryRevision++;
+        charging =
+          AppState.currentState === "active" &&
+          (state === BatteryState.CHARGING || state === BatteryState.FULL);
+        speech.power(charging, lowPower);
+        updateBackupConditions();
+      }
+      function updateLowPower(value: boolean) {
+        if (!mounted) return;
+        powerRevision++;
+        lowPower = value;
+        speech.power(charging, lowPower);
+      }
+      function readPower() {
+        const battery = ++batteryRevision;
+        const saver = ++powerRevision;
+        void getBatteryStateAsync()
+          .catch(() => BatteryState.UNKNOWN)
+          .then((state) => {
+            if (battery === batteryRevision) updateBattery(state);
+          });
+        void isLowPowerModeEnabledAsync()
+          .catch(() => true)
+          .then((value) => {
+            if (saver === powerRevision) updateLowPower(value);
+          });
       }
       function connectMessaging() {
         if (
@@ -1511,12 +1504,22 @@ async function start() {
         if (state === "active") calling.setForeground(true);
         else if (state === "background" && !lock.getState().authenticating)
           background();
+        if (state !== "active") {
+          networkRevision++;
+          batteryRevision++;
+          powerRevision++;
+          charging = false;
+          lowPower = true;
+          wifi = false;
+          speech.power(false, true);
+        }
         conversations.setForeground(state === "active");
         outgoingMessages.sync(state === "active");
         syncPrivacyAndRouting();
         updateBackupConditions();
         if (state === "active") {
-          const revision = networkRevision;
+          readPower();
+          const revision = ++networkRevision;
           void getNetworkStateAsync()
             .then((network) => {
               if (revision === networkRevision) updateNetwork(network);
@@ -1538,6 +1541,12 @@ async function start() {
       ) {
         if (!mounted) return;
         const { isConnected, isInternetReachable, type } = state;
+        wifi =
+          AppState.currentState === "active" &&
+          type === NetworkStateType.WIFI &&
+          isConnected === true &&
+          isInternetReachable !== false;
+        updateBackupConditions();
         downloads.network(
           isConnected !== false,
           type === NetworkStateType.CELLULAR,
@@ -1556,7 +1565,6 @@ async function start() {
         const previous = lastNetwork;
         if (previous?.connected === connected && previous.type === type) return;
         lastNetwork = { connected, type };
-        updateBackupConditions();
         if (!connectivityRestored(previous, lastNetwork)) return;
         outboundWake = true;
         recoverNetwork();
@@ -1585,6 +1593,7 @@ async function start() {
       const stop = () => {
         if (!mounted) return;
         mounted = false;
+        setBackupConditions(undefined);
         messagingCatchUp.pause();
         pluginSessionLive = false;
         torrents.sync();
@@ -1625,7 +1634,11 @@ async function start() {
           }),
         );
         audio.call(callActive(calling.store.getState()));
-        ownSubscription(addLowPowerModeListener(speech.power));
+        ownSubscription(
+          addLowPowerModeListener(({ lowPowerMode }) =>
+            updateLowPower(lowPowerMode),
+          ),
+        );
         ownSubscription(
           AppState.addEventListener("memoryWarning", speech.memoryWarning),
         );
@@ -1643,7 +1656,7 @@ async function start() {
             calling,
             localKey: identity.publicKey,
             ready: marmotSession.ready,
-            client: marmot,
+            client: marmotChats,
           }),
         );
         let profileRoutes = relayRoutes(relays.identityConfiguration());
@@ -1691,6 +1704,7 @@ async function start() {
         );
         own(
           lock.subscribe(() => {
+            updateBackupConditions();
             updateConversations();
             syncPrivacyAndRouting();
             if (
@@ -1727,6 +1741,7 @@ async function start() {
             const next = featureEnabled("chats");
             if (next !== chatsEnabled) {
               chatsEnabled = next;
+              updateBackupConditions();
               updateConversations();
               speech.sync();
               if (next) {
@@ -1775,10 +1790,9 @@ async function start() {
           }),
         );
         ownSubscription(
-          addBatteryStateListener(() => {
-            updateBackupConditions();
-            void speech.power();
-          }),
+          addBatteryStateListener(({ batteryState }) =>
+            updateBattery(batteryState),
+          ),
         );
         update(AppState.currentState);
         updateConversations();
@@ -2068,6 +2082,10 @@ async function start() {
       setSocialRelaySearch,
       acceptSocialTerms,
       marmotSession,
+      backups,
+      marmotChats,
+      marmotMedia,
+      watchGroupAvatar,
       conversations,
       outgoingMessages,
       groupCallWindows,

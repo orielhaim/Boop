@@ -1,6 +1,6 @@
-import type { marmot } from "./native";
+import type { MarmotChats } from "./native";
 
-type Open = typeof marmot.openGroupCall;
+type Open = MarmotChats["openGroupCall"];
 type Window = Awaited<ReturnType<Open>>;
 type Entry = {
   revision: number;

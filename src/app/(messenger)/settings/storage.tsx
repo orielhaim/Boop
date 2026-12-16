@@ -27,7 +27,6 @@ import {
   Screen,
   tapFeedback,
 } from "@/components/ui/kit";
-import { marmot } from "@/core/marmot/native";
 import { SpeechStorage } from "@/components/settings/speech-storage";
 import { appStorageUsage } from "@/core/storage/native";
 import {
@@ -223,8 +222,8 @@ export default function StorageSettings() {
   const dialog = useDialog();
   const { colors } = useTheme();
   const {
-    identity,
     marmotSession,
+    marmotMedia,
     avatars,
     previews,
     lock,
@@ -248,7 +247,7 @@ export default function StorageSettings() {
       const attachments = chatsEnabled
         ? await marmotSession
             .ready()
-            .then(marmot.storageUsage)
+            .then(marmotMedia.storageUsage)
             .catch(() => undefined)
         : undefined;
       if (version !== request.current) return;
@@ -259,7 +258,7 @@ export default function StorageSettings() {
     } catch {
       if (version === request.current) setPhase("error");
     }
-  }, [chatsEnabled, marmotSession]);
+  }, [chatsEnabled, marmotSession, marmotMedia]);
 
   useFocusEffect(
     useCallback(() => {
@@ -298,10 +297,10 @@ export default function StorageSettings() {
                   await marmotSession.ready();
                   if (!mayClear()) return;
                   audio.clearAttachments();
-                  await downloads.clear(marmot.clearDownloads);
+                  await downloads.clear(marmotMedia.clearDownloads);
                   await speech.reconcile(true);
                 } else if (key === "profileCache") {
-                  await marmot.clearAvatarCache(identity.publicKey);
+                  await marmotMedia.clearAvatarCache();
                   avatars.clear();
                 } else {
                   previews.clear();

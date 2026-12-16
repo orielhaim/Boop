@@ -6,7 +6,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { marmot, type MarmotChatList } from "@/core/marmot/native";
+import type { MarmotChatList } from "@/core/marmot/native";
 import { createInvitationLookup } from "@/core/marmot/invitations";
 import { useLocal } from "@/services/local-context";
 import { useAccountMarmotWindow } from "./marmot-window";
@@ -23,11 +23,6 @@ const ChatLists = createContext<{
   inviters: ReturnType<typeof createInvitationLookup>;
 } | null>(null);
 
-const openInbox = () => marmot.openChatList("chats");
-const openArchive = () => marmot.openChatList("archived");
-const openInvitations = () =>
-  marmot.openChatList("chats", { invitations: true });
-
 export function MarmotChatLists({
   enabled,
   children,
@@ -35,16 +30,23 @@ export function MarmotChatLists({
   enabled: boolean;
   children: ReactNode;
 }) {
-  const inbox = useAccountMarmotWindow(openInbox, enabled);
-  const archive = useAccountMarmotWindow(openArchive, enabled);
-  const invitations = useAccountMarmotWindow(openInvitations, enabled);
-  const { privacy, lock, isCurrent } = useLocal();
+  const { privacy, lock, isCurrent, marmotChats, deviceController } =
+    useLocal();
+  const inbox = useAccountMarmotWindow(marmotChats.openInbox, enabled);
+  const archive = useAccountMarmotWindow(marmotChats.openArchive, enabled);
+  const invitations = useAccountMarmotWindow(
+    marmotChats.openInvitations,
+    enabled,
+  );
   const active = useSyncExternalStore(lock.subscribe, () => {
     const state = lock.getState();
     return state.active && !state.locked;
   });
+  useEffect(() => {
+    if (enabled && active) return deviceController.observeHistory();
+  }, [deviceController, enabled, active]);
   const [inviters] = useState(() =>
-    createInvitationLookup(marmot.groupInvitation),
+    createInvitationLookup(marmotChats.groupInvitation),
   );
   const requests = invitations.snapshot?.rows;
   useEffect(() => {

@@ -1,12 +1,7 @@
-require 'digest'
-
-patch_bytes = %w[mdk-0.19.0.patch mdk-0.19.0-chat-routes.patch mdk-0.19.0-device-projections.patch mdk-0.19.0-outgoing-queue.patch mdk-0.19.0-outgoing-polls.patch]
-  .map { |name| File.binread(File.join(__dir__, name)) }.join
-revision = Digest::SHA256.hexdigest(patch_bytes)[0, 12]
-sdk = "sdk/marmotkit-ios-0.19.0-boop-#{revision}"
+sdk = "sdk/marmotkit-ios"
 root = File.expand_path('../..', __dir__)
 Dir.chdir(root) do
-  raise 'Unable to prepare MarmotKit 0.19.0 for iOS' unless system('bun', 'scripts/fetch-marmotkit.ts', 'ios')
+  raise 'Unable to prepare MarmotKit' unless system('bun', 'scripts/fetch-marmotkit.ts', 'ios')
 end
 
 Pod::Spec.new do |s|

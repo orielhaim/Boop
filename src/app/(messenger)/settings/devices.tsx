@@ -79,20 +79,11 @@ export default function Devices() {
   const state = useSyncExternalStore(controller.subscribe, controller.getState);
   useFocusEffect(
     useCallback(() => {
-      if (chats) controller.refreshChatAvailability();
+      if (chats) return controller.observeDetails();
     }, [chats, controller]),
   );
   const {
-    projections: {
-      roster,
-      pairing,
-      keyHealth,
-      startedFresh,
-      history,
-      closedChats,
-      leftoverChats,
-      recovery,
-    },
+    projections: { roster, pairing, keyHealth, startedFresh, history },
     operation,
     failed,
     connection,
@@ -540,22 +531,14 @@ export default function Devices() {
               />
             </ListGroup>
           )}
-          {inProgress ||
-          history?.length ||
-          closedChats ||
-          leftoverChats ||
-          link?.kind === "linked" ||
-          recovery?.inboxCatchingUp ||
-          recovery?.catchingUpGroupIdsHex.length ||
-          recovery?.notices.length ? (
-            <ListGroup>
-              <ListRow
-                icon="chat"
-                title={t("sync")}
-                onPress={() => open("sync")}
-              />
-            </ListGroup>
-          ) : null}
+          <ListGroup>
+            <ListRow
+              icon="chat"
+              title={t("sync")}
+              detail={inProgress ? t("syncInProgress") : undefined}
+              onPress={() => open("sync")}
+            />
+          </ListGroup>
           {startedFresh && <DeviceNote>{t("startedFresh")}</DeviceNote>}
           <ListGroup>
             <ListRow

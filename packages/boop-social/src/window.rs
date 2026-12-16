@@ -883,45 +883,38 @@ impl SocialWindow {
                 sync = WindowSync::Syncing;
             }
             let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
-            let graph_revision = (store.cache_epoch(), public.graph_revision());
             let discover_source = discover_engagement.is_some();
-            let read = ReadView::new(
-                &public.db,
+            let (read, observed) = store.graph.read(
+                public,
                 &store.private,
-                self.viewer,
+                store.cache_epoch(),
                 self.session.options.allow_loopback_relay,
-            )?
-            .with_state(&store.moderation, &store.lists);
-            store
-                .graph
-                .refresh(&read, graph_revision, self.viewer, operation)?;
+                operation,
+            )?;
+            let read = read.with_state(&store.moderation, &store.lists);
             let graph_data_expiration = store.graph.next_expiration();
             state.visibility.graph =
                 store
                     .moderation
                     .max_social_distance()
                     .map(|_| GraphPolicyRevision {
-                        observed: graph_revision.1,
+                        observed,
                         current: public.graph_revision_signal(),
                         expiration: graph_data_expiration,
                     });
             let (read, discovery) = if let Some(settings) = discover_engagement {
                 let graph = store.graph.discover(
-                    &read,
-                    graph_revision,
-                    self.viewer,
                     store.moderation_revision.load(Ordering::Acquire),
                     &store.moderation,
                     operation,
                 )?;
                 (
-                    read.with_distances(Some(&graph.distances))
-                        .with_relationship_strength(&graph.relationship_strength)
+                    read.with_neighborhood(Some(&graph.neighborhood))
                         .with_discover_engagement(settings.level),
                     Some(graph),
                 )
             } else {
-                (read.with_distances(store.graph.distances()), None)
+                (read.with_neighborhood(store.graph.neighborhood()), None)
             };
             if reveal {
                 state.accepted_batch += 1;
@@ -1673,7 +1666,7 @@ impl SocialWindow {
         let read = store
             .read_view()?
             .with_state(&store.moderation, &store.lists)
-            .with_distances(store.graph.distances());
+            .with_neighborhood(store.graph.neighborhood());
         let discover = state.plan.network == FeedNetwork::Discovery;
         let read = if discover {
             read.with_discover_engagement(store.discover_engagement.borrow().level)
@@ -1991,7 +1984,7 @@ async fn observe_store(
                                         let read = store
                                             .read_view()?
                                             .with_state(&store.moderation, &store.lists)
-                                            .with_distances(store.graph.distances())
+                                            .with_neighborhood(store.graph.neighborhood())
                                             .with_discover_engagement(
                                                 store.discover_engagement.borrow().level,
                                             );

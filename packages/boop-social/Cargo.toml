@@ -36,7 +36,7 @@ nostr-blossom = { version = "=0.45.2", git = "https://github.com/orielhaim/nostr
 nostr-sdk = "=0.45.7"
 nostr-gossip = "=0.45.1"
 nostr-gossip-memory = "=0.45.1"
-nostr-social-graph = { version = "=0.2.5", default-features = false }
+nostr-social-graph = { version = "=0.2.9", default-features = false }
 negentropy = "=0.5.3"
 percent-encoding = "2.3"
 pulldown-cmark = { version = "0.13.6", default-features = false }

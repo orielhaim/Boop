@@ -76,6 +76,8 @@ export function AccountSetup({
   const [unlinkedCleanupFailed, setUnlinkedCleanupFailed] = useState(false);
   const [deviceController, setDeviceController] = useState<DeviceController>();
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] =
+    useState<MarmotOnboarding["steps"][number]["step"]>();
   const [failed, setFailed] = useState(false);
   const live = useRef(true);
   const running = useRef(false);
@@ -192,7 +194,12 @@ export function AccountSetup({
   }
 
   async function perform(operation: () => Promise<void>) {
-    if (running.current || AppState.currentState !== "active") return;
+    if (
+      running.current ||
+      lock.getState().locked ||
+      AppState.currentState !== "active"
+    )
+      return;
     running.current = true;
     setBusy(true);
     setFailed(false);
@@ -202,13 +209,22 @@ export function AccountSetup({
       if (live.current) setFailed(true);
     } finally {
       running.current = false;
-      if (live.current) setBusy(false);
+      if (live.current) {
+        setBusy(false);
+        setChecking(undefined);
+      }
     }
   }
 
   function run(command: OnboardingAction) {
     return perform(async () => {
-      const next = await marmotAccounts.onboarding(account.key, command);
+      const next = await marmotAccounts.onboarding(
+        account.key,
+        command,
+        (step) => {
+          if (live.current && !lock.getState().locked) setChecking(step);
+        },
+      );
       if (!live.current) return;
       setSnapshot(next);
       if (next?.ready) await prepareDevicePairing(next.ready);
@@ -490,7 +506,16 @@ export function AccountSetup({
         </DeviceCard>
       ) : (
         <>
-          {current ? <Ink>{steps[current.step]}</Ink> : null}
+          {checking || current ? (
+            <Ink accessibilityLiveRegion="polite">
+              {checking ? steps[checking] : current && steps[current.step]}
+            </Ink>
+          ) : null}
+          {!busy && current?.issues.includes("rate_limited") && (
+            <SettingsDescription>
+              {t("messenger:setupRateLimited")}
+            </SettingsDescription>
+          )}
           {busy ? (
             <Ink accessibilityLiveRegion="polite">
               {t("messenger:checkingSetup")}
@@ -590,7 +615,9 @@ export function AccountSetup({
                   </Action>
                 </>
               ) : null}
-              {current.status === "pending" || current.status === "checking" ? (
+              {!has("retry") &&
+              (current.status === "pending" ||
+                current.status === "checking") ? (
                 <Action
                   disabled={busy}
                   onPress={() => void run({ action: "run" })}

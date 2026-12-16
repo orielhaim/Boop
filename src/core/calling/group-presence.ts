@@ -3,7 +3,6 @@ import { publicKeySchema } from "../identity/keys";
 import { callCapacity } from "./conference";
 import { opaqueId } from "./protocol";
 
-export const groupCallKind = 24884;
 export const groupCallLease = 30 * 60_000;
 export const groupCallRenewAfter = 25 * 60_000;
 const presence = z.strictObject({

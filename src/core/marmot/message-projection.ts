@@ -104,6 +104,7 @@ export const message = z.object({
       question: z.string(),
       multiple: z.boolean(),
       open: z.boolean(),
+      participants: z.number().int().nonnegative(),
       selected: z.array(z.string()),
       expiresAt: z.number().nullish(),
       options: z.array(

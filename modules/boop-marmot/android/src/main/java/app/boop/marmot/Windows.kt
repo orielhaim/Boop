@@ -178,7 +178,7 @@ internal suspend fun groupDocument(kit: Marmot, account: String, group: String):
     "membership" to details.group.selfMembership.name.lowercase(),
     "pendingInvitation" to details.group.pendingConfirmation,
     "kind" to chat?.conversationKind?.name?.lowercase(),
-    "pendingLeave" to details.group.leaveRequestPending, "leaveBlocked" to details.group.leaveBlocked,
+    "pendingLeave" to policy.leaveRequestPending, "leaveBlocked" to policy.leaveBlocked,
     "createdAt" to chat?.conversationCreatedAt?.toDouble(),
     "muted" to notifications.muted, "mutedUntilMs" to notifications.mutedUntilMs?.toDouble(),
     "archived" to details.group.archived, "canEdit" to policy.isSelfAdmin,
@@ -187,6 +187,9 @@ internal suspend fun groupDocument(kit: Marmot, account: String, group: String):
     "canInvite" to policy.canInvite, "canLeave" to policy.canLeave,
     "canCancelLeave" to policy.canCancelLeave, "canDisband" to policy.canDisband,
     "canEnableDisbanding" to policy.canEnableDisbanding,
+    "hasDisbandingBlockers" to policy.hasDisbandingBlockers,
+    "ownAccountBlocksDisbanding" to policy.ownAccountBlocksDisbanding,
+    "disbandingBlockers" to policy.disbandingBlockers,
     "members" to details.members.map { member ->
       val perms = actions[member.memberIdHex]
       member.document(kit) + mapOf(
@@ -216,7 +219,11 @@ internal suspend fun rosterDocument(kit: Marmot, account: String, group: String)
 internal suspend fun groupDiagnostics(kit: Marmot, account: String, group: String): Document {
   val pending = kit.groupPendingCommit(account, group)
   val recovery = kit.groupRecoveryStatus(account, group)
+  val backup = try { kit.backupHistoryAvailability(account, group).isNotEmpty() }
+  catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+  catch (_: MarmotKitException) { false }
   return mapOf(
+    "backupCatalogued" to backup,
     "commit" to pending?.state?.name?.lowercase(),
     "automaticRecoveryFailed" to recovery.automaticRecoveryFailed,
     "historyIncomplete" to recovery.historyMayBeIncomplete,
@@ -298,7 +305,7 @@ private fun project(snapshot: ChatListWindowSnapshotFfi): Document = mapOf(
       "mutedUntilMs" to chat.mutedUntilMs?.toDouble(),
       "archived" to chat.archived,
       "unread" to chat.unreadCount.toDouble(),
-      "mentioned" to (chat.unreadMentionCount > 0uL),
+      "mentioned" to chat.unreadMention,
       "manualUnread" to chat.manuallyMarkedUnread,
       "updatedAt" to chat.activitySortAt.toDouble(),
       "previewSelection" to when (row.preview) {
@@ -362,12 +369,12 @@ private fun project(snapshot: ConversationWindowSnapshotFfi): Document = mapOf(
   "messages" to snapshot.messages.mapNotNull { message ->
     val row = message.timeline
     val system = row.groupSystem?.takeIf { it.provenance == GroupSystemEventProvenanceFfi.AUTHENTICATED_GROUP_STATE }
-    if (system == null && row.poll == null && row.kind !in setOf(9uL, 1111uL, 24881uL, 24883uL)) return@mapNotNull null
+    if (system == null && row.kind != 9uL && row.kind != 1068uL && row.kind != 1111uL && row.kind != 24881uL && row.kind != 24883uL) return@mapNotNull null
     mapOf(
       "id" to row.messageIdHex,
       "token" to row.clientToken,
       "sender" to row.sender,
-      "text" to row.plaintext,
+      "text" to if (row.kind == 1068uL && row.poll == null) "" else row.plaintext,
       "content" to row.contentTokens.takeIf { row.kind == 9uL || row.kind == 1111uL }?.document(),
       "sentAt" to row.timelineAt.toDouble(),
       "expiresAt" to row.retentionExpiresAt?.toDouble(),
@@ -391,7 +398,7 @@ private fun project(snapshot: ConversationWindowSnapshotFfi): Document = mapOf(
       "sourceId" to row.sourceMessageIdHex,
       "poll" to row.poll?.let { poll ->
         mapOf("question" to poll.question, "multiple" to (poll.pollType == PollTypeFfi.MULTIPLE_CHOICE), "open" to poll.open,
-          "selected" to poll.localSelection, "expiresAt" to poll.endsAt?.toDouble(),
+          "participants" to poll.participants.toDouble(), "selected" to poll.localSelection, "expiresAt" to poll.endsAt?.toDouble(),
           "options" to poll.options.map { mapOf("id" to it.id, "name" to it.label, "votes" to it.votes.toDouble()) })
       },
       "deleted" to row.deleted,

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { attachGroupCallLifecycle } from "../src/core/calling/group-call-lifecycle";
-import type { marmot } from "../src/core/marmot/native";
+import type { MarmotChats } from "../src/core/marmot/native";
 import NDK, { NDKPrivateKeySigner } from "@nostr-dev-kit/ndk";
 import { finalizeEvent } from "nostr-tools/pure";
 import {
@@ -780,7 +780,7 @@ test("ongoing background audio keeps the authenticated session and records one s
 test("a group lobby observes removal after a failed roster open and a later window closure", async () => {
   const { a } = pair(undefined, undefined, undefined, false, async () => true);
   const group = id(247);
-  type Roster = Awaited<ReturnType<typeof marmot.openGroupRoster>>;
+  type Roster = Awaited<ReturnType<MarmotChats["openGroupRoster"]>>;
   const first = Promise.withResolvers<void>();
   const revoked = Promise.withResolvers<void>();
   const listeners = new Set<() => void>();
@@ -795,7 +795,7 @@ test("a group lobby observes removal after a failed roster open and a later wind
     localKey: caller.pubkey,
     ready: async () => undefined,
     client: {
-      sendSpecial: async () => "announcement",
+      announceGroupCall: async () => {},
       async openGroupRoster(): Promise<Roster> {
         if (++attempts === 1) throw new Error("window unavailable");
         return {

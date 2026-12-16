@@ -1,3 +1,12 @@
+import {
+  cargoBuildInputs,
+  isCurrent,
+  ndkRoot,
+  object,
+  parseAbis,
+  targets,
+  writeProvenance,
+} from "./native-artifacts";
 import { createHash } from "node:crypto";
 import {
   chmod,
@@ -10,7 +19,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { availableParallelism, homedir } from "node:os";
+import { availableParallelism } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -30,14 +39,6 @@ const kotlinBinding = join("app", "boop", "social", "ffi", "boop_social.kt");
 const kotlinPath = join("kotlin", kotlinBinding);
 const framework = "BoopSocialFFI";
 const iosDeploymentTarget = "18.0";
-const androidApi = "26";
-const targets = new Map([
-  ["x86", ["i686-linux-android", "i686-linux-android"]],
-  ["x86_64", ["x86_64-linux-android", "x86_64-linux-android"]],
-  ["arm64-v8a", ["aarch64-linux-android", "aarch64-linux-android"]],
-  ["armeabi-v7a", ["armv7-linux-androideabi", "armv7a-linux-androideabi"]],
-]);
-
 function run(
   command: string[],
   options: { environment?: NodeJS.ProcessEnv; capture?: boolean } = {},
@@ -52,10 +53,6 @@ function run(
   if (!result.success)
     throw new Error(`${command[0]} exited with ${result.exitCode}`);
   return result.stdout?.toString().trim() ?? "";
-}
-
-function object(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object";
 }
 
 function hostTarget() {
@@ -81,22 +78,7 @@ async function requireTargets(rustTargets: string[]) {
 }
 
 async function fingerprint(configuration: unknown) {
-  const hash = createHash("sha256");
-  hash.update(
-    JSON.stringify({
-      configuration,
-      rustc: run(["rustc", "-vV"], { capture: true }),
-      cargo: run(["cargo", "-V"], { capture: true }),
-      bun: Bun.version,
-      environment: Object.entries(env)
-        .filter(([name]) =>
-          /^(?:CARGO_(?:BUILD|PROFILE|TARGET|ENCODED_RUSTFLAGS$)|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN$|RUSTC(?:_|$)|CC(?:_|$)|CXX(?:_|$)|CFLAGS(?:_|$)|CXXFLAGS(?:_|$)|AR(?:_|$)|RANLIB(?:_|$)|PKG_CONFIG(?:_|$)|MAKEFLAGS$|OPENSSL_|SODIUM_|BOOP_MSYS2_BIN$|PATH$|SDKROOT$|IPHONEOS_DEPLOYMENT_TARGET$)/i.test(
-            name,
-          ),
-        )
-        .sort(([left], [right]) => left.localeCompare(right)),
-    }),
-  );
+  const hash = await cargoBuildInputs(root, env, configuration);
   const paths = ["Cargo.toml", "Cargo.lock", "uniffi.toml"];
   for (const file of ["build.rs", "rust-toolchain", "rust-toolchain.toml"]) {
     if (await Bun.file(join(root, file)).exists()) paths.push(file);
@@ -116,76 +98,7 @@ async function fingerprint(configuration: unknown) {
     hash.update(JSON.stringify([path, bytes.length]));
     hash.update(bytes);
   }
-  const cargoDirectories = new Set([
-    resolve(root, env.CARGO_HOME ?? join(homedir(), ".cargo")),
-  ]);
-  for (let directory = root; ; directory = dirname(directory)) {
-    cargoDirectories.add(join(directory, ".cargo"));
-    if (dirname(directory) === directory) break;
-  }
-  for (const directory of cargoDirectories) {
-    for (const name of ["config", "config.toml"]) {
-      const path = join(directory, name);
-      const config = Bun.file(path);
-      if (!(await config.exists())) continue;
-      const bytes = await readFile(path);
-      hash.update(JSON.stringify([path, bytes.length]));
-      hash.update(bytes);
-    }
-  }
   return hash.digest("hex");
-}
-
-type ArtifactStamps = Record<string, string>;
-async function artifactStamps(
-  path: string,
-  artifacts: string[],
-): Promise<ArtifactStamps> {
-  const files = [];
-  for (const artifact of artifacts) {
-    const file = join(path, artifact);
-    if ((await Bun.file(file).stat()).isDirectory()) {
-      const tree = new Bun.Glob("**/*");
-      for await (const child of tree.scan({
-        cwd: file,
-        dot: true,
-        onlyFiles: true,
-      })) {
-        files.push(join(artifact, child));
-      }
-    } else {
-      files.push(artifact);
-    }
-  }
-  const hashes: ArtifactStamps = {};
-  for (const file of files.sort()) {
-    hashes[file.replaceAll("\\", "/")] = createHash("sha256")
-      .update(await readFile(join(path, file)))
-      .digest("hex");
-  }
-  return hashes;
-}
-
-async function isCurrent(path: string, input: string, files: string[]) {
-  try {
-    const stamp: unknown = await Bun.file(join(path, "provenance.json")).json();
-    return (
-      object(stamp) &&
-      stamp.input === input &&
-      JSON.stringify(stamp.artifacts) ===
-        JSON.stringify(await artifactStamps(path, files))
-    );
-  } catch {
-    return false;
-  }
-}
-
-async function writeProvenance(path: string, input: string, files: string[]) {
-  const artifacts = await artifactStamps(path, files);
-  await writeFile(
-    join(path, "provenance.json"),
-    JSON.stringify({ input, artifacts }, null, 2) + "\n",
-  );
 }
 
 async function generateBindings(
@@ -219,38 +132,6 @@ async function generateBindings(
     ],
     { environment: hostEnv },
   );
-}
-
-async function ndkRoot() {
-  const explicit = env.ANDROID_NDK_HOME ?? env.ANDROID_NDK_ROOT;
-  if (explicit) return resolve(explicit);
-  const sdk = env.ANDROID_SDK_ROOT ?? env.ANDROID_HOME;
-  if (!sdk) throw new Error("Set ANDROID_NDK_HOME or ANDROID_HOME");
-  const directory = join(sdk, "ndk");
-  if (env.BOOP_SOCIAL_NDK_VERSION)
-    return join(directory, env.BOOP_SOCIAL_NDK_VERSION);
-  const versions = (await readdir(directory, { withFileTypes: true }))
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort((first, second) =>
-      second.localeCompare(first, "en", { numeric: true }),
-    );
-  if (!versions[0]) throw new Error("No installed Android NDK found");
-  return join(directory, versions[0]);
-}
-
-function parseAbis(value?: string) {
-  const names = value?.split(",").map((name) => name.trim()) ?? [
-    ...targets.keys(),
-  ];
-  return [...new Set(names)].map((name) => {
-    const entry = targets.get(name);
-    if (!entry) throw new Error(`Unsupported Android ABI: ${name}`);
-    const [rustTarget, clangTarget] = entry;
-    if (!rustTarget || !clangTarget)
-      throw new Error(`Invalid target mapping: ${name}`);
-    return { name, rustTarget, clangTarget: clangTarget + androidApi };
-  });
 }
 
 function sodiumArchive() {
@@ -418,7 +299,10 @@ async function android(abiValue: string | undefined, output?: string) {
   const abis = parseAbis(abiValue);
   await requireTargets(abis.map(({ rustTarget }) => rustTarget));
   const dest = resolve(output ?? join(root, "native", "android"));
-  const ndk = (await ndkRoot()).replaceAll("\\", "/");
+  const ndk = (await ndkRoot(env.BOOP_SOCIAL_NDK_VERSION)).replaceAll(
+    "\\",
+    "/",
+  );
   const ndkProperties = await readFile(join(ndk, "source.properties"), "utf8");
   const hostTag = windows
     ? "windows-x86_64"

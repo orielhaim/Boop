@@ -104,6 +104,14 @@ function fixture() {
   const manager = createMediaSources<Track>({
     scope: "account-a",
     downloads: {} as never,
+    openConversation: async () => {
+      throw new Error("unexpected conversation");
+    },
+    marmotMedia: {
+      retainedAttachmentBytes: async () => null,
+      openAttachment: async () => null,
+      releaseAttachment: async () => {},
+    },
     ready: () => true,
     allowed: () => true,
     canDownload: () => true,

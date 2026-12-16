@@ -5,10 +5,10 @@ import {
   type DownloadTarget,
 } from "../downloads/types";
 import type { DownloadManager } from "../downloads/manager";
-import type { marmot } from "./native";
+import type { MarmotMedia } from "./native";
 
 type NativeMedia = Pick<
-  typeof marmot,
+  MarmotMedia,
   "retainedAttachmentBytes" | "openAttachment" | "releaseAttachment"
 >;
 type Lease = NonNullable<Awaited<ReturnType<NativeMedia["openAttachment"]>>>;

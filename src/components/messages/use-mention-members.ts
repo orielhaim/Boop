@@ -1,11 +1,15 @@
 import { useCallback, useMemo } from "react";
-import { marmot } from "@/core/marmot/native";
+import { useLocal } from "@/services/local-context";
 import { useContactDirectory } from "@/db/contacts";
 import { useMarmotWindow } from "./marmot-window";
 
 export function useMentionMembers(group: string, enabled: boolean) {
   const { byKey } = useContactDirectory(enabled);
-  const watch = useCallback(() => marmot.openGroupRoster(group), [group]);
+  const { marmotChats } = useLocal();
+  const watch = useCallback(
+    () => marmotChats.openGroupRoster(group),
+    [group, marmotChats],
+  );
   const { snapshot, error, retry } = useMarmotWindow(watch, enabled);
   const roster =
     snapshot?.details.membership === "member"

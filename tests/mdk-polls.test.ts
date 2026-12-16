@@ -1,0 +1,59 @@
+import { expect, test } from "bun:test";
+import { nextSelection, pollDraft } from "../src/core/marmot/polls";
+import {
+  submissionTags,
+  outgoingRecord,
+} from "../src/core/marmot/outgoing-types";
+
+test("poll choices replace all prior votes and clearing the last one withdraws", () => {
+  expect(nextSelection(["0"], "1", false)).toEqual(["1"]);
+  expect(nextSelection(["0"], "1", true)).toEqual(["0", "1"]);
+  expect(nextSelection(["1", "0"], "0", true)).toEqual(["1"]);
+  for (const multiple of [true, false])
+    expect(nextSelection(["0"], "0", multiple)).toEqual([]);
+});
+
+test("poll drafts enforce UTF-8, direction controls, unique choices and MDK's 30-day limit", () => {
+  expect(pollDraft("שאלה", "כן\nלא", "720").ready).toBe(true);
+  expect(pollDraft("A", "1\n1", "1").error).toBe("pollChoicesError");
+  expect(pollDraft("A", "1\n \n", "1").ready).toBe(false);
+  expect(pollDraft("A", "1\n2", "721").error).toBe("pollDurationError");
+  expect(pollDraft("A", "1\n2", "0").ready).toBe(false);
+  expect(pollDraft("😀".repeat(257), "1\n2", "").error).toBe(
+    "pollQuestionError",
+  );
+  expect(pollDraft("A", "1\n" + "א".repeat(129), "").error).toBe(
+    "pollLabelError",
+  );
+  expect(pollDraft("A", "1\n\u202e2", "").ready).toBe(false);
+});
+
+test("the native poll submission retains its original reply across a queue restore", () => {
+  const id = crypto.randomUUID();
+  const reply = { id: "abc", text: "Unchanged", author: "author" };
+  const row = outgoingRecord.parse({
+    id,
+    token: id,
+    group: "room",
+    sequence: 1,
+    createdAt: 10,
+    attempted: false,
+    attempts: 0,
+    retryAt: 0,
+    request: {
+      kind: "poll",
+      question: "Pick one",
+      options: ["A", "B"],
+      multiple: false,
+      expiresAt: null,
+      reply,
+    },
+  });
+  expect(row.request.reply).toEqual(reply);
+  expect(submissionTags(id, reply.id)).toContainEqual([
+    "e",
+    reply.id,
+    "",
+    "reply",
+  ]);
+});

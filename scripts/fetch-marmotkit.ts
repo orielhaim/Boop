@@ -1,263 +1,152 @@
 import { createHash } from "node:crypto";
-import {
-  appendFile,
-  cp,
-  mkdir,
-  readdir,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import pin from "../modules/boop-marmot/mdk.json";
+import {
+  cargoBuildInputs,
+  isCurrent,
+  ndkRoot,
+  parseAbis,
+  targets,
+  writeProvenance,
+} from "../packages/boop-social/scripts/native-artifacts";
 
-const version = "0.19.0";
-const source = "3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e";
 const moduleRoot = resolve(import.meta.dir, "../modules/boop-marmot");
+const patch = join(moduleRoot, `mdk-${pin.version}.patch`);
 const sdk = join(moduleRoot, "sdk");
-const patch = join(moduleRoot, `mdk-${version}.patch`);
-const chatRoutesPatch = join(moduleRoot, `mdk-${version}-chat-routes.patch`);
-const deviceProjectionsPatch = join(
-  moduleRoot,
-  `mdk-${version}-device-projections.patch`,
-);
-const outgoingQueuePatch = join(
-  moduleRoot,
-  `mdk-${version}-outgoing-queue.patch`,
-);
-const outgoingPollsPatch = join(
-  moduleRoot,
-  `mdk-${version}-outgoing-polls.patch`,
-);
-const revision = createHash("sha256")
-  .update(await readFile(patch))
-  .update(await readFile(chatRoutesPatch))
-  .update(await readFile(deviceProjectionsPatch))
-  .update(await readFile(outgoingQueuePatch))
-  .update(await readFile(outgoingPollsPatch))
-  .digest("hex");
-const provenance = `${source}\n${revision}\n`;
 const platform = process.argv[2];
 if (platform !== "android" && platform !== "ios")
   throw new Error(
     "Usage: bun scripts/fetch-marmotkit.ts android|ios [Android ABIs]",
   );
-const swiftSupport =
-  platform === "ios"
-    ? await readFile(
-        join(moduleRoot, "swift-support", "DeviceSubscriptions.swift"),
-        "utf8",
-      )
-    : "";
-const platformProvenance = swiftSupport
-  ? provenance + createHash("sha256").update(swiftSupport).digest("hex") + "\n"
-  : provenance;
-
-const androidTargets = new Map([
-  ["arm64-v8a", "aarch64-linux-android"],
-  ["armeabi-v7a", "armv7-linux-androideabi"],
-  ["x86", "i686-linux-android"],
-  ["x86_64", "x86_64-linux-android"],
-]);
-const abis =
-  platform === "android"
-    ? (process.argv[3]?.split(",").map((abi) => abi.trim()) ?? [
-        ...androidTargets.keys(),
-      ])
-    : [];
-if (abis.some((abi) => !androidTargets.has(abi)))
-  throw new Error("Unknown Android ABI");
-
-const tree = join(sdk, `mdk-${source.slice(0, 12)}-${revision.slice(0, 12)}`);
-const dest = join(
-  sdk,
-  `marmotkit-${platform}-${version}-boop-${revision.slice(0, 12)}`,
-);
-const stamp = join(dest, "source.txt");
-const abiStamp = (abi: string) => join(dest, `source-${abi}.txt`);
-const abiLibrary = (abi: string) =>
-  join(dest, "jniLibs", abi, "libmarmot_uniffi.so");
-const kotlinBinding = join(
-  dest,
-  "kotlin",
-  "dev",
-  "ipf",
-  "marmotkit",
-  "marmot_uniffi.kt",
-);
-async function exists(path: string) {
-  return Bun.file(path).exists();
-}
-async function matches(path: string) {
-  return (await exists(path)) && (await readFile(path, "utf8")) === provenance;
-}
-async function androidAbiReady(abi: string) {
-  return (await exists(abiLibrary(abi))) && (await matches(abiStamp(abi)));
-}
-async function built() {
-  if (
-    !(await exists(stamp)) ||
-    (await readFile(stamp, "utf8")) !== platformProvenance
-  )
-    return false;
-  if (platform === "ios")
-    return (
-      await Promise.all([
-        exists(join(dest, "MarmotKit.xcframework", "Info.plist")),
-        exists(join(dest, "MarmotKit.swift")),
-        exists(join(dest, "PrivacyInfo.xcprivacy")),
-      ])
-    ).every(Boolean);
-  return (
-    (await exists(kotlinBinding)) &&
-    (await Promise.all(abis.map(androidAbiReady))).every(Boolean)
-  );
-}
-if (await built()) {
-  console.info(dest);
-  process.exit(0);
-}
-
-const run = (cmd: string[], cwd: string, env = process.env) => {
-  const result = Bun.spawnSync(cmd, {
-    cwd,
-    env,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  if (!result.success) throw new Error(`${cmd[0]} failed (${result.exitCode})`);
-};
-const isWindows = process.platform === "win32";
 if (platform === "ios" && process.platform !== "darwin")
   throw new Error("MarmotKit for iOS requires macOS and Xcode");
 
-await mkdir(tree, { recursive: true });
-const sourceStamp = join(tree, ".boop-source");
-if (!(await matches(sourceStamp))) {
-  run(["git", "init", "--quiet"], tree);
-  run(
-    [
-      "git",
-      "fetch",
-      "--depth=1",
-      "https://github.com/marmot-protocol/mdk.git",
-      source,
-    ],
-    tree,
-  );
-  const fetched = Bun.spawnSync(["git", "rev-parse", "FETCH_HEAD"], {
-    cwd: tree,
-  });
-  if (!fetched.success || fetched.stdout.toString().trim() !== source)
-    throw new Error("MarmotKit source commit mismatch");
-  run(
-    [
-      "git",
-      "-c",
-      "core.autocrlf=false",
-      "checkout",
-      "--detach",
-      "--force",
-      source,
-    ],
-    tree,
-  );
-  const patches = [
-    patch,
-    chatRoutesPatch,
-    deviceProjectionsPatch,
-    outgoingQueuePatch,
-    outgoingPollsPatch,
-  ];
-  const applied: string[] = [];
-  try {
-    for (const patchFile of patches) {
-      run(
-        patchFile === chatRoutesPatch
-          ? ["git", "apply", "--ignore-space-change", patchFile]
-          : ["git", "apply", patchFile],
-        tree,
-      );
-      applied.push(patchFile);
-    }
-  } catch (error) {
-    for (const patchFile of applied.reverse())
-      run(["git", "apply", "--reverse", patchFile], tree);
-    throw error;
-  }
-  await writeFile(sourceStamp, provenance);
-}
+const windows = process.platform === "win32";
+const requested = process.argv[3] ?? [...targets.keys()].join(",");
+const abis = platform === "android" ? parseAbis(requested) : [];
+const abiSet = createHash("sha256")
+  .update(requested)
+  .digest("hex")
+  .slice(0, 12);
+const dest =
+  platform === "android"
+    ? join(moduleRoot, "android", "build", "generated", "marmotKit", abiSet)
+    : join(sdk, "marmotkit-ios");
+const ndk =
+  platform === "android"
+    ? (await ndkRoot(process.env.BOOP_MDK_NDK_VERSION)).replaceAll("\\", "/")
+    : undefined;
+const artifacts =
+  platform === "ios"
+    ? ["MarmotKit.xcframework", "MarmotKit.swift", "PrivacyInfo.xcprivacy"]
+    : ["kotlin", "jniLibs"];
+const tree = join(sdk, `mdk-${pin.tree.slice(0, 16)}`);
 const crate = join(tree, "crates", "marmot-uniffi");
-const bash = Bun.which("bash");
-if (!bash && !isWindows) throw new Error("MarmotKit requires Bash");
-const provisionedOdin = join(sdk, "odin-dev-2026-10", "odin");
-const odin =
-  process.env.ODIN ||
-  Bun.which("odin") ||
-  (!isWindows && (await exists(provisionedOdin)) ? provisionedOdin : undefined);
-if (!odin && isWindows)
-  throw new Error("Set ODIN to the pinned Odin dev-2026-10 (84bc3fc) compiler");
-if (!odin)
-  run(
-    [bash ?? "bash", "scripts/install-odin.sh", join(sdk, "odin-dev-2026-10")],
-    tree,
-  );
-const targetDir =
-  isWindows && process.env.CARGO_TARGET_DIR
-    ? resolve(process.env.CARGO_TARGET_DIR)
-    : join(tree, "target");
-const env = {
-  ...process.env,
-  ODIN: odin || provisionedOdin,
-  // Upstream places its outputs under the checkout's target directory.
-  CARGO_TARGET_DIR: targetDir,
-};
-await mkdir(dest, { recursive: true });
-if (platform === "ios") {
-  run(["bash", "crates/marmot-uniffi/xcframework.sh"], tree, env);
-  for (const name of [
-    "MarmotKit.xcframework",
-    "MarmotKit.swift",
-    "PrivacyInfo.xcprivacy",
-  ])
-    await cp(join(crate, "output", name), join(dest, name), {
-      recursive: true,
-    });
-  await appendFile(join(dest, "MarmotKit.swift"), "\n" + swiftSupport);
-} else if (!isWindows) {
-  run(
-    [
-      "rustup",
-      "target",
-      "add",
-      ...abis.map((abi) => androidTargets.get(abi) ?? abi),
-    ],
-    tree,
-    env,
-  );
-  run(["bash", "crates/marmot-uniffi/kotlin-bindings.sh"], tree, {
-    ...env,
-    ANDROID_ABIS: abis.join(" "),
+
+async function fingerprint() {
+  const inputs = await cargoBuildInputs(tree, env, {
+    pin,
+    platform,
+    abis,
+    ndk,
   });
-  const output = join(crate, "output", "android");
-  await cp(join(output, "kotlin"), join(dest, "kotlin"), { recursive: true });
-  await cp(join(output, "jniLibs"), join(dest, "jniLibs"), { recursive: true });
-} else {
-  let ndk = process.env.ANDROID_NDK_HOME ?? process.env.ANDROID_NDK_ROOT;
-  const androidHome = process.env.ANDROID_HOME ?? process.env.ANDROID_SDK_ROOT;
-  if (!ndk && androidHome) {
-    const root = join(androidHome, "ndk");
-    const versions = (await readdir(root, { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-    if (versions[0]) ndk = join(root, versions[0]);
+  const compiler = Bun.file(odin);
+  inputs.update(JSON.stringify([odin, compiler.size, compiler.lastModified]));
+  for (const file of [
+    import.meta.path,
+    resolve(
+      import.meta.dir,
+      "../packages/boop-social/scripts/native-artifacts.ts",
+    ),
+    patch,
+  ])
+    inputs.update(await readFile(file));
+  if (ndk) inputs.update(await readFile(join(ndk, "source.properties")));
+  return inputs.digest("hex");
+}
+function run(
+  cmd: string[],
+  cwd = tree,
+  env: NodeJS.ProcessEnv = process.env,
+  capture = false,
+) {
+  const result = Bun.spawnSync(cmd, {
+    cwd,
+    env,
+    stdout: capture ? "pipe" : "inherit",
+    stderr: "inherit",
+  });
+  if (!result.success) throw new Error(`${cmd[0]} failed (${result.exitCode})`);
+  return result.stdout?.toString().trim();
+}
+
+function verifySource(dir: string) {
+  const git = (...args: string[]) =>
+    run(["git", ...args], dir, process.env, true);
+  if (
+    git("rev-parse", "HEAD") !== pin.commit ||
+    git("write-tree") !== pin.tree ||
+    git("ls-files", "--others", "--exclude-standard")
+  )
+    throw new Error(
+      "Unexpected MarmotKit source or patch. Check the pinned commit and patched tree.",
+    );
+  git("diff", "--quiet");
+}
+
+await mkdir(sdk, { recursive: true });
+if (!(await Bun.file(join(tree, ".git", "HEAD")).exists())) {
+  const temp = await mkdtemp(join(sdk, "source-"));
+  try {
+    run(["git", "init", "--quiet"], temp);
+    run(["git", "config", "core.autocrlf", "false"], temp);
+    run(
+      [
+        "git",
+        "fetch",
+        "--depth=1",
+        "https://github.com/marmot-protocol/mdk.git",
+        pin.commit,
+      ],
+      temp,
+    );
+    run(["git", "checkout", "--quiet", "--detach", pin.commit], temp);
+    run(["git", "apply", "--index", "--whitespace=error", patch], temp);
+    verifySource(temp);
+    await rename(temp, tree);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
   }
-  if (!ndk)
-    throw new Error("Set ANDROID_NDK_HOME to an Android NDK installation");
-  ndk = ndk.replaceAll("\\", "/");
+}
+verifySource(tree);
+
+const provisioned = join(sdk, "odin-dev-2026-10");
+const odin = process.env.ODIN || Bun.which("odin") || join(provisioned, "odin");
+if (!(await Bun.file(odin).exists())) {
+  if (windows || process.env.ODIN)
+    throw new Error(
+      "Set ODIN to the pinned Odin dev-2026-10 (84bc3fc) compiler",
+    );
+  run(["bash", "scripts/install-odin.sh", provisioned]);
+}
+
+const targetDir = process.env.CARGO_TARGET_DIR
+  ? resolve(process.env.CARGO_TARGET_DIR)
+  : join(sdk, "target");
+const env = { ...process.env, ODIN: odin, CARGO_TARGET_DIR: targetDir };
+const input = await fingerprint();
+if (await isCurrent(dest, input, artifacts)) {
+  console.info(dest);
+  process.exit(0);
+}
+const output =
+  platform === "ios" ? join(crate, "output") : join(crate, "output", "android");
+
+async function buildWindowsAndroid(ndk: string, directory: string) {
   const toolchain = `${ndk}/toolchains/llvm/prebuilt/windows-x86_64`;
   const clang = `${toolchain}/bin/clang.exe`;
-  if (!(await exists(clang)))
+  if (!(await Bun.file(clang).exists()))
     throw new Error("Android NDK Windows clang is missing");
   const make = Bun.which("make");
   const perl = Bun.which("perl");
@@ -265,61 +154,27 @@ if (platform === "ios") {
     throw new Error(
       "Add native Windows Perl and MSYS2 make to PATH for the Android SQLCipher build",
     );
-  // Host OpenSSL needs native Perl. The Android build uses MSYS2 make and
-  // prefers the Perl from the same installation.
   const msysPerl = join(dirname(make), "perl.exe");
   const androidPerl =
     process.env.OPENSSL_SRC_PERL ??
-    ((await exists(msysPerl)) ? msysPerl : perl);
-  const kotlin = join(dest, "kotlin");
-  if (!(await matches(stamp)) || !(await exists(kotlinBinding))) {
-    await rm(stamp, { force: true });
-    run(
-      [
-        "cargo",
-        "build",
-        "--locked",
-        "--release",
-        "-p",
-        "marmot-uniffi",
-        "--features",
-        "cli",
-      ],
-      tree,
-      env,
-    );
-    run(
-      [
-        join(targetDir, "release", "uniffi-bindgen.exe"),
-        "generate",
-        "--library",
-        join(targetDir, "release", "marmot_uniffi.dll"),
-        "--language",
-        "kotlin",
-        "--config",
-        join(crate, "uniffi.toml"),
-        "--no-format",
-        "--out-dir",
-        kotlin,
-      ],
-      tree,
-      env,
-    );
-    await cp(join(crate, "kotlin-support"), kotlin, { recursive: true });
-    await writeFile(stamp, provenance);
-  }
-  for (const abi of abis) {
-    if (await androidAbiReady(abi)) continue;
-    const target = androidTargets.get(abi) ?? abi;
-    const targetKey = target.replaceAll("-", "_");
+    ((await Bun.file(msysPerl).exists()) ? msysPerl : perl);
+  const kotlin = join(directory, "kotlin");
+  // Run MDK's generator against each target before stripping it. Compiling
+  // the binding tool alone avoids a second runtime and SQLCipher host build.
+  run(
+    ["cargo", "build", "--locked", "--release", "-p", "marmot-android-bindgen"],
+    tree,
+    env,
+  );
+  const generator = join(targetDir, "release", "marmot-android-bindgen.exe");
+  let bindings: Buffer | undefined;
+  const androidTarget = join(targetDir, "android");
+  for (const { name, rustTarget, clangTarget } of abis) {
+    const targetKey = rustTarget.replaceAll("-", "_");
     const cargoKey = targetKey.toUpperCase();
-    const clangTarget =
-      (abi === "armeabi-v7a" ? "armv7a-linux-androideabi" : target) + "26";
-    run(["rustup", "target", "add", target], tree, env);
     const alignment =
-      abi === "arm64-v8a" || abi === "x86_64"
+      name === "arm64-v8a" || name === "x86_64"
         ? [
-            "--",
             "-C",
             "link-arg=-Wl,-z,max-page-size=16384",
             "-C",
@@ -335,13 +190,17 @@ if (platform === "ios") {
         "-p",
         "marmot-uniffi",
         "--target",
-        target,
+        rustTarget,
         "--lib",
+        "--",
+        "-C",
+        "strip=none",
         ...alignment,
       ],
       tree,
       {
         ...env,
+        CARGO_TARGET_DIR: androidTarget,
         ANDROID_NDK_HOME: ndk,
         ANDROID_NDK_ROOT: ndk,
         ODIN_ANDROID_NDK_TOOLCHAIN: toolchain,
@@ -355,20 +214,110 @@ if (platform === "ios") {
         CARGO_PROFILE_RELEASE_STRIP: "symbols",
       },
     );
-    const jni = join(dest, "jniLibs", abi);
+    const jni = join(directory, "jniLibs", name);
     await mkdir(jni, { recursive: true });
-    await rm(abiStamp(abi), { force: true });
-    await cp(
-      join(targetDir, target, "release", "libmarmot_uniffi.so"),
-      join(jni, "libmarmot_uniffi.so"),
+    const library = join(jni, "libmarmot_uniffi.so");
+    const unstripped = join(
+      androidTarget,
+      rustTarget,
+      "release",
+      "libmarmot_uniffi.so",
     );
-    await writeFile(abiStamp(abi), provenance);
+    const out = bindings ? join(directory, `bindings-${name}`) : kotlin;
+    run(
+      [
+        generator,
+        "generate",
+        "--library",
+        unstripped,
+        "--language",
+        "kotlin",
+        "--config",
+        join(crate, "uniffi.toml"),
+        "--no-format",
+        "--out-dir",
+        out,
+      ],
+      tree,
+      env,
+    );
+    const next = await readFile(
+      join(out, "dev/ipf/marmotkit/marmot_uniffi.kt"),
+    );
+    if (bindings && !bindings.equals(next))
+      throw new Error(`MarmotKit bindings differ for ${name}`);
+    if (bindings) await rm(out, { recursive: true, force: true });
+    bindings = next;
+    run([
+      join(toolchain, "bin", "llvm-strip.exe"),
+      "--strip-unneeded",
+      "-o",
+      library,
+      unstripped,
+    ]);
+    run([
+      "python",
+      join(crate, "validate-android-artifact.py"),
+      "library",
+      "--abi",
+      name,
+      library,
+    ]);
   }
+  await cp(join(crate, "kotlin-support"), kotlin, { recursive: true });
 }
-for (const abi of abis) {
-  if (!(await exists(abiLibrary(abi))))
-    throw new Error(`MarmotKit build did not produce ${abi}`);
-  await writeFile(abiStamp(abi), provenance);
+
+await mkdir(dirname(dest), { recursive: true });
+const stage = await mkdtemp(join(dirname(dest), ".marmot-"));
+try {
+  if (platform === "android") {
+    run(
+      ["rustup", "target", "add", ...abis.map(({ rustTarget }) => rustTarget)],
+      tree,
+      env,
+    );
+  }
+  if (windows && ndk) {
+    await buildWindowsAndroid(ndk, stage);
+  } else {
+    if (platform === "ios") {
+      run(["bash", "crates/marmot-uniffi/xcframework.sh"], tree, env);
+    } else {
+      run(["bash", "crates/marmot-uniffi/kotlin-bindings.sh"], tree, {
+        ...env,
+        ANDROID_NDK_HOME: ndk,
+        ANDROID_ABIS: abis.map(({ name }) => name).join(" "),
+      });
+    }
+    for (const artifact of artifacts)
+      await cp(join(output, artifact), join(stage, artifact), {
+        recursive: true,
+      });
+  }
+  const required =
+    platform === "android"
+      ? [
+          "kotlin/dev/ipf/marmotkit/marmot_uniffi.kt",
+          "kotlin/dev/ipf/marmotkit/MarmotAndroid.kt",
+          "kotlin/io/crates/keyring/Keyring.kt",
+          ...abis.map(({ name }) => `jniLibs/${name}/libmarmot_uniffi.so`),
+        ]
+      : [
+          "MarmotKit.xcframework/Info.plist",
+          "MarmotKit.swift",
+          "PrivacyInfo.xcprivacy",
+        ];
+  for (const file of required) {
+    if (!(await Bun.file(join(stage, file)).exists()))
+      throw new Error(`Missing MarmotKit artifact ${file}`);
+  }
+  verifySource(tree);
+  if ((await fingerprint()) !== input)
+    throw new Error("MarmotKit inputs changed during the build");
+  await writeProvenance(stage, input, artifacts);
+  await rm(dest, { recursive: true, force: true });
+  await rename(stage, dest);
+} finally {
+  await rm(stage, { recursive: true, force: true });
 }
-await writeFile(stamp, platformProvenance);
 console.info(dest);

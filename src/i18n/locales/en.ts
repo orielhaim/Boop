@@ -58,6 +58,8 @@ export const en = {
   messenger: {
     resumeSetup: "Finish signing in",
     checkingSetup: "Checking your account…",
+    setupRateLimited:
+      "A relay is limiting requests. Wait a little before trying this step again.",
     setupRequestFailed:
       "This step couldn’t finish. Check your connection and try again.",
     setupProfile: "Checking your public profile",
@@ -338,6 +340,16 @@ export const en = {
       reportSpam: "Report spam",
       reportOther: "Report for another reason",
       newPoll: "New poll",
+      pollPrivacy: "People in this conversation can see how you vote.",
+      pollDurationError:
+        "Enter 1 to 720 hours, or leave it blank to keep the poll open.",
+      pollQuestionError: "Shorten the question or remove formatting controls.",
+      pollLabelError: "Shorten the choices or remove formatting controls.",
+      pollChoicesError: "Enter 2 to 10 different choices, one per line.",
+      pollParticipants: "Voters: {{count}}",
+      pollCloses: "Closes {{date}}",
+      withdrawVote: "Withdraw my vote",
+      unsupportedPoll: "This poll can’t be displayed.",
       pollQuestion: "Question",
       pollOptions: "Choices, one per line",
       pollExpires: "Close after this many hours",
@@ -353,9 +365,13 @@ export const en = {
       pauseAttachment: "Pause",
       newGroup: "New group",
       selectGroupPeople: "Select people",
+      inviteAdmins: "Invite as admins",
+      inviteAdminsHelp:
+        "Selected people will be able to manage members and edit the group as soon as they join. Check their addresses before continuing.",
       continueToGroupDetails: "Continue to group details",
       groupDescriptionOptional: "Description (optional)",
       creatingGroup: "Creating group…",
+      openCreated: "Open group",
       newDirect: "New direct message",
       invitations: "Invitations",
       noInvitations: "No pending invitations",
@@ -420,6 +436,27 @@ export const en = {
       relayList: "Group relays",
       viewGroupPhoto: "Show group photo",
       groupHistoryIncomplete: "Some conversation history may be missing.",
+      historyNotice: {
+        account: "Some messages may be missing.",
+        review: "Review",
+        dismiss: "Dismiss notice",
+        help: "Dismissing this notice hides it on this device. Missing messages won’t be restored.",
+        deliveryLoss: "Some incoming messages could not be saved or recovered.",
+        notificationLoss:
+          "This device missed relay updates and could not recover all of them.",
+        epochGap:
+          "A group update is missing. Some messages may be unreadable on this device.",
+        incrementalHistory:
+          "Boop couldn’t verify all messages since the last sync.",
+        explicitRepair:
+          "The history repair finished, but some messages may still be missing.",
+        knownEvent: "Boop could not retrieve a missing message.",
+        maintenanceBoundary:
+          "Boop could not verify when this chat finished syncing after you joined.",
+        beforeRejoin:
+          "This device rejoined the chat. Messages it missed before rejoining are unavailable.",
+        unprovenHistory: "Boop couldn’t verify the full history.",
+      },
       stepDown: "Step down as admin",
       groupCommitUnconfirmed:
         "Relay acknowledgement is still unconfirmed. Marmot will keep checking.",
@@ -458,7 +495,9 @@ export const en = {
       backupWriter: "Back up from this device",
       beginBackup: "Set up a backup",
       keepRecoveryWords:
-        "Write these words down and store them privately. They open the encrypted backup.",
+        "Write down all 24 words in order and keep them private. Anyone with these words can open your encrypted backup.",
+      savedRecoveryWords: "I’ve saved the 24 words",
+      checkRecoveryWords: "Use your written copy to enter the two words below.",
       confirmRecoveryWord: "Word {{position}}",
       enableBackups: "Confirm and enable backups",
       disableBackups: "Turn off backups",
@@ -472,7 +511,17 @@ export const en = {
       restoreBackup: "Restore available history",
       restoreScope:
         "History can be restored into conversations this device is already a member of.",
+      backupCatalogued:
+        "A backup lists this chat. Enter your recovery words to look for available history. Some messages may be unavailable.",
+      recoveryMismatch:
+        "Check the two word numbers against your written copy and try again.",
+      recoveryExpired: "Setup expired. Start again to get new recovery words.",
+      invalidRecoveryPhrase:
+        "Check your recovery words and their order, then try again.",
+      restoreTotals: "Failed items {{failed}} · Skipped bundles {{skipped}}",
       recoveryWords: "Backup recovery words",
+      fromBackup: "From backup · {{time}}",
+      fromLinkedDevice: "Linked device · {{time}}",
       backup_discovering: "Looking for backup archives",
       backup_restoring: "Restoring history ({{count}} events imported)",
       backup_complete: "Restore finished ({{count}} events imported)",
@@ -480,6 +529,56 @@ export const en = {
         "Some history was unavailable ({{count}} events imported)",
       backup_unavailable: "No eligible history was available",
       backup_cancelled: "Restore cancelled ({{count}} events imported)",
+      invites: {
+        title: "Invitation delivery",
+        help: "A relay can store an invitation before the recipient opens it. Delivery status doesn’t change group membership.",
+        unavailable: "Couldn’t load recent invitations.",
+        loading: "Loading invitations…",
+        empty: "No recent invitations from this device.",
+        stored: "Stored by a relay for {{accepted}} of {{total}} devices",
+        ownDevice: "Your linked device",
+        expired:
+          "The invitation data expired on {{date}}. Check whether a new invitation is needed.",
+        dismissTitle: "Dismiss this expiration notice?",
+        dismissHelp:
+          "This only hides the notice on this device. It won’t change membership or send a new invitation.",
+        dismiss: "Dismiss notice",
+        queued: "Queued",
+        publishing: "Adding to the group",
+        group_commit_undelivered: "Waiting for an earlier group change",
+        group_catching_up: "Waiting for group sync",
+        waiting: "Waiting for the group change to be confirmed",
+        sending: "Sending invitation",
+        undeliverable: "Delivery deadline passed",
+        cancelled: "Invitation canceled",
+        failed: "Couldn’t add this member",
+        missing_key_package: "No messaging keys are available",
+        obsolete_key_package: "The recipient needs to update their app",
+        invalid_key_package:
+          "The recipient’s messaging keys failed verification",
+        incompatible_key_package:
+          "The recipient’s keys don’t support this conversation",
+        missing_inbox_route: "No usable inbox relay",
+        incomplete: "Couldn’t complete the directory lookup",
+        too_large: "The invitation exceeds the relay size limit",
+        not_group_admin: "Only an admin can invite people",
+        group_terminal: "The group is no longer active",
+        group_unavailable: "The group is unavailable",
+        no_usable_relay: "No usable group relay",
+        missing_required_capabilities:
+          "The recipient’s app needs to support this group’s features",
+        blob_upload_failed: "Couldn’t upload the encrypted group data",
+        stage_failed: "Couldn’t prepare the invitation",
+        no_inbox_relays: "No inbox relays found",
+        refused_by_relays: "The relays refused the last attempt",
+        relays_unreachable: "The relays didn’t respond",
+        mixed: "No relay accepted the last attempt",
+        key_package_retired: "The recipient’s invitation key has expired",
+        inbox_lookup_failed: "Couldn’t find the recipient’s inbox",
+        proof_of_work_required: "The relay requires more proof of work",
+        superseded_by_group_change: "A different group change took effect",
+        withdrawn: "The group change was withdrawn",
+      },
       unavailableMembers: "Unavailable invitees",
       mentionSuggestions: "Group member suggestions",
       missingInboxRoute: "This address has no usable invitation relay.",
@@ -497,6 +596,12 @@ export const en = {
       eventGroupRenamed: "The group name changed",
       eventGroupAvatar: "The group photo changed",
       eventRetention: "The disappearing-message timer changed",
+      eventGroupReinitialized: "Group encryption was restarted",
+      disbandingBlocked:
+        "Some devices still need an update before this group can be deleted for everyone.",
+      disbandingUpdate:
+        "Update the app on your devices to support deleting the group for everyone.",
+      eventTooLarge: "This update exceeds the relay size limit.",
       eventDisbanded: "The group was disbanded",
       eventGroupChanged: "Group settings changed",
       groupMediaServers: "Group media servers",
@@ -543,6 +648,8 @@ export const en = {
     mediaResumeUpload: "Restart upload",
     mediaUploadPaused:
       "Upload paused. Restarting sends the file from the beginning.",
+    audienceChanged:
+      "New members joined before this message was sent. Review the group before sending again.",
     mediaUploadFailed: "Could not upload the encrypted attachment.",
     mediaMirrorFailed:
       "Attachment sent. The backup server did not save a copy.",
@@ -1337,6 +1444,45 @@ export const en = {
     publishGeneral: "Add to public relay list",
     publishInbox: "Add to private inbox",
     maxInbox: "Choose up to three published inbox relays.",
+    inviteDelivery: "Chat invitations",
+    inboxUnknown: "The published inbox hasn’t loaded yet.",
+    inboxLocalOff: "Chat reads are off for this inbox.",
+    inboxLocalHelp:
+      "Enable reading for Chats on a published inbox relay in Connections.",
+    inboxCheck: "Check inbox access",
+    inboxChecking: "Checking inbox access…",
+    inboxAlreadyChecking:
+      "An inbox check is already in progress. Try again shortly.",
+    inboxCheckHelp:
+      "Checks whether enabled inbox relays will serve invitations to this account. The latest result appears under each address.",
+    inboxWarning: {
+      inbox_list_empty: "Publish an inbox relay so people can invite you.",
+      no_allowed_inbox_relay:
+        "No published inbox relay is usable. Add another one.",
+      inbox_relays_not_allowed: "Some published inbox addresses can’t be used.",
+      inbox_relay_failing: "Some relays refused to serve your inbox.",
+      single_inbox_relay:
+        "Invitations depend on one relay. Consider adding a second.",
+      unknown: "Review your published inbox relays.",
+    },
+    inboxStatus: {
+      healthy: "Inbox answered",
+      suspected: "Couldn’t verify inbox access",
+      unchecked: "Inbox access unverified",
+      failing: "Inbox access refused",
+      not_allowed: "Relay unavailable",
+    },
+    inboxFault: {
+      retired: "Retired relay",
+      invalid: "Invalid address",
+      unsafe: "Unsafe address",
+      authentication_required: "Authentication refused",
+      payment_required: "Payment required",
+      restricted: "Restricted access",
+      unreachable: "Unreachable",
+      timed_out: "Timed out",
+      unexplained: "Unknown reason",
+    },
     inboxUnverified: "Could not verify every inbox relay.",
     generalRequired:
       "Publish another public relay before removing the last one.",
@@ -1368,6 +1514,8 @@ export const en = {
     currentIdentity: "Current identity",
     storedIdentities: "Identities on this device",
     importedIdentity: "Imported identity",
+    screenProtectionFailed:
+      "Couldn’t protect this screen. Close it and try again to access your private information.",
     backupFailed:
       "Couldn’t open or save the identity key backup. Check the backup and password, then try again.",
     backupCost:

@@ -4,6 +4,7 @@ import { Platform } from "react-native";
 
 import { i18n } from "@/i18n";
 import { AppAuthenticationError } from "./app-lock";
+import { createWindowProtection } from "./window-protection";
 
 export async function authenticateApp(
   operation: "enable" | "disable" | "unlock",
@@ -42,12 +43,19 @@ export async function authenticateApp(
   }
 }
 
-export async function protectAppWindow(enabled: boolean) {
-  if (Platform.OS === "ios") {
-    if (enabled) await ScreenCapture.enableAppSwitcherProtectionAsync(1);
-    else await ScreenCapture.disableAppSwitcherProtectionAsync();
-  } else {
-    if (enabled) await ScreenCapture.preventScreenCaptureAsync("boop.appLock");
-    else await ScreenCapture.allowScreenCaptureAsync("boop.appLock");
-  }
-}
+const protection = createWindowProtection({
+  capture: (prevent) =>
+    prevent
+      ? ScreenCapture.preventScreenCaptureAsync("boop.privacy")
+      : ScreenCapture.allowScreenCaptureAsync("boop.privacy"),
+  switcher:
+    Platform.OS === "ios"
+      ? (protect) =>
+          protect
+            ? ScreenCapture.enableAppSwitcherProtectionAsync(1)
+            : ScreenCapture.disableAppSwitcherProtectionAsync()
+      : undefined,
+});
+
+export const protectAppWindow = protection.setAppLock;
+export const protectSecrets = protection.protectSecrets;

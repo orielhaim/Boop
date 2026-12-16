@@ -6,11 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { migrate } from "drizzle-orm/bun-sqlite/migrator";
+import { createOutgoingQueue } from "@/core/marmot/outgoing-queue";
 import {
-  createOutgoingQueue,
+  recipientAccounts,
+  submissionTags,
   type NativeSendStatus,
-} from "@/core/marmot/outgoing-queue";
-import type { OutgoingRecord } from "@/core/marmot/outgoing-types";
+  type OutgoingRecord,
+} from "@/core/marmot/outgoing-types";
 import {
   outgoingMessageStore,
   purgeOutgoingMessages,
@@ -66,10 +68,16 @@ function fixture(
       access: () =>
         permission.online && permission.unlocked ? "ready" : "wait",
       canEnqueue: () => permission.unlocked,
-      status: async ({ token }) => admitted.get(token) ?? "absent",
+      status: async ({ token }) => admitted.get(token) ?? { state: "absent" },
       send: async (row) => {
         calls.push(row);
-        admitted.set(row.token, "owned");
+        admitted.set(
+          row.token,
+          row.request.kind === "later" || row.request.kind === "location"
+            ? { state: "completed" }
+            : { state: "owned", id: row.id },
+        );
+        return row.id;
       },
       stage: async () => [staged],
       cleanup: (id) => {
@@ -131,7 +139,7 @@ test("offline sends are sealed in the migrated account SQLite database and resum
     "accepted",
     "accepted",
   ]);
-  queue.reconcile(alpha, new Set([first, second, third]));
+  queue.reconcile(alpha, new Map([first, second, third].map((id) => [id, id])));
   expect(queue.get(alpha)).toEqual([]);
   unsubscribe();
 });
@@ -172,11 +180,11 @@ test("interrupted uploads restart from staged data, and an uncertain acknowledgm
   let queue = f.open({
     status: async ({ token }) => {
       if (!receiptsAvailable) throw new Error("native bridge disconnected");
-      return f.admitted.get(token) ?? "absent";
+      return f.admitted.get(token) ?? { state: "absent" };
     },
     send: async (row, signal) => {
       invocations++;
-      await new Promise<void>((_resolve, reject) =>
+      return new Promise<never>((_resolve, reject) =>
         signal.addEventListener("abort", () => reject(signal.reason), {
           once: true,
         }),
@@ -201,13 +209,13 @@ test("interrupted uploads restart from staged data, and an uncertain acknowledgm
   queue = f.open({
     status: async ({ token }) => {
       if (!receiptsAvailable) throw new Error("native bridge disconnected");
-      return f.admitted.get(token) ?? "absent";
+      return f.admitted.get(token) ?? { state: "absent" };
     },
     send: async ({ token, request }) => {
       invocations++;
       uploaded =
         request.kind === "media" && request.files[0]?.key === staged.key;
-      f.admitted.set(token, "owned");
+      f.admitted.set(token, { state: "owned", id: token });
       receiptsAvailable = false;
       sent.resolve();
       throw new Error("acknowledgment dropped");
@@ -228,29 +236,33 @@ test("interrupted uploads restart from staged data, and an uncertain acknowledgm
   expect(f.removed).toEqual([id]);
 });
 
-test("only a provably rejected token is replaced on manual retry", async () => {
+test("durable admission frees the next send, only confirmed rejection replaces the first token", async () => {
   const f = fixture();
   const queue = f.open({
     send: async (row) => {
       f.calls.push(row);
-      f.admitted.set(row.token, f.calls.length === 1 ? "admitted" : "owned");
+      f.admitted.set(row.token, {
+        state: f.calls.length === 1 ? "admitted" : "owned",
+        id: row.id,
+      });
+      return row.id;
     },
   });
   const id = await queue.enqueue(alpha, text("first"));
   const second = await queue.enqueue(alpha, text("next"));
-  await until(() => Boolean(f.store.load()[0]?.retryAt));
+  await until(() => f.calls.length === 2 && f.store.load().length === 1);
   expect(await queue.cancel(alpha, id)).toBe(false);
-  f.admitted.set(id, "rejected");
+  f.admitted.set(id, { state: "rejected" });
   queue.sync(true);
   await until(() =>
     queue.get(alpha).some((row) => row.id === id && row.status === "failed"),
   );
-  expect(f.calls.map((row) => row.id)).toEqual([id]);
+  expect(f.calls.map((row) => row.id)).toEqual([id, second]);
   queue.retry(alpha, id);
   await until(() => f.store.load().length === 0);
-  expect(f.calls.map((row) => row.id)).toEqual([id, id, second]);
-  expect(f.calls[1]?.token).not.toBe(id);
-  const retried = f.calls[1]?.token ?? "";
+  expect(f.calls.map((row) => row.id)).toEqual([id, second, id]);
+  expect(f.calls[2]?.token).not.toBe(id);
+  const retried = f.calls[2]?.token ?? "";
   expect(queue.echoId(id)).toBe("");
   expect(queue.echoId(retried)).toBe(id);
   expect(
@@ -288,7 +300,8 @@ test("a cancellation racing an upload only clears the message when native admiss
       await new Promise<void>((resolve) =>
         signal.addEventListener("abort", () => resolve(), { once: true }),
       );
-      if (row.group === beta) f.admitted.set(row.token, "owned");
+      if (row.group === beta)
+        f.admitted.set(row.token, { state: "owned", id: row.id });
       throw new Error("upload interrupted");
     },
   });
@@ -305,7 +318,7 @@ test("a cancellation racing an upload only clears the message when native admiss
   expect(await queue.cancel(beta, second)).toBe(false);
   expect(f.store.load()).toEqual([]);
   expect(f.admitted.has(first)).toBe(false);
-  expect(f.admitted.get(second)).toBe("owned");
+  expect(f.admitted.get(second)?.state).toBe("owned");
 });
 
 test("switching accounts preserves each queue and unlink cleanup purges only its owner", async () => {
@@ -337,8 +350,8 @@ test("retryable delivery errors persist a backoff and permission changes prevent
       blocked && sourcePeer === beta ? "blocked" : "ready",
     send: async (row) => {
       if (!row.sourcePeer) {
-        f.admitted.set(row.token, "owned");
-        return;
+        f.admitted.set(row.token, { state: "owned", id: row.id });
+        return row.id;
       }
       attempts++;
       throw { code: "UploadEndpointFailed" };
@@ -359,7 +372,7 @@ test("retryable delivery errors persist a backoff and permission changes prevent
   expect(attempts).toBe(2);
   const followup = await q.enqueue(alpha, text("still allowed"));
   expect(await q.cancel(alpha, id)).toBe(true);
-  await until(() => f.admitted.get(followup) === "owned");
+  await until(() => f.admitted.get(followup)?.state === "owned");
 });
 
 test("an attachment without a configured server waits for manual retry", async () => {
@@ -369,7 +382,8 @@ test("an attachment without a configured server waits for manual retry", async (
     send: async (row) => {
       attempts++;
       if (!configured) throw new Error("MediaNotConfigured");
-      f.admitted.set(row.token, "owned");
+      f.admitted.set(row.token, { state: "owned", id: row.id });
+      return row.id;
     },
   });
   const queue = f.open();
@@ -387,7 +401,7 @@ test("an attachment without a configured server waits for manual retry", async (
   queue.retry(alpha, id);
   await until(() => f.store.load().length === 0);
   expect(attempts).toBe(2);
-  expect(f.admitted.get(id)).toBe("owned");
+  expect(f.admitted.get(id)?.state).toBe("owned");
 });
 
 test("a queued Open Later send owns its draft through restart without exposing its contents", async () => {
@@ -397,6 +411,7 @@ test("a queued Open Later send owns its draft through restart without exposing i
   const secret = "unpublished time-locked draft";
   const token = await queue.enqueue(alpha, {
     kind: "later",
+    recipients: [alpha, beta],
     text: secret,
     requestedAt: 2_000_000_000_000,
     reply: { id: gamma, text: "quoted", author: beta },
@@ -433,6 +448,7 @@ test("an uncertain Open Later send reuses its ciphertext and token across a rest
   });
   const id = await queue.enqueue(alpha, {
     kind: "later",
+    recipients: [alpha, beta],
     text: "once only",
     requestedAt: 2_000_000_000_000,
     reply: null,
@@ -468,7 +484,7 @@ test("retiring the queue while a receipt is pending leaves the durable operation
   const id = await queue.enqueue(alpha, text("needs reconciliation"));
   await until(() => requested);
   const stopped = queue.retire();
-  receipt.resolve("owned");
+  receipt.resolve({ state: "owned", id: alpha });
   await stopped;
   expect(f.store.load().map((row) => row.id)).toEqual([id]);
   const reopened = f.open();
@@ -515,7 +531,7 @@ test("a killed process leaves its accepted offline message in SQLite", async () 
         store: outgoingMessageStore(db, "owner", new Uint8Array(32).fill(41), randomBytes),
         access: () => "wait", canEnqueue: () => true,
         send: async () => { throw new Error("offline"); },
-        status: async () => "absent", stage: async () => [],
+        status: async () => ({state:"absent"}), stage: async () => [],
         cleanup: () => undefined, encodeLater: async () => "",
         id: () => ${JSON.stringify(id)},
       });
@@ -559,4 +575,140 @@ test("a killed process leaves its accepted offline message in SQLite", async () 
       retryDelay: 50,
     });
   }
+});
+
+test("stable wire nonces distinguish deliberate sends while the token stays local", () => {
+  const token = randomUUID();
+  expect(submissionTags(token)).toEqual(submissionTags(token));
+  expect(submissionTags(token)).not.toEqual(submissionTags(randomUUID()));
+  expect(JSON.stringify(submissionTags(token))).not.toContain(token);
+  expect(submissionTags(token, gamma)[1]).toEqual(["e", gamma, "", "reply"]);
+});
+
+test("a known admission is never resubmitted when retention removes its receipt", async () => {
+  const f = fixture();
+  let queue = f.open({
+    send: async (row) => {
+      f.calls.push(row);
+      f.admitted.set(row.token, { state: "admitted", id: beta });
+      return beta;
+    },
+  });
+  const token = await queue.enqueue(alpha, text("ephemeral"));
+  await until(() => f.store.load()[0]?.admittedId === beta);
+  await queue.retire();
+  f.admitted.delete(token);
+  queue = f.open();
+  queue.sync(true);
+  await until(() => !f.store.load().length);
+  expect(f.calls).toHaveLength(1);
+  expect(queue.get(alpha)).toEqual([]);
+});
+
+test("a receiver-set refusal cannot be retried to a wider membership", async () => {
+  const f = fixture();
+  const queue = f.open({
+    send: async (row) => {
+      f.calls.push(row);
+      f.admitted.set(row.token, { state: "refused" });
+      return beta;
+    },
+  });
+  const id = await queue.enqueue(alpha, {
+    kind: "location",
+    body: "pin",
+    reply: null,
+    recipients: recipientAccounts(alpha, [beta, alpha]),
+  });
+  await until(() => queue.get(alpha)[0]?.failure === "refused");
+  queue.retry(alpha, id);
+  expect(f.calls).toHaveLength(1);
+  expect(await queue.cancel(alpha, id)).toBe(true);
+  expect(queue.echoId(id)).toBe("");
+});
+
+test("a delivered echo settles a slow receipt without a late bridge failure restoring the job", async () => {
+  const f = fixture();
+  const pending = Promise.withResolvers<NativeSendStatus>();
+  let reading = false;
+  const queue = f.open({
+    status: () => {
+      reading = true;
+      return pending.promise;
+    },
+  });
+  const token = await queue.enqueue(alpha, text("exactly once"));
+  await until(() => reading);
+  expect(f.store.load()[0]?.admittedId).toBe(token);
+  queue.reconcile(alpha, new Map([[token, null]]));
+  queue.reconcile(alpha, new Map([[token, "someone-else"]]));
+  expect(f.store.load()).toHaveLength(1);
+  queue.reconcile(alpha, new Map([[token, token]]));
+  expect(f.store.load()).toHaveLength(0);
+  pending.reject(new Error("retired"));
+  await Bun.sleep(1);
+  expect(f.store.load()).toHaveLength(0);
+  expect(queue.get(alpha)).toEqual([]);
+  expect(f.calls).toHaveLength(1);
+});
+
+test("an admitted send stays terminal if status fails before expiry and the process restarts", async () => {
+  const f = fixture();
+  let lost = false;
+  const queue = f.open({
+    status: async () => {
+      lost = true;
+      throw new Error("disconnected");
+    },
+  });
+  const token = await queue.enqueue(alpha, text("do not repeat"));
+  await until(() => lost);
+  await queue.retire();
+  expect(f.store.load()[0]?.admittedId).toBe(token);
+  f.admitted.clear();
+  const reopened = f.open();
+  reopened.sync(true);
+  await until(() => !f.store.load().length);
+  expect(f.calls).toHaveLength(1);
+});
+
+test("a queued location is bound to the original member accounts through engine handoff", async () => {
+  const f = fixture();
+  let owned = false;
+  expect(() => recipientAccounts(alpha, [beta])).toThrow("NotGroupMember");
+  const audience = recipientAccounts(alpha, [beta, alpha, beta]);
+  expect(audience).toEqual([alpha, beta]);
+  const queue = f.open({
+    status: async () => {
+      owned = true;
+      return { state: "owned", id: gamma };
+    },
+    send: async (row) => {
+      f.calls.push(row);
+      return gamma;
+    },
+  });
+  const token = await queue.enqueue(alpha, {
+    kind: "location",
+    body: "pin",
+    recipients: audience,
+    reply: null,
+  });
+  await until(() => owned);
+  expect(f.store.load()[0]?.request).toEqual({
+    kind: "location",
+    body: "pin",
+    reply: null,
+    recipients: [alpha, beta],
+  });
+  expect(JSON.stringify(queue.get(alpha))).not.toContain(beta);
+  await queue.retire();
+  const next = f.open({ status: async () => ({ state: "refused" }) });
+  next.sync(true);
+  await until(() => next.get(alpha)[0]?.failure === "refused");
+  next.retry(alpha, token);
+  expect(f.calls).toHaveLength(1);
+  await next.enqueue(alpha, text("new message"));
+  await until(() => f.calls.length === 2);
+  expect(f.calls[1]?.request.kind).toBe("text");
 });

@@ -1,4 +1,4 @@
-import type { MarmotWindow, marmot } from "@/core/marmot/native";
+import type { MarmotWindow, MarmotChats } from "@/core/marmot/native";
 import type { MarmotDownload } from "@/core/downloads/types";
 import { acceptedAttachments } from "@/core/marmot/message-projection";
 
@@ -8,7 +8,7 @@ type AuthorityWindow = Pick<
 >;
 
 type ConversationState = ReturnType<
-  Awaited<ReturnType<typeof marmot.openConversation>>["getState"]
+  Awaited<ReturnType<MarmotChats["openConversation"]>>["getState"]
 >;
 
 export function authorizedMarmotAttachment(

@@ -8,11 +8,7 @@ import { exportMarmotAttachment } from "@/components/messages/marmot-attachments
 import { useDialog } from "@/components/ui/dialog";
 import { downloadId, sourceId } from "@/core/downloads/types";
 import type { AttachmentPresentation } from "@/core/marmot/attachment-presentation";
-import {
-  marmot,
-  type MarmotMessage,
-  type SharedMediaRow,
-} from "@/core/marmot/native";
+import { type MarmotMessage, type SharedMediaRow } from "@/core/marmot/native";
 import { mediaCategory, mediaTarget } from "@/core/marmot/shared-media";
 import {
   authorizedMarmotAttachment,
@@ -55,6 +51,7 @@ export function useLibraryActions({
     identity,
     lock,
     marmotSession,
+    marmotChats,
     privacy,
     video,
   } = useLocal();
@@ -86,7 +83,7 @@ export function useLibraryActions({
       !chatPreferences.hidden(row.group).includes(row.message) &&
       (row.expiresAt == null || row.expiresAt * 1000 > Date.now());
     if (!current()) throw new Error("MediaUnavailable");
-    const window = await marmot.openConversation(row.group, {
+    const window = await marmotChats.openConversation(row.group, {
       target: row.message,
     });
     const signal = new AbortController();

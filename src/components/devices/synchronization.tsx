@@ -1,11 +1,14 @@
 import { router } from "expo-router";
+import { useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { Ink } from "@/components/ui/kit";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
 import { conversationRoute } from "@/components/messages/marmot-inbox";
-import { useChatsEnabled } from "@/services/local-context";
+import { useMarmotChatLists } from "@/components/messages/marmot-chat-lists";
+import { useContactDirectory } from "@/db/contacts";
+import { useChatsEnabled, useLocal } from "@/services/local-context";
 import { useTheme } from "@/theme";
 import {
   DeviceCard,
@@ -13,6 +16,8 @@ import {
   formatActivity,
   type DeviceController,
 } from "./presentation";
+
+const PAGE_SIZE = 12;
 
 export function DeviceSynchronization({
   state,
@@ -33,6 +38,28 @@ export function DeviceSynchronization({
     },
   } = state;
   const progress = pairing?.chatProgress;
+  const [historyLimit, setHistoryLimit] = useState(PAGE_SIZE);
+  const [closedLimit, setClosedLimit] = useState(PAGE_SIZE);
+  const { inbox, archive } = useMarmotChatLists();
+  const { privacy } = useLocal();
+  useSyncExternalStore(privacy.subscribe, privacy.revision);
+  const { byKey } = useContactDirectory(
+    chatsEnabled && Boolean(history?.length || closedChats?.length),
+  );
+  const titles = new Map<string, string>();
+  if (chatsEnabled) {
+    for (const { snapshot } of [archive, inbox]) {
+      for (const row of snapshot?.rows ?? []) {
+        if (row.invited || row.membership !== "member") continue;
+        const peer = row.kind === "direct" && row.peer;
+        if (peer && privacy.isBlocked(peer)) continue;
+        const title = (peer && byKey.get(peer)?.name) || row.title;
+        if (title) titles.set(row.id, title);
+      }
+    }
+  }
+  const chatName = (id: string, index: number) =>
+    titles.get(id) ?? t("conversationNumber", { number: index + 1 });
 
   return (
     <>
@@ -45,21 +72,36 @@ export function DeviceSynchronization({
           const device = roster?.find(
             (row) => row.slotIdHex === entry.slotIdHex,
           );
-          const done = Math.max(0, entry.total - entry.remaining);
+          const done = entry.total - entry.remaining;
+          const status = t(entry.onNewDevice ? "syncingNew" : "syncingOther", {
+            done,
+            total: entry.total,
+          });
           return (
             <View
               key={`${entry.slotIdHex}-${entry.onNewDevice}`}
               style={styles.progress}
             >
               {device?.label && <Ink kind="rowTitle">{device.label}</Ink>}
-              <Ink muted>
-                {t(entry.onNewDevice ? "syncingNew" : "syncingOther", {
-                  done,
-                  total: entry.total,
-                })}
+              <Ink muted accessible={!entry.total}>
+                {status}
               </Ink>
+              {entry.closed > 0 && (
+                <Ink muted>{t("syncExcluded", { count: entry.closed })}</Ink>
+              )}
               {entry.total > 0 && (
-                <View accessible={false} style={styles.track}>
+                <View
+                  accessible
+                  accessibilityRole="progressbar"
+                  accessibilityLabel={device?.label || t("sync")}
+                  accessibilityValue={{
+                    min: 0,
+                    max: entry.total,
+                    now: done,
+                    text: status,
+                  }}
+                  style={styles.track}
+                >
                   <View
                     style={[
                       styles.fill,
@@ -77,7 +119,7 @@ export function DeviceSynchronization({
       </DeviceCard>
       {history?.length ? (
         <ListGroup title={t("history")}>
-          {history.map((entry) => {
+          {history.slice(0, historyLimit).map((entry, index) => {
             const stage = entry.state;
             const title =
               stage.kind === "imported"
@@ -95,8 +137,9 @@ export function DeviceSynchronization({
               <ListRow
                 key={entry.groupIdHex}
                 icon="chat"
-                title={title}
-                detail={source}
+                title={chatName(entry.groupIdHex, index)}
+                detail={source ? `${title} · ${source}` : title}
+                detailLines={3}
                 onPress={
                   chatsEnabled
                     ? () => router.push(conversationRoute(entry.groupIdHex))
@@ -105,6 +148,12 @@ export function DeviceSynchronization({
               />
             );
           })}
+          {history.length > historyLimit && (
+            <ListRow
+              title={t("moreConversations")}
+              onPress={() => setHistoryLimit((n) => n + PAGE_SIZE)}
+            />
+          )}
         </ListGroup>
       ) : (
         <DeviceNote>{t(history ? "noHistory" : "loading")}</DeviceNote>
@@ -130,17 +179,44 @@ export function DeviceSynchronization({
             )}
           </DeviceCard>
         )}
-      {(Boolean(closedChats) || Boolean(leftoverChats)) && (
+      {!!closedChats?.length && (
+        <ListGroup title={t("closedChats", { count: closedChats.length })}>
+          {closedChats
+            .slice(0, closedLimit)
+            .map(({ groupIdHex, reason, activation }, index) => (
+              <ListRow
+                key={groupIdHex}
+                icon="chat"
+                title={chatName(groupIdHex, index)}
+                detail={t(
+                  reason === "chatRelays"
+                    ? "unavailableRelays"
+                    : reason === "deviceLimitReached" ||
+                        activation === "alreadyEnabled"
+                      ? "chatDeviceLimit"
+                      : activation,
+                )}
+                detailLines={4}
+                onPress={
+                  chatsEnabled
+                    ? () =>
+                        router.push(conversationRoute(groupIdHex, "details"))
+                    : undefined
+                }
+              />
+            ))}
+          {closedChats.length > closedLimit && (
+            <ListRow
+              title={t("moreConversations")}
+              onPress={() => setClosedLimit((n) => n + PAGE_SIZE)}
+            />
+          )}
+        </ListGroup>
+      )}
+      {!!leftoverChats && (
         <DeviceCard>
-          {!!closedChats && (
-            <Ink>{t("closedChats", { count: closedChats })}</Ink>
-          )}
-          {!!leftoverChats && (
-            <>
-              <Ink>{t("leftoverChats", { count: leftoverChats })}</Ink>
-              <Ink muted>{t("leftoverHelp")}</Ink>
-            </>
-          )}
+          <Ink>{t("leftoverChats", { count: leftoverChats })}</Ink>
+          <Ink muted>{t("leftoverHelp")}</Ink>
         </DeviceCard>
       )}
     </>

@@ -11,6 +11,22 @@ export function useMarmotError() {
       return t("security:blockedUnavailable");
     if (code === "GroupCommitPending")
       return t("messages:marmot.pendingCommit");
+    if (code === "ObsoleteKeyPackage")
+      return t("messages:marmot.invites.obsolete_key_package");
+    if (code === "IncompatibleKeyPackage")
+      return t("messages:marmot.invites.incompatible_key_package");
+    if (code === "InvalidKeyPackageEvent")
+      return t("messages:marmot.invites.invalid_key_package");
+    if (code === "EventTooLarge") return t("messages:marmot.eventTooLarge");
+    if (code === "RatchetTreeBlobUploadFailed")
+      return t("messages:marmot.invites.blob_upload_failed");
+    if (code === "AccountDevicesActivationRefused")
+      return t("devices:activationRefused");
+    if (code === "DisbandingUnsupportedMembers")
+      return t("messages:marmot.disbandingBlocked");
+    if (code === "GroupDisbanding") return t("messages:marmot.disbanding");
+    if (code === "LeaveAlreadyRequested")
+      return t("messages:marmot.leavePending");
     if (code === "NoUsableRelay" || code === "Publish")
       return t("messages:marmot.relayError");
     if (code === "IdentityMismatch" || code === "SecretNotFound")

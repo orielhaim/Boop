@@ -1,39 +1,37 @@
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import { DialogModal, useDialog } from "@/components/ui/dialog";
 import { PreferenceToggle } from "@/components/ui/list-group";
 import { Action, Ink, Screen } from "@/components/ui/kit";
-import { marmot, type MarmotMessage } from "@/core/marmot/native";
-import { namespaces } from "@/i18n";
+import type { MarmotMessage } from "@/core/marmot/native";
+import type { OutgoingInput } from "@/core/marmot/outgoing-types";
+import { nextSelection, pollDraft } from "@/core/marmot/polls";
+import { formatDateTime } from "@/i18n/format";
+import { useChatClock } from "./chat-mute";
+import { resolveLanguage, namespaces } from "@/i18n";
 import { useLocal } from "@/services/local-context";
 import { space } from "@/theme";
 import { useMarmotError } from "./use-marmot-error";
 
-export function MarmotPollComposer({
-  group,
-  peer,
-  cancel,
-  canSend,
-}: {
+type ComposerProps = {
   group: string;
   peer?: string;
   cancel: () => void;
   canSend: () => boolean;
-}) {
+  reply: OutgoingInput["reply"];
+  sent: () => void;
+};
+
+export function MarmotPollComposer(props: ComposerProps) {
   return (
     <DialogModal
       animationType="slide"
       presentationStyle="pageSheet"
-      onRequestClose={cancel}
+      onRequestClose={props.cancel}
     >
-      <MarmotPollComposerContent
-        group={group}
-        peer={peer}
-        cancel={cancel}
-        canSend={canSend}
-      />
+      <MarmotPollComposerContent {...props} />
     </DialogModal>
   );
 }
@@ -43,12 +41,9 @@ function MarmotPollComposerContent({
   peer,
   cancel,
   canSend,
-}: {
-  group: string;
-  peer?: string;
-  cancel: () => void;
-  canSend: () => boolean;
-}) {
+  reply,
+  sent,
+}: ComposerProps) {
   const { t } = useTranslation(namespaces);
   const error = useMarmotError();
   const dialog = useDialog();
@@ -58,41 +53,28 @@ function MarmotPollComposerContent({
   const [hours, setHours] = useState("");
   const [multiple, setMultiple] = useState(false);
   const [working, setWorking] = useState(false);
+  const sending = useRef(false);
+  const draft = pollDraft(question, options, hours);
   async function create() {
-    const labels = [
-      ...new Set(
-        options
-          .split("\n")
-          .map((label) => label.trim())
-          .filter(Boolean),
-      ),
-    ];
-    if (
-      working ||
-      !canSend() ||
-      !question.trim() ||
-      labels.length < 2 ||
-      labels.length > 10 ||
-      (hours && !/^\d{1,4}$/.test(hours))
-    )
-      return;
-    const expires =
-      hours && Number(hours) > 0
-        ? Math.floor(Date.now() / 1_000) + Number(hours) * 3_600
-        : null;
+    if (sending.current || !canSend() || !draft.ready) return;
+    const expires = draft.duration
+      ? Math.floor(Date.now() / 1000) + draft.duration * 3600
+      : null;
+    sending.current = true;
     setWorking(true);
     try {
       await outgoingMessages.enqueue(group, {
         kind: "poll",
-        question: question.trim(),
-        options: labels,
+        question: draft.title,
+        options: draft.labels,
         multiple,
         expiresAt: expires,
-        reply: null,
+        reply,
         peer,
       });
-      cancel();
+      sent();
     } catch (reason) {
+      sending.current = false;
       dialog.show({ title: error(reason), tone: "error" });
     } finally {
       setWorking(false);
@@ -102,36 +84,42 @@ function MarmotPollComposerContent({
     <>
       <Screen>
         <Ink kind="title">{t("messages:marmot.newPoll")}</Ink>
+        <Ink muted kind="description">
+          {t("messages:marmot.pollPrivacy")}
+        </Ink>
         <GlassInput
           label={t("messages:marmot.pollQuestion")}
           value={question}
           onChangeText={setQuestion}
-          maxLength={500}
+          maxLength={1024}
         />
         <GlassInput
           label={t("messages:marmot.pollOptions")}
           value={options}
           onChangeText={setOptions}
           multiline
-          maxLength={1500}
+          maxLength={2570}
         />
         <GlassInput
           label={t("messages:marmot.pollExpires")}
           value={hours}
           onChangeText={setHours}
           keyboardType="number-pad"
-          maxLength={4}
+          maxLength={3}
         />
         <PreferenceToggle
           title={t("messages:marmot.pollMultiple")}
           value={multiple}
           onChange={setMultiple}
         />
+        {draft.error && (
+          <Ink kind="description" accessibilityLiveRegion="polite">
+            {t(`messages:marmot.${draft.error}`)}
+          </Ink>
+        )}
         <Action
           onPress={() => void create()}
-          disabled={
-            working || !question.trim() || options.trim().split("\n").length < 2
-          }
+          disabled={working || !draft.ready || !canSend()}
         >
           {t("messages:marmot.newPoll")}
         </Action>
@@ -152,26 +140,36 @@ export function MarmotPoll({
   row: MarmotMessage;
   canSend: () => boolean;
 }) {
-  const { t } = useTranslation(namespaces);
+  const { t, i18n } = useTranslation(namespaces);
   const error = useMarmotError();
   const dialog = useDialog();
+  const { marmotChats } = useLocal();
   const [busy, setBusy] = useState(false);
+  const voting = useRef(false);
   const poll = row.poll;
-  if (!poll) return null;
-  async function vote(id: string) {
-    if (!poll || !poll.open || !row.sourceId || !canSend() || busy) return;
-    const selected = poll.multiple
-      ? poll.selected.includes(id)
-        ? poll.selected.filter((item) => item !== id)
-        : [...poll.selected, id]
-      : [id];
-    if (!selected.length) return;
+  const expires = poll?.expiresAt;
+  const deadlines = useMemo(
+    () => (expires == null ? [] : [expires * 1000]),
+    [expires],
+  );
+  const now = useChatClock(deadlines, Boolean(poll?.open));
+  if (!poll || row.deleted || row.invalidationStatus) return null;
+  const open = poll.open && (expires == null || expires * 1000 > now);
+  const enabled =
+    open &&
+    !busy &&
+    canSend() &&
+    Boolean(row.sourceId || row.recipientConfirmed);
+  async function vote(selected: string[]) {
+    if (!enabled || !canSend() || voting.current) return;
+    voting.current = true;
     setBusy(true);
     try {
-      await marmot.vote(group, row.sourceId, selected);
+      await marmotChats.vote(group, row.id, selected);
     } catch (reason) {
-      dialog.show({ title: error(reason), tone: "error" });
+      if (canSend()) dialog.show({ title: error(reason), tone: "error" });
     } finally {
+      voting.current = false;
       setBusy(false);
     }
   }
@@ -183,15 +181,43 @@ export function MarmotPoll({
           key={option.id}
           size="sm"
           variant={poll.selected.includes(option.id) ? "prominent" : "soft"}
-          disabled={!poll.open || !row.sourceId || busy || !canSend()}
-          onPress={() => void vote(option.id)}
+          accessibilityRole={poll.multiple ? "checkbox" : "radio"}
+          accessibilityState={{
+            checked: poll.selected.includes(option.id),
+            disabled: !enabled,
+          }}
+          disabled={!enabled}
+          onPress={() =>
+            void vote(nextSelection(poll.selected, option.id, poll.multiple))
+          }
         >
           {option.name} · {option.votes}
         </Action>
       ))}
-      {!poll.open && (
-        <Ink kind="caption">{t("messages:marmot.pollClosed")}</Ink>
+      <Ink muted kind="caption">
+        {t("messages:marmot.pollParticipants", { count: poll.participants })}
+      </Ink>
+      {open && expires != null && (
+        <Ink muted kind="caption">
+          {t("messages:marmot.pollCloses", {
+            date: formatDateTime(
+              expires * 1000,
+              resolveLanguage(i18n.resolvedLanguage),
+            ),
+          })}
+        </Ink>
       )}
+      {open && poll.selected.length > 0 && (
+        <Action
+          size="sm"
+          variant="ghost"
+          disabled={!enabled}
+          onPress={() => void vote([])}
+        >
+          {t("messages:marmot.withdrawVote")}
+        </Action>
+      )}
+      {!open && <Ink kind="caption">{t("messages:marmot.pollClosed")}</Ink>}
     </View>
   );
 }

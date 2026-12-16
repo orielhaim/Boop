@@ -61,15 +61,37 @@ internal fun chatHistoryImportWire(value: ChatHistoryImportFfi): Document = mapO
   },
 )
 
-internal fun accountDevicesActivationWire(value: AccountDevicesActivationFfi): Document = mapOf(
-  "kind" to when (value) {
-    AccountDevicesActivationFfi.ELIGIBLE -> "eligible"
-    AccountDevicesActivationFfi.NOT_ADMIN -> "notAdmin"
-    AccountDevicesActivationFfi.ALREADY_ENABLED -> "alreadyEnabled"
-    AccountDevicesActivationFfi.LEGACY_GROUP -> "legacyGroup"
-    AccountDevicesActivationFfi.MEMBERS_NEED_UPDATE -> "membersNeedUpdate"
-    AccountDevicesActivationFfi.DEVICES_NEED_REPLACEMENT -> "devicesNeedReplacement"
-    AccountDevicesActivationFfi.DEVICE_LIMIT_EXCEEDED -> "deviceLimitExceeded"
+private fun activationKind(value: AccountDevicesActivationFfi) = when (value) {
+  AccountDevicesActivationFfi.ELIGIBLE -> "eligible"
+  AccountDevicesActivationFfi.NOT_ADMIN -> "notAdmin"
+  AccountDevicesActivationFfi.ALREADY_ENABLED -> "alreadyEnabled"
+  AccountDevicesActivationFfi.LEGACY_GROUP -> "legacyGroup"
+  AccountDevicesActivationFfi.MEMBERS_NEED_UPDATE -> "membersNeedUpdate"
+  AccountDevicesActivationFfi.DEVICES_NEED_REPLACEMENT -> "devicesNeedReplacement"
+  AccountDevicesActivationFfi.DEVICE_LIMIT_EXCEEDED -> "deviceLimitExceeded"
+}
+
+private fun deviceBlock(value: AccountDevicesBlockFfi) = when (value) {
+  AccountDevicesBlockFfi.NEEDS_UPDATE -> "needsUpdate"
+  AccountDevicesBlockFfi.NEEDS_REPLACEMENT -> "needsReplacement"
+  AccountDevicesBlockFfi.DEVICE_LIMIT_EXCEEDED -> "deviceLimitExceeded"
+}
+
+internal fun accountDevicesReadinessWire(value: AccountDevicesReadinessFfi): Document = mapOf(
+  "activation" to activationKind(value.activation),
+  "ownAccount" to value.ownAccount?.let(::deviceBlock),
+  "blockingAccounts" to value.blockingAccounts.map {
+    mapOf("account" to it.accountIdHex, "reason" to deviceBlock(it.block))
+  },
+)
+
+private fun closedChatWire(value: ChatClosedToLinkedDevicesFfi): Document = mapOf(
+  "groupIdHex" to value.groupIdHex,
+  "activation" to activationKind(value.activation),
+  "reason" to when (value.reason) {
+    ChatClosedToLinkedDevicesReasonFfi.ACCOUNT_DEVICES_OFF -> "accountDevicesOff"
+    ChatClosedToLinkedDevicesReasonFfi.CHAT_RELAYS -> "chatRelays"
+    ChatClosedToLinkedDevicesReasonFfi.DEVICE_LIMIT_REACHED -> "deviceLimitReached"
   },
 )
 
@@ -104,34 +126,24 @@ private fun deviceLinkPromptStateWire(value: DeviceLinkPromptStateFfi): Document
   is DeviceLinkPromptStateFfi.Ended -> mapOf("kind" to "ended", "reason" to deviceLinkEndReasonWire(value.reason))
 }
 
-private fun deviceLinkEndReasonWire(value: DeviceLinkEndReasonFfi): Document {
-  val kind = when (value) {
-    DeviceLinkEndReasonFfi.CANCELLED -> "cancelled"
-    DeviceLinkEndReasonFfi.CANCELLED_ELSEWHERE -> "cancelledElsewhere"
-    DeviceLinkEndReasonFfi.CODES_DIFFER -> "codesDiffer"
-    DeviceLinkEndReasonFfi.VERIFICATION_FAILED -> "verificationFailed"
-    DeviceLinkEndReasonFfi.TIMED_OUT -> "timedOut"
-    DeviceLinkEndReasonFfi.ANSWERED_ELSEWHERE -> "answeredElsewhere"
-    DeviceLinkEndReasonFfi.CANNOT_LINK -> "cannotLink"
-    DeviceLinkEndReasonFfi.REJECTED -> "rejected"
-    DeviceLinkEndReasonFfi.LINK_FAILED -> "linkFailed"
-    else -> "unsupported"
-  }
-  return if (kind == "unsupported") mapOf("kind" to kind, "nativeKind" to value.name)
-  else mapOf("kind" to kind)
-}
+private fun deviceLinkEndReasonWire(value: DeviceLinkEndReasonFfi): Document = mapOf("kind" to when (value) {
+  DeviceLinkEndReasonFfi.CANCELLED -> "cancelled"
+  DeviceLinkEndReasonFfi.CANCELLED_ELSEWHERE -> "cancelledElsewhere"
+  DeviceLinkEndReasonFfi.CODES_DIFFER -> "codesDiffer"
+  DeviceLinkEndReasonFfi.VERIFICATION_FAILED -> "verificationFailed"
+  DeviceLinkEndReasonFfi.TIMED_OUT -> "timedOut"
+  DeviceLinkEndReasonFfi.ANSWERED_ELSEWHERE -> "answeredElsewhere"
+  DeviceLinkEndReasonFfi.CANNOT_LINK -> "cannotLink"
+  DeviceLinkEndReasonFfi.REJECTED -> "rejected"
+  DeviceLinkEndReasonFfi.LINK_FAILED -> "linkFailed"
+})
 
 private fun deviceLinkEmojiWire(value: DeviceLinkEmojiFfi): Document = mapOf("emoji" to value.emoji, "description" to value.description)
 
-private fun compromiseWarningReasonWire(value: CompromiseWarningReasonFfi): Document {
-  val kind = when (value) {
-    CompromiseWarningReasonFfi.REJECTED_SIGN_IN -> "rejectedSignIn"
-    CompromiseWarningReasonFfi.FOREIGN_OWN_SLOT_KEY_PACKAGE -> "foreignOwnSlotKeyPackage"
-    else -> "unsupported"
-  }
-  return if (kind == "unsupported") mapOf("kind" to kind, "nativeKind" to value.name)
-  else mapOf("kind" to kind)
-}
+private fun compromiseWarningReasonWire(value: CompromiseWarningReasonFfi): Document = mapOf("kind" to when (value) {
+  CompromiseWarningReasonFfi.REJECTED_SIGN_IN -> "rejectedSignIn"
+  CompromiseWarningReasonFfi.FOREIGN_OWN_SLOT_KEY_PACKAGE -> "foreignOwnSlotKeyPackage"
+})
 
 private fun linkedDeviceStatusWire(value: LinkedDeviceStatusFfi): Document = mapOf("kind" to when (value) {
   LinkedDeviceStatusFfi.ACTIVE -> "active"
@@ -152,6 +164,7 @@ private fun linkChatProgressWire(value: LinkChatProgressFfi): Document = mapOf(
   "onNewDevice" to value.onNewDevice,
   "total" to value.total.toLong(),
   "remaining" to value.remaining.toLong(),
+  "closed" to value.closed.toLong(),
 )
 
 private fun deviceGroupMoveWire(value: DeviceGroupMoveViewFfi): Document = mapOf(
@@ -171,6 +184,9 @@ private fun deviceGroupMoveWire(value: DeviceGroupMoveViewFfi): Document = mapOf
 internal fun ModuleDefinitionBuilder.defineDeviceCommands(module: BoopMarmotModule) {
   AsyncFunction("accountIsUnlinked") Coroutine { account: String ->
     module.accountIsUnlinked(account)
+  }
+  AsyncFunction("dismissHistoryNotice") Coroutine { account: String, id: String ->
+    module.withSecurityAccount(account) { it.dismissHistoryNotice(account, id) }
   }
   AsyncFunction("accountRecoveryStatus") Coroutine { account: String ->
     module.withSecurityAccount(account) { kit -> accountRecoveryStatusWire(kit.accountRecoveryStatus(account)) }
@@ -252,7 +268,7 @@ internal fun ModuleDefinitionBuilder.defineDeviceCommands(module: BoopMarmotModu
     module.withSecurityAccount(account) { kit -> kit.removedDeviceLeftoverChats(account).toInt() }
   }
   AsyncFunction("chatsClosedToLinkedDevices") Coroutine { account: String ->
-    module.withSecurityAccount(account) { kit -> kit.chatsClosedToLinkedDevices(account).toInt() }
+    module.withSecurityAccount(account) { kit -> kit.chatsClosedToLinkedDevices(account).map(::closedChatWire) }
   }
   AsyncFunction("resetDeviceGroupForRepair") Coroutine { account: String ->
     module.withSecurityAccount(account) { kit -> deviceLinkSnapshotWire(kit.resetDeviceGroupForRepair(account)) }
@@ -264,7 +280,7 @@ internal fun ModuleDefinitionBuilder.defineDeviceCommands(module: BoopMarmotModu
     module.withSecurityAccount(account) { kit -> deviceLinkSnapshotWire(kit.dismissDeviceGroupMoveSibling(account, move, slot)) }
   }
   AsyncFunction("accountDevicesActivation") Coroutine { account: String, group: String ->
-    module.withSecurityAccount(account) { kit -> accountDevicesActivationWire(kit.accountDevicesActivation(account, group)) }
+    module.withSecurityAccount(account) { kit -> accountDevicesReadinessWire(kit.accountDevicesActivation(account, group)) }
   }
   AsyncFunction("enableAccountDevices") Coroutine { account: String, group: String ->
     module.withSecurityAccount(account) { kit -> kit.enableAccountDevices(account, group); Unit }

@@ -39,7 +39,6 @@ import { useBlockAction } from "@/components/ui/privacy-actions";
 import { AuraLift } from "@/components/ui/organisms/aura-lift";
 import { useAvatar } from "@/core/avatars/use-avatar";
 import { parsePublicIdentity, toNpub } from "@/core/identity/keys";
-import { marmot } from "@/core/marmot/native";
 import {
   contactByKey,
   removeContact,
@@ -124,8 +123,16 @@ function ProfileContent({
 }) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { avatars, contacts, db, lock, marmotSession, privacy, profiles } =
-    useLocal();
+  const {
+    avatars,
+    contacts,
+    db,
+    lock,
+    marmotSession,
+    marmotChats,
+    privacy,
+    profiles,
+  } = useLocal();
   const { reduceMotion, reduceTransparency } = useTheme();
   const focused = useIsFocused();
   const navigation = useNavigation();
@@ -237,7 +244,7 @@ function ProfileContent({
       return () => {
         current = false;
       };
-    void marmot
+    void marmotChats
       .existingDirectConversation(publicKey)
       .then((conversation) => {
         if (!current) return;
@@ -284,6 +291,7 @@ function ProfileContent({
     sessionRevision,
     sessionStatus,
     marmotSession,
+    marmotChats,
   ]);
 
   useFocusEffect(

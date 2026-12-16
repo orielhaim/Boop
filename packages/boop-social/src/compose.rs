@@ -394,7 +394,7 @@ pub(crate) fn interaction_view<'a>(
     Ok(
         ReadView::new(&store.public()?.db, &store.private, account, false)?
             .with_state(&store.moderation, &store.lists)
-            .with_distances(store.graph.distances()),
+            .with_neighborhood(store.graph.neighborhood()),
     )
 }
 

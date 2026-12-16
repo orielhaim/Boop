@@ -7913,3 +7913,86 @@ async fn phase5_cached_rank_replay(#[future(awt)] account: TestAccount) {
     report("next", &pages);
     engine.shutdown().await.unwrap();
 }
+
+/// Measure a single contact's edits without changing the rest of the signed
+/// graph. Alternate introduction and removal of the only path to the target.
+#[rstest]
+#[tokio::test]
+#[ignore = "local graph update performance replay"]
+async fn signed_contact_update_replay(#[future(awt)] account: TestAccount) {
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let now = Timestamp::now().as_secs() - 120;
+    let key = |i: usize| Keys::parse(&format!("{i:064x}")).unwrap();
+    let contacts = (20_000..20_256).map(key).collect::<Vec<_>>();
+    let others = (30_000..30_512).map(key).collect::<Vec<_>>();
+    let target = key(40_000).public_key();
+    let latest = |index: usize, revision: u64| {
+        let edges = (0..64).map(|offset| {
+            Tag::public_key(others[(index * 3 + offset) % others.len()].public_key())
+        });
+        let changed = (revision % 2 == 1).then(|| Tag::public_key(target));
+        EventBuilder::new(Kind::ContactList, "")
+            .custom_created_at(Timestamp::from(now + revision))
+            .tags(edges.chain(changed))
+            .finalize(&contacts[index])
+            .unwrap()
+            .as_json()
+    };
+    let root = EventBuilder::new(Kind::ContactList, "")
+        .custom_created_at(Timestamp::from(now))
+        .tags(
+            contacts
+                .iter()
+                .map(|contact| Tag::public_key(contact.public_key())),
+        )
+        .finalize(&signer.0)
+        .unwrap();
+    let ingest = |event| {
+        session
+            .clone()
+            .ingest_event(event, SocialCancellation::new())
+    };
+    let read = || {
+        session
+            .clone()
+            .graph_relationship(target.to_hex(), SocialCancellation::new())
+    };
+    ingest(root.as_json()).await.unwrap();
+    for index in 0..contacts.len() {
+        ingest(latest(index, 0)).await.unwrap();
+    }
+    let before = std::time::Instant::now();
+    let initial = read().await.unwrap();
+    let cold = before.elapsed().as_micros();
+    assert_eq!(initial.distance, None);
+    assert!(initial.distance_coverage_complete);
+    let mut changed = Vec::new();
+    let mut cached = Vec::new();
+    for revision in 1..=32 {
+        ingest(latest(0, revision)).await.unwrap();
+        let expected = (revision % 2 == 1).then_some(2);
+        for times in [&mut changed, &mut cached] {
+            let before = std::time::Instant::now();
+            let result = read().await.unwrap();
+            times.push(before.elapsed().as_micros());
+            assert_eq!(result.distance, expected);
+            assert_eq!(result.mutual_connections, u32::from(expected.is_some()));
+            assert!(result.distance_coverage_complete);
+        }
+    }
+    for (label, mut values) in [("changed", changed), ("cached", cached)] {
+        values.sort_unstable();
+        println!(
+            "GRAPH {label} n={} cold_us={cold} p50_us={} p95_us={}",
+            values.len(),
+            values[15],
+            values[30]
+        );
+    }
+    engine.shutdown().await.unwrap();
+}

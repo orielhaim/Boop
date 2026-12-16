@@ -14,7 +14,7 @@ import { useMarmotWindow } from "@/components/messages/marmot-window";
 import { Action } from "@/components/ui/kit";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
 import { QuietState } from "@/components/ui/messenger-ui";
-import { marmot, type MarmotChatList } from "@/core/marmot/native";
+import type { MarmotChatList } from "@/core/marmot/native";
 import { createSharedGroupLookup } from "@/core/marmot/shared-groups";
 import { namespaces } from "@/i18n";
 import { useLocal } from "@/services/local-context";
@@ -43,8 +43,6 @@ export function PersonCallHistory({ publicKey }: { publicKey: string }) {
   );
 }
 
-const openInbox = () => marmot.openChatList("chats");
-const openArchive = () => marmot.openChatList("archived");
 type GroupRow = MarmotChatList["rows"][number];
 
 export function PersonGroups({
@@ -55,21 +53,21 @@ export function PersonGroups({
   active: boolean;
 }) {
   const { t } = useTranslation(namespaces);
-  const { identity, lock, marmotSession, privacy } = useLocal();
+  const { identity, lock, marmotSession, marmotChats, privacy } = useLocal();
   const session = useSyncExternalStore(
     marmotSession.subscribe,
     marmotSession.revision,
   );
-  const inbox = useMarmotWindow(openInbox, active);
-  const archive = useMarmotWindow(openArchive, active);
+  const inbox = useMarmotWindow(marmotChats.openInbox, active);
+  const archive = useMarmotWindow(marmotChats.openArchive, active);
   const lookup = useMemo(
     () =>
       createSharedGroupLookup(
         identity.publicKey,
         publicKey,
-        marmot.groupMemberIds,
+        marmotChats.groupMemberIds,
       ),
-    [identity.publicKey, publicKey],
+    [identity.publicKey, publicKey, marmotChats],
   );
   const inboxSnapshot = inbox.snapshot;
   const archiveSnapshot = archive.snapshot;

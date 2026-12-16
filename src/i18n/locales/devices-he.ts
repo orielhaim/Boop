@@ -176,6 +176,18 @@ export const devicesHe: Record<keyof typeof devicesEn, string> = {
   historyImported: "ההיסטוריה יובאה ב־{{date}}",
   historyFrom: "מהמכשיר {{name}}",
   noHistory: "לא דווח על העברת היסטוריה.",
+  syncInProgress: "מסנכרנים שיחות…",
+  syncExcluded: "שיחות שלא נכללו בספירה: {{count}}",
+  conversationNumber: "שיחה {{number}}",
+  moreConversations: "הצגת שיחות נוספות",
+  unavailableRelays: "לשיחה נדרש שרת ממסר שיכול למסור את ההזמנה.",
+  chatDeviceLimit: "החשבון שלך הגיע למגבלת המכשירים בשיחה הזאת.",
+  ownNeedsUpdate: "יש לעדכן את היישום במכשירים שלך ולפתוח מחדש את השיחה.",
+  ownNeedsReplacement: "אחד מהמכשירים שלך צריך להצטרף מחדש לשיחה.",
+  ownDeviceLimit: "לחשבון שלך יש יותר מדי מכשירים בשיחה הזאת.",
+  needsUpdate: "נדרש עדכון של היישום",
+  needsReplacement: "אחד המכשירים צריך להצטרף מחדש",
+  memberDeviceLimit: "יותר מדי מכשירים בשיחה הזאת",
   closedChats: "שיחות שלא יכולות לקבל מכשיר מקושר נוסף: {{count}}",
   leftoverChats: "שיחות שעדיין כוללות מכשיר שהוסר: {{count}}",
   leftoverHelp:
@@ -212,6 +224,8 @@ export const devicesHe: Record<keyof typeof devicesEn, string> = {
     "אפשר לקשר בהמשך ממסך המכשירים. השיחות הקודמות עדיין לא שוחזרו.",
   startedFresh:
     "ההתקנה הזאת התחילה מחדש. אפשר לקבל שיחות בהזמנות חדשות או בקישור מאוחר יותר.",
+  activationRefused:
+    "לא ניתן לאפשר מכשירים מקושרים. כדאי לבדוק את הדרישות העדכניות של הקבוצה.",
   groupSupport: "מכשירי החשבון",
   groupEnable: "מתן גישה למכשירים מקושרים בקבוצה",
   groupEnableHelp:

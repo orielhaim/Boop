@@ -24,6 +24,10 @@ bunx expo-doctor
 
 For call signaling, run `bun scripts/test-call-relay.ts` with OpenSSL on PATH. For an Android account or native bridge change, also verify first launch in a minified release. MarmotKit needs the UniFFI API and checksum interfaces preserved by `marmot.pro`.
 
+### MarmotKit source and upgrades
+
+The [MDK integration guide](modules/boop-marmot/MDK.md) records the pinned source, ownership of durable sends, account permissions, backup handling, each remaining patch area and its regeneration procedure. The account store is forward-only. Rebuild the native client and generated bindings together whenever the pin changes.
+
 ### Android relay and media fixtures
 
 Start two instances of `bun scripts/marmot-test-relay.ts`. Forward each printed port and run the tests from `android`. Replace the example ports and ABI with your fixture and device values.
@@ -58,7 +62,7 @@ Use `cargo metadata --locked --format-version 1` in `packages/boop-social` to in
 
 ### Account devices
 
-MDK owns device slots, the trusted group, roster, sign-in decisions, and pairing state. An account public key identifies the identity, and device slots identify individual installations. The protected account in `src/services/local.ts` owns the device controller. It subscribes before reading projections, refreshes them on native events, and discards results from retired streams and accounts. The Devices screen shares that controller with Settings and the account-security banner. An import uses the same controller and pairing view once MDK completes account setup.
+MDK owns device slots, the trusted group, roster, sign-in decisions, and pairing state. An account public key identifies the identity, and device slots identify individual installations. The protected account in `src/services/local.ts` owns the device controller. It subscribes before reading projections, refreshes them on native events, and discards results from retired streams and accounts. The session monitors roster, pairing, sign-ins, compromise warnings and fresh starts. Chats and Devices share the recovery status. Focusing Devices also admits history-import, key-health and closed-chat reads. The Devices screen shares that controller with Settings and the account-security banner. An import uses the same controller and pairing view once MDK completes account setup.
 
 When App Lock activates, pause presentation and command admission while continuing to observe native unlink. When Chats is disconnected, keep Devices and local account actions available and pause reads that would restart the MDK chat worker. Those reads and remote device actions resume when Chats reconnects. `checkSignIns` reports relay failure separately from an empty result.
 
@@ -110,7 +114,7 @@ $env:CARGO_TARGET_DIR = 'D:\tmp\boop-mdk'
 
 - Install Visual Studio C++ tools, native Windows Perl, and MSYS2 `make` and `perl`. Put native Perl before MSYS2 on PATH. The Android OpenSSL build uses the Perl next to `make`. Set `_CL_=/FS` for shared MSVC program databases.
 - Set `ODIN` to the pinned compiler required by the MarmotKit checkout. Set `ANDROID_NDK_HOME` if SDK discovery selects the wrong NDK. Compile the SDK directly with `bun scripts/fetch-marmotkit.ts android x86_64` or omit the ABI to prepare all four.
-- Reuse the same short Cargo directory across attempts. Matching bindings and ABI outputs are cached by source and patch digest. OpenSSL and Rust optimization can keep the log quiet for minutes. Check the compiler before interrupting and wait for an active Cargo build to release its lock.
+- Reuse the same short Cargo directory across attempts. Each Android ABI set gets a separate output directory. The builders verify the input fingerprint and output hashes before reuse. On Windows, MarmotKit reads the binding metadata from the Android library before stripping it. OpenSSL and Rust optimization can keep the log quiet for minutes. Check the compiler before interrupting and wait for an active Cargo build to release its lock.
 - Cross-drive hard-link warnings fall back to copies. Keep SDK backups outside the SDK directory to avoid duplicate-package warnings.
 
 ### Test local feature delivery
@@ -135,7 +139,7 @@ Generate schema changes with `bun run db:generate` and check them with `bunx dri
 
 ## Account and transfer boundaries
 
-MarmotKit owns the account keyring, MLS membership, relay declarations, timeline, encrypted drafts, and attachment retention. Build bindings and libraries from the same pinned MDK source and patch in `scripts/fetch-marmotkit.ts`. Preserve MDK client tokens on send retries. Probe new inbox relays before publishing them and keep the expiring handoff for callers with cached routes.
+MarmotKit owns the account keyring, MLS membership, relay declarations, timeline, encrypted drafts, and attachment retention. Build bindings and libraries from the [pinned MDK tree](modules/boop-marmot/mdk.json) with `scripts/fetch-marmotkit.ts`. Preserve MDK client tokens on send retries. Probe new inbox relays before publishing them and keep the expiring handoff for callers with cached routes.
 
 The account SQLite database stores outgoing messages until MDK takes durable ownership. Queue payloads are sealed with a dedicated device-only key. The queue commits text before returning to the composer and commits media after native staging has synced the encrypted files. Account activation removes encrypted stages without a matching queue entry.
 

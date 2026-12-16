@@ -28,7 +28,6 @@ export const maxTimeLockDate = Date.UTC(9999, 11, 31, 23, 59, 56);
 const maxRound = roundAt(maxTimeLockDate, quicknet) + 1;
 const maxTextLength = 4_000;
 const maxCiphertext = 17_000;
-export const timeLockKind = 24881;
 const timestamp = z
   .number()
   .int()

@@ -1,5 +1,6 @@
 import {
-  accountDevicesActivationSchema,
+  accountDevicesReadinessSchema,
+  closedChatSchema,
   accountRecoveryStatusSchema,
   chatHistoryImportSchema,
   compromiseWarningSchema,
@@ -18,8 +19,18 @@ import {
   windowRevision,
 } from "./window-projection";
 import { acceptedAttachment, message } from "./message-projection";
-import { mediaUploadArguments } from "./media-send";
+import {
+  locationKind,
+  timeLockKind,
+} from "../messaging/special-messages/kinds";
 import { chatPreview } from "./chat-preview";
+import { invitationReport, memberOutcome } from "./invite-delivery";
+import {
+  nativeSendStatus,
+  submissionTags,
+  outgoingReplyId,
+  type OutgoingRecord,
+} from "./outgoing-types";
 
 export type MarmotRelays = {
   general: readonly string[];
@@ -56,6 +67,47 @@ export type SharedMediaQuery = {
   before?: number;
   caption?: string;
 };
+
+const inboxHealthSchema = z.object({
+  published: z.boolean(),
+  warnings: z.array(
+    z
+      .enum([
+        "inbox_list_empty",
+        "no_allowed_inbox_relay",
+        "inbox_relays_not_allowed",
+        "inbox_relay_failing",
+        "single_inbox_relay",
+        "unknown",
+      ])
+      .catch("unknown"),
+  ),
+  rows: z.array(
+    z.object({
+      url: z.string(),
+      state: z
+        .enum(["not_allowed", "unchecked", "healthy", "suspected", "failing"])
+        .catch("unchecked"),
+      fault: z
+        .enum([
+          "retired",
+          "invalid",
+          "unsafe",
+          "authentication_required",
+          "payment_required",
+          "restricted",
+          "unreachable",
+          "timed_out",
+          "unexplained",
+        ])
+        .catch("unexplained")
+        .nullish(),
+      checkedAt: z.number().int().nonnegative().nullish(),
+      checking: z.boolean(),
+    }),
+  ),
+});
+export type MarmotInboxHealth = z.infer<typeof inboxHealthSchema>;
 
 const accountRelayLists = z.object({
   general: z.array(z.string()),
@@ -155,6 +207,7 @@ const groupDiagnostics = z.object({
   commit: z.enum(["sending", "stuck"]).nullish(),
   automaticRecoveryFailed: z.boolean(),
   historyIncomplete: z.boolean(),
+  backupCatalogued: z.boolean(),
   rejoinOffers: z.array(
     z.object({ welcome: z.string(), inviter: z.string(), token: z.string() }),
   ),
@@ -197,6 +250,9 @@ const groupDetails = z.object({
   canCancelLeave: z.boolean(),
   canDisband: z.boolean(),
   canEnableDisbanding: z.boolean(),
+  hasDisbandingBlockers: z.boolean(),
+  ownAccountBlocksDisbanding: z.boolean(),
+  disbandingBlockers: z.array(z.string().regex(/^[a-f0-9]{64}$/)),
   members: z.array(
     groupMember.extend({
       canPromote: z.boolean(),
@@ -318,6 +374,7 @@ const onboardingSnapshot = z.object({
   steps: z.array(
     z.object({
       step: onboardingStep,
+      issues: z.array(z.string()),
       actions: z.array(z.string()),
       status: z.enum([
         "pending",
@@ -359,31 +416,26 @@ const backupState = z.object({
     "cancelled",
   ]),
   operation: z.string().nullish(),
-  imported: z.number(),
-  failed: z.number(),
+  imported: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
 });
+const recoveryPosition = z.number().int().min(1).max(24);
 const recoveryWords = z.object({
-  words: z.array(z.string()),
-  positions: z.tuple([
-    z.number().positive().int(),
-    z.number().positive().int(),
-  ]),
+  words: z.array(z.string().min(1)).length(24),
+  positions: z
+    .tuple([recoveryPosition, recoveryPosition])
+    .refine(([first, second]) => first < second),
 });
 export type MarmotBackupState = z.infer<typeof backupState>;
 export type MarmotRecoveryWords = z.infer<typeof recoveryWords>;
-type BackupAction =
-  "confirm" | "cancel" | "disable" | "restore" | "cancelRestore";
-const memberOutcome = z.object({
-  account: z.string(),
-  status: z.string(),
-  devices: z.number(),
-});
 const groupDisposition = z.enum([
   "published",
   "accepted_pending",
   "completion_unknown",
 ]);
 const groupInviteResult = z.object({
+  planned: z.boolean(),
   members: z.array(memberOutcome),
   disposition: groupDisposition.nullish(),
 });
@@ -473,7 +525,7 @@ const uploadReceipt = z.object({
         size: z.number().int().positive(),
       }),
     )
-    .max(16),
+    .max(64),
 });
 const optionalText = z
   .string()
@@ -516,7 +568,8 @@ const blockListSnapshot = z.object({
 });
 
 type Events = {
-  accountSecurityEvent: (event: unknown) => void;
+  onboardingProgress: (event: { id: string; step: string }) => void;
+  accountEvent: (event: unknown) => void;
   memoryPressure: () => void;
   blockedUsers: (event: { id: string; rows: unknown }) => void;
   backupRestore: (event: { id: string; rows: unknown }) => void;
@@ -566,12 +619,13 @@ type Bridge = {
     step: string | null,
     revision: string | null,
     epoch: string | null,
+    progressId: string | null,
   ): Promise<unknown>;
   selectSigner(key: string): Promise<unknown>;
   releaseSignerAccount(key: string): Promise<void>;
   accountNetworkReady(key: string): Promise<boolean>;
-  requestAvatarAssets(targets: string[]): Promise<unknown>;
-  readAvatarAssets(references: string[]): Promise<unknown>;
+  requestAvatarAssets(owner: string, targets: string[]): Promise<unknown>;
+  readAvatarAssets(owner: string, references: string[]): Promise<unknown>;
   clearMarmotAvatarCache(owner: string): Promise<void>;
   readProfiles(owner: string, keys: string[]): Promise<unknown>;
   refreshPublicProfile(
@@ -611,10 +665,11 @@ type Bridge = {
   ): Promise<string>;
   exportIdentity(key: string, password: string | null): Promise<string>;
   shutdownRuntime(): Promise<void>;
-  closeAccount(pauseMessaging: boolean): Promise<void>;
-  catchUp(): Promise<void>;
-  notifyConnectivityRestored(): Promise<void>;
+  closeAccount(owner: string, pauseMessaging: boolean): Promise<void>;
+  catchUp(owner: string): Promise<void>;
+  notifyConnectivityRestored(owner: string): Promise<void>;
   accountRelayLists(key: string): Promise<unknown>;
+  accountInboxHealth(key: string, check: boolean): Promise<unknown>;
   refreshAccountRelayLists(key: string, urls: readonly string[]): Promise<void>;
   classifyRelays(key: string, urls: readonly string[]): Promise<unknown>;
   setAccountRelays(
@@ -623,24 +678,39 @@ type Bridge = {
     urls: readonly string[],
     bootstrap: readonly string[],
   ): Promise<void>;
-  reconnectMarmotRelay(url: string): Promise<void>;
+  reconnectMarmotRelay(owner: string, url: string): Promise<void>;
   watchRelayLiveness(key: string, id: string): Promise<void>;
   watchBackupRestore(owner: string, id: string): Promise<void>;
-  backupState(): Promise<unknown>;
-  beginBackup(): Promise<unknown>;
-  backupAction(action: BackupAction, words: string[]): Promise<void>;
-  backupConditions(wifi: boolean, charging: boolean): Promise<void>;
-  backupNow(): Promise<string>;
+  backupState(owner: string): Promise<unknown>;
+  beginBackup(owner: string): Promise<unknown>;
+  backupAction(
+    owner: string,
+    action: "cancel" | "confirm" | "disable" | "restore" | "cancelRestore",
+    words: string[],
+  ): Promise<void>;
+  backupConditions(
+    owner: string,
+    wifi: boolean,
+    charging: boolean,
+  ): Promise<void>;
+  backupNow(owner: string): Promise<string>;
   openChatList(
+    owner: string,
     id: string,
     view: MarmotChatView,
     invitations: boolean,
     search: string | null,
   ): Promise<unknown>;
-  openAttention(id: string): Promise<unknown>;
-  openGroupState(id: string, group: string, roster: boolean): Promise<unknown>;
-  openGroupCall(id: string, group: string): Promise<unknown>;
+  openAttention(owner: string, id: string): Promise<unknown>;
+  openGroupState(
+    owner: string,
+    id: string,
+    group: string,
+    roster: boolean,
+  ): Promise<unknown>;
+  openGroupCall(owner: string, id: string, group: string): Promise<unknown>;
   openConversation(
+    owner: string,
     id: string,
     group: string,
     target: string | null,
@@ -668,23 +738,49 @@ type Bridge = {
     target: string,
   ): Promise<unknown>;
   startDirect(account: string, peer: string): Promise<string>;
-  prewarmInvitees(members: string[]): Promise<void>;
+  prewarmInvitees(owner: string, members: string[]): Promise<void>;
   createGroup(
+    owner: string,
     name: string,
     description: string | null,
     members: string[],
     image: string | null,
+    admins: string[],
   ): Promise<unknown>;
-  respondToInvitation(group: string, accept: boolean): Promise<void>;
-  groupAccess(group: string, includeMembers: boolean): Promise<unknown>;
-  groupInvitation(group: string, preview: boolean): Promise<unknown>;
-  groupDiagnostics(group: string): Promise<unknown>;
-  groupMemberIds(groups: string[]): Promise<unknown>;
-  viewGroupImage(group: string, hash: string): Promise<string>;
-  updateGroupImage(group: string, path: string | null): Promise<unknown>;
-  updateGroupMedia(group: string, origins: string[]): Promise<unknown>;
-  existingDirectConversation(peer: string): Promise<string | null>;
+  respondToInvitation(
+    owner: string,
+    group: string,
+    accept: boolean,
+  ): Promise<void>;
+  groupAccess(
+    owner: string,
+    group: string,
+    includeMembers: boolean,
+  ): Promise<unknown>;
+  groupInvitation(
+    owner: string,
+    group: string,
+    preview: boolean,
+  ): Promise<unknown>;
+  groupDiagnostics(owner: string, group: string): Promise<unknown>;
+  groupMemberIds(owner: string, groups: string[]): Promise<unknown>;
+  viewGroupImage(owner: string, group: string, hash: string): Promise<string>;
+  updateGroupImage(
+    owner: string,
+    group: string,
+    path: string | null,
+  ): Promise<unknown>;
+  updateGroupMedia(
+    owner: string,
+    group: string,
+    origins: string[],
+  ): Promise<unknown>;
+  existingDirectConversation(
+    owner: string,
+    peer: string,
+  ): Promise<string | null>;
   sharedMediaPage(
+    owner: string,
     group: string | null,
     sender: string | null,
     after: number | null,
@@ -693,9 +789,10 @@ type Bridge = {
     cursor: string | null,
     baseline: string | null,
   ): Promise<unknown>;
-  sharedMediaChanges(baseline: string): Promise<unknown>;
+  sharedMediaChanges(owner: string, baseline: string): Promise<unknown>;
   sharedMediaRelease(handle: string): Promise<void>;
   searchConversation(
+    owner: string,
     group: string,
     text: string,
     before: number | null,
@@ -703,24 +800,42 @@ type Bridge = {
   ): Promise<unknown>;
   releaseAttachmentHistoryCursor(token: string): Promise<void>;
   editHistory(
+    owner: string,
     group: string,
     message: string,
     before: number | null,
     id: string | null,
   ): Promise<unknown>;
   updateGroup(
+    owner: string,
     group: string,
     name: string | null,
     description: string | null,
   ): Promise<unknown>;
-  respondToRejoin(welcome: string, token: string | null): Promise<void>;
-  inviteMembers(group: string, members: string[]): Promise<unknown>;
+  respondToRejoin(
+    owner: string,
+    welcome: string,
+    token: string | null,
+  ): Promise<void>;
+  inviteMembers(
+    key: string,
+    group: string,
+    members: string[],
+    admins: string[],
+  ): Promise<unknown>;
+  invitationReport(key: string, group: string): Promise<unknown>;
+  dismissExpiredInvitation(key: string, id: string): Promise<void>;
   changeMember(
+    owner: string,
     group: string,
     member: string,
     action: MemberAction,
   ): Promise<unknown>;
-  changeMembership(group: string, action: MembershipAction): Promise<unknown>;
+  changeMembership(
+    owner: string,
+    group: string,
+    action: MembershipAction,
+  ): Promise<unknown>;
   queuedSendStatus(
     account: string,
     group: string,
@@ -732,13 +847,15 @@ type Bridge = {
     text: string,
     token: string,
     reply: string | null,
+    tags: string[][],
   ): Promise<string>;
   sendQueuedSpecial(
     account: string,
     group: string,
     kind: number,
     body: string,
-    reply: string | null,
+    tags: string[][],
+    recipients: string[],
     token: string,
   ): Promise<string>;
   sendQueuedPoll(
@@ -749,12 +866,14 @@ type Bridge = {
     multiple: boolean,
     expiresAt: number | null,
     token: string,
+    tags: string[][],
   ): Promise<string>;
   stageOutgoingFile(
     account: string,
     path: string,
     destination: string,
     key: string,
+    transfer: string,
   ): Promise<number>;
   sendQueuedMedia(
     account: string,
@@ -763,7 +882,7 @@ type Bridge = {
     caption: string | null,
     token: string,
     server: string,
-    reply: string | null,
+    tags: string[][],
   ): Promise<unknown>;
   saveDraft(
     account: string,
@@ -771,13 +890,7 @@ type Bridge = {
     text: string,
     reply: string | null,
   ): Promise<void>;
-  sendSpecial(
-    group: string,
-    kind: 24884,
-    body: string,
-    reply: string | null,
-    token: string,
-  ): Promise<string>;
+  announceGroupCall(owner: string, group: string, body: string): Promise<void>;
   cancelUpload(token: string): Promise<boolean>;
   audioMetadata(path: string): Promise<unknown>;
   inspectMediaFile(
@@ -786,14 +899,9 @@ type Bridge = {
     poster: boolean,
   ): Promise<unknown>;
   registerAttachmentTransfer(transfer: string): void;
-  interruptAttachmentTransfer(
-    group: string,
-    id: string,
-    source: string,
-    index: number,
-    transfer: string,
-  ): Promise<void>;
+  interruptAttachmentTransfer(transfer: string): Promise<void>;
   downloadAttachment(
+    owner: string,
     group: string,
     id: string,
     source: string,
@@ -801,12 +909,14 @@ type Bridge = {
     transfer: string,
   ): Promise<string>;
   attachmentTransferState(
+    owner: string,
     group: string,
     id: string,
     source: string,
     index: number,
   ): Promise<string | null>;
   controlAttachment(
+    owner: string,
     group: string,
     id: string,
     source: string,
@@ -814,20 +924,22 @@ type Bridge = {
     action: "cancel" | "remove",
   ): Promise<boolean>;
   openAttachment(
+    owner: string,
     group: string,
     id: string,
     source: string,
     index: number,
   ): Promise<unknown>;
-  releaseAttachment(lease: string): Promise<void>;
+  releaseAttachment(owner: string, lease: string): Promise<void>;
   handoffAttachment(
     lease: string,
     share: boolean,
     excludeBoop: boolean,
   ): Promise<void>;
-  storageUsage(): Promise<number>;
-  clearDownloads(): Promise<void>;
+  storageUsage(owner: string): Promise<number>;
+  clearDownloads(owner: string): Promise<void>;
   retainedAttachmentBytes(
+    owner: string,
     group: string,
     id: string,
     source: string,
@@ -839,47 +951,59 @@ type Bridge = {
     onlyOutgoing: boolean,
     cursor: string | null,
   ): Promise<unknown>;
-  editMessage(group: string, id: string, content: string): Promise<void>;
+  editMessage(
+    owner: string,
+    group: string,
+    id: string,
+    content: string,
+  ): Promise<void>;
   editLocalMessageWithClientToken(
+    owner: string,
     group: string,
     originalToken: string,
     content: string,
     editToken: string,
   ): Promise<string>;
-  deleteMessage(group: string, id: string): Promise<void>;
-  discardFailedSend(group: string, id: string): Promise<unknown>;
-  reportMessage(group: string, id: string, spam: boolean): Promise<void>;
+  deleteMessage(owner: string, group: string, id: string): Promise<void>;
+  discardFailedSend(owner: string, group: string, id: string): Promise<unknown>;
+  reportMessage(
+    owner: string,
+    group: string,
+    id: string,
+    spam: boolean,
+  ): Promise<void>;
   reactToMessage(
+    owner: string,
     group: string,
     id: string,
     emoji: string,
     remove: boolean,
   ): Promise<void>;
-  markRead(group: string, id: string): Promise<void>;
-  setArchived(group: string, archived: boolean): Promise<void>;
-  setPinned(groups: string[], pinned: boolean): Promise<void>;
-  reorderPinnedChats(visibleOrder: string[]): Promise<void>;
-  setChatMuted(group: string, until: number | null): Promise<void>;
-  clearChatMuted(group: string): Promise<void>;
+  markRead(owner: string, group: string, id: string): Promise<void>;
+  setArchived(owner: string, group: string, archived: boolean): Promise<void>;
+  setPinned(owner: string, groups: string[], pinned: boolean): Promise<void>;
+  reorderPinnedChats(owner: string, visibleOrder: string[]): Promise<void>;
+  setChatMuted(
+    owner: string,
+    group: string,
+    until: number | null,
+  ): Promise<void>;
+  clearChatMuted(owner: string, group: string): Promise<void>;
   watchBlockedUsers(owner: string, id: string): Promise<void>;
   setBlocked(owner: string, key: string, blocked: boolean): Promise<unknown>;
-  retryConversation(group: string): Promise<void>;
-  createPoll(
+  retryConversation(owner: string, group: string): Promise<void>;
+  vote(
+    owner: string,
     group: string,
-    question: string,
-    options: string[],
-    multiple: boolean,
-    expiresAt: number | null,
+    id: string,
+    choice: string[],
   ): Promise<void>;
-  vote(group: string, id: string, choice: string[]): Promise<void>;
-  startAccountSecurityEvents(
-    subscriptionId: string,
-    account: string,
-  ): Promise<void>;
-  stopAccountSecurityEvents(subscriptionId: string): Promise<void>;
+  startAccountEvents(subscriptionId: string, account: string): Promise<void>;
+  stopAccountEvents(subscriptionId: string): Promise<void>;
   linkedDevices(account: string): Promise<unknown>;
   accountIsUnlinked(account: string): Promise<boolean>;
   accountRecoveryStatus(account: string): Promise<unknown>;
+  dismissHistoryNotice(account: string, id: string): Promise<boolean>;
   deviceLinkSnapshot(account: string): Promise<unknown>;
   startDeviceLink(account: string): Promise<unknown>;
   cancelDeviceLink(account: string): Promise<unknown>;
@@ -920,7 +1044,7 @@ type Bridge = {
   chatHistoryImports(account: string): Promise<unknown>;
   keyPackageRefreshOverdue(account: string): Promise<boolean>;
   removedDeviceLeftoverChats(account: string): Promise<number>;
-  chatsClosedToLinkedDevices(account: string): Promise<number>;
+  chatsClosedToLinkedDevices(account: string): Promise<unknown>;
   resetDeviceGroupForRepair(account: string): Promise<unknown>;
   rotateKeyPackage(account: string): Promise<void>;
   dismissDeviceGroupMoveSibling(
@@ -996,6 +1120,11 @@ export const marmotDirectory = {
 };
 
 export const marmotRelays = {
+  async inboxHealth(key: string, check = false) {
+    return inboxHealthSchema.parse(
+      await native().accountInboxHealth(key, check),
+    );
+  },
   refresh: (key: string, urls: readonly string[]) =>
     native().refreshAccountRelayLists(key, urls),
   async read(key: string) {
@@ -1014,7 +1143,8 @@ export const marmotRelays = {
   ) {
     return native().setAccountRelays(key, list === "inbox", urls, bootstrap);
   },
-  reconnect: (url: string) => native().reconnectMarmotRelay(url),
+  reconnect: (owner: string, url: string) =>
+    native().reconnectMarmotRelay(owner, url),
   observe: (
     key: string,
     receive: (rows: MarmotRelayLiveness[]) => void,
@@ -1168,21 +1298,40 @@ export const marmotAccounts = {
       ),
     );
   },
-  async onboarding(key: string, command: OnboardingAction) {
+  async onboarding(
+    key: string,
+    command: OnboardingAction,
+    onProgress?: (step: z.infer<typeof onboardingStep>) => void,
+  ) {
     const displayed = "displayed" in command ? command.displayed : undefined;
-    return (
-      onboardingSnapshot
-        .nullish()
-        .parse(
-          await native().accountOnboarding(
-            key,
-            command.action,
-            "step" in command ? command.step : null,
-            displayed?.revision ?? null,
-            displayed?.epoch ?? null,
-          ),
-        ) ?? null
-    );
+    const observe =
+      onProgress &&
+      ["run", "approve", "retry", "acknowledge", "skip"].includes(
+        command.action,
+      );
+    const id = observe ? randomUUID() : null;
+    const bridge = native();
+    const listener =
+      id && onProgress
+        ? bridge.addListener("onboardingProgress", (event) => {
+            if (event.id !== id) return;
+            const step = onboardingStep.safeParse(event.step);
+            if (step.success) onProgress(step.data);
+          })
+        : undefined;
+    try {
+      const result = await bridge.accountOnboarding(
+        key,
+        command.action,
+        "step" in command ? command.step : null,
+        displayed?.revision ?? null,
+        displayed?.epoch ?? null,
+        id,
+      );
+      return onboardingSnapshot.nullish().parse(result) ?? null;
+    } finally {
+      listener?.remove();
+    }
   },
   async selectSigner(key: string) {
     return z
@@ -1371,11 +1520,11 @@ const avatarRead = z.object({
   deferred: z.boolean(),
   uri: z.string().startsWith("data:image/").nullish(),
 });
-async function observeUpload(
+async function observeUpload<T>(
   token: string,
-  progress: (fraction: number) => void,
   signal: AbortSignal,
-  upload: (bridge: ReturnType<typeof native>) => Promise<unknown>,
+  upload: (bridge: ReturnType<typeof native>) => Promise<T>,
+  progress?: (fraction: number) => void,
 ) {
   signal.throwIfAborted();
   const bridge = native();
@@ -1383,89 +1532,57 @@ async function observeUpload(
   const listener = bridge.addListener("attachmentProgress", (event) => {
     if (event.transfer !== token) return;
     if (signal.aborted) cancel();
-    else if (event.total)
+    else if (event.total && progress)
       progress(Math.min(0.99, event.received / event.total));
   });
   signal.addEventListener("abort", cancel, { once: true });
   try {
-    return uploadReceipt.parse(await upload(bridge));
+    return await upload(bridge);
   } finally {
     signal.removeEventListener("abort", cancel);
     listener.remove();
   }
 }
 
-export const marmot = {
-  existingDirectConversation: (peer: string) =>
-    native().existingDirectConversation(peer),
-  async sharedMediaPage(
-    query: SharedMediaQuery,
-    cursor?: string,
-    baseline?: string,
-  ) {
-    return sharedMediaPage.parse(
-      await native().sharedMediaPage(
-        query.group ?? null,
-        query.sender ?? null,
-        query.after ?? null,
-        query.before ?? null,
-        query.caption ?? null,
-        cursor ?? null,
-        baseline ?? null,
-      ),
-    );
-  },
-  async sharedMediaChanges(baseline: string) {
-    return z
-      .enum(["unchanged", "additions", "restart"])
-      .parse(await native().sharedMediaChanges(baseline));
-  },
-  releaseSharedMediaHandle: (handle: string) =>
-    native().sharedMediaRelease(handle),
-  subscribeSharedMediaWakeup: (receive: () => void) => {
-    const listener = native().addListener("windowChanged", receive);
-    return () => listener.remove();
-  },
-  observeMemoryPressure: (receive: () => void) =>
-    native().addListener("memoryPressure", receive),
-  async requestAvatarAssets(targets: string[]) {
-    return avatarAsset
-      .array()
-      .parse(await native().requestAvatarAssets(targets));
-  },
-  async readAvatarAssets(references: string[]) {
-    return avatarRead
-      .array()
-      .parse(await native().readAvatarAssets(references));
-  },
-  clearAvatarCache: (owner: string) => native().clearMarmotAvatarCache(owner),
-  async backupState() {
-    return backupState.parse(await native().backupState());
-  },
-  observeBackupRestore: (
-    owner: string,
-    receive: (state: MarmotBackupState) => void,
-    ended: (error: unknown) => void,
-  ) => observeAccount("backupRestore", owner, backupState, receive, ended),
-  async beginBackup() {
-    return recoveryWords.parse(await native().beginBackup());
-  },
-  backupAction: (action: BackupAction, words: string[] = []) =>
-    native().backupAction(action, words),
-  backupConditions: (wifi: boolean, charging: boolean) =>
-    native().backupConditions(wifi, charging),
-  backupNow: () => native().backupNow(),
-  closeAccount: (pauseMessaging = false) =>
-    native().closeAccount(pauseMessaging),
-  catchUp: () => native().catchUp(),
-  notifyConnectivityRestored: () => native().notifyConnectivityRestored(),
-  openChatList: (
+export function accountBackups(owner: string) {
+  const cancel = () => native().backupAction(owner, "cancel", []);
+  return {
+    read: async () => backupState.parse(await native().backupState(owner)),
+    observe: (
+      receive: (state: MarmotBackupState) => void,
+      ended: (error: unknown) => void,
+    ) => observeAccount("backupRestore", owner, backupState, receive, ended),
+    async begin() {
+      const result = recoveryWords.safeParse(await native().beginBackup(owner));
+      if (result.success) return result.data;
+      await cancel();
+      throw new Error("InvalidRecoveryWords");
+    },
+    cancel,
+    confirm: (first: string, second: string) =>
+      native().backupAction(owner, "confirm", [first, second]),
+    disable: () => native().backupAction(owner, "disable", []),
+    restore: (words: string) =>
+      native().backupAction(owner, "restore", [words]),
+    cancelRestore: (operation: string) =>
+      native().backupAction(owner, "cancelRestore", [operation]),
+    conditions: (wifi: boolean, charging: boolean) =>
+      native().backupConditions(owner, wifi, charging),
+    runDue: () => native().backupNow(owner),
+  };
+}
+
+export type MarmotChats = ReturnType<typeof accountChats>;
+
+export function accountChats(owner: string) {
+  const openChatList = (
     view: MarmotChatView,
     options?: { invitations?: boolean; search?: string },
   ) =>
     openWindow<MarmotChatList, "forward" | "backward">(
       (bridge, id) =>
         bridge.openChatList(
+          owner,
           id,
           view,
           options?.invitations ?? false,
@@ -1479,265 +1596,493 @@ export const marmot = {
           rows: mergeRows(current.rows, delta, chatRow),
         };
       },
-    ),
-  openAttention: () =>
-    openWindow<z.infer<typeof attentionSnapshot>, never>(
-      (bridge, id) => bridge.openAttention(id),
-      attentionSnapshot,
-    ),
-  openGroupRoster: (group: string) =>
-    openWindow<z.infer<typeof groupRosterSnapshot>, never>(
-      (bridge, id) => bridge.openGroupState(id, group, true),
-      groupRosterSnapshot,
-    ),
-  openGroupState: (group: string) =>
-    openWindow<z.infer<typeof groupStateSnapshot>, never>(
-      (bridge, id) => bridge.openGroupState(id, group, false),
-      groupStateSnapshot,
-    ),
-  openGroupCall: (group: string) =>
-    openWindow<z.infer<typeof groupCallSnapshot>, never>(
-      (bridge, id) => bridge.openGroupCall(id, group),
-      groupCallSnapshot,
-    ),
-  openConversation: (
-    group: string,
-    options: {
-      target?: string;
-      speculative?: boolean;
-      signal?: AbortSignal;
-    } = {},
-  ) =>
-    openWindow<MarmotConversation, "older" | "newer" | "latest">(
-      (bridge, id) =>
-        bridge.openConversation(
-          id,
+    );
+  return {
+    closeAccount: (pauseMessaging = false) =>
+      native().closeAccount(owner, pauseMessaging),
+    catchUp: () => native().catchUp(owner),
+    notifyConnectivityRestored: () =>
+      native().notifyConnectivityRestored(owner),
+    openChatList,
+    openInbox: () => openChatList("chats"),
+    openArchive: () => openChatList("archived"),
+    openInvitations: () => openChatList("chats", { invitations: true }),
+    openAttention: () =>
+      openWindow<z.infer<typeof attentionSnapshot>, never>(
+        (bridge, id) => bridge.openAttention(owner, id),
+        attentionSnapshot,
+      ),
+    openGroupRoster: (group: string) =>
+      openWindow<z.infer<typeof groupRosterSnapshot>, never>(
+        (bridge, id) => bridge.openGroupState(owner, id, group, true),
+        groupRosterSnapshot,
+      ),
+    openGroupState: (group: string) =>
+      openWindow<z.infer<typeof groupStateSnapshot>, never>(
+        (bridge, id) => bridge.openGroupState(owner, id, group, false),
+        groupStateSnapshot,
+      ),
+    openGroupCall: (group: string) =>
+      openWindow<z.infer<typeof groupCallSnapshot>, never>(
+        (bridge, id) => bridge.openGroupCall(owner, id, group),
+        groupCallSnapshot,
+      ),
+    openConversation: (
+      group: string,
+      options: {
+        target?: string;
+        speculative?: boolean;
+        signal?: AbortSignal;
+      } = {},
+    ) =>
+      openWindow<MarmotConversation, "older" | "newer" | "latest">(
+        (bridge, id) =>
+          bridge.openConversation(
+            owner,
+            id,
+            group,
+            options.target ?? null,
+            options.speculative ?? false,
+          ),
+        conversationSnapshot,
+        (current, delta) => {
+          if (delta.field !== "messages")
+            throw new Error("InvalidWindowProjection");
+          const metadata = conversationMetadata.parse(delta.metadata);
+          const identities = current.identities;
+          if (
+            metadata.identities.length === identities.length &&
+            metadata.identities.every((value, index) => {
+              const prior = identities[index];
+              return (
+                prior &&
+                prior.id === value.id &&
+                prior.name === value.name &&
+                prior.avatarAsset?.target === value.avatarAsset?.target &&
+                prior.avatarAsset?.reference === value.avatarAsset?.reference &&
+                prior.avatarAsset?.revision === value.avatarAsset?.revision &&
+                prior.avatarAsset?.availability ===
+                  value.avatarAsset?.availability
+              );
+            })
+          )
+            metadata.identities = identities;
+          return {
+            ...metadata,
+            messages: mergeRows(current.messages, delta, message),
+          };
+        },
+        true,
+        options.signal,
+      ),
+    async searchConversation(
+      group: string,
+      text: string,
+      before?: { at: number; id: string },
+    ) {
+      return searchPage.parse(
+        await native().searchConversation(
+          owner,
           group,
-          options.target ?? null,
-          options.speculative ?? false,
+          text,
+          before?.at ?? null,
+          before?.id ?? null,
         ),
-      conversationSnapshot,
-      (current, delta) => {
-        if (delta.field !== "messages")
-          throw new Error("InvalidWindowProjection");
-        const metadata = conversationMetadata.parse(delta.metadata);
-        const identities = current.identities;
-        if (
-          metadata.identities.length === identities.length &&
-          metadata.identities.every((value, index) => {
-            const prior = identities[index];
-            return (
-              prior &&
-              prior.id === value.id &&
-              prior.name === value.name &&
-              prior.avatarAsset?.target === value.avatarAsset?.target &&
-              prior.avatarAsset?.reference === value.avatarAsset?.reference &&
-              prior.avatarAsset?.revision === value.avatarAsset?.revision &&
-              prior.avatarAsset?.availability ===
-                value.avatarAsset?.availability
-            );
-          })
-        )
-          metadata.identities = identities;
-        return {
-          ...metadata,
-          messages: mergeRows(current.messages, delta, message),
-        };
-      },
-      true,
-      options.signal,
-    ),
-  startDirect: (account: string, peer: string) =>
-    native().startDirect(account, peer),
-  prewarmInvitees: (members: string[]) => native().prewarmInvitees(members),
-  async createGroup(
-    name: string,
-    description: string | null,
-    members: string[],
-    image: string | null = null,
-  ) {
-    return groupCreation.parse(
-      await native().createGroup(name, description, members, image),
-    );
-  },
-  respondToInvitation: (group: string, accept: boolean) =>
-    native().respondToInvitation(group, accept),
-  async groupAccess(group: string, includeMembers = false) {
-    return groupAccess.parse(await native().groupAccess(group, includeMembers));
-  },
-  async groupInvitation(group: string, preview = false) {
-    return groupInvitation.parse(
-      await native().groupInvitation(group, preview),
-    );
-  },
-  async groupDiagnostics(group: string) {
-    return groupDiagnostics.parse(await native().groupDiagnostics(group));
-  },
-  async groupMemberIds(groups: string[]) {
-    return z
-      .record(z.string(), z.array(z.string()))
-      .parse(await native().groupMemberIds(groups));
-  },
-  viewGroupImage: (group: string, hash: string) =>
-    native().viewGroupImage(group, hash),
-  async searchConversation(
-    group: string,
-    text: string,
-    before?: { at: number; id: string },
-  ) {
-    return searchPage.parse(
-      await native().searchConversation(
+      );
+    },
+    async editHistory(
+      group: string,
+      message: string,
+      before?: { at: number; id: string },
+    ) {
+      return editHistory.parse(
+        await native().editHistory(
+          owner,
+          group,
+          message,
+          before?.at ?? null,
+          before?.id ?? null,
+        ),
+      );
+    },
+    saveDraft: (group: string, text: string, reply: string | null) =>
+      native().saveDraft(owner, group, text, reply),
+    announceGroupCall: (group: string, body: string) =>
+      native().announceGroupCall(owner, group, body),
+    editMessage: (group: string, id: string, content: string) =>
+      native().editMessage(owner, group, id, content),
+    editLocalMessageWithClientToken: (
+      group: string,
+      originalToken: string,
+      content: string,
+      editToken = randomUUID(),
+    ) =>
+      native().editLocalMessageWithClientToken(
+        owner,
         group,
-        text,
-        before?.at ?? null,
-        before?.id ?? null,
+        originalToken,
+        content,
+        editToken,
       ),
-    );
-  },
-  releaseAttachmentHistoryCursor: (token: string) =>
-    native().releaseAttachmentHistoryCursor(token),
-  async editHistory(
-    group: string,
-    message: string,
-    before?: { at: number; id: string },
-  ) {
-    return editHistory.parse(
-      await native().editHistory(
+    async discardFailedSend(group: string, id: string) {
+      return z
+        .enum(["discarded", "still_sending", "not_failed_send"])
+        .parse(await native().discardFailedSend(owner, group, id));
+    },
+    deleteMessage: (group: string, id: string) =>
+      native().deleteMessage(owner, group, id),
+    reportMessage: (group: string, id: string, reason: "spam" | "other") =>
+      native().reportMessage(owner, group, id, reason === "spam"),
+    reactToMessage: (
+      group: string,
+      id: string,
+      emoji: string,
+      remove: boolean,
+    ) => native().reactToMessage(owner, group, id, emoji, remove),
+    markRead: (group: string, id: string) =>
+      native().markRead(owner, group, id),
+    setArchived: (group: string, archived: boolean) =>
+      native().setArchived(owner, group, archived),
+    setPinned: (groups: string[], pinned: boolean) =>
+      native().setPinned(owner, groups, pinned),
+    reorderPinnedChats: (visibleOrder: string[]) =>
+      native().reorderPinnedChats(owner, visibleOrder),
+    setChatMuted: (group: string, until: number | null) =>
+      native().setChatMuted(owner, group, until),
+    clearChatMuted: (group: string) => native().clearChatMuted(owner, group),
+    retryConversation: (group: string) =>
+      native().retryConversation(owner, group),
+    vote: (group: string, id: string, choice: string[]) =>
+      native().vote(owner, group, id, choice),
+
+    existingDirectConversation: (peer: string) =>
+      native().existingDirectConversation(owner, peer),
+    startDirect: (peer: string) => native().startDirect(owner, peer),
+    prewarmInvitees: (members: string[]) =>
+      native().prewarmInvitees(owner, members),
+    async createGroup(
+      name: string,
+      description: string | null,
+      members: string[],
+      image: string | null,
+      admins: string[],
+    ) {
+      return groupCreation.parse(
+        await native().createGroup(
+          owner,
+          name,
+          description,
+          members,
+          image,
+          admins,
+        ),
+      );
+    },
+    respondToInvitation: (group: string, accept: boolean) =>
+      native().respondToInvitation(owner, group, accept),
+    async groupAccess(group: string, includeMembers = false) {
+      return groupAccess.parse(
+        await native().groupAccess(owner, group, includeMembers),
+      );
+    },
+    async groupInvitation(group: string, preview = false) {
+      return groupInvitation.parse(
+        await native().groupInvitation(owner, group, preview),
+      );
+    },
+    async groupDiagnostics(group: string) {
+      return groupDiagnostics.parse(
+        await native().groupDiagnostics(owner, group),
+      );
+    },
+    async groupMemberIds(groups: string[]) {
+      return z
+        .record(z.string(), z.array(z.string()))
+        .parse(await native().groupMemberIds(owner, groups));
+    },
+    viewGroupImage: (group: string, hash: string) =>
+      native().viewGroupImage(owner, group, hash),
+    async updateGroupImage(group: string, path: string | null) {
+      return groupDisposition.parse(
+        await native().updateGroupImage(owner, group, path),
+      );
+    },
+    async updateGroupMedia(group: string, origins: string[]) {
+      return groupDisposition.parse(
+        await native().updateGroupMedia(owner, group, origins),
+      );
+    },
+    async updateGroup(
+      group: string,
+      name: string | null,
+      description: string | null,
+    ) {
+      return groupDisposition.parse(
+        await native().updateGroup(owner, group, name, description),
+      );
+    },
+    respondToRejoin: (welcome: string, token: string | null) =>
+      native().respondToRejoin(owner, welcome, token),
+    async invitationReport(group: string) {
+      return invitationReport.parse(
+        await native().invitationReport(owner, group),
+      );
+    },
+    dismissExpiredInvitation: (id: string) =>
+      native().dismissExpiredInvitation(owner, id),
+    async inviteMembers(group: string, members: string[], admins: string[]) {
+      return groupInviteResult.parse(
+        await native().inviteMembers(owner, group, members, admins),
+      );
+    },
+    async changeMember(group: string, member: string, action: MemberAction) {
+      return groupDisposition.parse(
+        await native().changeMember(owner, group, member, action),
+      );
+    },
+    async changeMembership(group: string, action: MembershipAction) {
+      return groupDisposition
+        .nullish()
+        .parse(await native().changeMembership(owner, group, action));
+    },
+  };
+}
+
+export type MarmotMedia = ReturnType<typeof accountMedia>;
+export function accountMedia(owner: string) {
+  return {
+    async sharedMediaPage(
+      query: SharedMediaQuery,
+      cursor?: string,
+      baseline?: string,
+    ) {
+      return sharedMediaPage.parse(
+        await native().sharedMediaPage(
+          owner,
+          query.group ?? null,
+          query.sender ?? null,
+          query.after ?? null,
+          query.before ?? null,
+          query.caption ?? null,
+          cursor ?? null,
+          baseline ?? null,
+        ),
+      );
+    },
+    async sharedMediaChanges(baseline: string) {
+      return z
+        .enum(["unchanged", "additions", "restart"])
+        .parse(await native().sharedMediaChanges(owner, baseline));
+    },
+    releaseSharedMediaHandle: (handle: string) =>
+      native().sharedMediaRelease(handle),
+    subscribeSharedMediaWakeup: (receive: () => void) => {
+      const listener = native().addListener("windowChanged", receive);
+      return () => listener.remove();
+    },
+    async requestAvatarAssets(targets: string[]) {
+      return avatarAsset
+        .array()
+        .parse(await native().requestAvatarAssets(owner, targets));
+    },
+    async readAvatarAssets(references: string[]) {
+      return avatarRead
+        .array()
+        .parse(await native().readAvatarAssets(owner, references));
+    },
+    clearAvatarCache: () => native().clearMarmotAvatarCache(owner),
+    releaseAttachmentHistoryCursor: (token: string) =>
+      native().releaseAttachmentHistoryCursor(token),
+    async downloadAttachment(
+      group: string,
+      id: string,
+      source: string,
+      index: number,
+      onProgress: (
+        received: number,
+        total: number | undefined,
+        state: string,
+      ) => void,
+      signal: AbortSignal,
+    ) {
+      if (signal.aborted) return "cancelled";
+      const bridge = native();
+      const transfer = randomUUID();
+      bridge.registerAttachmentTransfer(transfer);
+      let cancellation: Promise<void> | undefined;
+      const cancel = () => {
+        cancellation = bridge.interruptAttachmentTransfer(transfer);
+        void cancellation.catch(() => undefined);
+      };
+      const listener = bridge.addListener("attachmentProgress", (event) => {
+        if (event.transfer === transfer && !signal.aborted)
+          onProgress(event.received, event.total ?? undefined, event.state);
+      });
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        return await bridge.downloadAttachment(
+          owner,
+          group,
+          id,
+          source,
+          index,
+          transfer,
+        );
+      } finally {
+        signal.removeEventListener("abort", cancel);
+        listener.remove();
+        await cancellation;
+      }
+    },
+    attachmentTransferState: async (
+      group: string,
+      id: string,
+      source: string,
+      index: number,
+    ) =>
+      (await native().attachmentTransferState(
+        owner,
         group,
-        message,
-        before?.at ?? null,
-        before?.id ?? null,
+        id,
+        source,
+        index,
+      )) ?? "unavailable",
+    controlAttachment: (
+      group: string,
+      id: string,
+      source: string,
+      index: number,
+      action: "cancel" | "remove",
+    ) => native().controlAttachment(owner, group, id, source, index, action),
+    async openAttachment(
+      group: string,
+      id: string,
+      source: string,
+      index: number,
+    ) {
+      return handoff
+        .nullish()
+        .parse(await native().openAttachment(owner, group, id, source, index));
+    },
+    releaseAttachment: (lease: string) =>
+      native().releaseAttachment(owner, lease),
+    storageUsage: () => native().storageUsage(owner),
+    clearDownloads: () => native().clearDownloads(owner),
+    retainedAttachmentBytes: (
+      group: string,
+      id: string,
+      source: string,
+      index: number,
+    ) => native().retainedAttachmentBytes(owner, group, id, source, index),
+    recentVoiceNotes: async (
+      since: number,
+      onlyOutgoing: boolean,
+      cursor: string | null,
+    ) =>
+      voiceNotePage.parse(
+        await native().recentVoiceNotes(owner, since, onlyOutgoing, cursor),
       ),
-    );
-  },
-  async updateGroupImage(group: string, path: string | null) {
-    return groupDisposition.parse(await native().updateGroupImage(group, path));
-  },
-  async updateGroupMedia(group: string, origins: string[]) {
-    return groupDisposition.parse(
-      await native().updateGroupMedia(group, origins),
-    );
-  },
-  async updateGroup(
-    group: string,
-    name: string | null,
-    description: string | null,
-  ) {
-    return groupDisposition.parse(
-      await native().updateGroup(group, name, description),
-    );
-  },
-  respondToRejoin: (welcome: string, token: string | null) =>
-    native().respondToRejoin(welcome, token),
-  async inviteMembers(group: string, members: string[]) {
-    return groupInviteResult.parse(
-      await native().inviteMembers(group, members),
-    );
-  },
-  async changeMember(group: string, member: string, action: MemberAction) {
-    return groupDisposition.parse(
-      await native().changeMember(group, member, action),
-    );
-  },
-  async changeMembership(group: string, action: MembershipAction) {
-    return groupDisposition
-      .nullish()
-      .parse(await native().changeMembership(group, action));
-  },
-  queuedSendStatus: async (account: string, group: string, token: string) =>
-    z
-      .enum(["absent", "admitted", "owned", "rejected"])
-      .parse(await native().queuedSendStatus(account, group, token)),
-  sendQueuedText: (
-    account: string,
-    group: string,
-    text: string,
-    token: string,
-    reply: string | null,
-  ) => native().sendQueuedText(account, group, text, token, reply),
-  saveDraft: (
-    account: string,
-    group: string,
-    text: string,
-    reply: string | null,
-  ) => native().saveDraft(account, group, text, reply),
-  sendSpecial: (
-    group: string,
-    kind: 24884,
-    body: string,
-    reply: string | null,
-  ) => native().sendSpecial(group, kind, body, reply, randomUUID()),
-  sendQueuedSpecial: (
-    account: string,
-    group: string,
-    kind: number,
-    body: string,
-    reply: string | null,
-    token: string,
-  ) => native().sendQueuedSpecial(account, group, kind, body, reply, token),
-  sendQueuedPoll: (
-    account: string,
-    group: string,
-    question: string,
-    options: string[],
-    multiple: boolean,
-    expiresAt: number | null,
-    token: string,
-  ) =>
-    native().sendQueuedPoll(
-      account,
-      group,
-      question,
-      options,
-      multiple,
-      expiresAt,
-      token,
-    ),
-  async stageOutgoingFile(
-    account: string,
-    path: string,
-    destination: string,
-    key: string,
-    signal: AbortSignal,
-  ) {
-    signal.throwIfAborted();
-    const size = await native().stageOutgoingFile(
-      account,
-      path,
-      destination,
-      key,
-    );
-    signal.throwIfAborted();
-    return size;
-  },
-  async sendQueuedMedia(
-    account: string,
-    group: string,
-    files: (MarmotUpload & { key: string; size: number })[],
-    caption: string | null,
-    token: string,
-    server: string,
-    reply: string | null,
-    progress: (fraction: number) => void,
-    signal: AbortSignal,
-  ) {
-    const argumentsForMedia = files.map(({ key, size, ...file }) => ({
-      ...mediaUploadArguments([file])[0],
-      keyHex: key,
-      size: String(size),
-    }));
-    return observeUpload(token, progress, signal, (bridge) =>
-      bridge.sendQueuedMedia(
-        account,
-        group,
-        argumentsForMedia,
-        caption,
-        token,
-        server,
-        reply,
-      ),
-    );
-  },
+  };
+}
+
+export type MarmotOutbox = ReturnType<typeof accountOutbox>;
+
+export function accountOutbox(account: string) {
+  return {
+    account,
+    async status({ group, token }: OutgoingRecord) {
+      return nativeSendStatus.parse(
+        await native().queuedSendStatus(account, group, token),
+      );
+    },
+    submit(
+      group: string,
+      token: string,
+      request: Exclude<OutgoingRecord["request"], { kind: "media" }>,
+    ) {
+      const reply = outgoingReplyId(request.reply);
+      switch (request.kind) {
+        case "text":
+          return native().sendQueuedText(
+            account,
+            group,
+            request.text,
+            token,
+            reply,
+            submissionTags(token),
+          );
+        case "poll":
+          return native().sendQueuedPoll(
+            account,
+            group,
+            request.question,
+            request.options,
+            request.multiple,
+            request.expiresAt,
+            token,
+            submissionTags(token, reply),
+          );
+        case "location":
+        case "later":
+          if (!request.body) throw new Error("Missing application event");
+          return native().sendQueuedSpecial(
+            account,
+            group,
+            request.kind === "later" ? timeLockKind : locationKind,
+            request.body,
+            submissionTags(token, reply),
+            request.recipients,
+            token,
+          );
+      }
+    },
+    async stageOutgoingFile(
+      path: string,
+      destination: string,
+      key: string,
+      signal: AbortSignal,
+    ) {
+      const transfer = randomUUID();
+      const size = await observeUpload(transfer, signal, (bridge) =>
+        bridge.stageOutgoingFile(account, path, destination, key, transfer),
+      );
+      signal.throwIfAborted();
+      return size;
+    },
+    async sendQueuedMedia(
+      group: string,
+      files: Record<string, string>[],
+      caption: string | null,
+      token: string,
+      server: string,
+      reply: string | null,
+      progress: (fraction: number) => void,
+      signal: AbortSignal,
+    ) {
+      return uploadReceipt.parse(
+        await observeUpload(
+          token,
+          signal,
+          (bridge) =>
+            bridge.sendQueuedMedia(
+              account,
+              group,
+              files,
+              caption,
+              token,
+              server,
+              submissionTags(token, reply),
+            ),
+          progress,
+        ),
+      );
+    },
+  };
+}
+
+export const marmot = {
+  observeMemoryPressure: (receive: () => void) =>
+    native().addListener("memoryPressure", receive),
   audioMetadata: async (path: string) =>
     z
       .object({
@@ -1756,142 +2101,8 @@ export const marmot = {
         dimensions: z.string().nullish(),
       })
       .parse(await native().inspectMediaFile(path, image, poster)),
-  async downloadAttachment(
-    group: string,
-    id: string,
-    source: string,
-    index: number,
-    onProgress: (
-      received: number,
-      total: number | undefined,
-      state: string,
-    ) => void,
-    signal: AbortSignal,
-  ) {
-    if (signal.aborted) return "cancelled";
-    const bridge = native();
-    const transfer = randomUUID();
-    bridge.registerAttachmentTransfer(transfer);
-    let cancellation: Promise<void> | undefined;
-    const cancel = () => {
-      cancellation = bridge.interruptAttachmentTransfer(
-        group,
-        id,
-        source,
-        index,
-        transfer,
-      );
-      void cancellation.catch(() => undefined);
-    };
-    const listener = bridge.addListener("attachmentProgress", (event) => {
-      if (event.transfer === transfer && !signal.aborted)
-        onProgress(event.received, event.total ?? undefined, event.state);
-    });
-    signal.addEventListener("abort", cancel, { once: true });
-    try {
-      return await bridge.downloadAttachment(
-        group,
-        id,
-        source,
-        index,
-        transfer,
-      );
-    } finally {
-      signal.removeEventListener("abort", cancel);
-      listener.remove();
-      await cancellation;
-    }
-  },
-  attachmentTransferState: async (
-    group: string,
-    id: string,
-    source: string,
-    index: number,
-  ) =>
-    (await native().attachmentTransferState(group, id, source, index)) ??
-    "unavailable",
-  controlAttachment: (
-    group: string,
-    id: string,
-    source: string,
-    index: number,
-    action: "cancel" | "remove",
-  ) => native().controlAttachment(group, id, source, index, action),
-  async openAttachment(
-    group: string,
-    id: string,
-    source: string,
-    index: number,
-  ) {
-    return handoff
-      .nullish()
-      .parse(await native().openAttachment(group, id, source, index));
-  },
-  releaseAttachment: (lease: string) => native().releaseAttachment(lease),
   handoffAttachment: (lease: string, share: boolean, excludeBoop: boolean) =>
     native().handoffAttachment(lease, share, excludeBoop),
-  storageUsage: () => native().storageUsage(),
-  clearDownloads: () => native().clearDownloads(),
-  retainedAttachmentBytes: (
-    group: string,
-    id: string,
-    source: string,
-    index: number,
-  ) => native().retainedAttachmentBytes(group, id, source, index),
-  recentVoiceNotes: async (
-    sender: string,
-    since: number,
-    onlyOutgoing: boolean,
-    cursor: string | null,
-  ) =>
-    voiceNotePage.parse(
-      await native().recentVoiceNotes(sender, since, onlyOutgoing, cursor),
-    ),
-  editMessage: (group: string, id: string, content: string) =>
-    native().editMessage(group, id, content),
-  editLocalMessageWithClientToken: (
-    group: string,
-    originalToken: string,
-    content: string,
-    editToken = randomUUID(),
-  ) =>
-    native().editLocalMessageWithClientToken(
-      group,
-      originalToken,
-      content,
-      editToken,
-    ),
-  async discardFailedSend(group: string, id: string) {
-    return z
-      .enum(["discarded", "still_sending", "not_failed_send"])
-      .parse(await native().discardFailedSend(group, id));
-  },
-  deleteMessage: (group: string, id: string) =>
-    native().deleteMessage(group, id),
-  reportMessage: (group: string, id: string, reason: "spam" | "other") =>
-    native().reportMessage(group, id, reason === "spam"),
-  reactToMessage: (group: string, id: string, emoji: string, remove: boolean) =>
-    native().reactToMessage(group, id, emoji, remove),
-  markRead: (group: string, id: string) => native().markRead(group, id),
-  setArchived: (group: string, archived: boolean) =>
-    native().setArchived(group, archived),
-  setPinned: (groups: string[], pinned: boolean) =>
-    native().setPinned(groups, pinned),
-  reorderPinnedChats: (visibleOrder: string[]) =>
-    native().reorderPinnedChats(visibleOrder),
-  setChatMuted: (group: string, until: number | null) =>
-    native().setChatMuted(group, until),
-  clearChatMuted: (group: string) => native().clearChatMuted(group),
-  retryConversation: (group: string) => native().retryConversation(group),
-  createPoll: (
-    group: string,
-    question: string,
-    options: string[],
-    multiple: boolean,
-    expiresAt: number | null,
-  ) => native().createPoll(group, question, options, multiple, expiresAt),
-  vote: (group: string, id: string, choice: string[]) =>
-    native().vote(group, id, choice),
 };
 
 export type SignInResponse = "notNow" | "reject" | "dismiss";
@@ -1909,14 +2120,36 @@ const deviceEventKind = z.enum([
 ]);
 export type DeviceEventKind = z.infer<typeof deviceEventKind>;
 
-const accountSecurityEvent = z.object({
+const deviceEvent = z.object({
   account: accountKey,
   subscriptionId: z.string(),
   kind: deviceEventKind,
 });
 
+const accountChange = z.discriminatedUnion("kind", [
+  z.object({ account: accountKey, kind: z.literal("relayHealthChanged") }),
+  z.object({
+    account: accountKey,
+    kind: z.literal("inviteDeliveryChanged"),
+    group: z.string(),
+  }),
+]);
+
+export function observeAccountChanges(
+  account: string,
+  receive: (change: z.infer<typeof accountChange>) => void,
+) {
+  const listener = native().addListener("accountEvent", (raw) => {
+    const event = accountChange.safeParse(raw);
+    if (event.success && event.data.account === account) receive(event.data);
+  });
+  return () => listener.remove();
+}
+
 export const marmotDevices = {
   accountIsUnlinked: (account: string) => native().accountIsUnlinked(account),
+  dismissHistoryNotice: (account: string, id: string) =>
+    native().dismissHistoryNotice(account, id),
   async accountRecoveryStatus(account: string) {
     return accountRecoveryStatusSchema.parse(
       await native().accountRecoveryStatus(account),
@@ -1926,8 +2159,8 @@ export const marmotDevices = {
     const bridge = native();
     const subscriptionId = randomUUID();
     let closed = false;
-    const listener = bridge.addListener("accountSecurityEvent", (raw) => {
-      const event = accountSecurityEvent.safeParse(raw);
+    const listener = bridge.addListener("accountEvent", (raw) => {
+      const event = deviceEvent.safeParse(raw);
       if (
         !closed &&
         event.success &&
@@ -1936,7 +2169,7 @@ export const marmotDevices = {
       )
         receive(event.data.kind);
     });
-    const ready = bridge.startAccountSecurityEvents(subscriptionId, account);
+    const ready = bridge.startAccountEvents(subscriptionId, account);
     return {
       ready,
       close() {
@@ -1944,12 +2177,10 @@ export const marmotDevices = {
         closed = true;
         listener.remove();
         // Startup can be crossing the bridge when the owner retires.
-        void bridge
-          .stopAccountSecurityEvents(subscriptionId)
-          .catch(() => undefined);
+        void bridge.stopAccountEvents(subscriptionId).catch(() => undefined);
         void ready
           .then(
-            () => bridge.stopAccountSecurityEvents(subscriptionId),
+            () => bridge.stopAccountEvents(subscriptionId),
             () => undefined,
           )
           .catch(() => undefined);
@@ -2056,10 +2287,8 @@ export const marmotDevices = {
       .parse(await native().removedDeviceLeftoverChats(account));
   },
   async chatsClosedToLinkedDevices(account: string) {
-    return z
-      .number()
-      .int()
-      .nonnegative()
+    return closedChatSchema
+      .array()
       .parse(await native().chatsClosedToLinkedDevices(account));
   },
   async resetDeviceGroupForRepair(account: string) {
@@ -2078,7 +2307,7 @@ export const marmotDevices = {
     );
   },
   async accountDevicesActivation(account: string, group: string) {
-    return accountDevicesActivationSchema.parse(
+    return accountDevicesReadinessSchema.parse(
       await native().accountDevicesActivation(account, group),
     );
   },

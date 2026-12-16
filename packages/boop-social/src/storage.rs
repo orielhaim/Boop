@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -38,7 +38,6 @@ pub(crate) struct PublicStore {
 struct GraphRevision {
     subscription: AtomicU64,
     revision: Arc<AtomicU64>,
-    pending: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -67,7 +66,6 @@ impl PublicStore {
             config = config.set_sub_callback(move |subscription| {
                 if subscription == graph_revision.subscription.load(Ordering::Acquire) {
                     graph_revision.revision.fetch_add(1, Ordering::Release);
-                    graph_revision.pending.store(true, Ordering::Release);
                     signals
                         .notifications
                         .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -102,19 +100,27 @@ impl PublicStore {
     }
 
     pub(crate) fn graph_revision(&self) -> u64 {
-        if let Some(subscription) = self.graph_commits
-            && self.graph_revision.pending.swap(false, Ordering::AcqRel)
-            && self
-                .db
-                .poll_for_notes(subscription, VIEW_COMMIT_LIMIT as u32)
-                .len()
-                == VIEW_COMMIT_LIMIT
-        {
-            // NostrDB only invokes the callback when a note fits in its queue.
-            self.graph_revision.pending.store(true, Ordering::Release);
-            self.graph_revision.revision.fetch_add(1, Ordering::Release);
-        }
         self.graph_revision.revision.load(Ordering::Acquire)
+    }
+
+    /// Drain before the transaction. A saturated queue can lose notes. Catch
+    /// up in chunks and rebuild once, rather than rebuilding for every chunk.
+    /// A concurrent writer advances the revision and schedules another read.
+    pub(crate) fn take_graph_commits(&self) -> Option<Vec<NoteKey>> {
+        let subscription = self.graph_commits?;
+        let revision = self.graph_revision();
+        let notes = self
+            .db
+            .poll_for_notes(subscription, VIEW_COMMIT_LIMIT as u32);
+        if notes.len() < VIEW_COMMIT_LIMIT {
+            return (!notes.is_empty()).then_some(notes);
+        }
+        while revision == self.graph_revision() {
+            if self.db.poll_for_notes(subscription, 1024).len() < 1024 {
+                break;
+            }
+        }
+        None
     }
 
     pub(crate) fn graph_revision_signal(&self) -> Arc<AtomicU64> {
@@ -765,7 +771,7 @@ impl AccountStore {
         Ok(Self {
             viewer,
             restrict_relays: false,
-            graph: crate::graph::GraphCache::new(account),
+            graph: crate::graph::GraphCache::new(viewer),
             public: Some(public),
             private,
             directory,

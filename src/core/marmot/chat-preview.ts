@@ -1,3 +1,7 @@
+import {
+  locationKind,
+  timeLockKind,
+} from "../messaging/special-messages/kinds";
 import type { IconName } from "@/components/ui/kit";
 import { z } from "zod";
 import { messageContent } from "./message-content";
@@ -32,6 +36,7 @@ const groupEvents = {
   group_renamed: ["edit", "messages:marmot.eventGroupRenamed"],
   group_avatar_changed: ["media", "messages:marmot.eventGroupAvatar"],
   disappearing_timer_changed: ["time", "messages:marmot.eventRetention"],
+  group_reinitialized: ["refresh", "messages:marmot.eventGroupReinitialized"],
   group_disbanded: ["trash", "messages:marmot.eventDisbanded"],
 } as const satisfies Record<string, readonly [IconName, string]>;
 
@@ -90,13 +95,13 @@ export function presentChatPreview(preview: Preview): Presentation | undefined {
       detail: type === "group_renamed" ? name?.trim() || undefined : undefined,
     };
   }
-  if (preview.kind === 24881)
+  if (preview.kind === timeLockKind)
     return {
       kind: "activity",
       icon: "timedLock",
       label: "messages:lockedMessage",
     };
-  if (preview.kind === 24883)
+  if (preview.kind === locationKind)
     return {
       kind: "activity",
       icon: "location",

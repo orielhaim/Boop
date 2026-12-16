@@ -943,7 +943,9 @@ fn available(
     let read = ReadView::new(&store.public()?.db, &store.private, viewer, false)?;
     let id = EventId::from_hex(&item.event_id).map_err(|_| SocialError::PrivateStorage)?;
     let missing = if let Some(event) = read.event(id)? {
-        let visibility = store.moderation.decision(&event, store.graph.distances());
+        let visibility = store
+            .moderation
+            .decision(&event, store.graph.neighborhood());
         if !read.withdrawals(&[&event])?.is_empty() {
             return Ok(Availability::Suppressed);
         }

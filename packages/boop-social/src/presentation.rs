@@ -576,8 +576,7 @@ pub(crate) struct ReadView<'a> {
     pub(crate) allow_loopback: bool,
     moderation: Option<&'a crate::moderation::Moderation>,
     lists: Option<&'a crate::lists::ListCache>,
-    distances: Option<&'a BTreeMap<PublicKey, u8>>,
-    relationship_strength: Option<&'a BTreeMap<PublicKey, f64>>,
+    neighborhood: Option<&'a crate::graph::Neighborhood>,
     arrivals: Option<(&'a crate::storage::WindowArrivals, u64, u64, bool)>,
     discover_engagement: DiscoverEngagement,
     recommendation_evidence: RefCell<HashMap<EventId, RecommendationEngagement>>,
@@ -608,8 +607,7 @@ impl<'a> ReadView<'a> {
             allow_loopback,
             moderation: None,
             lists: None,
-            distances: None,
-            relationship_strength: None,
+            neighborhood: None,
             arrivals: None,
             discover_engagement: DiscoverEngagement::default(),
             recommendation_evidence: RefCell::default(),
@@ -730,33 +728,25 @@ impl<'a> ReadView<'a> {
 
     pub(crate) fn permits_post(&self, event: &Event) -> bool {
         self.moderation
-            .is_none_or(|moderation| moderation.decision(event, self.distances).visible())
+            .is_none_or(|moderation| moderation.decision(event, self.neighborhood).visible())
     }
 
-    pub(crate) fn with_distances(mut self, distances: Option<&'a BTreeMap<PublicKey, u8>>) -> Self {
-        self.distances = distances;
+    pub(crate) fn with_neighborhood(
+        mut self,
+        neighborhood: Option<&'a crate::graph::Neighborhood>,
+    ) -> Self {
+        self.neighborhood = neighborhood;
         self
+    }
+
+    pub(crate) fn connection(&self, author: PublicKey) -> Option<crate::graph::Connection> {
+        self.neighborhood
+            .and_then(|nodes| nodes.get(&author))
+            .copied()
     }
 
     pub(crate) fn social_distance(&self, author: PublicKey) -> Option<u8> {
-        self.distances
-            .and_then(|distances| distances.get(&author))
-            .copied()
-    }
-
-    pub(crate) fn with_relationship_strength(
-        mut self,
-        strength: &'a BTreeMap<PublicKey, f64>,
-    ) -> Self {
-        self.relationship_strength = Some(strength);
-        self
-    }
-
-    pub(crate) fn relationship_strength(&self, author: PublicKey) -> f64 {
-        self.relationship_strength
-            .and_then(|strength| strength.get(&author))
-            .copied()
-            .unwrap_or_default()
+        self.connection(author).map(|node| node.distance())
     }
 
     pub(crate) fn in_close_circle(&self, author: PublicKey) -> bool {
@@ -849,7 +839,7 @@ impl<'a> ReadView<'a> {
             post_kind(event.kind)
                 && !event.is_expired()
                 && self.moderation.is_some_and(|moderation| {
-                    moderation.hidden_preview_allowed(event, self.distances)
+                    moderation.hidden_preview_allowed(event, self.neighborhood)
                 })
         }) else {
             return Ok(result);
@@ -1243,7 +1233,7 @@ impl<'a> ReadView<'a> {
             {
                 PostVisibility::Superseded
             } else if let Some(moderation) = self.moderation {
-                moderation.decision(event, self.distances)
+                moderation.decision(event, self.neighborhood)
             } else if event.tags.iter().any(|tag| tag.kind() == "content-warning") {
                 PostVisibility::Sensitive
             } else {
@@ -1545,9 +1535,9 @@ impl<'a> ReadView<'a> {
         }
         let mut summary = RecommendationEngagement::default();
         for (author, actor) in engaged {
-            let trust = match self.social_distance(author) {
-                Some(1) => 1.0,
-                Some(2) => 0.65,
+            let trust = match self.connection(author) {
+                Some(crate::graph::Connection::Direct { .. }) => 1.0,
+                Some(crate::graph::Connection::Indirect { paths, .. }) if paths != 0 => 0.65,
                 _ => 0.25,
             };
             summary.score = (summary.score + actor.score * 0.25).min(4.0);

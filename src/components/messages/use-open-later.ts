@@ -6,7 +6,7 @@ import {
   createOpenLaterResolver,
   type OpenLaterState,
 } from "@/core/messaging/special-messages/open-conversation";
-import { timeLockKind } from "@/core/messaging/special-messages/timelock";
+import { timeLockKind } from "@/core/messaging/special-messages/kinds";
 import { useLocal } from "@/services/local-context";
 
 type Window = MarmotWindow<MarmotConversation, "older" | "newer">;

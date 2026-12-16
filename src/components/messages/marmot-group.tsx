@@ -10,7 +10,12 @@ import {
   ProfileTabs,
   type ProfileTab,
 } from "@/components/shared-media/profile-tabs";
-import { router, useIsFocused, usePreventRemove } from "expo-router";
+import {
+  router,
+  useIsFocused,
+  useNavigation,
+  usePreventRemove,
+} from "expo-router";
 import type { File } from "expo-file-system";
 import {
   type ReactNode,
@@ -59,18 +64,19 @@ import { parsePublicKey, toNpub } from "@/core/identity/keys";
 import { blossomServer } from "@/core/media/blossom";
 import { isChatMuted } from "@/core/marmot/chat-mute";
 import {
-  marmot,
   type MarmotGroupDetails,
   type MarmotGroupDiagnostics,
   type MarmotGroupDisposition,
   type MarmotMemberOutcome,
 } from "@/core/marmot/native";
-import type { AccountDevicesActivation } from "@/core/marmot/device-contract";
+import type { AccountDevicesReadiness } from "@/core/marmot/device-contract";
 import { useContactDirectory, useContacts } from "@/db/contacts";
 import { namespaces, resolveLanguage } from "@/i18n";
 import { formatDateTime, isolateText } from "@/i18n/format";
 import { useFeatureEnabled, useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
+import { GroupAdminGrants } from "./group-admin-grants";
+import { GroupInvitations } from "./group-invitations";
 import { conversationRoute } from "./marmot-inbox";
 import { useChatClock, useMuteDuration } from "./chat-mute";
 import { useMarmotError } from "./use-marmot-error";
@@ -100,19 +106,11 @@ type Translate = ReturnType<typeof useTranslation<typeof namespaces>>["t"];
 
 function failureList(outcomes: MarmotMemberOutcome[], t: Translate) {
   return outcomes
-    .filter(
-      (row) => row.status !== "selected" && row.status !== "already_member",
-    )
-    .map((row) => {
-      const key = parsePublicKey(row.account);
-      const name = key ? toNpub(key) : row.account;
-      const reason =
-        row.status === "missing_inbox_route"
-          ? t("messages:marmot.missingInboxRoute")
-          : row.status === "incomplete"
-            ? t("messages:marmot.temporarilyUnavailable")
-            : t("messages:marmot.missingPackage");
-      return `${name}\n${reason}`;
+    .flatMap((row) => {
+      if (row.status === "selected") return [];
+      return [
+        `${isolateText(toNpub(row.account))}\n${t(`messages:marmot.invites.${row.status}`)}`,
+      ];
     })
     .join("\n");
 }
@@ -135,6 +133,7 @@ export function NewMarmotGroup() {
   const dialog = useDialog();
   const {
     features,
+    marmotChats,
     identity,
     marmotSession,
     privacy,
@@ -178,8 +177,13 @@ export function NewMarmotGroup() {
   );
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [selected, setSelected] = useState<string[]>([]);
-  const [status, setStatus] = useState<"idle" | "creating" | "created">("idle");
+  const [members, setMembers] = useState<Set<string>>(() => new Set());
+  const [admins, setAdmins] = useState<Set<string>>(() => new Set());
+  const selected = useMemo(() => [...members], [members]);
+  const navigation = useNavigation();
+  const [createdGroup, setCreatedGroup] = useState<string>();
+  const [pending, setPending] = useState(false);
+  const status = createdGroup ? "created" : pending ? "creating" : "idle";
   const [error, setError] = useState("");
   const [photo, setPhoto] = useState<File | null>(null);
   const creating = useRef(false);
@@ -211,31 +215,74 @@ export function NewMarmotGroup() {
     tapFeedback();
     setError("");
     setStep("details");
-    if (!selected.length) return;
+  }
+
+  useEffect(() => {
+    if (!focused || selecting || busy || !selected.length) return;
+    let visible = true;
+    const foreground = lock.foregroundGuard();
     void marmotSession
       .ready()
       .then(() => {
         if (
+          !visible ||
           !isCurrent() ||
-          lock.getState().locked ||
-          AppState.currentState !== "active"
+          !foreground() ||
+          AppState.currentState !== "active" ||
+          !features.getSnapshot().enabled.chats ||
+          !navigation.isFocused()
         )
           return;
-        const members = selected.filter((key) => !privacy.isBlocked(key));
-        if (members.length) return marmot.prewarmInvitees(members);
+        const allowed = selected.filter((key) => !privacy.isBlocked(key));
+        if (allowed.length) return marmotChats.prewarmInvitees(allowed);
       })
       .catch(() => undefined);
+    return () => {
+      visible = false;
+    };
+  }, [
+    busy,
+    features,
+    focused,
+    isCurrent,
+    lock,
+    marmotChats,
+    marmotSession,
+    navigation,
+    privacy,
+    selected,
+    selecting,
+  ]);
+
+  function openCreated(group: string) {
+    if (
+      !isCurrent() ||
+      !features.getSnapshot().enabled.chats ||
+      !navigation.isFocused() ||
+      !lock.getState().active ||
+      lock.getState().locked
+    )
+      return;
+    disablePrevention();
+    router.replace(conversationRoute(group));
   }
 
   async function create() {
     const groupName = name.trim();
-    if (!groupName || creating.current) return;
+    const foreground = lock.foregroundGuard();
+    if (
+      !groupName ||
+      creating.current ||
+      !navigation.isFocused() ||
+      !foreground()
+    )
+      return;
     if (selected.some(privacy.isBlocked)) {
       setError(t("messages:marmot.blocked"));
       return;
     }
     creating.current = true;
-    setStatus("creating");
+    setPending(true);
     setError("");
     let created = false;
     try {
@@ -243,7 +290,8 @@ export function NewMarmotGroup() {
       if (
         !isCurrent() ||
         !features.getSnapshot().enabled.chats ||
-        lock.getState().locked ||
+        !foreground() ||
+        !navigation.isFocused() ||
         AppState.currentState !== "active"
       )
         return;
@@ -251,11 +299,12 @@ export function NewMarmotGroup() {
         setError(t("messages:marmot.blocked"));
         return;
       }
-      const result = await marmot.createGroup(
+      const result = await marmotChats.createGroup(
         groupName,
         description.trim() || null,
         selected,
         photo ? imagePath(photo) : null,
+        selected.filter((key) => admins.has(key)),
       );
       const unavailable = failureList(result.members, t);
       const group = result.groupId;
@@ -265,15 +314,18 @@ export function NewMarmotGroup() {
       }
       created = true;
       if (!isCurrent()) return;
-      if (result.createdAt)
-        chatPreferences.recordGroupCreation(group, result.createdAt);
-      if (!features.getSnapshot().enabled.chats) return;
-      setStatus("created");
+      setCreatedGroup(group);
+      if (result.createdAt) {
+        try {
+          chatPreferences.recordGroupCreation(group, result.createdAt);
+        } catch {
+          /* The local creation label is optional. MDK already created the group. */
+        }
+      }
       const openGroup = () => {
-        if (!isCurrent() || !features.getSnapshot().enabled.chats) return;
-        disablePrevention();
-        router.replace(conversationRoute(group));
+        if (foreground()) openCreated(group);
       };
+      if (!navigation.isFocused() || !foreground()) return;
       if (unavailable) {
         void dialog.show({
           title: t("messages:marmot.unavailableMembers"),
@@ -289,7 +341,7 @@ export function NewMarmotGroup() {
     } finally {
       if (!created) {
         creating.current = false;
-        setStatus("idle");
+        setPending(false);
       }
     }
   }
@@ -332,6 +384,8 @@ export function NewMarmotGroup() {
         <>
           <FlatList
             data={invitees}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
             {...avatarVisibility}
             ListHeaderComponent={
               <GlassInput
@@ -346,14 +400,19 @@ export function NewMarmotGroup() {
             renderItem={({ item: publicKey }) => (
               <GroupInviteeRow
                 publicKey={publicKey}
-                selected={selected.includes(publicKey)}
-                onToggle={() =>
-                  setSelected((keys) =>
-                    keys.includes(publicKey)
-                      ? keys.filter((key) => key !== publicKey)
-                      : [...keys, publicKey],
-                  )
-                }
+                selected={members.has(publicKey)}
+                onToggle={() => {
+                  const next = new Set(members);
+                  if (next.has(publicKey)) {
+                    next.delete(publicKey);
+                    if (admins.has(publicKey)) {
+                      const remaining = new Set(admins);
+                      remaining.delete(publicKey);
+                      setAdmins(remaining);
+                    }
+                  } else next.add(publicKey);
+                  setMembers(next);
+                }}
               />
             )}
           />
@@ -422,6 +481,12 @@ export function NewMarmotGroup() {
             maxLength={512}
             editable={!busy}
           />
+          <GroupAdminGrants
+            members={selected}
+            selected={admins}
+            change={setAdmins}
+            disabled={busy}
+          />
           {picker.error && (
             <Ink accessibilityLiveRegion="polite">{picker.error}</Ink>
           )}
@@ -431,14 +496,17 @@ export function NewMarmotGroup() {
             </Ink>
           )}
           {!canReturnToPeople && (
-            <Action onPress={() => setStep("people")}>
+            <Action disabled={busy} onPress={() => setStep("people")}>
               {t("messages:marmot.selectGroupPeople")}
             </Action>
           )}
           {error ? <Ink accessibilityLiveRegion="polite">{error}</Ink> : null}
-          {status === "created" ? (
-            <Action variant="prominent" onPress={back}>
-              {t("common:done")}
+          {createdGroup ? (
+            <Action
+              variant="prominent"
+              onPress={() => openCreated(createdGroup)}
+            >
+              {t("messages:marmot.openCreated")}
             </Action>
           ) : (
             <Action
@@ -566,6 +634,54 @@ const groupSetupStyles = StyleSheet.create({
   description: { minHeight: 112 },
 });
 
+function useGroupOperation(retry: () => void) {
+  const { t } = useTranslation(namespaces);
+  const navigation = useNavigation();
+  const dialog = useDialog();
+  const { lock, isCurrent } = useLocal();
+  const translateError = useMarmotError();
+  const updating = useRef(false);
+  const [busy, setBusy] = useState(false);
+  async function update(
+    task: (
+      visible: () => boolean,
+    ) => Promise<void | MarmotGroupDisposition | null>,
+    leave = false,
+    refresh = false,
+  ) {
+    const foreground = lock.foregroundGuard();
+    const visible = () =>
+      isCurrent() &&
+      navigation.isFocused() &&
+      foreground() &&
+      AppState.currentState === "active";
+    if (updating.current || !visible()) return false;
+    updating.current = true;
+    setBusy(true);
+    try {
+      const result = await task(visible);
+      if (!visible()) return false;
+      if (result === "accepted_pending" || result === "completion_unknown") {
+        dialog.show({
+          title: t("messages:marmot.pendingCommit"),
+          tone: "info",
+        });
+      } else if (leave) router.back();
+      else if (refresh) retry();
+      return true;
+    } catch (reason) {
+      if (visible())
+        dialog.show({ title: translateError(reason), tone: "error" });
+      return false;
+    } finally {
+      updating.current = false;
+      setBusy(false);
+    }
+  }
+
+  return { busy, update };
+}
+
 export function MarmotGroupDetailsScreen({
   id,
   editing = false,
@@ -581,18 +697,16 @@ export function MarmotGroupDetailsScreen({
   const chooseMuteDuration = useMuteDuration();
   const { colors } = useTheme();
   const {
-    identity,
     privacy,
     lock,
     isCurrent,
     derivedText,
     chatPreferences,
     conversations,
+    marmotChats,
     deviceController,
   } = useLocal();
-  const translateError = useMarmotError();
   const { byKey: contacts } = useContactDirectory();
-  const [busy, setBusy] = useState(false);
   const [loadedPhoto, setLoadedPhoto] = useState<{
     hash: string;
     uri: string;
@@ -611,19 +725,27 @@ export function MarmotGroupDetailsScreen({
     deviceController.subscribe,
     deviceController.getState,
   );
-  const [deviceActivation, setDeviceActivation] =
-    useState<AccountDevicesActivation>();
-  const [deviceActivationError, setDeviceActivationError] = useState(false);
+  const [readiness, setReadiness] = useState<{
+    id: string;
+    epoch: MarmotGroupDetails["epoch"];
+    value?: AccountDevicesReadiness;
+  }>();
+  const [readinessRefresh, refreshReadiness] = useState(0);
   const sharedMediaScrollPosition = useRef(0);
   const [showInvite, setShowInvite] = useState(false);
+  const [inviteRevision, setInviteRevision] = useState(0);
   const [profileDraft, setProfileDraft] = useState<{
     name?: string;
     description?: string;
   }>({});
   const picker = useAvatarPicker();
-  const watch = useCallback(() => marmot.openGroupState(id), [id]);
+  const watch = useCallback(
+    () => marmotChats.openGroupState(id),
+    [id, marmotChats],
+  );
   const presented = useProfilePresented(morph);
   const state = useAccountMarmotWindow(watch, presented);
+  const { busy, update } = useGroupOperation(state.retry);
   const { details } = state.snapshot ?? {};
   const muteDeadline = details?.mutedUntilMs;
   const deadlines = useMemo(
@@ -661,7 +783,7 @@ export function MarmotGroupDetailsScreen({
       return;
     const snapshot = state.snapshot;
     let active = true;
-    void marmot
+    void marmotChats
       .groupDiagnostics(id)
       .then((value) => {
         if (active) setObservation({ snapshot, value });
@@ -670,7 +792,7 @@ export function MarmotGroupDetailsScreen({
     return () => {
       active = false;
     };
-  }, [editing, id, state.snapshot]);
+  }, [editing, id, marmotChats, state.snapshot]);
   const diagnostics =
     observation?.snapshot === state.snapshot ? observation?.value : undefined;
   useSyncExternalStore(privacy.subscribe, privacy.revision);
@@ -691,25 +813,30 @@ export function MarmotGroupDetailsScreen({
     !lock.getState().locked &&
     AppState.currentState === "active",
   );
+  const epoch = details?.epoch;
   useEffect(() => {
-    if (!canReadDeviceActivation) return;
+    if (!canReadDeviceActivation || epoch === undefined) return;
     let active = true;
+    const publish = (value?: AccountDevicesReadiness) => {
+      if (active && isCurrent() && !lock.getState().locked) {
+        setReadiness({ id, epoch, value });
+      }
+    };
     void deviceController
       .accountDevicesActivation(id)
-      .then((value) => {
-        if (active && isCurrent() && !lock.getState().locked) {
-          setDeviceActivation(value);
-          setDeviceActivationError(false);
-        }
-      })
-      .catch(() => {
-        if (active && isCurrent() && !lock.getState().locked)
-          setDeviceActivationError(true);
-      });
+      .then(publish, () => publish());
     return () => {
       active = false;
     };
-  }, [canReadDeviceActivation, deviceController, details, id, isCurrent, lock]);
+  }, [
+    canReadDeviceActivation,
+    deviceController,
+    epoch,
+    id,
+    isCurrent,
+    lock,
+    readinessRefresh,
+  ]);
   const photo =
     member && privacy.photoPolicy() !== "nobody" ? details?.image : undefined;
   const cachedPhoto = usePreparedGroupAvatar(
@@ -729,38 +856,6 @@ export function MarmotGroupDetailsScreen({
     if (router.canGoBack()) router.back();
     else router.replace(conversationRoute(id));
   };
-
-  async function update(
-    task: () => Promise<void | MarmotGroupDisposition | null>,
-    leave = false,
-    refresh = false,
-  ) {
-    if (
-      busy ||
-      !isCurrent() ||
-      lock.getState().locked ||
-      AppState.currentState !== "active"
-    )
-      return false;
-    setBusy(true);
-    try {
-      const result = await task();
-      if (!isCurrent() || lock.getState().locked) return false;
-      if (result === "accepted_pending" || result === "completion_unknown") {
-        dialog.show({
-          title: t("messages:marmot.pendingCommit"),
-          tone: "info",
-        });
-      } else if (leave) router.back();
-      else if (refresh) state.retry();
-      return true;
-    } catch (reason) {
-      dialog.show({ title: translateError(reason), tone: "error" });
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  }
 
   function confirm(
     title: string,
@@ -786,24 +881,19 @@ export function MarmotGroupDetailsScreen({
   function deleteSharedGroup() {
     confirm(
       t("messages:marmot.disband"),
-      () => marmot.changeMembership(id, "disband"),
+      () => marmotChats.changeMembership(id, "disband"),
       false,
       t("messages:marmot.deleteGroupConfirmation"),
     );
   }
 
-  async function loadImage() {
+  function loadImage() {
     if (!photo || busy) return;
-    setBusy(true);
-    try {
-      const uri = await marmot.viewGroupImage(id, photo);
-      if (privacy.photoPolicy() !== "nobody")
+    void update(async (visible) => {
+      const uri = await marmotChats.viewGroupImage(id, photo);
+      if (visible() && privacy.photoPolicy() !== "nobody")
         setLoadedPhoto({ hash: photo, uri });
-    } catch (reason) {
-      dialog.show({ title: translateError(reason), tone: "error" });
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   if (editing && canEdit && picker.image)
@@ -819,13 +909,9 @@ export function MarmotGroupDetailsScreen({
         onCancel={picker.clear}
         onSave={(file) => {
           picker.clear();
-          void update(async () => {
-            try {
-              return await marmot.updateGroupImage(id, imagePath(file));
-            } finally {
-              cleanImage(file);
-            }
-          });
+          void update(() =>
+            marmotChats.updateGroupImage(id, imagePath(file)),
+          ).finally(() => cleanImage(file));
         }}
       />
     );
@@ -1108,142 +1194,175 @@ export function MarmotGroupDetailsScreen({
       </Screen>
     );
 
+  const ownGroupMember = details.members.find((person) => person.self);
+  const disbandingBlockers = new Set(
+    ownGroupMember?.admin && member && editing
+      ? details.disbandingBlockers
+      : [],
+  );
   const roster = () => (
-    <ListGroup title={t("messages:marmot.members")}>
-      {editing && details.canInvite && (
-        <ListRow
-          title={t("messages:marmot.invite")}
-          icon="addPerson"
-          expanded={showInvite}
-          trailing={
-            <Icon
-              name={showInvite ? "collapse" : "expand"}
-              size={18}
-              color={colors.muted}
-            />
-          }
-          onPress={() => setShowInvite((value) => !value)}
+    <>
+      {member && ownGroupMember?.admin && (
+        <GroupInvitations
+          key={inviteRevision}
+          group={id}
+          members={details.members}
+          visible={editing ? showMembers : profileTab === "members"}
+          initialOpen={inviteRevision > 0}
         />
       )}
-      {editing && details.canInvite && showInvite && (
-        <View style={styles.form}>
-          <InviteMemberField
-            busy={busy}
-            invite={(addresses) => {
-              const keys = resolveAddresses(addresses, identity.publicKey);
-              if (!keys?.length || keys.some(privacy.isBlocked)) {
-                dialog.show({
-                  title: t("contacts:invalidAddress"),
-                  tone: "error",
-                });
-                return;
-              }
-              void update(async () => {
-                const { members, disposition } = await marmot.inviteMembers(
-                  id,
-                  keys,
-                );
-                const unavailable = failureList(members, t);
-                if (unavailable) {
-                  const pending =
-                    disposition === "accepted_pending" ||
-                    disposition === "completion_unknown";
-                  dialog.show({
-                    title: t("messages:marmot.unavailableMembers"),
-                    message: pending
-                      ? unavailable + "\n" + t("messages:marmot.pendingCommit")
-                      : unavailable,
-                    tone: pending ? "info" : undefined,
-                  });
-                }
-                return unavailable ? undefined : disposition;
-              });
-            }}
+      <ListGroup title={t("messages:marmot.members")}>
+        {editing && details.canInvite && (
+          <ListRow
+            title={t("messages:marmot.invite")}
+            icon="addPerson"
+            expanded={showInvite}
+            trailing={
+              <Icon
+                name={showInvite ? "collapse" : "expand"}
+                size={18}
+                color={colors.muted}
+              />
+            }
+            onPress={() => setShowInvite((value) => !value)}
           />
-        </View>
-      )}
-      {details.members.map((person) => {
-        const name =
-          contacts.get(person.id)?.name || person.name || person.npub;
-        const actions: MenuAction[] = [];
-        if (editing && !busy) {
-          if (person.canPromote)
-            actions.push({
-              id: "promote",
-              title: t("messages:marmot.promote"),
-            });
-          if (
-            person.self &&
-            details.canStepDown &&
-            details.lifecycle === "stable" &&
-            !details.disbanding
-          )
-            actions.push({
-              id: "stepDown",
-              title: t("messages:marmot.stepDown"),
-            });
-          if (person.canDemote)
-            actions.push({ id: "demote", title: t("messages:marmot.demote") });
-          if (person.canRemove)
-            actions.push({
-              id: "remove",
-              title: t("messages:marmot.remove"),
-              attributes: { destructive: true },
-            });
-        }
-        return (
-          <View key={person.id} style={styles.rosterRow}>
-            <GroupMemberIdentity
-              publicKey={person.id}
-              displayName={person.name}
-            />
-            {person.admin && (
-              <Ink
-                kind="caption"
-                style={[
-                  styles.role,
-                  { backgroundColor: colors.selected, color: colors.accent },
-                ]}
-              >
-                {t("messages:marmot.admin")}
-              </Ink>
-            )}
-            {actions.length > 0 && (
-              <ActionMenu
-                label={t("messages:marmot.memberActions", { name })}
-                actions={actions}
-                onSelect={(action) => {
-                  if (action === "promote" && person.canPromote)
-                    void update(() =>
-                      marmot.changeMember(id, person.id, action),
+        )}
+        {editing && details.canInvite && showInvite && (
+          <View style={styles.form}>
+            <InviteMemberField
+              busy={busy}
+              canGrant={ownGroupMember?.admin === true}
+              invite={(keys, admins) => {
+                if (!keys?.length || keys.some(privacy.isBlocked)) {
+                  dialog.show({
+                    title: t("contacts:invalidAddress"),
+                    tone: "error",
+                  });
+                  return;
+                }
+                void update(async (visible) => {
+                  const { members, disposition, planned } =
+                    await marmotChats.inviteMembers(
+                      id,
+                      keys,
+                      ownGroupMember?.admin ? admins : [],
                     );
-                  if (action === "demote" && person.canDemote)
-                    confirm(t("messages:marmot.demote"), () =>
-                      marmot.changeMember(id, person.id, action),
-                    );
+                  if (!visible()) return;
                   if (
-                    action === "stepDown" &&
-                    person.self &&
-                    details.canStepDown
-                  )
-                    confirm(t("messages:marmot.stepDown"), () =>
-                      marmot.changeMember(id, person.id, action),
-                    );
-                  if (action === "remove" && person.canRemove)
-                    confirm(t("messages:marmot.remove"), () =>
-                      marmot.changeMember(id, person.id, action),
-                    );
-                }}
-              >
-                <View style={styles.iconTarget}>
-                  <Icon name="more" size={20} />
-                </View>
-              </ActionMenu>
-            )}
+                    planned ||
+                    disposition ||
+                    members.some((row) => row.status === "selected")
+                  ) {
+                    setShowInvite(false);
+                    setInviteRevision((n) => n + 1);
+                  }
+                  const unavailable = failureList(members, t);
+                  if (unavailable) {
+                    const pending =
+                      disposition === "accepted_pending" ||
+                      disposition === "completion_unknown";
+                    dialog.show({
+                      title: t("messages:marmot.unavailableMembers"),
+                      message: pending
+                        ? unavailable +
+                          "\n" +
+                          t("messages:marmot.pendingCommit")
+                        : unavailable,
+                      tone: pending ? "info" : undefined,
+                    });
+                  }
+                  return unavailable ? undefined : disposition;
+                });
+              }}
+            />
           </View>
-        );
-      })}
-    </ListGroup>
+        )}
+        {details.members.map((person) => {
+          const name =
+            contacts.get(person.id)?.name || person.name || person.npub;
+          const actions: MenuAction[] = [];
+          if (editing && !busy) {
+            if (person.canPromote)
+              actions.push({
+                id: "promote",
+                title: t("messages:marmot.promote"),
+              });
+            if (
+              person.self &&
+              details.canStepDown &&
+              details.lifecycle === "stable" &&
+              !details.disbanding
+            )
+              actions.push({
+                id: "stepDown",
+                title: t("messages:marmot.stepDown"),
+              });
+            if (person.canDemote)
+              actions.push({
+                id: "demote",
+                title: t("messages:marmot.demote"),
+              });
+            if (person.canRemove)
+              actions.push({
+                id: "remove",
+                title: t("messages:marmot.remove"),
+                attributes: { destructive: true },
+              });
+          }
+          return (
+            <View key={person.id} style={styles.rosterRow}>
+              <GroupMemberIdentity
+                publicKey={person.id}
+                displayName={person.name}
+              />
+              {person.admin && (
+                <Ink
+                  kind="caption"
+                  style={[
+                    styles.role,
+                    { backgroundColor: colors.selected, color: colors.accent },
+                  ]}
+                >
+                  {t("messages:marmot.admin")}
+                </Ink>
+              )}
+              {actions.length > 0 && (
+                <ActionMenu
+                  label={t("messages:marmot.memberActions", { name })}
+                  actions={actions}
+                  onSelect={(action) => {
+                    if (action === "promote" && person.canPromote)
+                      void update(() =>
+                        marmotChats.changeMember(id, person.id, action),
+                      );
+                    if (action === "demote" && person.canDemote)
+                      confirm(t("messages:marmot.demote"), () =>
+                        marmotChats.changeMember(id, person.id, action),
+                      );
+                    if (
+                      action === "stepDown" &&
+                      person.self &&
+                      details.canStepDown
+                    )
+                      confirm(t("messages:marmot.stepDown"), () =>
+                        marmotChats.changeMember(id, person.id, action),
+                      );
+                    if (action === "remove" && person.canRemove)
+                      confirm(t("messages:marmot.remove"), () =>
+                        marmotChats.changeMember(id, person.id, action),
+                      );
+                  }}
+                >
+                  <View style={styles.iconTarget}>
+                    <Icon name="more" size={20} />
+                  </View>
+                </ActionMenu>
+              )}
+            </View>
+          );
+        })}
+      </ListGroup>
+    </>
   );
 
   const editMedia =
@@ -1333,6 +1452,12 @@ export function MarmotGroupDetailsScreen({
     details.lifecycle === "recovering" || details.lifecycle === "merging"
       ? t("messages:marmot.synchronizingGroup")
       : null,
+    details.ownAccountBlocksDisbanding &&
+    !details.canEdit &&
+    member &&
+    !details.disbanding
+      ? t("messages:marmot.disbandingUpdate")
+      : null,
     details.disbanding ? t("messages:marmot.disbanding") : null,
     details.lifecycle === "disbanded"
       ? t("messages:marmot.eventDisbanded")
@@ -1353,7 +1478,9 @@ export function MarmotGroupDetailsScreen({
     diagnostics?.rejoinOffers.filter(
       ({ inviter }) => !privacy.isBlocked(inviter),
     ) ?? [];
-  const notice = (warnings.length > 0 ||
+  const backupHint = member && diagnostics?.backupCatalogued;
+  const notice = (backupHint ||
+    warnings.length > 0 ||
     canRetry ||
     rejoinOffers.length > 0) && (
     <Card style={styles.notice}>
@@ -1362,6 +1489,17 @@ export function MarmotGroupDetailsScreen({
           {warning}
         </Ink>
       ))}
+      {backupHint && (
+        <>
+          <Ink kind="caption">{t("messages:marmot.backupCatalogued")}</Ink>
+          <Action
+            size="sm"
+            onPress={() => router.push("/settings/identity/backup")}
+          >
+            {t("messages:marmot.restoreBackup")}
+          </Action>
+        </>
+      )}
       {rejoinOffers.map(({ welcome, inviter, token }) => (
         <View key={welcome}>
           <Ink kind="caption">
@@ -1375,7 +1513,7 @@ export function MarmotGroupDetailsScreen({
             onPress={() =>
               confirm(t("messages:marmot.confirmRejoin"), async () => {
                 if (privacy.isBlocked(inviter)) return;
-                await marmot.respondToRejoin(welcome, token);
+                await marmotChats.respondToRejoin(welcome, token);
                 state.retry();
               })
             }
@@ -1387,7 +1525,7 @@ export function MarmotGroupDetailsScreen({
             disabled={busy}
             onPress={() =>
               void update(
-                () => marmot.respondToRejoin(welcome, null),
+                () => marmotChats.respondToRejoin(welcome, null),
                 false,
                 true,
               )
@@ -1401,7 +1539,7 @@ export function MarmotGroupDetailsScreen({
         <Action
           size="sm"
           disabled={busy}
-          onPress={() => void update(() => marmot.retryConversation(id))}
+          onPress={() => void update(() => marmotChats.retryConversation(id))}
         >
           {t("messages:marmot.retrySynchronization")}
         </Action>
@@ -1419,7 +1557,8 @@ export function MarmotGroupDetailsScreen({
       )}
       disabled={busy}
       onPress={() => {
-        if (muted) void update(() => marmot.clearChatMuted(id), false, true);
+        if (muted)
+          void update(() => marmotChats.clearChatMuted(id), false, true);
         else chooseMuteDuration([id], state.retry);
       }}
     />
@@ -1430,7 +1569,7 @@ export function MarmotGroupDetailsScreen({
   const leaveGroup = () =>
     confirm(
       t("messages:marmot.leave"),
-      () => marmot.changeMembership(id, "leave"),
+      () => marmotChats.changeMembership(id, "leave"),
       true,
     );
   const canDeleteLocal = !member || (isGroup && !details.canDisband);
@@ -1459,7 +1598,7 @@ export function MarmotGroupDetailsScreen({
   async function saveProfile() {
     if (!canSaveProfile) return false;
     const saved = await update(() =>
-      marmot.updateGroup(id, changedName, changedDescription),
+      marmotChats.updateGroup(id, changedName, changedDescription),
     );
     if (saved) setProfileDraft({});
     return saved;
@@ -1482,85 +1621,94 @@ export function MarmotGroupDetailsScreen({
       tabs={groupTabs}
     />
   );
-  const ownGroupMember = details.members.find((person) => person.self);
+  const currentReadiness =
+    readiness?.id === id && readiness.epoch === epoch ? readiness : undefined;
+  const deviceActivation = currentReadiness?.value;
   const activationKind =
-    deviceActivation?.kind === "eligible" && !ownGroupMember?.admin
+    deviceActivation?.activation === "eligible" && !ownGroupMember?.admin
       ? "notAdmin"
-      : deviceActivation?.kind;
-  const activationDetail = (() => {
-    if (deviceActivationError) return t("messages:marmot.accountError");
-    switch (activationKind) {
-      case "eligible":
-        return t("devices:eligible");
-      case "notAdmin":
-        return t("devices:notAdmin");
-      case "legacyGroup":
-        return t("devices:legacyGroup");
-      case "membersNeedUpdate":
-        return t("devices:membersNeedUpdate");
-      case "devicesNeedReplacement":
-        return t("devices:devicesNeedReplacement");
-      case "deviceLimitExceeded":
-        return t("devices:deviceLimitExceeded");
-      case "unsupported":
-        return t("messages:marmot.accountError");
-      default:
-        return undefined;
-    }
-  })();
+      : deviceActivation?.activation;
+  const canEnable = activationKind === "eligible" && ownGroupMember?.admin;
+  const ownBlock = deviceActivation?.ownAccount;
+  const blockers = new Map(
+    ownGroupMember?.admin && canReadDeviceActivation
+      ? deviceActivation?.blockingAccounts.map(
+          ({ account, reason }) => [account, reason] as const,
+        )
+      : undefined,
+  );
   const accountDevices = member &&
     isGroup &&
     !editing &&
-    (deviceActivationError ||
-      (activationKind && activationKind !== "alreadyEnabled")) && (
+    currentReadiness &&
+    activationKind !== "alreadyEnabled" && (
       <ListGroup title={t("devices:groupSupport")}>
         <ListRow
           title={
-            activationKind === "eligible" && ownGroupMember?.admin
+            canEnable
               ? t("devices:groupEnable")
-              : (activationDetail ?? t("devices:groupSupport"))
+              : activationKind
+                ? t(`devices:${activationKind}`)
+                : t("messages:marmot.accountError")
           }
           detail={
-            activationKind === "eligible" && ownGroupMember?.admin
+            canEnable
               ? t("devices:groupEnableHelp")
-              : undefined
+              : ownBlock
+                ? t(
+                    ownBlock === "needsUpdate"
+                      ? "devices:ownNeedsUpdate"
+                      : ownBlock === "needsReplacement"
+                        ? "devices:ownNeedsReplacement"
+                        : "devices:ownDeviceLimit",
+                  )
+                : undefined
           }
+          detailLines={4}
           icon="connection"
           disabled={
             busy ||
             deviceControllerState.operation !== null ||
-            !canReadDeviceActivation ||
-            activationKind !== "eligible" ||
-            !ownGroupMember?.admin
+            !canReadDeviceActivation
           }
-          onPress={() =>
-            void dialog.show({
-              title: t("devices:groupEnable"),
-              message: t("devices:groupEnableHelp"),
-              tone: "danger",
-              dismissible: false,
-              actions: [
-                { label: t("common:cancel"), tone: "cancel" },
-                {
-                  label: t("devices:groupEnable"),
-                  tone: "danger",
-                  onSelect: () =>
-                    void update(async () => {
-                      await deviceController.enableAccountDevices(id);
-                      const current =
-                        await deviceController.accountDevicesActivation(id);
-                      if (
-                        isCurrent() &&
-                        !lock.getState().locked &&
-                        AppState.currentState === "active"
-                      )
-                        setDeviceActivation(current);
-                    }),
-                },
-              ],
-            })
+          onPress={
+            !activationKind
+              ? () => refreshReadiness((n) => n + 1)
+              : canEnable
+                ? () =>
+                    confirm(
+                      t("devices:groupEnable"),
+                      async () => {
+                        try {
+                          await deviceController.enableAccountDevices(id);
+                        } finally {
+                          refreshReadiness((n) => n + 1);
+                        }
+                      },
+                      false,
+                      t("devices:groupEnableHelp"),
+                    )
+                : undefined
           }
         />
+        {blockers.size > 0 &&
+          details.members.map((person) => {
+            const reason = blockers.get(person.id);
+            if (!reason || person.self) return null;
+            return (
+              <ListRow
+                key={person.id}
+                title={
+                  contacts.get(person.id)?.name || person.name || person.npub
+                }
+                detail={t(
+                  reason === "deviceLimitExceeded"
+                    ? "devices:memberDeviceLimit"
+                    : `devices:${reason}`,
+                )}
+              />
+            );
+          })}
       </ListGroup>
     );
   const groupInfoContent = (callStatus?: ReactNode) => (
@@ -1595,7 +1743,7 @@ export function MarmotGroupDetailsScreen({
               disabled={busy}
               onPress={() =>
                 void update(
-                  () => marmot.setArchived(id, !details.archived),
+                  () => marmotChats.setArchived(id, !details.archived),
                   false,
                   true,
                 )
@@ -1607,7 +1755,9 @@ export function MarmotGroupDetailsScreen({
               title={t("messages:marmot.cancelLeave")}
               disabled={busy}
               onPress={() =>
-                void update(() => marmot.changeMembership(id, "cancelLeave"))
+                void update(() =>
+                  marmotChats.changeMembership(id, "cancelLeave"),
+                )
               }
             />
           )}
@@ -1628,7 +1778,7 @@ export function MarmotGroupDetailsScreen({
                   async () => {
                     await state.window?.close();
                     try {
-                      await marmot.changeMembership(id, "deleteLocal");
+                      await marmotChats.changeMembership(id, "deleteLocal");
                       derivedText.remove(id);
                     } catch (error) {
                       state.retry();
@@ -1721,7 +1871,7 @@ export function MarmotGroupDetailsScreen({
                       details.image
                         ? () =>
                             confirm(t("settings:photoRemove"), () =>
-                              marmot.updateGroupImage(id, null),
+                              marmotChats.updateGroupImage(id, null),
                             )
                         : undefined
                     }
@@ -1795,6 +1945,35 @@ export function MarmotGroupDetailsScreen({
               {connections}
             </ListGroup>
           )}
+          {details.hasDisbandingBlockers &&
+            !details.disbanding &&
+            member &&
+            ownGroupMember?.admin && (
+              <ListGroup title={t("messages:marmot.groupLifecycle")}>
+                <ListRow
+                  title={t("messages:marmot.disbandingBlocked")}
+                  detail={t(
+                    details.ownAccountBlocksDisbanding
+                      ? "devices:ownNeedsUpdate"
+                      : "devices:membersNeedUpdate",
+                  )}
+                  detailLines={4}
+                />
+                {details.members.map((person) =>
+                  !person.self && disbandingBlockers.has(person.id) ? (
+                    <ListRow
+                      key={person.id}
+                      title={
+                        contacts.get(person.id)?.name ||
+                        person.name ||
+                        person.npub
+                      }
+                      detail={t("devices:needsUpdate")}
+                    />
+                  ) : null,
+                )}
+              </ListGroup>
+            )}
           {details.canEnableDisbanding && (
             <ListGroup title={t("messages:marmot.groupLifecycle")}>
               <ListRow
@@ -1802,7 +1981,7 @@ export function MarmotGroupDetailsScreen({
                 disabled={busy}
                 onPress={() =>
                   confirm(t("messages:marmot.enableDisbanding"), () =>
-                    marmot.changeMembership(id, "enableDisbanding"),
+                    marmotChats.changeMembership(id, "enableDisbanding"),
                   )
                 }
               />
@@ -1877,7 +2056,7 @@ export function MarmotGroupDetailsScreen({
                   disabled={busy}
                   onPress={() =>
                     void update(
-                      () => marmot.setArchived(id, !details.archived),
+                      () => marmotChats.setArchived(id, !details.archived),
                       false,
                       true,
                     )
@@ -1890,7 +2069,7 @@ export function MarmotGroupDetailsScreen({
                   disabled={busy}
                   onPress={() =>
                     void update(() =>
-                      marmot.changeMembership(id, "cancelLeave"),
+                      marmotChats.changeMembership(id, "cancelLeave"),
                     )
                   }
                 />
@@ -1912,7 +2091,7 @@ export function MarmotGroupDetailsScreen({
                       async () => {
                         await state.window?.close();
                         try {
-                          await marmot.changeMembership(id, "deleteLocal");
+                          await marmotChats.changeMembership(id, "deleteLocal");
                           derivedText.remove(id);
                         } catch (error) {
                           state.retry();
@@ -2073,6 +2252,7 @@ function GroupMediaSettings({
   ) => Promise<boolean>;
 }) {
   const { t } = useTranslation(namespaces);
+  const { marmotChats } = useLocal();
   const [entry, setEntry] = useState(details.mediaEndpoints.join("\n"));
   const origins = entry
     .split(/[\s,]+/u)
@@ -2097,7 +2277,7 @@ function GroupMediaSettings({
         onSave={() =>
           valid &&
           update(() =>
-            marmot.updateGroupMedia(details.id, [...new Set(origins)]),
+            marmotChats.updateGroupMedia(details.id, [...new Set(origins)]),
           )
         }
       />
@@ -2108,14 +2288,21 @@ function GroupMediaSettings({
 function InviteMemberField({
   busy,
   invite,
+  canGrant,
 }: {
   busy: boolean;
-  invite: (addresses: string) => void;
+  canGrant: boolean;
+  invite: (members: string[], admins: string[]) => void;
 }) {
   const { t } = useTranslation(namespaces);
   const { identity, privacy } = useLocal();
   const focused = useIsFocused();
   const [addresses, setAddresses] = useState("");
+  const [admins, setAdmins] = useState<Set<string>>(() => new Set());
+  function edit(value: string) {
+    setAddresses(value);
+    if (admins.size) setAdmins(new Set());
+  }
   const last = addresses.split(/[\s,]+/u).at(-1) ?? "";
   const { exactKey, current } = useDirectorySearch(last, focused && !busy);
   const parsed = resolveAddresses(addresses, identity.publicKey);
@@ -2129,7 +2316,9 @@ function InviteMemberField({
       <GlassInput
         label={t("messages:marmot.addresses")}
         value={addresses}
-        onChangeText={setAddresses}
+        onChangeText={edit}
+        editable={!busy}
+        autoCorrect={false}
         multiline
         autoCapitalize="none"
       />
@@ -2139,16 +2328,29 @@ function InviteMemberField({
           publicKey={key}
           selected={false}
           onToggle={() =>
-            setAddresses(
-              (value) =>
-                value.slice(0, value.length - last.length) + key + "\n",
+            edit(
+              addresses.slice(0, addresses.length - last.length) + key + "\n",
             )
           }
         />
       ))}
+      {canGrant && parsed && (
+        <GroupAdminGrants
+          members={parsed}
+          selected={admins}
+          change={setAdmins}
+          disabled={busy}
+        />
+      )}
       <Action
         disabled={busy || !parsed?.length}
-        onPress={() => invite(addresses)}
+        onPress={() =>
+          parsed &&
+          invite(
+            parsed,
+            parsed.filter((key) => admins.has(key)),
+          )
+        }
       >
         {t("messages:marmot.invite")}
       </Action>

@@ -59,7 +59,7 @@ internal class SharedMediaHistory {
       val group = query.group
       if (group != null && query.groupHistory) {
         if (cursor != null && cursor !is Cursor.Group) return restart
-        val result = kit.attachmentHistoryPage(account, group, limit, (cursor as? Cursor.Group)?.value)
+        val result = kit.attachmentHistoryPage(account, group, limit, cursor?.value)
         if (result == AttachmentPageReadFfi.RestartRequired) return restart
         val page = (result as? AttachmentPageReadFfi.Page)?.page ?: throw problem("AttachmentHistoryUnavailable")
         page.use { history ->
@@ -80,7 +80,7 @@ internal class SharedMediaHistory {
       } else {
         if (cursor != null && cursor !is Cursor.Account) return restart
         val filters = AccountAttachmentQueryFfi(listOfNotNull(group), listOfNotNull(query.sender), query.after, query.before)
-        val result = kit.accountAttachmentHistoryPage(account, filters, limit, (cursor as? Cursor.Account)?.value)
+        val result = kit.accountAttachmentHistoryPage(account, filters, limit, cursor?.value)
         if (result == AccountAttachmentPageReadFfi.RestartRequired) return restart
         val page = (result as? AccountAttachmentPageReadFfi.Page)?.page ?: throw problem("AttachmentHistoryUnavailable")
         page.use { history ->

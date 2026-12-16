@@ -1,15 +1,19 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering as Order;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use nostr::prelude::{Coordinate, Event, Filter, Kind, PublicKey};
-use nostr_social_graph::{NostrEvent, SocialGraph};
+use nostr_social_graph::ranking::{
+    PageRankOptions, RankingLimits, calculate_page_rank, create_ranking_snapshot_with_policy,
+};
+use nostr_social_graph::{FollowListUpdate, NostrEvent, PropagationPolicy, SocialGraph};
+use nostrdb::NoteKey;
 
 use crate::host::parse_account;
 use crate::presentation::ReadView;
 use crate::runtime::Operation;
-use crate::storage::{AccountStore, native_filter};
+use crate::storage::{AccountStore, PublicStore, native_filter};
 use crate::{SocialCancellation, SocialError, SocialSession, time};
 
 // Network discovery rotates through at most 48 direct follows per ten-minute window.
@@ -87,46 +91,104 @@ pub struct GraphConnections {
     pub next_cursor: Option<String>,
 }
 
+/// Keep signed reachability independent from influence. An indirect
+/// connection reached only through muted or blocked intermediaries remains
+/// a two-hop relationship, but carries no recommendation or engagement weight.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Connection {
+    Viewer,
+    Direct { mutual: bool },
+    Indirect { paths: u32, rank: f64 },
+}
+
+impl Connection {
+    const DIRECT: Self = Self::Direct { mutual: false };
+    const INDIRECT: Self = Self::Indirect {
+        paths: 0,
+        rank: 0.0,
+    };
+
+    pub(crate) fn distance(&self) -> u8 {
+        match self {
+            Self::Viewer => 0,
+            Self::Direct { .. } => 1,
+            Self::Indirect { .. } => 2,
+        }
+    }
+
+    pub(crate) fn influence(&self) -> f64 {
+        match self {
+            Self::Viewer | Self::Direct { mutual: false } => 2.4,
+            Self::Direct { mutual: true } => 2.4 + 0.55,
+            Self::Indirect { paths: 0, .. } => 0.0,
+            Self::Indirect { rank, .. } => 0.55 * (1.0 + rank),
+        }
+    }
+
+    fn paths(&self) -> u32 {
+        match self {
+            Self::Indirect { paths, .. } => *paths,
+            _ => 0,
+        }
+    }
+}
+
+pub(crate) type Neighborhood = HashMap<PublicKey, Connection>;
+
 pub(crate) struct Discover {
-    cache_key: Option<DiscoverCacheKey>,
-    candidates: Vec<DiscoveryCandidate>,
+    moderation_revision: Option<u64>,
+    rotation: Option<i64>,
+    allowed_frontier: Vec<PublicKey>,
+    candidates: Vec<PublicKey>,
     pub(crate) authors: Vec<PublicKey>,
-    pub(crate) distances: BTreeMap<PublicKey, u8>,
-    pub(crate) relationship_strength: BTreeMap<PublicKey, f64>,
+    pub(crate) neighborhood: Neighborhood,
     pub(crate) inputs: Vec<Filter>,
     pub(crate) next_expiration: Option<jiff::Timestamp>,
     frontier_truncated: bool,
     coverage_complete: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DiscoverCacheKey {
-    graph_revision: (u64, u64),
-    moderation_revision: u64,
-    rotation: i64,
-    graph_expiration: Option<jiff::Timestamp>,
-}
-
 impl Discover {
+    fn suggest_people(
+        &self,
+        authors: Vec<PublicKey>,
+        personalized: bool,
+    ) -> impl Iterator<Item = PublicKey> + '_ {
+        let mut seen = BTreeSet::new();
+        authors
+            .into_iter()
+            .chain(
+                self.candidates
+                    .iter()
+                    .copied()
+                    .filter(move |_| personalized),
+            )
+            .filter(move |key| {
+                !matches!(
+                    self.neighborhood.get(key),
+                    Some(Connection::Viewer | Connection::Direct { .. })
+                ) && seen.insert(*key)
+            })
+            .take(24)
+    }
+
     pub(crate) fn next_expiration(&self) -> Option<jiff::Timestamp> {
         self.next_expiration
     }
 }
 
 pub(crate) struct GraphCache {
+    viewer: PublicKey,
     graph: SocialGraph,
+    following: Vec<PublicKey>,
+    observed_lists: usize,
+    clipped_lists: usize,
+    // The library interns IDs even after the last edge disappears. Count
+    // additions since the last rebuild to bound retained IDs under churn.
+    inserted_edges: usize,
     revision: Option<(u64, u64)>,
     graph_expiration: Option<jiff::Timestamp>,
     discover: Discover,
-}
-
-struct ConnectionSets {
-    following: BTreeSet<String>,
-    followers: BTreeSet<String>,
-    shared: BTreeSet<String>,
-    mutuals: BTreeSet<String>,
-    following_limited: bool,
-    followers_limited: bool,
 }
 
 struct ConnectionQuery<'a> {
@@ -157,77 +219,72 @@ fn public_keys(event: &Event) -> BTreeSet<PublicKey> {
         .collect()
 }
 
-fn add_list(graph: &mut SocialGraph, event: &Event, keys: impl IntoIterator<Item = PublicKey>) {
-    // NostrDB owns signed bytes and NIP-01 heads. The graph only needs verified public edges.
-    graph.handle_event(
-        &NostrEvent {
-            created_at: event.created_at.as_secs(),
-            content: String::new(),
-            tags: keys
-                .into_iter()
-                .map(|key| vec!["p".to_owned(), key.to_hex()])
-                .collect(),
-            kind: u32::from(event.kind.as_u16()),
-            pubkey: event.pubkey.to_hex(),
-            id: event.id.to_hex(),
-            sig: String::new(),
-        },
-        true,
-        f64::INFINITY,
-    );
+/// NostrDB selects and verifies the signed head. Only canonical public
+/// follow edges enter the graph, never private tags or the event body.
+fn apply_list(
+    graph: &mut SocialGraph,
+    event: &Event,
+    keys: impl Iterator<Item = PublicKey>,
+    clipped: bool,
+) -> Option<FollowListUpdate> {
+    let list = NostrEvent {
+        created_at: event.created_at.as_secs(),
+        content: String::new(),
+        tags: keys.map(|key| vec!["p".to_owned(), key.to_hex()]).collect(),
+        kind: u32::from(event.kind.as_u16()),
+        pubkey: event.pubkey.to_hex(),
+        id: event.id.to_hex(),
+        sig: String::new(),
+    };
+    let update = graph.handle_event_with_diff(&list, true, f64::INFINITY);
+    if clipped && update.is_some() {
+        graph.mark_list_incomplete(&list.pubkey, list.kind);
+    }
+    update
 }
 
-fn add_bounded_list(graph: &mut SocialGraph, event: &Event, limit: usize) -> (usize, bool) {
-    let keys = public_keys(event);
-    add_list(graph, event, keys.iter().take(limit).copied());
-    (keys.len().min(limit), keys.len() > limit)
+struct RankedAuthor {
+    key: PublicKey,
+    paths: u32,
+    rank: f64,
 }
 
-fn candidate_order(
-    mut candidates: Vec<DiscoveryCandidate>,
-    mut allowed: impl FnMut(&str) -> bool,
-) -> Vec<DiscoveryCandidate> {
-    candidates.retain(|candidate| allowed(&candidate.public_key));
-    candidates.sort_unstable_by(|left, right| {
-        Reverse(left.followed_by_connections)
-            .cmp(&Reverse(right.followed_by_connections))
-            .then_with(|| left.public_key.cmp(&right.public_key))
-    });
-    candidates.truncate(MAX_DISCOVER);
-    candidates
+impl RankedAuthor {
+    fn compare(&self, other: &Self) -> Order {
+        other
+            .rank
+            .total_cmp(&self.rank)
+            .then_with(|| other.paths.cmp(&self.paths))
+            .then_with(|| self.key.cmp(&other.key))
+    }
 }
 
 impl GraphCache {
-    fn direct_followees(&self) -> Vec<PublicKey> {
-        let mut following: Vec<_> = self
-            .graph
-            .get_followed_by_user(self.graph.get_root())
-            .iter()
-            .filter_map(|key| PublicKey::from_hex(key).ok())
-            .collect();
-        following.sort_unstable();
-        following
-    }
-
     pub(crate) fn next_expiration(&self) -> Option<jiff::Timestamp> {
         self.graph_expiration
     }
 
-    pub(crate) fn distances(&self) -> Option<&BTreeMap<PublicKey, u8>> {
-        self.revision.map(|_| &self.discover.distances)
+    pub(crate) fn neighborhood(&self) -> Option<&Neighborhood> {
+        self.revision.map(|_| &self.discover.neighborhood)
     }
 
-    pub(crate) fn new(account: &str) -> Self {
+    pub(crate) fn new(viewer: PublicKey) -> Self {
         Self {
-            graph: SocialGraph::new(account),
+            viewer,
+            graph: SocialGraph::new(&viewer.to_hex()),
+            following: Vec::new(),
+            observed_lists: 0,
+            clipped_lists: 0,
+            inserted_edges: 0,
             revision: None,
             graph_expiration: None,
             discover: Discover {
-                cache_key: None,
+                moderation_revision: None,
+                rotation: None,
+                allowed_frontier: Vec::new(),
                 candidates: Vec::new(),
                 authors: Vec::new(),
-                distances: BTreeMap::new(),
-                relationship_strength: BTreeMap::new(),
+                neighborhood: Neighborhood::new(),
                 inputs: Vec::new(),
                 next_expiration: None,
                 frontier_truncated: false,
@@ -236,188 +293,391 @@ impl GraphCache {
         }
     }
 
-    pub(crate) fn refresh(
+    /// Capture the notification revision before opening the transaction.
+    /// A concurrent commit must be observed by this read or the next. If a
+    /// read is interrupted after draining, no partial graph can be reused.
+    pub(crate) fn read<'a>(
         &mut self,
-        read: &ReadView<'_>,
-        revision: (u64, u64),
-        viewer: PublicKey,
+        public: &'a PublicStore,
+        private: &'a rusqlite::Connection,
+        epoch: u64,
+        allow_loopback: bool,
         operation: &Operation,
-    ) -> Result<(), SocialError> {
-        let wall_clock = time::now();
-        if self.revision == Some(revision)
-            && self
-                .graph_expiration
-                .is_none_or(|expires| wall_clock < expires)
-        {
-            return Ok(());
-        }
+    ) -> Result<(ReadView<'a>, u64), SocialError> {
         operation.check()?;
-        let now = time::to_nostr(wall_clock);
-        let follow = Coordinate::new(Kind::ContactList, viewer);
-        let mute = Coordinate::new(Kind::MuteList, viewer);
-        let root_lists = active_lists(read, &[follow.clone(), mute.clone()], now)?;
-        self.graph = SocialGraph::new(&viewer.to_hex());
-        let mut remaining = MAX_AGGREGATE_EDGES;
-        let mut truncated = false;
-        let mut coverage_complete = root_lists.contains_key(&follow);
-        let mut graph_expiration = root_lists
-            .values()
-            .filter_map(|event| time::expiration_cutoff(event.tags.expiration(), now))
-            .min();
-
-        // Mute-list entries are policy, not social edges. Keep them in the
-        // moderation snapshot, but never let them affect follow distance or
-        // the direct-follow frontier used by Discover.
-        if let Some(event) = root_lists.get(&follow) {
-            let (count, clipped) = add_bounded_list(&mut self.graph, event, MAX_OBSERVED_FRONTIER);
-            remaining -= count;
-            truncated = clipped;
+        let observed = public.graph_revision();
+        let current = (epoch, observed);
+        let now = time::now();
+        let fresh = self.graph_expiration.is_none_or(|expires| now < expires);
+        if self.revision == Some(current) && fresh {
+            return Ok((
+                ReadView::new(&public.db, private, self.viewer, allow_loopback)?,
+                observed,
+            ));
         }
-
-        let following = self.direct_followees();
-        let mut observed_authors = 0;
-        for batch in following.chunks(GRAPH_BATCH) {
-            if remaining == 0 {
-                truncated = true;
-                break;
+        let previous = self.revision.take();
+        let commits = public.take_graph_commits();
+        let read = ReadView::new(&public.db, private, self.viewer, allow_loopback)?;
+        let now = time::to_nostr(now);
+        let incremental = match commits {
+            Some(notes) if fresh && previous.is_some_and(|(cache, _)| cache == epoch) => {
+                self.update_lists(&read, &notes, now, operation)?
             }
-            operation.check()?;
-            let coordinates: Vec<_> = batch
-                .iter()
-                .map(|key| Coordinate::new(Kind::ContactList, *key))
-                .collect();
-            let lists = active_lists(read, &coordinates, now)?;
-            for event in lists.values() {
-                if remaining == 0 {
-                    truncated = true;
-                    break;
-                }
-                observed_authors += 1;
-                graph_expiration = graph_expiration
-                    .into_iter()
-                    .chain(time::expiration_cutoff(event.tags.expiration(), now))
-                    .min();
-                let limit = remaining.min(MAX_EXPANSION_EDGES);
-                let (count, clipped) = add_bounded_list(&mut self.graph, event, limit);
-                remaining = remaining.saturating_sub(count);
-                truncated |= clipped;
-            }
+            _ => false,
+        };
+        if !incremental {
+            *self = Self::new(self.viewer);
+            self.discover
+                .neighborhood
+                .insert(self.viewer, Connection::Viewer);
+            self.refresh_lists(&read, BTreeSet::from([self.viewer]), now, operation, true)?;
         }
-        coverage_complete &= observed_authors == following.len();
-        coverage_complete &= !truncated;
-        self.discover.coverage_complete = coverage_complete;
-        self.discover.frontier_truncated = truncated;
-        self.discover.distances = (0..=2)
-            .flat_map(|distance| {
-                self.graph
-                    .get_users_by_follow_distance(u32::from(distance))
-                    .into_iter()
-                    .filter_map(move |key| {
-                        PublicKey::from_hex(&key).ok().map(|key| (key, distance))
-                    })
-            })
-            .collect();
-        self.graph_expiration = graph_expiration;
-        self.discover.next_expiration = graph_expiration;
-        self.revision = Some(revision);
-        Ok(())
+        self.revision = Some(current);
+        Ok((read, observed))
     }
 
-    fn rank_discover(&self, moderation: &crate::moderation::Moderation) -> Vec<DiscoveryCandidate> {
-        let candidates: Vec<_> = self
-            .graph
-            .get_users_by_follow_distance(2)
+    fn update_lists(
+        &mut self,
+        read: &ReadView<'_>,
+        notes: &[NoteKey],
+        now: nostr::prelude::Timestamp,
+        operation: &Operation,
+    ) -> Result<bool, SocialError> {
+        let mut affected = BTreeSet::new();
+        for &key in notes {
+            let Ok(note) = read.db.get_note_by_key(&read.transaction, key) else {
+                return Ok(false);
+            };
+            if !matches!(note.kind(), 3 | 5) {
+                continue;
+            }
+            let Ok(author) = PublicKey::from_slice(note.pubkey()) else {
+                return Ok(false);
+            };
+            if author == self.viewer || self.following.binary_search(&author).is_ok() {
+                affected.insert(author);
+            }
+        }
+        if affected.is_empty() {
+            return Ok(true);
+        }
+        self.refresh_lists(read, affected, now, operation, false)
+    }
+
+    /// Read winning heads, never raw subscription arrivals. A deletion can
+    /// target the current head and a late arrival can lose a timestamp tie.
+    /// Return false when the current allocation must be reconstructed.
+    fn refresh_lists(
+        &mut self,
+        read: &ReadView<'_>,
+        mut affected: BTreeSet<PublicKey>,
+        now: nostr::prelude::Timestamp,
+        operation: &Operation,
+        rebuilding: bool,
+    ) -> Result<bool, SocialError> {
+        if affected.remove(&self.viewer) {
+            let root = Coordinate::new(Kind::ContactList, self.viewer);
+            let lists = active_lists(read, std::slice::from_ref(&root), now)?;
+            let previous = self.graph.get_list_revision(self.graph.get_root(), 3);
+            let Some(event) = lists.get(&root) else {
+                return Ok(previous.is_none());
+            };
+            if previous.is_none_or(|head| head.id != event.id.to_hex()) {
+                let keys = public_keys(event);
+                // Dropping a direct follow also removes its entire outgoing
+                // list from our two-hop neighborhood. A pure addition only
+                // needs its new contacts' lists alongside this commit batch.
+                if self.following.iter().any(|key| !keys.contains(key)) {
+                    return Ok(false);
+                }
+                let clipped = keys.len() > MAX_OBSERVED_FRONTIER;
+                let following: Vec<_> = keys.into_iter().take(MAX_OBSERVED_FRONTIER).collect();
+                let Some(update) =
+                    apply_list(&mut self.graph, event, following.iter().copied(), clipped)
+                else {
+                    return Ok(rebuilding);
+                };
+                if update.removed != 0 || self.inserted_edges + update.added > MAX_AGGREGATE_EDGES {
+                    return Ok(false);
+                }
+                self.inserted_edges += update.added;
+                self.note_expiration(event, now);
+                if update.added > 0 {
+                    for &key in &following {
+                        if self.following.binary_search(&key).is_err() {
+                            self.discover.neighborhood.insert(key, Connection::DIRECT);
+                            affected.insert(key);
+                        }
+                    }
+                    self.discover.moderation_revision = None;
+                }
+                self.following = following;
+            }
+        }
+        let affected = affected
             .into_iter()
-            .map(|public_key| DiscoveryCandidate {
-                followed_by_connections: self.graph.get_followers_by_user(&public_key).len() as u32,
-                public_key,
-                distance: 2,
-            })
+            .map(|key| Coordinate::new(Kind::ContactList, key))
+            .collect::<Vec<_>>();
+        for batch in affected.chunks(GRAPH_BATCH) {
+            operation.check()?;
+            let lists = active_lists(read, batch, now)?;
+            for coordinate in batch {
+                let author = coordinate.public_key.to_hex();
+                let previous = self.graph.get_list_revision(&author, 3);
+                let Some(event) = lists.get(coordinate) else {
+                    if previous.is_some() {
+                        return Ok(false);
+                    }
+                    continue;
+                };
+                if previous
+                    .as_ref()
+                    .is_some_and(|head| head.id == event.id.to_hex())
+                {
+                    continue;
+                }
+                let remaining = MAX_AGGREGATE_EDGES - self.inserted_edges;
+                if remaining == 0 {
+                    if !rebuilding {
+                        return Ok(false);
+                    }
+                    self.clipped_lists += 1;
+                    self.discover.frontier_truncated = true;
+                    return Ok(true);
+                }
+                let keys = public_keys(event);
+                if !rebuilding && keys.len().min(MAX_EXPANSION_EDGES) > remaining {
+                    return Ok(false);
+                }
+                let limit = MAX_EXPANSION_EDGES.min(remaining);
+                let clipped = keys.len() > limit;
+                let original = previous
+                    .as_ref()
+                    .map(|_| self.graph.get_followed_by_user(&author));
+                let Some(update) = apply_list(
+                    &mut self.graph,
+                    event,
+                    keys.iter().take(limit).copied(),
+                    clipped,
+                ) else {
+                    if rebuilding {
+                        continue;
+                    }
+                    return Ok(false);
+                };
+                if !update.replaced_existing {
+                    self.observed_lists += 1;
+                }
+                if previous.is_some_and(|head| !head.complete) {
+                    self.clipped_lists -= 1;
+                }
+                self.clipped_lists += usize::from(clipped);
+                self.inserted_edges += update.added;
+                self.note_expiration(event, now);
+                if update.added == 0 && update.removed == 0 {
+                    continue;
+                }
+                self.discover.moderation_revision = None;
+                if update.removed != 0 {
+                    for old in original.into_iter().flatten() {
+                        if self.graph.get_raw_follow_distance(&old) > 2
+                            && let Ok(key) = PublicKey::from_hex(&old)
+                        {
+                            self.discover.neighborhood.remove(&key);
+                        }
+                    }
+                }
+                for key in keys.into_iter().take(limit) {
+                    self.discover
+                        .neighborhood
+                        .entry(key)
+                        .or_insert(Connection::INDIRECT);
+                }
+            }
+        }
+        let root = self.graph.get_list_revision(self.graph.get_root(), 3);
+        self.discover.frontier_truncated =
+            self.clipped_lists > 0 || root.as_ref().is_some_and(|head| !head.complete);
+        self.discover.coverage_complete = root.is_some()
+            && !self.discover.frontier_truncated
+            && self.observed_lists == self.following.len();
+        Ok(true)
+    }
+
+    fn note_expiration(&mut self, event: &Event, now: nostr::prelude::Timestamp) {
+        self.graph_expiration = self
+            .graph_expiration
+            .into_iter()
+            .chain(time::expiration_cutoff(event.tags.expiration(), now))
+            .min();
+    }
+
+    fn rank_discover(
+        &mut self,
+        moderation: &crate::moderation::Moderation,
+        operation: &Operation,
+    ) -> Result<(), SocialError> {
+        let (allowed, hidden): (Vec<_>, Vec<_>) = self
+            .following
+            .iter()
+            .copied()
+            .partition(|key| moderation.discovery_allowed(*key));
+        let blocked: Vec<_> = hidden.iter().map(|key| key.to_hex()).collect();
+        // A muted contact is still a real follow. It must not delegate its
+        // influence to recommendations or become a relay discovery input.
+        let snapshot = create_ranking_snapshot_with_policy(
+            &self.graph,
+            RankingLimits {
+                max_nodes: MAX_AGGREGATE_EDGES + 1,
+                max_edges: MAX_AGGREGATE_EDGES,
+            },
+            PropagationPolicy::default(),
+            &blocked,
+        )
+        .map_err(|_| SocialError::PublicStorage)?;
+        operation.check()?;
+        let ranks = calculate_page_rank(&snapshot, PageRankOptions::default())
+            .map_err(|_| SocialError::PublicStorage)?;
+        let mut paths = vec![0u32; snapshot.node_count()];
+        for &direct in snapshot.outgoing(0).unwrap_or_default() {
+            for &target in snapshot.outgoing(direct as usize).unwrap_or_default() {
+                paths[target as usize] += 1;
+            }
+        }
+        let mut strongest = Vec::with_capacity(MAX_DISCOVER * 2);
+        for node in self.discover.neighborhood.values_mut() {
+            *node = match node {
+                Connection::Viewer => Connection::Viewer,
+                Connection::Direct { .. } => Connection::DIRECT,
+                Connection::Indirect { .. } => Connection::INDIRECT,
+            };
+        }
+        for (index, key) in snapshot.keys().enumerate() {
+            if index % 1024 == 0 {
+                operation.check()?;
+            }
+            if index == 0 {
+                continue;
+            }
+            let key = PublicKey::from_hex(key).map_err(|_| SocialError::PublicStorage)?;
+            if !moderation.discovery_allowed(key) {
+                continue;
+            }
+            let Some(node) = self.discover.neighborhood.get_mut(&key) else {
+                continue;
+            };
+            if let Connection::Direct { mutual } = node {
+                *mutual = snapshot
+                    .outgoing(index)
+                    .is_some_and(|targets| targets.contains(&0));
+            } else if paths[index] != 0 {
+                let rank = ranks.scores()[index];
+                // Normalize by direct influence so accounts of different
+                // sizes share the same bounded graph contribution.
+                *node = Connection::Indirect {
+                    paths: paths[index],
+                    rank: rank / (ranks.stats.direct_seed + rank),
+                };
+                strongest.push(RankedAuthor {
+                    key,
+                    paths: paths[index],
+                    rank,
+                });
+                // Keep working memory bounded even on the widest frontier.
+                if strongest.len() == MAX_DISCOVER * 2 {
+                    strongest.select_nth_unstable_by(MAX_DISCOVER, RankedAuthor::compare);
+                    strongest.truncate(MAX_DISCOVER);
+                }
+            }
+        }
+        strongest.sort_unstable_by(RankedAuthor::compare);
+        strongest.truncate(MAX_DISCOVER);
+        self.discover.candidates = strongest
+            .into_iter()
+            .map(|candidate| candidate.key)
             .collect();
-        candidate_order(candidates, |key| {
-            PublicKey::from_hex(key)
-                .ok()
-                .is_some_and(|author| moderation.discovery_allowed(author))
-        })
+        self.discover.allowed_frontier = allowed;
+        Ok(())
     }
 
     pub(crate) fn discover(
         &mut self,
-        read: &ReadView<'_>,
-        revision: (u64, u64),
-        viewer: PublicKey,
         moderation_revision: u64,
         moderation: &crate::moderation::Moderation,
         operation: &Operation,
     ) -> Result<&Discover, SocialError> {
-        self.refresh(read, revision, viewer, operation)?;
         if !moderation.ready() {
             return Err(SocialError::ModerationUnavailable);
         }
-        let wall_clock = time::now();
-        let rotation = wall_clock.as_second() / FRONTIER_WINDOW_SECONDS;
-        let key = DiscoverCacheKey {
-            graph_revision: revision,
-            moderation_revision,
-            rotation,
-            graph_expiration: self.graph_expiration,
-        };
-        if self.discover.cache_key == Some(key) {
-            return Ok(&self.discover);
+        if self.discover.moderation_revision != Some(moderation_revision) {
+            self.rank_discover(moderation, operation)?;
+            self.discover.moderation_revision = Some(moderation_revision);
+            self.discover.rotation = None;
         }
-        let following = self.direct_followees();
+        let following = &self.discover.allowed_frontier;
         let slices = following.len().div_ceil(MAX_FRONTIER);
-        let offset = (rotation as usize % slices.max(1)) * MAX_FRONTIER;
-        let frontier = &following[offset..(offset + MAX_FRONTIER).min(following.len())];
-        self.discover.inputs = vec![
-            Filter::new().kind(Kind::ContactList).author(viewer),
-            Filter::new().kind(Kind::MuteList).author(viewer),
-        ];
-        self.discover
-            .inputs
-            .extend(frontier.chunks(GRAPH_BATCH).map(|keys| {
-                Filter::new()
-                    .kind(Kind::ContactList)
-                    .authors(keys.iter().copied())
-            }));
-        self.discover.candidates = self.rank_discover(moderation);
-        let followers: BTreeSet<_> = self
-            .graph
-            .get_followers_by_user(&viewer.to_hex())
-            .into_iter()
-            .collect();
-        self.discover.relationship_strength = following
-            .iter()
-            .filter(|author| followers.contains(&author.to_hex()))
-            .map(|author| (*author, 0.55))
-            .chain(self.discover.candidates.iter().filter_map(|candidate| {
-                let author = PublicKey::from_hex(&candidate.public_key).ok()?;
-                let paths = f64::from(candidate.followed_by_connections.saturating_sub(1));
-                Some((author, 0.55 * paths / (2.0 + paths)))
-            }))
-            .collect();
-        let mut authors: BTreeSet<_> = frontier
-            .iter()
-            .copied()
-            .filter(|author| moderation.discovery_allowed(*author))
-            .collect();
-        authors.extend(
+        let rotation = time::now().as_second() / FRONTIER_WINDOW_SECONDS;
+        if self.discover.rotation != Some(rotation) {
+            let offset = (rotation as usize % slices.max(1)) * MAX_FRONTIER;
+            let frontier = &following[offset..(offset + MAX_FRONTIER).min(following.len())];
+            self.discover.inputs = vec![
+                Filter::new().kind(Kind::ContactList).author(self.viewer),
+                Filter::new().kind(Kind::MuteList).author(self.viewer),
+            ];
             self.discover
-                .candidates
+                .inputs
+                .extend(frontier.chunks(GRAPH_BATCH).map(|keys| {
+                    Filter::new()
+                        .kind(Kind::ContactList)
+                        .authors(keys.iter().copied())
+                }));
+            self.discover.authors = frontier
                 .iter()
-                .filter_map(|candidate| PublicKey::from_hex(&candidate.public_key).ok()),
-        );
-        self.discover.authors = authors.into_iter().collect();
-        let graph_expiration = self.graph_expiration;
+                .copied()
+                .chain(self.discover.candidates.iter().copied())
+                .collect();
+            self.discover.rotation = Some(rotation);
+        }
         let rotation_expiration = (slices > 1)
             .then(|| jiff::Timestamp::from_second((rotation + 1) * FRONTIER_WINDOW_SECONDS).ok())
             .flatten();
-        self.discover.next_expiration = graph_expiration
+        self.discover.next_expiration = self
+            .graph_expiration
             .into_iter()
             .chain(rotation_expiration)
             .min();
-        self.discover.cache_key = Some(key);
         Ok(&self.discover)
+    }
+
+    fn complete_follows(&self, author: &str) -> bool {
+        self.graph
+            .get_list_revision(author, 3)
+            .is_some_and(|head| head.complete)
+    }
+
+    // A complete cached head already passed withdrawal, expiry and NIP-01
+    // selection. For clipped or unexpanded lists, consult the signed record.
+    fn following(
+        &self,
+        read: &ReadView<'_>,
+        author: PublicKey,
+    ) -> Result<Option<Vec<String>>, SocialError> {
+        let hex = author.to_hex();
+        if self.complete_follows(&hex) {
+            return Ok(Some(self.graph.get_followed_by_user(&hex)));
+        }
+        let coordinate = Coordinate::new(Kind::ContactList, author);
+        let heads = active_lists(
+            read,
+            std::slice::from_ref(&coordinate),
+            time::to_nostr(time::now()),
+        )?;
+        Ok(heads.get(&coordinate).map(|event| {
+            public_keys(event)
+                .into_iter()
+                .map(|key| key.to_hex())
+                .collect()
+        }))
     }
 
     pub(crate) fn relationship(
@@ -431,26 +691,37 @@ impl GraphCache {
         let target = key.to_hex();
         let root = self.graph.get_root();
         let now = time::to_nostr(time::now());
-        let their_follows = Coordinate::new(Kind::ContactList, key);
         let public_mutes = Coordinate::new(Kind::MuteList, viewer);
-        let lists = active_lists(read, &[their_follows.clone(), public_mutes.clone()], now)?;
-        let followed_by = lists
-            .get(&their_follows)
-            .map(|event| event.tags.public_keys().any(|key| key == viewer));
-        let connections = self.connection_sets(read, key, excluded_authors, operation)?;
-        let following_count = u32::try_from(connections.following.len()).unwrap_or(u32::MAX);
-        let followers_count = u32::try_from(connections.followers.len()).unwrap_or(u32::MAX);
-        let mutual_connections = u32::try_from(connections.shared.len()).unwrap_or(u32::MAX);
+        let lists = active_lists(read, std::slice::from_ref(&public_mutes), now)?;
+        let following = self.following(read, key)?;
+        let followed_by = following
+            .as_ref()
+            .map(|authors| authors.iter().any(|author| author == root));
+        let following_count = following
+            .into_iter()
+            .flatten()
+            .filter(|author| excluded_authors.is_none_or(|excluded| !excluded.contains(author)))
+            .count() as u32;
+        let (followers, _) = self.followers(read, key, excluded_authors, operation)?;
+        let followers_count = followers.len() as u32;
+        let mutual_connections = followers
+            .iter()
+            .filter(|key| self.graph.is_following(root, key))
+            .count() as u32;
         Ok(GraphRelationship {
-            follows: self
-                .graph
-                .get_list_revision(root, 3)
-                .map(|_| self.graph.is_following(root, &target)),
+            follows: self.graph.get_list_revision(root, 3).and_then(|head| {
+                let follows = self.graph.is_following(root, &target);
+                (head.complete || follows).then_some(follows)
+            }),
             followed_by,
             publicly_muted: lists
                 .get(&public_mutes)
                 .map(|event| event.tags.public_keys().any(|muted| muted == key)),
-            distance: self.discover.distances.get(&key).copied(),
+            distance: self
+                .discover
+                .neighborhood
+                .get(&key)
+                .map(Connection::distance),
             mutual_connections,
             following_count,
             followers_count,
@@ -466,20 +737,54 @@ impl GraphCache {
         query: ConnectionQuery<'_>,
         operation: &Operation,
     ) -> Result<GraphConnections, SocialError> {
-        let sets = self.connection_sets(read, query.target, query.excluded_authors, operation)?;
+        let following = || -> Result<_, SocialError> {
+            let authors = self.following(read, query.target)?;
+            let incomplete = authors.is_none();
+            let keys: BTreeSet<_> = authors
+                .into_iter()
+                .flatten()
+                .filter(|key| {
+                    query
+                        .excluded_authors
+                        .is_none_or(|excluded| !excluded.contains(key))
+                })
+                .collect();
+            Ok((keys, incomplete))
+        };
         let (result, limited) = match query.direction {
-            GraphDirection::Following => (&sets.following, sets.following_limited),
-            GraphDirection::Followers => (&sets.followers, sets.followers_limited),
-            GraphDirection::Shared => (&sets.shared, sets.followers_limited),
-            GraphDirection::Mutuals => (
-                &sets.mutuals,
-                sets.following_limited || sets.followers_limited,
-            ),
+            GraphDirection::Following => following()?,
+            GraphDirection::Shared if !self.discover.frontier_truncated => {
+                let keys = self
+                    .graph
+                    .get_followers_by_user(&query.target.to_hex())
+                    .into_iter()
+                    .filter(|key| {
+                        self.graph.is_following(self.graph.get_root(), key)
+                            && query
+                                .excluded_authors
+                                .is_none_or(|excluded| !excluded.contains(key))
+                    })
+                    .collect();
+                (keys, !self.discover.coverage_complete)
+            }
+            direction => {
+                let (mut keys, mut limited) =
+                    self.followers(read, query.target, query.excluded_authors, operation)?;
+                if matches!(direction, GraphDirection::Shared) {
+                    keys.retain(|key| self.graph.is_following(self.graph.get_root(), key));
+                } else if matches!(direction, GraphDirection::Mutuals) {
+                    let (outgoing, incomplete) = following()?;
+                    keys.retain(|key| outgoing.contains(key));
+                    limited |= incomplete;
+                }
+                (keys, limited)
+            }
         };
         let observed_total = u32::try_from(result.len()).unwrap_or(u32::MAX);
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = query.after.map_or(Unbounded, Excluded);
         let mut public_keys = result
-            .iter()
-            .filter(|key| query.after.is_none_or(|after| key.as_str() > after))
+            .range::<str, _>((start, Unbounded))
             .take(query.limit + 1)
             .cloned()
             .collect::<Vec<_>>();
@@ -497,30 +802,15 @@ impl GraphCache {
         })
     }
 
-    fn connection_sets(
+    fn followers(
         &self,
         read: &ReadView<'_>,
         target: PublicKey,
         excluded_authors: Option<&BTreeSet<String>>,
         operation: &Operation,
-    ) -> Result<ConnectionSets, SocialError> {
+    ) -> Result<(BTreeSet<String>, bool), SocialError> {
         let target_hex = target.to_hex();
-        let root = self.graph.get_root();
         let now = time::to_nostr(time::now());
-        let following_events =
-            active_lists(read, &[Coordinate::new(Kind::ContactList, target)], now)?;
-        let following_limited = following_events.is_empty();
-        let mut following: BTreeSet<String> = following_events
-            .values()
-            .next()
-            .map(|event| {
-                public_keys(event)
-                    .into_iter()
-                    .map(|key| key.to_hex())
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let filter = native_filter(&Filter::new().kind(Kind::ContactList).pubkey(target))?;
         let candidates = read
             .db
@@ -536,13 +826,17 @@ impl GraphCache {
             .take(MAX_REVERSE_EVENTS)
             .filter_map(|row| PublicKey::from_slice(row.note.pubkey()).ok())
             .filter(|key| *key != target)
+            .filter(|key| {
+                let hex = key.to_hex();
+                !self.complete_follows(&hex)
+                    && excluded_authors.is_none_or(|excluded| !excluded.contains(&hex))
+            })
             .collect();
         let mut followers: BTreeSet<String> = self
             .graph
             .get_followers_by_user(&target_hex)
             .into_iter()
             .collect();
-        let mut inverse = SocialGraph::new(&target_hex);
         // A historical list can contain #p after its author's replacement removed the edge.
         for chunk in candidate_keys
             .into_iter()
@@ -556,30 +850,15 @@ impl GraphCache {
                 .collect();
             for event in active_lists(read, &coords, now)?
                 .values()
-                .filter(|event| public_keys(event).contains(&target))
+                .filter(|event| event.tags.public_keys().any(|key| key == target))
             {
-                add_list(&mut inverse, event, [target]);
+                followers.insert(event.pubkey.to_hex());
             }
         }
-        followers.extend(inverse.get_followers_by_user(&target_hex));
         if let Some(excluded) = excluded_authors {
-            following.retain(|key| !excluded.contains(key));
             followers.retain(|key| !excluded.contains(key));
         }
-        let shared = followers
-            .iter()
-            .filter(|key| self.graph.is_following(root, key))
-            .cloned()
-            .collect();
-        let mutuals = following.intersection(&followers).cloned().collect();
-        Ok(ConnectionSets {
-            following,
-            followers,
-            shared,
-            mutuals,
-            following_limited,
-            followers_limited,
-        })
+        Ok((followers, followers_limited))
     }
 }
 
@@ -590,21 +869,24 @@ pub(crate) fn read_graph<'a>(
     operation: &Operation,
 ) -> Result<(ReadView<'a>, &'a GraphCache), SocialError> {
     let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
-    // A write that races this snapshot must leave a newer revision for the next reader.
-    let revision = (store.cache_epoch(), public.graph_revision());
-    let read = ReadView::new(&public.db, &store.private, viewer, allow_loopback)?;
-    store.graph.refresh(&read, revision, viewer, operation)?;
+    debug_assert_eq!(store.viewer, viewer);
+    let (read, _) = store.graph.read(
+        public,
+        &store.private,
+        store.cache_epoch(),
+        allow_loopback,
+        operation,
+    )?;
     Ok((read, &store.graph))
 }
 
 impl AccountStore {
     /// Refreshes the cached graph before a consumer reads graph-derived policy.
     pub(crate) fn refresh_graph(&mut self, operation: &Operation) -> Result<(), SocialError> {
-        let viewer = self.viewer;
         let public = self.public.as_ref().ok_or(SocialError::PublicStorage)?;
-        let revision = (self.cache_epoch(), public.graph_revision());
-        let read = ReadView::new(&public.db, &self.private, viewer, false)?;
-        self.graph.refresh(&read, revision, viewer, operation)
+        self.graph
+            .read(public, &self.private, self.cache_epoch(), false, operation)?;
+        Ok(())
     }
 }
 
@@ -677,35 +959,38 @@ impl SocialSession {
         .await
     }
 
-    /// Second-degree authors ranked by the number of the viewer's follows who follow each author.
+    /// Eligible second-degree authors ranked by personalized PageRank in the verified neighborhood.
     pub async fn discover_candidates(
         self: Arc<Self>,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<DiscoveryCandidates, SocialError> {
         self.run(cancellation, |session, operation, _| async move {
             session.ensure_blocks(&operation).await?;
-            let viewer = parse_account(&session.account)?;
             session
                 .with_store(&operation, |store| {
                     let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
-                    let revision = (store.cache_epoch(), public.graph_revision());
-                    let read = ReadView::new(
-                        &public.db,
+                    store.graph.read(
+                        public,
                         &store.private,
-                        viewer,
+                        store.cache_epoch(),
                         session.options.allow_loopback_relay,
-                    )?
-                    .with_state(&store.moderation, &store.lists);
+                        &operation,
+                    )?;
                     let graph = store.graph.discover(
-                        &read,
-                        revision,
-                        viewer,
                         store.moderation_revision.load(Ordering::Acquire),
                         &store.moderation,
                         &operation,
                     )?;
                     Ok(DiscoveryCandidates {
-                        candidates: graph.candidates.clone(),
+                        candidates: graph
+                            .candidates
+                            .iter()
+                            .map(|key| DiscoveryCandidate {
+                                public_key: key.to_hex(),
+                                distance: 2,
+                                followed_by_connections: graph.neighborhood[key].paths(),
+                            })
+                            .collect(),
                         frontier_truncated: graph.frontier_truncated,
                         coverage_complete: graph.coverage_complete,
                     })
@@ -770,25 +1055,21 @@ impl SocialSession {
             session
                 .with_store(&operation, |store| {
                     let public = store.public.as_ref().ok_or(SocialError::PublicStorage)?;
-                    let revision = (store.cache_epoch(), public.graph_revision());
-                    let read = ReadView::new(
-                        &public.db,
+                    let (read, _) = store.graph.read(
+                        public,
                         &store.private,
-                        viewer,
+                        store.cache_epoch(),
                         session.options.allow_loopback_relay,
-                    )?
-                    .with_state(&store.moderation, &store.lists);
+                        &operation,
+                    )?;
                     let discover = store.graph.discover(
-                        &read,
-                        revision,
-                        viewer,
                         store.moderation_revision.load(Ordering::Acquire),
                         &store.moderation,
                         &operation,
                     )?;
                     let read = read
-                        .with_distances(Some(&discover.distances))
-                        .with_relationship_strength(&discover.relationship_strength)
+                        .with_state(&store.moderation, &store.lists)
+                        .with_neighborhood(Some(&discover.neighborhood))
                         .with_discover_engagement(store.discover_engagement.borrow().level);
                     let query =
                         crate::feed::Source::Discover.query(&read, viewer, Some(discover))?;
@@ -807,24 +1088,10 @@ impl SocialSession {
                     )?;
                     let ranked = crate::recommend::rank(&read, rows, &interests, 48, &operation)?;
                     let suggestions = crate::recommend::suggestions(&read, &ranked)?;
-                    let mut authors = suggestions.authors;
-                    for key in discover.authors.iter().filter(|_| interests.enabled()) {
-                        if authors.len() == 24 {
-                            break;
-                        }
-                        if !authors.contains(key) {
-                            authors.push(*key);
-                        }
-                    }
                     let frontier_truncated = discover.frontier_truncated;
                     let coverage_complete = discover.coverage_complete;
-                    let coordinates = authors
-                        .into_iter()
-                        .filter(|author| {
-                            *author != viewer
-                                && (!interests.enabled()
-                                    || read.social_distance(*author) != Some(1))
-                        })
+                    let coordinates = discover
+                        .suggest_people(suggestions.authors, interests.enabled())
                         .map(|author| Coordinate::new(Kind::Metadata, author))
                         .collect::<Vec<_>>();
                     let profiles = active_lists(
@@ -842,12 +1109,9 @@ impl SocialSession {
                                 ),
                                 distance: read.social_distance(coordinate.public_key),
                                 followed_by_connections: discover
-                                    .candidates
-                                    .iter()
-                                    .find(|candidate| {
-                                        coordinate.public_key.to_hex() == candidate.public_key
-                                    })
-                                    .map_or(0, |candidate| candidate.followed_by_connections),
+                                    .neighborhood
+                                    .get(&coordinate.public_key)
+                                    .map_or(0, Connection::paths),
                             })
                             .collect(),
                         topics: suggestions.topics,
@@ -863,83 +1127,4 @@ impl SocialSession {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
-
-    #[test]
-    fn graph_list_edge_limit_reports_truncated_observation() {
-        let author = Keys::generate();
-        let first = Keys::generate();
-        let second = Keys::generate();
-        let event = EventBuilder::new(Kind::ContactList, "")
-            .tag(Tag::public_key(first.public_key()))
-            .tag(Tag::public_key(second.public_key()))
-            .finalize(&author)
-            .unwrap();
-        let mut graph = SocialGraph::new(&author.public_key().to_hex());
-
-        let (added, truncated) = add_bounded_list(&mut graph, &event, 1);
-
-        assert_eq!(added, 1);
-        assert!(truncated);
-    }
-
-    #[test]
-    fn public_mutes_do_not_remove_graph_evidence() {
-        let viewer = Keys::generate();
-        let followed: Vec<_> = (0..100).map(|_| Keys::generate()).collect();
-        let muted = followed[0].public_key();
-        let mut graph = GraphCache::new(&viewer.public_key().to_hex());
-        for event in [
-            EventBuilder::new(Kind::ContactList, "")
-                .tags(
-                    followed
-                        .iter()
-                        .map(|keys| Tag::public_key(keys.public_key())),
-                )
-                .finalize(&viewer)
-                .unwrap(),
-            EventBuilder::new(Kind::MuteList, "")
-                .tag(Tag::public_key(muted))
-                .finalize(&viewer)
-                .unwrap(),
-        ] {
-            add_bounded_list(&mut graph.graph, &event, MAX_OBSERVED_FRONTIER);
-        }
-        let authors = graph.direct_followees();
-        assert_eq!(authors.len(), followed.len());
-        assert!(authors.contains(&muted));
-    }
-
-    #[test]
-    fn muted_candidates_are_removed_before_sorting_and_limiting() {
-        let keys: Vec<_> = (0..MAX_DISCOVER + 1)
-            .map(|_| Keys::generate().public_key())
-            .collect();
-        let muted = keys[0];
-        let candidates = keys
-            .iter()
-            .enumerate()
-            .map(|(index, key)| DiscoveryCandidate {
-                public_key: key.to_hex(),
-                distance: 2,
-                followed_by_connections: if index == 0 { 100 } else { 10 },
-            })
-            .collect();
-
-        let selected = candidate_order(candidates, |author| author != muted.to_hex());
-
-        assert_eq!(selected.len(), MAX_DISCOVER);
-        assert!(
-            selected
-                .iter()
-                .all(|candidate| candidate.public_key != muted.to_hex())
-        );
-        assert!(
-            selected
-                .iter()
-                .any(|candidate| candidate.public_key == keys[MAX_DISCOVER].to_hex())
-        );
-    }
-}
+mod tests;

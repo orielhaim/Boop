@@ -5,10 +5,11 @@ import { Directory, File, Paths } from "expo-file-system";
 import { Image } from "expo-image";
 import type { MediaSdk } from "../media";
 import { localMediaUri } from "../media/open-local-attachment";
-import { sendOnAttachmentServers } from "./media-send";
-import { marmot, type MarmotUpload } from "./native";
+import { mediaUploadArguments, sendOnAttachmentServers } from "./media-send";
+import { marmot, type MarmotUpload, type MarmotOutbox } from "./native";
 import { videoFile } from "../video/types";
 import type { StagedOutgoingFile } from "./outgoing-types";
+import { messagingMetric } from "../messaging/diagnostics";
 
 const uuidPattern =
   /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu;
@@ -48,11 +49,12 @@ function stagedPath(account: string, token: string, index: number) {
 
 function sourcePath(path: string) {
   const source = new File(localMediaUri(path));
-  if (!source.exists || !Number.isSafeInteger(source.size) || source.size <= 0)
+  const size = source.size;
+  if (!Number.isSafeInteger(size) || size <= 0)
     throw new Error("InvalidMediaPath");
   return {
     path: decodeURIComponent(source.uri.slice("file://".length)),
-    size: source.size,
+    size,
   };
 }
 
@@ -91,11 +93,15 @@ async function prepareOutgoingFile(
       poster?.uri ?? localMediaUri(file.path),
       { maxWidth: 144, maxHeight: 144 },
     );
-    checkOperation(signal, allowed);
-    return {
-      ...prepared,
-      thumbhash: await Image.generateThumbhashAsync(image),
-    };
+    try {
+      checkOperation(signal, allowed);
+      return {
+        ...prepared,
+        thumbhash: await Image.generateThumbhashAsync(image),
+      };
+    } finally {
+      image.release();
+    }
   } catch {
     checkOperation(signal, allowed);
     return prepared;
@@ -109,13 +115,13 @@ async function prepareOutgoingFile(
 }
 
 export async function stageOutgoingMedia({
-  account,
+  outbox,
   files,
   token,
   signal,
   allowed,
 }: {
-  account: string;
+  outbox: MarmotOutbox;
   files: readonly MarmotUpload[];
   token: string;
   signal: AbortSignal;
@@ -132,7 +138,7 @@ export async function stageOutgoingMedia({
     0,
   );
   if (batchBytes > 900 * 1024 * 1024) throw new Error("InvalidMediaPath");
-  const directory = operationDirectory(account, token);
+  const directory = operationDirectory(outbox.account, token);
   if (directory.exists) directory.delete();
   directory.create({ idempotent: true, intermediates: true });
 
@@ -145,10 +151,9 @@ export async function stageOutgoingMedia({
       const key = bytesToHex(keyBytes);
       keyBytes.fill(0);
       checkOperation(signal, allowed);
-      const size = await marmot.stageOutgoingFile(
-        account,
+      const size = await outbox.stageOutgoingFile(
         source.path,
-        stagedPath(account, token, index),
+        stagedPath(outbox.account, token, index),
         key,
         signal,
       );
@@ -180,7 +185,7 @@ export async function stageOutgoingMedia({
 
 export async function processOutgoingMedia({
   sdk,
-  account,
+  outbox,
   group,
   files,
   id,
@@ -190,10 +195,9 @@ export async function processOutgoingMedia({
   signal,
   allowed,
   progress,
-  mirrorFailed,
 }: {
   sdk: MediaSdk;
-  account: string;
+  outbox: MarmotOutbox;
   group: string;
   files: readonly StagedOutgoingFile[];
   id: string;
@@ -203,28 +207,24 @@ export async function processOutgoingMedia({
   signal: AbortSignal;
   allowed: () => boolean;
   progress: (fraction: number) => void;
-  mirrorFailed?: () => void;
 }) {
   checkOperation(signal, allowed);
   if (!files.length) throw new Error("InvalidMediaPath");
   const origins = () =>
     sdk.configured("attachment").map(({ origin }) => origin);
   const maxCiphertext = Math.max(...files.map(({ size }) => size + 16));
+  const uploads = mediaUploadArguments(files, (index) =>
+    stagedPath(outbox.account, id, index),
+  );
   const accepted = await sendOnAttachmentServers({
     origins: origins(),
     isEnabled: (origin) => allowed() && origins().includes(origin),
     signal,
     check: (origin) => sdk.check(origin, "attachment", signal, maxCiphertext),
     send: (origin) =>
-      marmot.sendQueuedMedia(
-        account,
+      outbox.sendQueuedMedia(
         group,
-        files.map((item, index) => ({
-          ...item.file,
-          path: stagedPath(account, id, index),
-          size: item.size,
-          key: item.key,
-        })),
+        uploads,
         caption,
         token,
         origin,
@@ -236,13 +236,14 @@ export async function processOutgoingMedia({
   if (accepted.blobs.length && !signal.aborted && allowed())
     void sdk
       .mirrorAttachments(accepted.blobs, signal, allowed)
+      .catch(() => false)
       .then((ok) => {
-        if (!ok && !signal.aborted && allowed()) mirrorFailed?.();
-      })
-      .catch(() => {
-        if (!signal.aborted && allowed()) mirrorFailed?.();
+        if (!ok && !signal.aborted && allowed())
+          messagingMetric("attachment-mirror-failed", {
+            count: accepted.blobs.length,
+          });
       });
-  return accepted;
+  return accepted.id;
 }
 
 export function removeOutgoingMedia(account: string, token: string) {

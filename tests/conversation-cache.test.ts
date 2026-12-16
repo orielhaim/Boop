@@ -308,6 +308,7 @@ describe("protected conversation cache", () => {
         ...message("two"),
         poll: {
           question: "Which route?",
+          participants: 2,
           multiple: false,
           open: true,
           selected: [],

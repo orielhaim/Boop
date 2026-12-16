@@ -434,13 +434,9 @@ pub(crate) fn rank_after(
                 }
             });
         let age = now.saturating_sub(event.created_at.as_secs()) as f64 / 3600.0;
-        let distance = read.social_distance(event.pubkey);
-        let graph = read.relationship_strength(event.pubkey)
-            + match distance {
-                Some(0 | 1) => 2.4,
-                Some(2) => 0.55,
-                _ => 0.0,
-            };
+        let graph = read
+            .connection(event.pubkey)
+            .map_or(0.0, |node| node.influence());
         let affinity = interests
             .affinity(event, &features.topics, now)
             .clamp(-3.0, 3.0);
@@ -785,7 +781,6 @@ pub(crate) fn suggestions(
             })
         })
         .collect();
-    authors.truncate(24);
     Ok(Suggestions {
         authors,
         topics,

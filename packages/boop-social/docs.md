@@ -33,6 +33,17 @@ The Phase 5 ranker scores eligible events using explicit relationships, decayed 
 
 The ranked sequence retains up to 8,192 event keys per Discover window. Up to 120 projected posts are materialized around the current browsing position. Recently visited pages are reconstructed from their keys and rechecked against current eligibility. Prepared unseen keys and the cache scan cursor are separate from the sequence. The cursor tracks the source scan rather than the time of the last displayed post. Window snapshots distinguish ready pages, searchable history, active preparation, unavailable coverage, and exhaustion. React Native uses scroll velocity and observed command latency to request pages before the edge and queues the latest page demand behind user actions.
 
+## Maintain the social graph
+
+The account's public NostrDB store supplies the verified, current kind 3 head for each author. Resolve equal timestamps by the signed event ID, check deletions and expiry, and pass only validated public follow edges to [nostr-social-graph 0.2.9](https://docs.rs/nostr-social-graph/0.2.9/nostr_social_graph/). The graph is a bounded, in-memory projection. It never becomes a second durable list store.
+
+- Subscribe to kinds 3, 5 and 10000. Capture the revision and drain commit notifications before opening the read transaction. Coalesce affected authors and resolve their latest heads in batches of 12. Use `handle_event_with_diff` and the library's list revisions to update affected edges. A cache reset, lost notifications, removal of a direct follow, missing previously observed list or elapsed expiry can require a full rebuild.
+- Keep at most 8,192 direct follows, 1,024 edges per expanded list and 65,536 cumulative insertions per graph build. The last bound includes churn because the graph interns identifiers. Mark clipped lists incomplete. Consult the signed record when a list cannot answer a relationship or connection query in full.
+- Distinguish observed relationships from discovery policy. Use a policy-filtered ranking snapshot and personalized PageRank for recommendations. Hidden contacts cannot pass influence to another account or feed the discovery relay query. Explicitly followed accounts still count as real relationships.
+- Rotate the discovery read through at most 48 eligible contacts every ten minutes. Keep at most 96 ranked candidates and filter contacts before applying the suggestion limit. Reuse cached paths and reciprocal follows across moderation, ranking and presentation.
+
+Run `cargo test --locked --lib graph::tests` for signed head replacement, clipping, withdrawal, expiry, moderation and cache invalidation cases.
+
 ## Protect account state
 
 The SDK keeps the public event cache separate from encrypted drafts, receipts, list state, notification state, and checkpoints. Active network windows compact the public cache near its size limit, reclaiming space from older cached events while retaining the account's signed events and withdrawal evidence. Use the cache maintenance APIs for explicit compaction or reset. If private storage fills up, discard unused drafts or release completed receipts to reclaim space without dropping pending work.
@@ -47,6 +58,12 @@ Use Rust 1.89 or newer and run these commands from the SDK directory.
 cargo fmt --check
 cargo clippy --locked --all-targets --features bindgen -- -D warnings
 cargo test --locked
+```
+
+The signed graph replay uses 256 direct follows with 64 edges each. It alternately adds and removes the only path to a target and checks both the relationship and the mutual count on every read. It measures the first relationship query after each committed edit and a second cached read. Compare the same test profile on the same host.
+
+```sh
+cargo test --locked --test network signed_contact_update_replay -- --ignored --nocapture --test-threads=1
 ```
 
 Run the cached Discover replay to compare implementations on the same host and

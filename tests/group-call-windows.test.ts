@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { createGroupCallWindows } from "../src/core/marmot/group-call-windows";
-import type { marmot } from "../src/core/marmot/native";
+import type { MarmotChats } from "../src/core/marmot/native";
 
-type Window = Awaited<ReturnType<typeof marmot.openGroupCall>>;
+type Window = Awaited<ReturnType<MarmotChats["openGroupCall"]>>;
 
 function fixture(generation: string) {
   let closes = 0;

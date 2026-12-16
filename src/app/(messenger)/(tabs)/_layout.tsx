@@ -49,7 +49,6 @@ import {
 } from "@/components/ui/tab-bar-insets";
 import { useAccountMarmotWindow } from "@/components/messages/marmot-window";
 import { useMarmotChatLists } from "@/components/messages/marmot-chat-lists";
-import { marmot } from "@/core/marmot/native";
 import { directionFor, namespaces, resolveLanguage } from "@/i18n";
 import { useFeatureNavigation, useLocal } from "@/services/local-context";
 import {
@@ -81,7 +80,7 @@ function DockNavigator() {
   const { t, i18n } = useTranslation(namespaces);
   const direction = directionFor(resolveLanguage(i18n.resolvedLanguage));
   const { colors, reduceMotion, theme } = useTheme();
-  const { features, identity, initialProfile } = useLocal();
+  const { features, identity, initialProfile, marmotChats } = useLocal();
   const {
     name: accountName,
     photo,
@@ -96,7 +95,7 @@ function DockNavigator() {
   const chatsCanShowFab =
     chatsVisible && Boolean(inbox.snapshot) && !inboxEmpty;
   const { snapshot } = useAccountMarmotWindow(
-    marmot.openAttention,
+    marmotChats.openAttention,
     chatsEnabled,
   );
   const unread = snapshot?.count ?? 0;

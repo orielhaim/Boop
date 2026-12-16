@@ -1,5 +1,5 @@
 import { Directory, File, Paths } from "expo-file-system";
-import { marmot } from "@/core/marmot/native";
+import type { MarmotMedia, MarmotChats } from "@/core/marmot/native";
 import type { DownloadManager } from "@/core/downloads/manager";
 import type { DownloadFile } from "@/core/downloads/transport";
 import { sourceId } from "@/core/downloads/types";
@@ -27,6 +27,8 @@ export function isOwnedDeviceFileName(name: string) {
 export function createMediaSources<T extends MediaSource>({
   scope,
   downloads,
+  openConversation,
+  marmotMedia,
   ready,
   allowed,
   canDownload,
@@ -35,6 +37,11 @@ export function createMediaSources<T extends MediaSource>({
 }: {
   scope: string;
   downloads: DownloadManager;
+  marmotMedia: Pick<
+    MarmotMedia,
+    "openAttachment" | "releaseAttachment" | "retainedAttachmentBytes"
+  >;
+  openConversation: MarmotChats["openConversation"];
   ready(): boolean;
   allowed(track: T): boolean;
   canDownload(): boolean;
@@ -110,7 +117,8 @@ export function createMediaSources<T extends MediaSource>({
           const [group, message] = source.target;
           if (!ready()) throw new Error("MediaUnavailable");
           check();
-          const window = await marmot.openConversation(group, {
+          const window = await openConversation(group, {
+            signal: options.signal,
             target: message,
           });
           closeWindow = async () => {
@@ -142,13 +150,16 @@ export function createMediaSources<T extends MediaSource>({
             stopWindow();
             stopPrivacy();
           };
-          if ((await marmot.retainedAttachmentBytes(...source.target)) === null)
+          if (
+            (await marmotMedia.retainedAttachmentBytes(...source.target)) ===
+            null
+          )
             await download();
           check();
           if (!authorized()) throw new Error("MediaUnavailable");
-          const lease = await marmot.openAttachment(...source.target);
+          const lease = await marmotMedia.openAttachment(...source.target);
           if (!lease) throw new Error("MediaUnavailable");
-          releaseFile = () => marmot.releaseAttachment(lease.lease);
+          releaseFile = () => marmotMedia.releaseAttachment(lease.lease);
           if (!authorized()) throw new Error("MediaUnavailable");
           file = lease;
         } else {

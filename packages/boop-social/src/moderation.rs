@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use crate::graph::Neighborhood;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -430,7 +431,7 @@ impl Moderation {
     pub(crate) fn decision(
         &self,
         event: &Event,
-        distances: Option<&BTreeMap<PublicKey, u8>>,
+        distances: Option<&Neighborhood>,
     ) -> PostVisibility {
         self.decide(event, distances, false)
     }
@@ -438,7 +439,7 @@ impl Moderation {
     pub(crate) fn hidden_preview_allowed(
         &self,
         event: &Event,
-        distances: Option<&BTreeMap<PublicKey, u8>>,
+        distances: Option<&Neighborhood>,
     ) -> bool {
         self.local.events.contains(&event.id)
             && self.decide(event, distances, true) == PostVisibility::Visible
@@ -447,7 +448,7 @@ impl Moderation {
     fn decide(
         &self,
         event: &Event,
-        distances: Option<&BTreeMap<PublicKey, u8>>,
+        distances: Option<&Neighborhood>,
         reveal_local_hide: bool,
     ) -> PostVisibility {
         if !self.ready() {
@@ -465,7 +466,7 @@ impl Moderation {
         }
         if let Some(maximum) = self.max_social_distance() {
             match distances.and_then(|distances| distances.get(&event.pubkey)) {
-                Some(distance) if *distance > maximum => return PostVisibility::Filtered,
+                Some(node) if node.distance() > maximum => return PostVisibility::Filtered,
                 Some(_) => {}
                 None => return PostVisibility::DistanceUnavailable,
             }
@@ -1006,11 +1007,26 @@ mod tests {
             PostVisibility::DistanceUnavailable
         );
         assert_eq!(
-            moderation.decision(&event, Some(&BTreeMap::from([(author, 1)]))),
+            moderation.decision(
+                &event,
+                Some(&Neighborhood::from([(
+                    author,
+                    crate::graph::Connection::Direct { mutual: false }
+                )]))
+            ),
             PostVisibility::Visible
         );
         assert_eq!(
-            moderation.decision(&event, Some(&BTreeMap::from([(author, 2)]))),
+            moderation.decision(
+                &event,
+                Some(&Neighborhood::from([(
+                    author,
+                    crate::graph::Connection::Indirect {
+                        paths: 1,
+                        rank: 0.0
+                    }
+                )]))
+            ),
             PostVisibility::Filtered
         );
     }

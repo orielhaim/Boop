@@ -410,7 +410,7 @@ fn read_view(
     Ok(
         ReadView::new(&store.public()?.db, &store.private, viewer, allow_loopback)?
             .with_state(&store.moderation, &store.lists)
-            .with_distances(store.graph.distances()),
+            .with_neighborhood(store.graph.neighborhood()),
     )
 }
 

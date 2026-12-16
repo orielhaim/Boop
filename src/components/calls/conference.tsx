@@ -24,7 +24,6 @@ import {
 import type { VideoState } from "@/core/calling/video";
 import { GlassAvatar } from "@/components/glassyui/glass-avatar";
 import { useMarmotWindow } from "@/components/messages/marmot-window";
-import { marmot } from "@/core/marmot/native";
 import { useDirectorySearch } from "@/core/profiles/use-directory-search";
 import {
   useProjectedNames,
@@ -99,7 +98,7 @@ export function ConferenceSheet({
   activeVideo: VideoState | null;
 }) {
   const { t } = useTranslation(["calls", "common", "contacts", "video"]);
-  const { calling, identity, privacy } = useLocal();
+  const { calling, identity, privacy, marmotChats } = useLocal();
   const invitations = useStore(calling.store, (state) => state.invitations);
   const profile = useProjectedNames(
     open && mode !== "add" ? invitations.map(({ key }) => key) : [],
@@ -107,8 +106,8 @@ export function ConferenceSheet({
   const group = useStore(calling.store, (state) => state.call?.groupId);
   const [query, setQuery] = useState("");
   const watchRoster = useCallback(
-    () => marmot.openGroupRoster(group ?? ""),
-    [group],
+    () => marmotChats.openGroupRoster(group ?? ""),
+    [group, marmotChats],
   );
   const { snapshot } = useMarmotWindow(
     watchRoster,

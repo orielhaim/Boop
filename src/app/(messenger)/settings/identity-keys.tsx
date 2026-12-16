@@ -6,11 +6,11 @@ import { getDocumentAsync } from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
 import * as Authentication from "expo-local-authentication";
 import { useFocusEffect, useLocalSearchParams } from "expo-router";
-import * as ScreenCapture from "expo-screen-capture";
+import { protectSecrets } from "@/core/security/native-auth";
 import { shareAsync } from "expo-sharing";
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ActivityIndicator, AppState, Platform, View } from "react-native";
+import { ActivityIndicator, AppState, View } from "react-native";
 import { useDialog } from "@/components/ui/dialog";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import { Action, Ink, layout, Screen } from "@/components/ui/kit";
@@ -38,7 +38,6 @@ export default function IdentityKeys() {
   const { mode } = useLocalSearchParams<{ mode?: string }>();
   const exporting = mode === "export";
   const { identity, lock, isCurrent, replaceIdentity } = useLocal();
-  const protection = useId();
   const [protectedWindow, setProtectedWindow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
@@ -57,9 +56,11 @@ export default function IdentityKeys() {
   const working = useRef(false);
   useFocusEffect(
     useCallback(() => {
-      const token = ++focus.current;
-      let applied = false;
-      let blurApplied = false;
+      focus.current++;
+      const release = protectSecrets(
+        () => setProtectedWindow(true),
+        () => setStatus(t("security:screenProtectionFailed")),
+      );
       const clear = () => {
         setInput("");
         setPassword("");
@@ -73,31 +74,6 @@ export default function IdentityKeys() {
         importToken.current = undefined;
         setScan(false);
       };
-      const release = () => {
-        if (applied)
-          void ScreenCapture.allowScreenCaptureAsync(protection).catch(
-            () => undefined,
-          );
-        if (blurApplied && !lock.getState().enabled)
-          void ScreenCapture.disableAppSwitcherProtectionAsync().catch(
-            () => undefined,
-          );
-      };
-      void (async () => {
-        try {
-          await ScreenCapture.preventScreenCaptureAsync(protection);
-          applied = true;
-          if (Platform.OS === "ios" && !lock.getState().enabled) {
-            await ScreenCapture.enableAppSwitcherProtectionAsync(1);
-            blurApplied = true;
-          }
-          if (focus.current === token) setProtectedWindow(true);
-          else release();
-        } catch {
-          release();
-          if (focus.current === token) setStatus(t("security:backupFailed"));
-        }
-      })();
       const state = AppState.addEventListener("change", (next) => {
         if (next !== "active") clear();
       });
@@ -108,7 +84,7 @@ export default function IdentityKeys() {
         state.remove();
         release();
       };
-    }, [lock, protection, t]),
+    }, [t]),
   );
 
   async function perform(action: (live: () => boolean) => Promise<void>) {

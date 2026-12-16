@@ -161,12 +161,15 @@ export const deviceGroupMoveSchema = z.object({
   overriddenRejectionSlots: z.array(slotIdHex),
 });
 
-export const linkChatProgressSchema = z.object({
-  slotIdHex,
-  onNewDevice: z.boolean(),
-  total: z.number().int().nonnegative(),
-  remaining: z.number().int().nonnegative(),
-});
+export const linkChatProgressSchema = z
+  .object({
+    slotIdHex,
+    onNewDevice: z.boolean(),
+    total: z.number().int().nonnegative(),
+    remaining: z.number().int().nonnegative(),
+    closed: z.number().int().nonnegative(),
+  })
+  .refine(({ remaining, total }) => remaining <= total);
 
 export const deviceLinkSnapshotSchema = z.object({
   newDevice: newDeviceLinkStateSchema.nullable(),
@@ -228,24 +231,35 @@ export const chatHistoryImportSchema = z.object({
   ]),
 });
 
-export const accountDevicesActivationSchema = z.union([
-  z.object({ kind: z.literal("eligible") }),
-  z.object({ kind: z.literal("notAdmin") }),
-  z.object({ kind: z.literal("alreadyEnabled") }),
-  z.object({ kind: z.literal("legacyGroup") }),
-  z.object({ kind: z.literal("membersNeedUpdate") }),
-  z.object({ kind: z.literal("devicesNeedReplacement") }),
-  z.object({ kind: z.literal("deviceLimitExceeded") }),
-  futureKind([
-    "eligible",
-    "notAdmin",
-    "alreadyEnabled",
-    "legacyGroup",
-    "membersNeedUpdate",
-    "devicesNeedReplacement",
-    "deviceLimitExceeded",
-  ]),
+const activation = z.enum([
+  "eligible",
+  "notAdmin",
+  "alreadyEnabled",
+  "legacyGroup",
+  "membersNeedUpdate",
+  "devicesNeedReplacement",
+  "deviceLimitExceeded",
 ]);
+const deviceBlock = z.enum([
+  "needsUpdate",
+  "needsReplacement",
+  "deviceLimitExceeded",
+]);
+export const accountDevicesReadinessSchema = z.object({
+  activation,
+  ownAccount: deviceBlock.nullable(),
+  blockingAccounts: z.array(
+    z.object({
+      account: z.string().regex(/^[a-f0-9]{64}$/),
+      reason: deviceBlock,
+    }),
+  ),
+});
+export const closedChatSchema = z.object({
+  groupIdHex: groupId,
+  reason: z.enum(["accountDevicesOff", "chatRelays", "deviceLimitReached"]),
+  activation,
+});
 
 export type DeviceLinkSnapshot = z.infer<typeof deviceLinkSnapshotSchema>;
 export type LinkedDevice = z.infer<typeof linkedDeviceSchema>;
@@ -260,10 +274,20 @@ export const accountRecoveryStatusSchema = z.object({
       noticeId: z.string().regex(/^[a-f0-9]{48}$/),
       groupIdHex: groupId.nullable(),
       parkedAtMs: z.number().int().nonnegative().nullable(),
-      cause: z.string(),
+      cause: z.enum([
+        "deliveryLoss",
+        "notificationLoss",
+        "epochGap",
+        "incrementalHistory",
+        "explicitRepair",
+        "knownEvent",
+        "maintenanceBoundary",
+        "beforeRejoin",
+        "unprovenHistory",
+      ]),
     }),
   ),
 });
-export type AccountDevicesActivation = z.infer<
-  typeof accountDevicesActivationSchema
+export type AccountDevicesReadiness = z.infer<
+  typeof accountDevicesReadinessSchema
 >;

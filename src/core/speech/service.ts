@@ -1,8 +1,12 @@
 import { acceptedAttachments } from "@/core/marmot/message-projection";
-import { getPowerStateAsync, BatteryState } from "expo-battery";
 import { getNetworkStateAsync, NetworkStateType } from "expo-network";
 import { Linking, Platform } from "react-native";
-import { marmot, type MarmotMessage } from "@/core/marmot/native";
+import {
+  marmot,
+  type MarmotChats,
+  type MarmotMedia,
+  type MarmotMessage,
+} from "@/core/marmot/native";
 import type { Database } from "@/db";
 import { preference, setPreference } from "@/db/queries";
 import { speechStore } from "@/db/speech";
@@ -53,6 +57,8 @@ export function speechSource(
 }
 
 export function createVoiceTranscription({
+  groupAccess,
+  marmotMedia,
   db,
   account,
   appLocale,
@@ -63,6 +69,8 @@ export function createVoiceTranscription({
   hidden,
 }: {
   db: Database;
+  marmotMedia: MarmotMedia;
+  groupAccess: MarmotChats["groupAccess"];
   account: string;
   appLocale: () => string;
   active: () => boolean;
@@ -86,7 +94,6 @@ export function createVoiceTranscription({
   let mounted = false;
   let recording = false;
   let preparing = false;
-  let powerRevision = 0;
   let revision = 0;
   let admissionGeneration = 0;
   let lastSweep: Promise<void> | undefined;
@@ -132,7 +139,7 @@ export function createVoiceTranscription({
       (source.expiresAt !== null && source.expiresAt <= Date.now())
     )
       return false;
-    const bytes = await marmot.retainedAttachmentBytes(...source.target);
+    const bytes = await marmotMedia.retainedAttachmentBytes(...source.target);
     if (
       bytes == null ||
       !Number.isSafeInteger(bytes) ||
@@ -140,7 +147,7 @@ export function createVoiceTranscription({
       bytes > 100 * 1024 * 1024
     )
       return false;
-    const details = await marmot.groupAccess(group, true);
+    const details = await groupAccess(group, true);
     return (
       !blocked(source.sender) &&
       details.membership === "member" &&
@@ -162,13 +169,13 @@ export function createVoiceTranscription({
     canAccess: access,
     canRun,
     valid,
-    open: (source) => marmot.openAttachment(...source.target),
+    open: (source) => marmotMedia.openAttachment(...source.target),
     duration: async (lease) =>
       (await marmot.inspectMediaFile(lease.path, false, false)).duration,
     async release(lease) {
       for (let attempt = 0; ; attempt += 1) {
         try {
-          await marmot.releaseAttachment(lease);
+          await marmotMedia.releaseAttachment(lease);
           return;
         } catch (error) {
           if (attempt === 2) throw error;
@@ -198,7 +205,7 @@ export function createVoiceTranscription({
     if (wasAccessible && !accessible) {
       admissionGeneration += 1;
       if (retainedVoiceCursor)
-        void marmot.releaseAttachmentHistoryCursor(retainedVoiceCursor);
+        void marmotMedia.releaseAttachmentHistoryCursor(retainedVoiceCursor);
       retainedVoiceCursor = null;
       retainedVoiceSince = null;
     }
@@ -213,14 +220,10 @@ export function createVoiceTranscription({
     });
     return waitingCheck;
   }
-  async function power() {
-    const version = ++powerRevision;
-    const state = await getPowerStateAsync().catch(() => undefined);
-    if (!state || version !== powerRevision || !mounted) return;
-    charging =
-      state.batteryState === BatteryState.CHARGING ||
-      state.batteryState === BatteryState.FULL;
-    lowPower = state.lowPowerMode;
+  function power(connected: boolean, saving: boolean) {
+    if (charging === connected && lowPower === saving) return;
+    charging = connected;
+    lowPower = saving;
     sync();
   }
   async function install(
@@ -343,14 +346,14 @@ export function createVoiceTranscription({
               : sessionStarted,
           );
     discovering = (async () => {
-      const page = await marmot.recentVoiceNotes(
-        account,
+      const page = await marmotMedia.recentVoiceNotes(
         since,
         !(preferences.incoming && preferences.downloaded),
         cursor,
       );
       if (epoch !== admissionGeneration || !access()) {
-        if (page.next) void marmot.releaseAttachmentHistoryCursor(page.next);
+        if (page.next)
+          void marmotMedia.releaseAttachmentHistoryCursor(page.next);
         return;
       }
       retainedVoiceCursor = page.next ?? null;
@@ -365,10 +368,12 @@ export function createVoiceTranscription({
       .catch(() => {
         if (epoch === admissionGeneration) {
           if (retainedVoiceCursor)
-            void marmot.releaseAttachmentHistoryCursor(retainedVoiceCursor);
+            void marmotMedia.releaseAttachmentHistoryCursor(
+              retainedVoiceCursor,
+            );
           retainedVoiceCursor = null;
           retainedVoiceSince = null;
-          if (cursor) void marmot.releaseAttachmentHistoryCursor(cursor);
+          if (cursor) void marmotMedia.releaseAttachmentHistoryCursor(cursor);
         }
       })
       .finally(() => {
@@ -390,7 +395,7 @@ export function createVoiceTranscription({
       preferences = next;
       admissionGeneration += 1;
       if (retainedVoiceCursor)
-        void marmot.releaseAttachmentHistoryCursor(retainedVoiceCursor);
+        void marmotMedia.releaseAttachmentHistoryCursor(retainedVoiceCursor);
       retainedVoiceCursor = null;
       retainedVoiceSince = null;
       attemptedModel = undefined;
@@ -408,7 +413,6 @@ export function createVoiceTranscription({
     start() {
       mounted = true;
       sync();
-      void power();
       const interval = setInterval(() => {
         if (access()) {
           void reconcile();
@@ -421,7 +425,7 @@ export function createVoiceTranscription({
         languageRequest = undefined;
         admissionGeneration += 1;
         if (retainedVoiceCursor)
-          void marmot.releaseAttachmentHistoryCursor(retainedVoiceCursor);
+          void marmotMedia.releaseAttachmentHistoryCursor(retainedVoiceCursor);
         retainedVoiceCursor = null;
         retainedVoiceSince = null;
         clearInterval(interval);
@@ -513,7 +517,7 @@ export function createVoiceTranscription({
       if (clearing) return;
       admissionGeneration += 1;
       if (retainedVoiceCursor)
-        void marmot.releaseAttachmentHistoryCursor(retainedVoiceCursor);
+        void marmotMedia.releaseAttachmentHistoryCursor(retainedVoiceCursor);
       retainedVoiceCursor = null;
       retainedVoiceSince = null;
       languageRequest = undefined;

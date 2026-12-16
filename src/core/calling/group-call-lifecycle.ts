@@ -1,10 +1,6 @@
-import type { marmot } from "../marmot/native";
+import type { MarmotChats } from "../marmot/native";
 import type { createCallController } from "./controller";
-import {
-  groupCallAnnouncement,
-  groupCallRenewAfter,
-  groupCallKind,
-} from "./group-presence";
+import { groupCallAnnouncement, groupCallRenewAfter } from "./group-presence";
 
 export function attachGroupCallLifecycle({
   calling,
@@ -15,7 +11,7 @@ export function attachGroupCallLifecycle({
   calling: ReturnType<typeof createCallController>;
   localKey: string;
   ready: () => Promise<unknown>;
-  client: Pick<typeof marmot, "openGroupRoster" | "sendSpecial">;
+  client: Pick<MarmotChats, "openGroupRoster" | "announceGroupCall">;
 }) {
   let watching: string | undefined;
   let disposeWatch: (() => void) | undefined;
@@ -88,11 +84,9 @@ export function attachGroupCallLifecycle({
       const lobby = state.groupLobby?.callId === call;
       if (stopped || (members.length > 0 && !connected && !lobby)) return false;
       publicationTime = Math.max(Date.now(), publicationTime + 1);
-      await client.sendSpecial(
+      await client.announceGroupCall(
         group,
-        groupCallKind,
         groupCallAnnouncement(call, members, publicationTime, ended),
-        null,
       );
       return true;
     } catch {

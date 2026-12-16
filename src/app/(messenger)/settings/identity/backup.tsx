@@ -1,14 +1,10 @@
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { useFocusEffect } from "expo-router";
-import {
-  allowScreenCaptureAsync,
-  disableAppSwitcherProtectionAsync,
-  enableAppSwitcherProtectionAsync,
-  preventScreenCaptureAsync,
-} from "expo-screen-capture";
-import { useCallback, useId, useRef, useState } from "react";
+import { protectSecrets } from "@/core/security/native-auth";
+import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AppState, Platform } from "react-native";
+import { AppState, View } from "react-native";
+import { StyleSheet } from "react-native-unistyles";
 import { useDialog } from "@/components/ui/dialog";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import {
@@ -18,29 +14,36 @@ import {
 } from "@/components/ui/list-group";
 import { Action, Ink, Screen } from "@/components/ui/kit";
 import {
-  marmot,
   type MarmotBackupState,
   type MarmotRecoveryWords,
 } from "@/core/marmot/native";
+import { marmotErrorCode } from "@/core/marmot/errors";
 import { namespaces } from "@/i18n";
 import { useLocal } from "@/services/local-context";
 
 export default function MarmotBackups() {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { identity, lock, marmotSession } = useLocal();
-  const id = useId();
+  const { backups, lock, marmotSession } = useLocal();
   const [state, setState] = useState<MarmotBackupState>();
-  const [setup, setSetup] = useState<MarmotRecoveryWords>();
+  const [setup, setSetup] = useState<{
+    positions: MarmotRecoveryWords["positions"];
+    words?: string[];
+  }>();
   const [first, setFirst] = useState("");
   const [second, setSecond] = useState("");
   const [restore, setRestore] = useState("");
-  const [protectedScreen, setProtectedScreen] = useState(false);
+  const [protection, setProtection] = useState<"waiting" | "failed" | "ready">(
+    "waiting",
+  );
+  const protectedScreen = protection === "ready";
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const screen = useRef<object>(null);
   const job = useRef(false);
+  const confirming = useRef(false);
   const clear = useCallback(() => {
+    confirming.current = false;
     setFirst("");
     setSecond("");
     setRestore("");
@@ -53,35 +56,19 @@ export default function MarmotBackups() {
       screen.current = token;
       let stopBackupWatch: (() => void) | undefined;
       let startingBackupWatch = false;
-      let blurred = false;
+      const release = protectSecrets(
+        () => setProtection("ready"),
+        () => setProtection("failed"),
+      );
       const available = () =>
         screen.current === token &&
         AppState.currentState === "active" &&
         !lock.getState().locked;
-      async function unprotect() {
-        if (blurred)
-          await disableAppSwitcherProtectionAsync().catch(() => undefined);
-        await allowScreenCaptureAsync(id).catch(() => undefined);
-      }
-      void (async () => {
-        try {
-          await preventScreenCaptureAsync(id);
-          if (Platform.OS === "ios" && !lock.getState().enabled) {
-            await enableAppSwitcherProtectionAsync(1);
-            blurred = true;
-          }
-          if (screen.current === token) setProtectedScreen(true);
-          else await unprotect();
-        } catch {
-          if (screen.current === token) setProtectedScreen(false);
-          await unprotect();
-        }
-      })();
       async function refreshOnce() {
         if (!available()) return;
         try {
           await marmotSession.ready();
-          const next = await marmot.backupState();
+          const next = await backups.read();
           if (available()) setState(next);
         } catch {
           if (available()) setNotice(t("messages:marmot.accountError"));
@@ -96,8 +83,7 @@ export default function MarmotBackups() {
             startingBackupWatch = false;
             return;
           }
-          const stop = marmot.observeBackupRestore(
-            identity.publicKey,
+          const stop = backups.observe(
             (next) => {
               if (!available()) return;
               setState(next);
@@ -122,8 +108,8 @@ export default function MarmotBackups() {
         }
       }
       const cancelSecret = () => {
+        if (confirming.current) void backups.cancel().catch(() => undefined);
         clear();
-        void marmot.backupAction("cancel").catch(() => undefined);
       };
       const app = AppState.addEventListener("change", (next) => {
         if (next !== "active") cancelSecret();
@@ -132,8 +118,9 @@ export default function MarmotBackups() {
           void observe();
         }
       });
-      const locked = lock.subscribe(() => {
-        if (lock.getState().locked) cancelSecret();
+      const locked = lock.subscribe((state, previous) => {
+        if (state.locked === previous.locked) return;
+        if (state.locked) cancelSecret();
         else {
           void refreshOnce();
           void observe();
@@ -146,17 +133,19 @@ export default function MarmotBackups() {
         stopBackupWatch = undefined;
         app.remove();
         locked();
-        setProtectedScreen(false);
+        setProtection("waiting");
         cancelSecret();
-        void unprotect();
+        release();
       };
-    }, [clear, id, identity.publicKey, lock, marmotSession, t]),
+    }, [backups, clear, lock, marmotSession, t]),
   );
 
   async function perform(work: (available: () => boolean) => Promise<void>) {
     const token = screen.current;
+    const foreground = lock.foregroundGuard();
     const available = () =>
       token &&
+      foreground() &&
       screen.current === token &&
       AppState.currentState === "active" &&
       !lock.getState().locked;
@@ -166,10 +155,24 @@ export default function MarmotBackups() {
     setNotice("");
     try {
       await work(() => Boolean(available()));
-      const next = await marmot.backupState();
+      const next = await backups.read();
       if (available()) setState(next);
-    } catch {
-      if (available()) setNotice(t("messages:marmot.operationError"));
+    } catch (error) {
+      if (available()) {
+        const code = marmotErrorCode(error);
+        if (code === "RecoverySetupExpired") clear();
+        setNotice(
+          t(
+            code === "RecoveryMismatch"
+              ? "messages:marmot.recoveryMismatch"
+              : code === "InvalidRecoveryPhrase"
+                ? "messages:marmot.invalidRecoveryPhrase"
+                : code === "RecoverySetupExpired"
+                  ? "messages:marmot.recoveryExpired"
+                  : "messages:marmot.operationError",
+          ),
+        );
+      }
     } finally {
       job.current = false;
       setBusy(false);
@@ -205,9 +208,11 @@ export default function MarmotBackups() {
           disabled={busy}
           onPress={() =>
             void perform(async (available) => {
-              const words = await marmot.beginBackup();
-              if (available()) setSetup(words);
-              else await marmot.backupAction("cancel");
+              const words = await backups.begin();
+              if (available()) {
+                confirming.current = true;
+                setSetup(words);
+              } else await backups.cancel();
             })
           }
         >
@@ -216,45 +221,69 @@ export default function MarmotBackups() {
       )}
       {protectedScreen && setup && (
         <ListGroup>
-          <Ink>{t("messages:marmot.keepRecoveryWords")}</Ink>
-          <Ink style={{ writingDirection: "ltr" }}>{setup.words.join(" ")}</Ink>
-          <GlassInput
-            label={t("messages:marmot.confirmRecoveryWord", {
-              position: setup.positions[0],
-            })}
-            value={first}
-            onChangeText={setFirst}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-          <GlassInput
-            label={t("messages:marmot.confirmRecoveryWord", {
-              position: setup.positions[1],
-            })}
-            value={second}
-            onChangeText={setSecond}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-          <Action
-            disabled={busy || !first.trim() || !second.trim()}
-            onPress={() =>
-              void perform(async () => {
-                const words = [first.trim(), second.trim()];
-                setFirst("");
-                setSecond("");
-                await marmot.backupAction("confirm", words);
-                clear();
-              })
-            }
-          >
-            {t("messages:marmot.enableBackups")}
-          </Action>
+          {setup.words ? (
+            <View style={styles.content}>
+              <Ink>{t("messages:marmot.keepRecoveryWords")}</Ink>
+              <View style={styles.phrase}>
+                {setup.words.map((word, index) => (
+                  <View key={index} style={styles.entry} accessible>
+                    <Ink kind="caption" muted>
+                      {index + 1}.
+                    </Ink>
+                    <Ink kind="rowTitle" style={styles.word}>
+                      {word}
+                    </Ink>
+                  </View>
+                ))}
+              </View>
+              <Action
+                disabled={busy}
+                onPress={() => setSetup({ positions: setup.positions })}
+              >
+                {t("messages:marmot.savedRecoveryWords")}
+              </Action>
+            </View>
+          ) : (
+            <View style={styles.content}>
+              <Ink>{t("messages:marmot.checkRecoveryWords")}</Ink>
+              {setup.positions.map((position, index) => (
+                <GlassInput
+                  key={position}
+                  label={t("messages:marmot.confirmRecoveryWord", { position })}
+                  value={index === 0 ? first : second}
+                  onChangeText={index === 0 ? setFirst : setSecond}
+                  secureTextEntry
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  spellCheck={false}
+                  autoComplete="off"
+                  importantForAutofill="no"
+                  editable={!busy}
+                  maxLength={32}
+                  textContentType="none"
+                />
+              ))}
+              <Action
+                disabled={busy || !first.trim() || !second.trim()}
+                onPress={() =>
+                  void perform(async () => {
+                    const answers = [first.trim(), second.trim()] as const;
+                    setFirst("");
+                    setSecond("");
+                    await backups.confirm(...answers);
+                    clear();
+                  })
+                }
+              >
+                {t("messages:marmot.enableBackups")}
+              </Action>
+            </View>
+          )}
           <Action
             disabled={busy}
             onPress={() => {
               clear();
-              void perform(async () => marmot.backupAction("cancel"));
+              void perform(async () => backups.cancel());
             }}
           >
             {t("common:cancel")}
@@ -267,7 +296,7 @@ export default function MarmotBackups() {
             disabled={busy || !state.thisDeviceWrites}
             onPress={() =>
               void perform(async (available) => {
-                const result = await marmot.backupNow();
+                const result = await backups.runDue();
                 if (available())
                   setNotice(
                     t(
@@ -294,8 +323,7 @@ export default function MarmotBackups() {
                   {
                     label: t("common:done"),
                     tone: "danger",
-                    onSelect: () =>
-                      void perform(async () => marmot.backupAction("disable")),
+                    onSelect: () => void perform(async () => backups.disable()),
                   },
                 ],
               })
@@ -317,9 +345,7 @@ export default function MarmotBackups() {
               onPress={() => {
                 const operation = state.operation;
                 if (operation)
-                  void perform(async () =>
-                    marmot.backupAction("cancelRestore", [operation]),
-                  );
+                  void perform(async () => backups.cancelRestore(operation));
               }}
             >
               {t("common:cancel")}
@@ -330,6 +356,11 @@ export default function MarmotBackups() {
                 label={t("messages:marmot.recoveryWords")}
                 value={restore}
                 onChangeText={setRestore}
+                spellCheck={false}
+                autoComplete="off"
+                importantForAutofill="no"
+                textContentType="none"
+                editable={!busy}
                 secureTextEntry
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -338,15 +369,23 @@ export default function MarmotBackups() {
                 disabled={busy || !restore.trim()}
                 onPress={() =>
                   void perform(async () => {
-                    const value = restore.trim();
+                    const value = restore.trim().split(/\s+/u).join(" ");
                     setRestore("");
-                    await marmot.backupAction("restore", [value]);
+                    await backups.restore(value);
                   })
                 }
               >
                 {t("messages:marmot.restoreBackup")}
               </Action>
             </>
+          )}
+          {(state.failed > 0 || state.skipped > 0) && (
+            <Ink kind="caption" muted>
+              {t("messages:marmot.restoreTotals", {
+                failed: state.failed,
+                skipped: state.skipped,
+              })}
+            </Ink>
           )}
           {state.phase !== "idle" && (
             <Ink accessibilityLiveRegion="polite">
@@ -357,7 +396,30 @@ export default function MarmotBackups() {
           )}
         </ListGroup>
       )}
+      {protection === "failed" && (
+        <Ink accessibilityLiveRegion="polite">
+          {t("security:screenProtectionFailed")}
+        </Ink>
+      )}
       {notice && <Ink accessibilityLiveRegion="polite">{notice}</Ink>}
     </Screen>
   );
 }
+
+const styles = StyleSheet.create((theme) => ({
+  content: { gap: theme.space.md, padding: theme.space.lg },
+  phrase: {
+    direction: "ltr",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    rowGap: theme.space.sm,
+  },
+  entry: {
+    flexGrow: 1,
+    flexBasis: 128,
+    flexDirection: "row",
+    gap: theme.space.xs,
+    alignItems: "baseline",
+  },
+  word: { writingDirection: "ltr", textAlign: "left", flexShrink: 1 },
+}));

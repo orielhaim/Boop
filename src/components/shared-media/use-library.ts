@@ -14,7 +14,7 @@ import {
   type MarmotDownload,
 } from "@/core/downloads/types";
 import {
-  marmot,
+  type MarmotMedia,
   type SharedMediaQuery,
   type SharedMediaRow,
 } from "@/core/marmot/native";
@@ -27,11 +27,6 @@ import { createAttachmentPresentation } from "@/core/marmot/attachment-presentat
 import { speechSource } from "@/core/speech/service";
 import { useLocal } from "@/services/local-context";
 
-const history = {
-  page: marmot.sharedMediaPage,
-  changes: marmot.sharedMediaChanges,
-  release: marmot.releaseSharedMediaHandle,
-};
 const appActive = () => AppState.currentState === "active";
 
 export function mediaDownload(
@@ -73,6 +68,7 @@ function useCollection(
   authorized: boolean,
   revision: number,
 ) {
+  const { marmotMedia } = useLocal();
   const [scope, setScope] = useState<{
     collection: ReturnType<typeof createSharedMediaCollection>;
     query: SharedMediaQuery;
@@ -80,7 +76,14 @@ function useCollection(
   }>();
   useEffect(() => {
     if (!authorized || !query) return;
-    const collection = createSharedMediaCollection(history, query);
+    const collection = createSharedMediaCollection(
+      {
+        page: marmotMedia.sharedMediaPage,
+        changes: marmotMedia.sharedMediaChanges,
+        release: marmotMedia.releaseSharedMediaHandle,
+      },
+      query,
+    );
     let current = true;
     queueMicrotask(() => {
       if (!current) return;
@@ -91,13 +94,14 @@ function useCollection(
       current = false;
       collection.close();
     };
-  }, [authorized, query, revision]);
+  }, [authorized, query, revision, marmotMedia]);
   return authorized && scope?.revision === revision && scope.query === query
     ? scope.collection
     : undefined;
 }
 
 function createLibraryMedia(
+  marmotMedia: MarmotMedia,
   downloads: Parameters<typeof createAttachmentPresentation>[1],
 ) {
   let sources = new Map<
@@ -107,7 +111,7 @@ function createLibraryMedia(
   let permitted = false;
   let check: (row: SharedMediaRow) => boolean = () => false;
   const presentation = createAttachmentPresentation(
-    marmot,
+    marmotMedia,
     downloads,
     (target) => {
       const entry = sources.get(downloadId(target));
@@ -139,6 +143,7 @@ export function useLibrary(
     identity,
     lock,
     marmotSession,
+    marmotMedia,
     privacy,
   } = useLocal();
   const focused = useIsFocused();
@@ -224,7 +229,7 @@ export function useLibrary(
         revalidate();
       }, 200);
     };
-    const unsubscribe = marmot.subscribeSharedMediaWakeup(wake);
+    const unsubscribe = marmotMedia.subscribeSharedMediaWakeup(wake);
     const interval = setInterval(revalidate, 4_000);
     revalidate();
     return () => {
@@ -232,7 +237,7 @@ export function useLibrary(
       clearTimeout(timer);
       clearInterval(interval);
     };
-  }, [active, browse, collection, focused]);
+  }, [active, browse, collection, focused, marmotMedia]);
 
   const allowed = useCallback(
     (row: SharedMediaRow, at = Date.now()) => {
@@ -280,7 +285,10 @@ export function useLibrary(
     return () => clearTimeout(timer);
   }, [browseRows, notify, scopedRows]);
 
-  const media = useMemo(() => createLibraryMedia(downloads), [downloads]);
+  const media = useMemo(
+    () => createLibraryMedia(marmotMedia, downloads),
+    [marmotMedia, downloads],
+  );
   useLayoutEffect(() => {
     const rows = new Map(
       scopedRows.map((row) => {

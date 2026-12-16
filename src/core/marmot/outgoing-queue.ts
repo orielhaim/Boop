@@ -3,19 +3,23 @@ import { marmotErrorCode } from "./errors";
 import {
   outgoingRecord,
   outgoingReplyId,
+  type NativeSendStatus,
   type OutgoingInput,
   type OutgoingRecord,
   type StagedOutgoingFile,
 } from "./outgoing-types";
 
-export type NativeSendStatus = "absent" | "admitted" | "owned" | "rejected";
 type RecordedRequest = OutgoingRecord["request"];
 type DisplayRequest =
-  | Exclude<RecordedRequest, { kind: "media" | "later" }>
+  | Exclude<RecordedRequest, { kind: "media" | "later" | "location" }>
+  | Omit<Extract<RecordedRequest, { kind: "location" }>, "recipients">
   | (Omit<Extract<RecordedRequest, { kind: "media" }>, "files"> & {
       files: { file: Omit<MarmotUpload, "path"> }[];
     })
-  | Omit<Extract<RecordedRequest, { kind: "later" }>, "text" | "body">;
+  | Omit<
+      Extract<RecordedRequest, { kind: "later" }>,
+      "text" | "body" | "recipients"
+    >;
 export type OutgoingMessage = Pick<
   OutgoingRecord,
   "id" | "token" | "createdAt" | "peer" | "sourcePeer" | "attempted"
@@ -58,6 +62,7 @@ function failureOf(reason: unknown): OutgoingRecord["failure"] {
     return "unavailable";
   if (
     [
+      "EventTooLarge",
       "InvalidMediaPath",
       "InvalidOutgoingFile",
       "InvalidApplicationEvent",
@@ -103,7 +108,7 @@ export function createOutgoingQueue({
     row: OutgoingRecord,
     signal: AbortSignal,
     progress: (fraction: number) => void,
-  ): Promise<unknown>;
+  ): Promise<string>;
   stage(
     files: MarmotUpload[],
     id: string,
@@ -190,7 +195,9 @@ export function createOutgoingQueue({
               requestedAt: request.requestedAt,
               reply: request.reply,
             }
-          : request;
+          : request.kind === "location"
+            ? { kind: request.kind, body: request.body, reply: request.reply }
+            : request;
     return {
       id,
       token,
@@ -217,7 +224,7 @@ export function createOutgoingQueue({
   function remove(
     row: OutgoingRecord,
     handedOff: boolean,
-    rejected = row.failure === "rejected",
+    rejected = row.failure === "rejected" || row.failure === "refused",
   ) {
     store.remove(row.id, rejected ? row.token : undefined);
     jobs.delete(row.id);
@@ -244,12 +251,17 @@ export function createOutgoingQueue({
     ceiling = 60_000,
   ) {
     const delay = Math.min(ceiling, 1_000 * 2 ** Math.min(row.attempts, 6));
-    save({
+    const next = {
       ...row,
       attempted: preserveAttempt,
       attempts: row.attempts + 1,
       retryAt: now() + Math.round(delay * (0.5 + 0.5 * random())),
-    });
+    };
+    // A status poll changes only the next wake. Avoid resealing and writing
+    // large queued media records or rerendering bubbles on every poll.
+    if (row.admittedId && jobs.get(row.id)?.admittedId === row.admittedId)
+      jobs.set(row.id, next);
+    else save(next);
   }
 
   async function process(original: OutgoingRecord, signal: AbortSignal) {
@@ -259,13 +271,49 @@ export function createOutgoingQueue({
     }
     function reconcile(native: NativeSendStatus) {
       if (retired) return true;
-      if (native === "owned") remove(row, true);
-      else if (native === "rejected") fail("rejected");
-      else if (native === "admitted") postpone(row, true, 4_000);
-      return native !== "absent";
+      switch (native.state) {
+        case "absent":
+          if (!row.admittedId) return false;
+          // A retained source may have been deleted or expired since admission.
+          // Reusing its token now would submit the message a second time.
+          remove(row, false);
+          break;
+        case "admitted":
+          postpone({ ...row, admittedId: native.id }, true, 4_000);
+          break;
+        case "owned":
+          // Only a member-bound send can still be refused during encryption.
+          if (row.request.kind === "location" || row.request.kind === "later") {
+            postpone({ ...row, admittedId: native.id }, true);
+            break;
+          }
+          remove(row, true);
+          break;
+        case "completed":
+          remove(row, true);
+          break;
+        case "refused":
+        case "rejected":
+          fail(native.state);
+          break;
+      }
+      return true;
     }
+    async function resolveReceipt() {
+      let receipt: NativeSendStatus;
+      try {
+        receipt = await status(row);
+      } catch {
+        if (!retired && jobs.get(row.id)?.token === row.token)
+          postpone(row, true);
+        return true;
+      }
+      return (
+        retired || jobs.get(row.id)?.token !== row.token || reconcile(receipt)
+      );
+    }
+    if (row.attempted && (await resolveReceipt())) return;
     try {
-      if (row.attempted && reconcile(await status(row))) return;
       signal.throwIfAborted();
       const permission = access(row);
       if (permission === "blocked") return fail("blocked");
@@ -285,22 +333,20 @@ export function createOutgoingQueue({
       save(row);
       const media = row.request.kind === "media";
       if (media) show(row.group, message(row, "uploading"), row.id);
-      await send(row, signal, (progress) => {
+      const admittedId = await send(row, signal, (progress) => {
         if (!signal.aborted && !retired)
           show(row.group, { ...message(row, "uploading"), progress }, row.id);
       });
-      if (!retired && !reconcile(await status(row))) postpone(row, true);
+      if (retired) return;
+      // The token is now durably admitted. Journal its id before any
+      // further bridge call, even when MDK no longer has a status on restart.
+      row = { ...row, admittedId, retryAt: 0, attempts: 0 };
+      save(row);
     } catch (reason) {
       if (retired) return;
       if (row.attempted) {
-        try {
-          if (reconcile(await status(row))) return;
-          row = { ...row, attempted: false };
-        } catch {
-          if (retired) return;
-          postpone(row, true);
-          return;
-        }
+        if (await resolveReceipt()) return;
+        row = { ...row, attempted: false };
       }
       if (signal.aborted || access(row) === "wait") {
         save({ ...row, retryAt: 0 });
@@ -324,7 +370,20 @@ export function createOutgoingQueue({
       if (row && access(row) !== "ready") control.abort();
     }
     const heads = new Map<string, OutgoingRecord>();
+    const receipts = new Map<string, OutgoingRecord>();
+    let nextAttempt = Infinity;
+    const current = now();
     for (const row of jobs.values()) {
+      if (row.failure === "refused") continue;
+      // Preserve invocation order up to durable admission. Pending relay
+      // publication and receipt checks must not block later submissions.
+      if (row.attempted && row.admittedId) {
+        if (cancelling.has(row.id) || access(row) === "wait") continue;
+        if (deferred.get(row.id) !== row.retryAt && row.retryAt > current)
+          nextAttempt = Math.min(nextAttempt, row.retryAt);
+        else if (!receipts.has(row.group)) receipts.set(row.group, row);
+        continue;
+      }
       const previous = heads.get(row.group);
       if (!previous || row.sequence < previous.sequence)
         heads.set(row.group, row);
@@ -333,11 +392,10 @@ export function createOutgoingQueue({
       const row = heads.get(entry.group);
       if (row && row.sequence > entry.sequence) heads.delete(entry.group);
     }
-    let nextAttempt = Infinity;
     let mediaRunning = [...running.values()].filter(
       ({ media }) => media,
     ).length;
-    for (const row of heads.values()) {
+    for (const row of [...heads.values(), ...receipts.values()]) {
       if (running.size >= maxActive) break;
       if (
         running.has(row.group) ||
@@ -346,10 +404,10 @@ export function createOutgoingQueue({
         access(row) === "wait"
       )
         continue;
-      const media = row.request.kind === "media";
+      const media = !row.admittedId && row.request.kind === "media";
       if (media && mediaRunning >= maxActiveMedia) continue;
       const retryAt = deferred.get(row.id) === row.retryAt ? 0 : row.retryAt;
-      if (retryAt > now()) {
+      if (retryAt > current) {
         nextAttempt = Math.min(nextAttempt, retryAt);
         continue;
       }
@@ -490,6 +548,7 @@ export function createOutgoingQueue({
         !row ||
         row.group !== group ||
         row.failure === undefined ||
+        row.failure === "refused" ||
         cancelling.has(key)
       )
         return;
@@ -500,6 +559,7 @@ export function createOutgoingQueue({
           ...row,
           token,
           failure: undefined,
+          admittedId: undefined,
           retryAt: 0,
           attempts: 0,
         },
@@ -528,25 +588,52 @@ export function createOutgoingQueue({
         row = jobs.get(key);
         if (!row || retired) return false;
         requireAccess();
-        const native = row.attempted ? await status(row) : "absent";
-        if (row.attempted) {
-          if (native === "owned" || native === "admitted") {
-            if (!retired && native === "owned") remove(row, true);
-            return false;
-          }
-        }
+        const state = row.attempted ? (await status(row)).state : "absent";
         if (retired) return false;
-        remove(row, false, row.failure === "rejected" || native === "rejected");
+        if (
+          state === "admitted" ||
+          (state === "owned" &&
+            (row.request.kind === "location" || row.request.kind === "later"))
+        )
+          return false;
+        if (state === "owned" || state === "completed") {
+          remove(row, true);
+          return false;
+        }
+        remove(
+          row,
+          false,
+          row.failure === "rejected" ||
+            row.failure === "refused" ||
+            state === "rejected" ||
+            state === "refused",
+        );
         return true;
       } finally {
         cancelling.delete(key);
         sync();
       }
     },
-    reconcile(group: string, tokens: ReadonlySet<string>) {
-      for (const row of get(group))
-        if (row.status === "accepted" && tokens.has(row.token))
+    reconcile(group: string, echoes: ReadonlyMap<string, string | null>) {
+      for (const row of get(group)) {
+        if (!echoes.has(row.token)) continue;
+        if (row.status === "accepted") {
           show(group, null, row.id);
+          continue;
+        }
+        const job = jobs.get(row.id);
+        if (
+          job?.attempted &&
+          job.admittedId &&
+          job.token === row.token &&
+          echoes.get(job.token) === job.admittedId &&
+          !cancelling.has(job.id)
+        ) {
+          // A confirmed timeline echo can settle a receipt before the next
+          // status query. A pending or failed projection proves no delivery.
+          remove(job, false);
+        }
+      }
     },
     async retire() {
       retired = true;

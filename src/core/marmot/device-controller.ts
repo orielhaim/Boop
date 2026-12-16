@@ -17,10 +17,10 @@ type Projections = {
   keyHealth: boolean;
   startedFresh: boolean;
   leftoverChats: number;
-  closedChats: number;
+  closedChats: Awaited<ReturnType<Source["chatsClosedToLinkedDevices"]>>;
 };
 type Projection = keyof Projections;
-type ProjectionRead = { pending: Set<Projection>; suspended: boolean };
+type ProjectionRead = { suspended: boolean };
 type Removal = "requested" | "pending" | "removed" | "failed" | "unavailable";
 type DeviceState = {
   connection:
@@ -32,18 +32,21 @@ type DeviceState = {
   removals: ReadonlyMap<DeviceSlot, Removal>;
 };
 
-const projectionNames: Projection[] = [
+const security: readonly Projection[] = [
   "roster",
   "pairing",
   "signIns",
   "warnings",
-  "history",
-  "keyHealth",
   "startedFresh",
+];
+const details: readonly Projection[] = [
+  "keyHealth",
+  "history",
   "leftoverChats",
   "closedChats",
   "recovery",
 ];
+const projectionNames = [...security, ...details];
 
 const invalidations: Record<
   Exclude<DeviceEventKind, "ended" | "deviceUnlinked">,
@@ -111,7 +114,31 @@ export function createDeviceController({
   let signInReadEpoch = 0;
   let active = false;
   let observation: Observation | undefined;
-  let refreshToken: ProjectionRead | undefined;
+  const reads = new Map<Projection, ProjectionRead>();
+  const observers = new Map<Projection, number>();
+  const wanted = (key: Projection) =>
+    observers.has(key) || security.includes(key);
+  function observe(keys: readonly Projection[]) {
+    const needed = keys.filter((key) => !wanted(key));
+    for (const key of keys) observers.set(key, (observers.get(key) ?? 0) + 1);
+    invalidate(needed);
+    let watching = true;
+    return () => {
+      if (!watching) return;
+      watching = false;
+      for (const key of keys) {
+        const count = observers.get(key) ?? 0;
+        if (count > 1) {
+          observers.set(key, count - 1);
+          continue;
+        }
+        observers.delete(key);
+        dirty.delete(key);
+        const read = reads.get(key);
+        if (read) read.suspended = true;
+      }
+    };
+  }
   let unlinkProbe: object | undefined;
   const dirty = new Set<Projection>();
   const observeRecovery = createRecovery(connect);
@@ -122,7 +149,7 @@ export function createDeviceController({
   }
 
   function invalidate(projections: readonly Projection[]) {
-    for (const key of projections) dirty.add(key);
+    for (const key of projections) if (wanted(key)) dirty.add(key);
     if (projections.length) queueMicrotask(refresh);
   }
 
@@ -158,7 +185,7 @@ export function createDeviceController({
     try {
       const result = await read[key]();
       received = true;
-      if (refreshToken !== token || token.suspended || !canRead()) return;
+      if (reads.get(key) !== token || token.suspended || !canRead()) return;
       if (key === "signIns" && readEpoch !== signInReadEpoch) return;
       // Any event raised across this read must get a subsequent native snapshot.
       setState(({ projections, failed }) => ({
@@ -170,7 +197,7 @@ export function createDeviceController({
         if (roster) updateRoster(roster);
       }
     } catch (error) {
-      if (refreshToken === token && !token.suspended) {
+      if (reads.get(key) === token && !token.suspended) {
         const code = marmotErrorCode(error);
         if (code === "AccountUnlinked") {
           revoke();
@@ -179,7 +206,7 @@ export function createDeviceController({
         if (code === "AccountSignedOut") probeUnlink();
       }
       if (
-        refreshToken === token &&
+        reads.get(key) === token &&
         !token.suspended &&
         canRead() &&
         (key !== "signIns" || readEpoch === signInReadEpoch)
@@ -188,7 +215,10 @@ export function createDeviceController({
           failed: Array.from(new Set([...failed, key])),
         }));
     } finally {
-      token.pending.delete(key);
+      if (reads.get(key) === token) {
+        reads.delete(key);
+        queueMicrotask(refresh);
+      }
       messagingMetric(`device projection ${key}`, {
         ms: Math.round(performance.now() - started),
         ok: received,
@@ -197,41 +227,24 @@ export function createDeviceController({
   }
 
   function refresh() {
-    if (
-      refreshToken ||
-      getState().connection !== "observing" ||
-      !canRead() ||
-      !dirty.size
-    )
-      return;
-    const pending = [...dirty];
-    dirty.clear();
-    const token = { pending: new Set(pending), suspended: false };
-    refreshToken = token;
-    void (async () => {
-      // Limit concurrent native reads and yield between bounded batches.
-      for (let offset = 0; offset < pending.length; offset += 3) {
-        if (refreshToken !== token || token.suspended || !canRead()) return;
-        await Promise.all(
-          pending
-            .slice(offset, offset + 3)
-            .map((key) => readProjection(key, token)),
-        );
-      }
-      if (refreshToken !== token || token.suspended || !canRead()) return;
-      if (getState().failed.length) readRecovery.schedule();
-      else readRecovery.reset();
-    })().finally(() => {
-      if (refreshToken !== token) return;
-      refreshToken = undefined;
-      if (dirty.size && canRead()) queueMicrotask(refresh);
-    });
+    if (getState().connection !== "observing" || !canRead()) return;
+    // Keep one read per projection. A slow relay-backed read must not hold
+    // every later result behind a batch barrier.
+    for (const key of projectionNames) {
+      if (reads.size >= 3) break;
+      if (reads.has(key) || !wanted(key) || !dirty.delete(key)) continue;
+      const token = { suspended: false };
+      reads.set(key, token);
+      void readProjection(key, token);
+    }
+    if (getState().failed.some(wanted)) readRecovery.schedule();
+    else readRecovery.reset();
   }
 
   function pauseReads() {
-    if (refreshToken && !refreshToken.suspended) {
-      refreshToken.suspended = true;
-      for (const key of refreshToken.pending) dirty.add(key);
+    for (const [key, token] of reads) {
+      token.suspended = true;
+      if (wanted(key)) dirty.add(key);
     }
     readRecovery.reset();
   }
@@ -242,7 +255,7 @@ export function createDeviceController({
     generation++;
     streamEpoch++;
     authorization++;
-    refreshToken = undefined;
+    reads.clear();
     unlinkProbe = undefined;
     dirty.clear();
     observeRecovery.reset();
@@ -292,7 +305,7 @@ export function createDeviceController({
       if (!live()) return;
       streamEpoch++;
       authorization++;
-      refreshToken = undefined;
+      reads.clear();
       unlinkProbe = undefined;
       const stream = observation;
       observation = undefined;
@@ -418,13 +431,16 @@ export function createDeviceController({
       observeRecovery.reset();
       if (observation) {
         probeUnlink();
-        for (const key of getState().failed) dirty.add(key);
+        for (const key of getState().failed) if (wanted(key)) dirty.add(key);
         refresh();
       } else connect();
     },
-    refreshChatAvailability() {
-      invalidate(["closedChats", "leftoverChats"]);
-    },
+    observeDetails: () => observe(details),
+    observeHistory: () => observe(["recovery"]),
+    dismissHistoryNotice: (id: string) =>
+      command("dismissHistoryNotice", ["recovery"], () =>
+        source.dismissHistoryNotice(account, id),
+      ),
     startLink: () =>
       command("startLink", ["pairing"], () => source.startDeviceLink(account)),
     confirmMatch: (code: string[]) =>

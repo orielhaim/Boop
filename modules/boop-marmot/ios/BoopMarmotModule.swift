@@ -42,8 +42,8 @@ public final class BoopMarmotModule: Module {
   }
   private var sharedMediaCursors: [String: (scope: String, cursor: SharedMediaCursor)] = [:]
   private var sharedMediaVersions: [String: (scope: String, version: SharedMediaVersion)] = [:]
-  private let securityObservationLock = NSLock()
-  private var securityObservations: [String: (account: String, events: EventsSubscription, task: Task<Void, Never>)] = [:]
+  private let accountObservationLock = NSLock()
+  private var accountObservations: [String: (account: String, events: EventsSubscription, task: Task<Void, Never>)] = [:]
   private struct Observation {
     let accountScoped: Bool
     var task: Task<Void, Error>?
@@ -98,7 +98,7 @@ public final class BoopMarmotModule: Module {
 
   public func definition() -> ModuleDefinition {
     Name("BoopMarmot")
-    Events("windowChanged", "windowClosed", "attachmentProgress", "directorySearchResults", "relayLiveness", "blockedUsers", "backupRestore", "accountSecurityEvent")
+    Events("onboardingProgress", "windowChanged", "windowClosed", "attachmentProgress", "directorySearchResults", "relayLiveness", "blockedUsers", "backupRestore", "accountEvent")
     AsyncFunction("socialActivate") { (account: String) async throws -> String in
       return try await socialProtocolCall {
         guard account.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
@@ -416,11 +416,11 @@ public final class BoopMarmotModule: Module {
         return accounts
       }
     }
-    AsyncFunction("startAccountSecurityEvents") { (subscriptionId: String, account: String) async throws in
-      try await self.startAccountSecurityEvents(subscriptionId, account)
+    AsyncFunction("startAccountEvents") { (subscriptionId: String, account: String) async throws in
+      try await self.startAccountEvents(subscriptionId, account)
     }
-    AsyncFunction("stopAccountSecurityEvents") { (subscriptionId: String) async in
-      await self.stopAccountSecurityEvents(subscriptionId)
+    AsyncFunction("stopAccountEvents") { (subscriptionId: String) async in
+      await self.stopAccountEvents(subscriptionId)
     }
     AsyncFunction("prepareIdentityImport") { (token: String, input: String, password: String) async throws -> String in
       try await protocolCall {
@@ -445,9 +445,15 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("accountOnboarding") { (key: String, action: String, step: String?, revision: String?, epoch: String?) async throws -> Document? in
+    AsyncFunction("accountOnboarding") { (key: String, action: String, step: String?, revision: String?, epoch: String?, progressId: String?) async throws -> Document? in
       try await protocolCall {
-        try await self.runtime.onboarding(key: key, action: action, step: step, revision: revision, epoch: epoch)
+        let progress: (@Sendable (String) -> Void)?
+        if let progressId {
+          progress = { [weak self] step in
+            self?.sendEvent("onboardingProgress", ["id": progressId, "step": step])
+          }
+        } else { progress = nil }
+        return try await self.runtime.onboarding(key: key, action: action, step: step, revision: revision, epoch: epoch, progress: progress)
       }
     }
     AsyncFunction("selectSigner") { (key: String) async throws -> Document in
@@ -487,7 +493,7 @@ public final class BoopMarmotModule: Module {
         let search = try await self.withSigner(owner) {
           try await $0.searchUsers(accountIdHex: owner, query: query, radiusStart: 0, radiusEnd: 2)
         }
-        while let update = try await search.nextCancellable() {
+        while let update = try await search.nextUpdateCancellable() {
           try Task.checkCancellation()
           if case .error = update.trigger { continue }
           let rows = (update.newResults + update.updatedResults).prefix(48).map(searchResultDocument)
@@ -501,11 +507,11 @@ public final class BoopMarmotModule: Module {
     Function("cancelObservation") { (id: String) in
       self.directoryLock.withLock { self.observations.removeValue(forKey: id)?.task?.cancel() }
     }
-    AsyncFunction("requestAvatarAssets") { (targets: [String]) async throws -> [Document] in
-      try await self.withAccount { try await $0.requestAvatarAssets(accountRef: $1, targets: targets).map(avatarDocument) }
+    AsyncFunction("requestAvatarAssets") { (owner: String, targets: [String]) async throws -> [Document] in
+      try await self.withAccount(owner) { try await $0.requestAvatarAssets(accountRef: $1, targets: targets).map(avatarDocument) }
     }
-    AsyncFunction("readAvatarAssets") { (references: [String]) async throws -> [Document] in
-      try await self.withAccount { kit, account in
+    AsyncFunction("readAvatarAssets") { (owner: String, references: [String]) async throws -> [Document] in
+      try await self.withAccount(owner) { kit, account in
         try await kit.readAvatarAssets(accountRef: account, references: references, maxBytes: 4 * 1024 * 1024).map { asset in
           let uri = asset.mediaType.flatMap { mime -> String? in
             guard !asset.bytes.isEmpty,
@@ -561,7 +567,7 @@ public final class BoopMarmotModule: Module {
           do {
             try await self.retireSocialOwner(key)
             let outcome = try await self.runtime.signOut(key, deleteKeyPackages: deleteKeyPackages)
-            await self.stopAccountSecurityEvents(for: key)
+            await self.stopAccountEvents(for: key)
             await self.runtime.endAccountTransition(key)
             return signOutOutcomeWire(outcome)
           } catch {
@@ -590,7 +596,7 @@ public final class BoopMarmotModule: Module {
             } else {
               socialCleanup = ["completed": false, "reason": "MarmotCleanupIncomplete"]
             }
-            await self.stopAccountSecurityEvents(for: key)
+            await self.stopAccountEvents(for: key)
             var wire = wipeOutcomeWire(outcome)
             wire["socialCleanup"] = socialCleanup
             await self.runtime.endAccountTransition(key)
@@ -640,17 +646,17 @@ public final class BoopMarmotModule: Module {
         return try kit.revealNsec(accountRef: key)
       }
     }
-    AsyncFunction("closeAccount") { (pauseMessaging: Bool) async throws in
-      try await protocolCall { try await self.closeAccount(pauseMessaging: pauseMessaging) }
+    AsyncFunction("closeAccount") { (owner: String, pauseMessaging: Bool) async throws in
+      try await protocolCall { try await self.closeAccount(owner: owner, pauseMessaging: pauseMessaging) }
     }
     AsyncFunction("shutdownRuntime") { () async throws in
       try await protocolCall { try await self.closeAccount(closeRuntime: true) }
     }
-    AsyncFunction("catchUp") { () async throws in
-      try await self.withAccount { kit, _ in try await kit.catchUpAccounts() }
+    AsyncFunction("catchUp") { (owner: String) async throws in
+      try await self.withAccount(owner) { kit, _ in try await kit.catchUpAccounts() }
     }
-    AsyncFunction("notifyConnectivityRestored") { () async throws in
-      try await self.withAccount { kit, _ in try await kit.notifyConnectivityRestored() }
+    AsyncFunction("notifyConnectivityRestored") { (owner: String) async throws in
+      try await self.withAccount(owner) { kit, _ in try await kit.notifyConnectivityRestored() }
     }
     AsyncFunction("accountRelayLists") { (key: String) async throws -> Document in
       try await self.withSigner(key) { kit in
@@ -661,6 +667,24 @@ public final class BoopMarmotModule: Module {
           .filter { $0.policy == .allowed }.map(\.endpoint)
         return ["general": general, "write": lists.nip65.relays, "inbox": inbox,
           "bootstrap": lists.bootstrapRelays, "allowed": allowed, "retiredHosts": kit.retiredRelayHosts()]
+      }
+    }
+    AsyncFunction("accountInboxHealth") { (key: String, check: Bool) async throws -> Document in
+      try await self.withAccount(key) { kit, account in
+        let health = if check {
+          try await kit.checkAccountRelays(accountRef: key)
+        } else {
+          try await kit.accountRelayHealth(accountRef: key)
+        }
+        return [
+          "published": health.inboxList == .published,
+          "warnings": health.warnings.map { wireName($0.kind) },
+          "rows": health.rows.filter { $0.roles.contains(.inbox) }.map { row -> Document in
+            ["url": row.url, "state": wireName(row.state),
+             "fault": bridgeValue(row.fault.map { wireName($0) }), "checking": row.checking,
+             "checkedAt": bridgeValue(row.checkedAtUnix.map { Double($0) })]
+          }
+        ]
       }
     }
     AsyncFunction("refreshAccountRelayLists") { (key: String, urls: [String]) async throws in
@@ -677,8 +701,8 @@ public final class BoopMarmotModule: Module {
         else { _ = try await kit.setAccountNip65Relays(accountRef: key, relays: urls, bootstrapRelays: bootstrap) }
       }
     }
-    AsyncFunction("reconnectMarmotRelay") { (url: String) async throws in
-      try await self.withAccount { kit, key in _ = try await kit.reconnectRelay(accountRef: key, url: url) }
+    AsyncFunction("reconnectMarmotRelay") { (owner: String, url: String) async throws in
+      try await self.withAccount(owner) { kit, key in _ = try await kit.reconnectRelay(accountRef: key, url: url) }
     }
     AsyncFunction("watchRelayLiveness") { (key: String, id: String) async throws in
       try await self.withObservation(id) {
@@ -699,13 +723,11 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("backupState") { () async throws -> Document in
-      try await self.withAccount { kit, account in
+    AsyncFunction("backupState") { (owner: String) async throws -> Document in
+      try await self.withAccount(owner) { kit, account in
         let settings = try await kit.backupSettings(accountRef: account)
         let restore = try await kit.backupRestoreStatus(accountRef: account)
-        return ["enabled": settings.enabled, "thisDeviceWrites": settings.thisDeviceWrites,
-          "phase": wireName(restore.phase), "operation": bridgeValue(restore.operation),
-          "imported": Double(restore.importedEvents), "failed": Double(restore.failedArchives) + Double(restore.failedBundles)]
+        return backupDocument(settings, restore)
       }
     }
     AsyncFunction("watchBackupRestore") { (owner: String, id: String) async throws in
@@ -718,14 +740,7 @@ public final class BoopMarmotModule: Module {
           let settings = try await self.withSigner(owner, foreground: false) {
             try await $0.backupSettings(accountRef: owner)
           }
-          self.sendEvent("backupRestore", ["id": id, "rows": [
-            "enabled": settings.enabled,
-            "thisDeviceWrites": settings.thisDeviceWrites,
-            "phase": wireName(restore.phase),
-            "operation": bridgeValue(restore.operation),
-            "imported": Double(restore.importedEvents),
-            "failed": Double(restore.failedArchives) + Double(restore.failedBundles),
-          ]])
+          self.sendEvent("backupRestore", ["id": id, "rows": backupDocument(settings, restore)])
         }
         try Task.checkCancellation()
         guard let initial = stream.snapshot() else { throw problem("BackupRestoreUnavailable") }
@@ -736,14 +751,14 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("beginBackup") { () async throws -> Document in
-      try await self.withAccount { kit, account in
+    AsyncFunction("beginBackup") { (owner: String) async throws -> Document in
+      try await self.withAccount(owner) { kit, account in
         let setup = try await kit.beginRecoveryWords(accountRef: account)
         return ["words": setup.words, "positions": setup.confirmPositions.map(Int.init)]
       }
     }
-    AsyncFunction("backupAction") { (action: String, words: [String]) async throws in
-      try await self.withAccount { kit, account in
+    AsyncFunction("backupAction") { (owner: String, action: String, words: [String]) async throws in
+      try await self.withAccount(owner) { kit, account in
         switch action {
         case "confirm": try await kit.confirmRecoveryWords(accountRef: account, answers: words)
         case "cancel": try await kit.cancelRecoveryWords(accountRef: account)
@@ -758,26 +773,30 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("backupConditions") { (wifi: Bool, charging: Bool) async throws in
-      try await self.withAccount { try await $0.setRuntimeBackupBackgroundConditions(wifi: wifi, charging: charging) }
+    AsyncFunction("backupConditions") { (owner: String, wifi: Bool, charging: Bool) async throws in
+      try await self.withAccount(owner) { kit, account in
+        try await kit.setRuntimeBackupBackgroundConditions(wifi: wifi, charging: charging)
+      }
     }
-    AsyncFunction("backupNow") { () async throws -> String in
-      try await self.withAccount { try await wireName($0.runDueBackupPass(accountRef: $1)) }
+    AsyncFunction("backupNow") { (owner: String) async throws -> String in
+      try await self.withAccount(owner) { kit, account in
+        return try await wireName(kit.runDueBackupPass(accountRef: owner))
+      }
     }
-    AsyncFunction("openChatList") { (id: String, view: String, invitations: Bool, search: String?) async throws -> Document in
-      try await protocolCall { try await self.runtime.openChatList(id: id, view: view, invitations: invitations, search: search) }
+    AsyncFunction("openChatList") { (owner: String, id: String, view: String, invitations: Bool, search: String?) async throws -> Document in
+      try await protocolCall { try await self.runtime.openChatList(owner: owner, id: id, view: view, invitations: invitations, search: search) }
     }
-    AsyncFunction("openAttention") { (id: String) async throws -> Document in
-      try await protocolCall { try await self.runtime.openAttention(id: id) }
+    AsyncFunction("openAttention") { (owner: String, id: String) async throws -> Document in
+      try await protocolCall { try await self.runtime.openAttention(owner: owner, id: id) }
     }
-    AsyncFunction("openGroupState") { (id: String, group: String, roster: Bool) async throws -> Document in
-      try await protocolCall { try await self.runtime.openGroupState(id: id, group: group, roster: roster) }
+    AsyncFunction("openGroupState") { (owner: String, id: String, group: String, roster: Bool) async throws -> Document in
+      try await protocolCall { try await self.runtime.openGroupState(owner: owner, id: id, group: group, roster: roster) }
     }
-    AsyncFunction("openGroupCall") { (id: String, group: String) async throws -> Document in
-      try await protocolCall { try await self.runtime.openGroupCall(id: id, group: group) }
+    AsyncFunction("openGroupCall") { (owner: String, id: String, group: String) async throws -> Document in
+      try await protocolCall { try await self.runtime.openGroupCall(owner: owner, id: id, group: group) }
     }
-    AsyncFunction("openConversation") { (id: String, group: String, target: String?, speculative: Bool) async throws -> Document in
-      try await protocolCall { try await self.runtime.openConversation(id: id, group: group, target: target, speculative: speculative) }
+    AsyncFunction("openConversation") { (owner: String, id: String, group: String, target: String?, speculative: Bool) async throws -> Document in
+      try await protocolCall { try await self.runtime.openConversation(owner: owner, id: id, group: group, target: target, speculative: speculative) }
     }
     AsyncFunction("observeWindow") { (id: String) async throws in
       try await self.runtime.observe(id: id) { [weak self] event, value in
@@ -809,37 +828,37 @@ public final class BoopMarmotModule: Module {
     }
 
     AsyncFunction("startDirect") { (expectedAccount: String, peer: String) async throws -> String in
-      try await self.withAccount { kit, account in
-        guard account == expectedAccount else { throw problem("AccountClosed") }
+      try await self.withAccount(expectedAccount) { kit, account in
         return try await kit.startDirectConversation(accountRef: account, peerAccountId: peer)
       }
     }
-    AsyncFunction("prewarmInvitees") { (members: [String]) async throws in
-      try await self.withAccount { _ = try await $0.prewarmGroupMemberKeyPackages(accountRef: $1, memberRefs: members) }
+    AsyncFunction("prewarmInvitees") { (owner: String, members: [String]) async throws in
+      try await self.withAccount(owner) { _ = try await $0.prewarmGroupMemberKeyPackages(accountRef: $1, memberRefs: members) }
     }
-    AsyncFunction("createGroup") { (name: String, description: String?, members: [String], image: String?) async throws -> Document in
-      try await self.withAccount { kit, account in
+    AsyncFunction("createGroup") { (owner: String, name: String, description: String?, members: [String], image: String?, admins: [String]) async throws -> Document in
+      try await self.withAccount(owner) { kit, account in
         let initial = try image.map { path in
           InitialGroupImageFfi(plaintext: try groupImageInput(path), mediaType: "image/jpeg", sourceUrl: nil, dim: nil, thumbhash: nil)
         }
-        let result = try await kit.createGroupWithInitialImageDetailed(accountRef: account, name: name, memberRefs: members, description: description, initialImage: initial)
+        let options = CreateGroupOptionsFfi(description: description, initialImage: initial, disappearingMessageSecs: 0, initialAdmins: admins)
+        let result = try await kit.createGroupWithOptionsDetailed(accountRef: account, name: name, memberRefs: members, options: options)
         return ["groupId": bridgeValue(result.created?.groupIdHex),
                 "createdAt": bridgeValue(result.created.map { Double($0.chatListRow.conversationCreatedAt) }), "members": result.memberOutcomes.map { member -> Document in
           ["account": member.accountIdHex, "status": wireName(member.status), "devices": Int(member.selectedDeviceCount)]
         }]
       }
     }
-    AsyncFunction("respondToInvitation") { (group: String, accept: Bool) async throws in
-      try await self.withAccount { kit, account in
+    AsyncFunction("respondToInvitation") { (owner: String, group: String, accept: Bool) async throws in
+      try await self.withAccount(owner) { kit, account in
         if accept { _ = try await kit.acceptGroupInvite(accountRef: account, groupIdHex: group) }
         else { _ = try await kit.declineGroupInvite(accountRef: account, groupIdHex: group) }
       }
     }
-    AsyncFunction("groupDiagnostics") { (group: String) async throws -> Document in
-      try await self.withAccount { try await groupDiagnostics($0, $1, group) }
+    AsyncFunction("groupDiagnostics") { (owner: String, group: String) async throws -> Document in
+      try await self.withAccount(owner) { try await groupDiagnostics($0, $1, group) }
     }
-    AsyncFunction("groupAccess") { (group: String, includeMembers: Bool) async throws -> Document in
-      try await self.withAccount { kit, account in
+    AsyncFunction("groupAccess") { (owner: String, group: String, includeMembers: Bool) async throws -> Document in
+      try await self.withAccount(owner) { kit, account in
         let details = try await kit.groupDetails(accountRef: account, groupIdHex: group)
         let row = includeMembers ? try kit.chatListRow(accountRef: account, groupIdHex: group) : nil
         return ["membership": wireName(details.group.selfMembership),
@@ -851,8 +870,8 @@ public final class BoopMarmotModule: Module {
                 "members": includeMembers ? details.members.map(\.memberIdHex) : []]
       }
     }
-    AsyncFunction("groupInvitation") { (group: String, preview: Bool) async throws -> Document in
-      try await self.withAccount { kit, account in
+    AsyncFunction("groupInvitation") { (owner: String, group: String, preview: Bool) async throws -> Document in
+      try await self.withAccount(owner) { kit, account in
         let details = try await kit.groupDetails(accountRef: account, groupIdHex: group)
         let members: [Document] = preview ? details.members.lazy.filter { !$0.isSelf }.prefix(16).map {
           ["id": $0.memberIdHex, "npub": $0.npub, "name": bridgeValue($0.displayName)]
@@ -861,17 +880,17 @@ public final class BoopMarmotModule: Module {
                 "name": details.group.name, "memberCount": details.members.count, "members": members]
       }
     }
-    AsyncFunction("groupMemberIds") { (groups: [String]) async throws -> [String: [String]] in
-      try await self.withAccount { kit, account in
+    AsyncFunction("groupMemberIds") { (owner: String, groups: [String]) async throws -> [String: [String]] in
+      try await self.withAccount(owner) { kit, account in
         let rows = try await kit.groupMemberIdsPage(accountRef: account, groupIdsHex: groups)
         return Dictionary(rows.map { ($0.groupIdHex, $0.memberIdsHex) }, uniquingKeysWith: { first, _ in first })
       }
     }
-    AsyncFunction("updateGroup") { (group: String, name: String?, description: String?) async throws -> String in
-      try await self.withAccount { wireName(try await $0.updateGroupProfile(accountRef: $1, groupIdHex: group, name: name, description: description).acceptDisposition) }
+    AsyncFunction("updateGroup") { (owner: String, group: String, name: String?, description: String?) async throws -> String in
+      try await self.withAccount(owner) { wireName(try await $0.updateGroupProfile(accountRef: $1, groupIdHex: group, name: name, description: description).acceptDisposition) }
     }
-    AsyncFunction("updateGroupImage") { (group: String, path: String?) async throws -> String in
-      try await self.withAccount { kit, account in
+    AsyncFunction("updateGroupImage") { (owner: String, group: String, path: String?) async throws -> String in
+      try await self.withAccount(owner) { kit, account in
         if let path {
           return wireName(try await kit.updateGroupImage(accountRef: account, groupIdHex: group, plaintext: groupImageInput(path), mediaType: "image/jpeg").acceptDisposition)
         } else {
@@ -879,16 +898,16 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("updateGroupMedia") { (group: String, origins: [String]) async throws -> String in
-      try await self.withAccount { kit, account in
+    AsyncFunction("updateGroupMedia") { (owner: String, group: String, origins: [String]) async throws -> String in
+      try await self.withAccount(owner) { kit, account in
         let result = try await kit.replaceEncryptedMediaBlobEndpoints(accountRef: account, groupIdHex: group, endpoints: origins.map {
           AppBlobEndpointFfi(locatorKind: "blossom", baseUrl: $0)
         })
         return wireName(result.acceptDisposition)
       }
     }
-    AsyncFunction("viewGroupImage") { (group: String, hash: String) async throws -> String in
-      try await self.withAccount { kit, account in
+    AsyncFunction("viewGroupImage") { (owner: String, group: String, hash: String) async throws -> String in
+      try await self.withAccount(owner) { kit, account in
         let details = try await kit.groupDetails(accountRef: account, groupIdHex: group).group
         guard !details.pendingConfirmation, details.selfMembership == .member,
           details.imageHashHex == hash else { throw problem("MediaUnavailable") }
@@ -907,8 +926,8 @@ public final class BoopMarmotModule: Module {
         return "data:\(mime);base64,\(bytes.base64EncodedString())"
       }
     }
-    AsyncFunction("searchConversation") { (group: String, text: String, before: Double?, id: String?) async throws -> Document in
-      try await self.withAccount { kit, account in
+    AsyncFunction("searchConversation") { (owner: String, group: String, text: String, before: Double?, id: String?) async throws -> Document in
+      try await self.withAccount(owner) { kit, account in
         let query = TimelineMessageQueryFfi(groupIdHex: group, search: text, sender: nil, since: nil, until: nil, attachmentType: 0, cursorGroupId: nil, before: before.flatMap(UInt64.init(exactly:)), beforeMessageId: id, after: nil, afterMessageId: nil, limit: 40)
         let page = try kit.timelineMessages(accountRef: account, query: query)
         let now = UInt64(Date().timeIntervalSince1970)
@@ -931,22 +950,32 @@ public final class BoopMarmotModule: Module {
         _ = self.accountAttachmentHistoryCursors.removeValue(forKey: token)
       }
     }
-    AsyncFunction("editHistory") { (group: String, message: String, before: Double?, id: String?) async throws -> Document in
-      try await self.withAccount { kit, account in
+    AsyncFunction("editHistory") { (owner: String, group: String, message: String, before: Double?, id: String?) async throws -> Document in
+      try await self.withAccount(owner) { kit, account in
         let page = try kit.messageEditHistory(accountRef: account, groupIdHex: group, targetMessageIdHex: message, beforeEditedAt: before.flatMap { UInt64(exactly: $0) }, beforeMessageIdHex: id, limit: 25)
         let versions: [Document] = page.versions.map { ["id": $0.messageIdHex, "text": $0.plaintext, "at": Double($0.editedAt)] }
         return ["more": page.hasMoreBefore, "versions": versions]
       }
     }
-    AsyncFunction("inviteMembers") { (group: String, members: [String]) async throws -> Document in
-      try await self.withAccount { kit, account in
-        let result = try await kit.inviteMembersDetailed(accountRef: account, groupIdHex: group, memberRefs: members)
-        return ["disposition": bridgeValue(result.invite.summary.map { wireName($0.acceptDisposition) }),
+    AsyncFunction("invitationReport") { (key: String, group: String) async throws -> Document in
+      try await self.withAccount(key) { kit, account in
+        return try await invitationReport(kit, key, group)
+      }
+    }
+    AsyncFunction("dismissExpiredInvitation") { (key: String, id: String) async throws in
+      try await self.withAccount(key) { kit, account in
+        try await kit.dismissExpiredInvitation(accountRef: key, custodyId: id)
+      }
+    }
+    AsyncFunction("inviteMembers") { (key: String, group: String, members: [String], admins: [String]) async throws -> Document in
+      try await self.withAccount(key) { kit, account in
+        let result = try await kit.inviteMembersWithPlan(accountRef: key, groupIdHex: group, memberRefs: members, initialAdminRefs: admins)
+        return ["planned": result.plan != nil, "disposition": bridgeValue(result.invite.summary.map { wireName($0.acceptDisposition) }),
                 "members": result.invite.memberOutcomes.map { ["account": $0.accountIdHex, "status": wireName($0.status), "devices": Int($0.selectedDeviceCount)] as Document }]
       }
     }
-    AsyncFunction("changeMember") { (group: String, member: String, action: String) async throws -> String in
-      try await self.withAccount { kit, account in
+    AsyncFunction("changeMember") { (owner: String, group: String, member: String, action: String) async throws -> String in
+      try await self.withAccount(owner) { kit, account in
         switch action {
         case "remove": return wireName(try await kit.removeMembers(accountRef: account, groupIdHex: group, memberRefs: [member]).acceptDisposition)
         case "promote": return wireName(try await kit.promoteAdmin(accountRef: account, groupIdHex: group, memberRef: member).acceptDisposition)
@@ -956,8 +985,8 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("changeMembership") { (group: String, action: String) async throws -> String? in
-      try await self.withAccount { kit, account in
+    AsyncFunction("changeMembership") { (owner: String, group: String, action: String) async throws -> String? in
+      try await self.withAccount(owner) { kit, account in
         switch action {
         case "leave": return wireName(try await kit.leaveGroup(accountRef: account, groupIdHex: group).acceptDisposition)
         case "cancelLeave": try await kit.cancelLeave(accountRef: account, groupIdHex: group)
@@ -969,8 +998,8 @@ public final class BoopMarmotModule: Module {
         return nil
       }
     }
-    AsyncFunction("respondToRejoin") { (welcome: String, token: String?) async throws in
-      try await self.withAccount { kit, account in
+    AsyncFunction("respondToRejoin") { (owner: String, welcome: String, token: String?) async throws in
+      try await self.withAccount(owner) { kit, account in
         if let token {
           _ = try await kit.confirmGroupRejoin(accountRef: account, welcomeIdHex: welcome, localStateToken: token)
         } else {
@@ -978,35 +1007,38 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("queuedSendStatus") { (expectedAccount: String, group: String, token: String) async throws -> String in
-      try await self.withAccount { kit, account in
-        guard account == expectedAccount else { throw problem("AccountClosed") }
+    AsyncFunction("queuedSendStatus") { (expectedAccount: String, group: String, token: String) async throws -> Document in
+      try await self.withAccount(expectedAccount) { kit, account in
         switch try kit.localSendStatus(accountRef: account, groupIdHex: group, clientToken: token) {
-        case nil: return "absent"
-        case .queued: return "admitted"
-        case .engineOwned, .completed: return "owned"
-        case .rejected: return "rejected"
+        case nil: return ["state": "absent"]
+        case .queued(let id): return ["state": "admitted", "id": id]
+        case .engineOwned(let id): return ["state": "owned", "id": id]
+        case .completed: return ["state": "completed"]
+        case .rejected: return ["state": "rejected"]
+        case .refusedNewMembers: return ["state": "refused"]
         }
       }
     }
-    AsyncFunction("sendQueuedText") { (expectedAccount: String, group: String, text: String, token: String, reply: String?) async throws -> String in
-      try await self.withAccount { kit, account in
-        guard account == expectedAccount else { throw problem("AccountClosed") }
-        return try await kit.sendQueuedText(accountRef: account, groupIdHex: group,
-          text: text, clientToken: token, replyTo: reply).messageIdHex
+    AsyncFunction("sendQueuedText") { (expectedAccount: String, group: String, text: String, token: String, reply: String?, tags: [[String]]) async throws -> String in
+      try await self.withAccount(expectedAccount) { kit, account in
+        if let reply {
+          return try await kit.submitTaggedReply(accountRef: account, groupIdHex: group,
+            targetMessageId: reply, text: text, tags: tags, clientToken: token).messageIdHex
+        }
+        return try await kit.submitTaggedText(accountRef: account, groupIdHex: group,
+          text: text, tags: tags, clientToken: token).messageIdHex
       }
     }
-    AsyncFunction("sendQueuedSpecial") { (expectedAccount: String, group: String, kind: UInt64, body: String, reply: String?, token: String) async throws -> String in
-      try await self.withAccount { kit, account in
-        guard account == expectedAccount else { throw problem("AccountClosed") }
+    AsyncFunction("sendQueuedSpecial") { (expectedAccount: String, group: String, kind: UInt64, body: String, tags: [[String]], recipients: [String], token: String) async throws -> String in
+      try await self.withAccount(expectedAccount) { kit, account in
         guard kind == 24881 || kind == 24883 else { throw problem("InvalidApplicationEvent") }
-        return try await kit.sendQueuedSpecial(accountRef: account, groupIdHex: group,
-          kind: kind, content: body, replyTo: reply, clientToken: token).messageIdHex
+        guard recipients.contains(account) else { throw problem("InvalidApplicationEvent") }
+        let event = MemberBoundEventFfi(kind: kind, tags: tags, content: body, members: recipients)
+        return try await kit.submitCustomEventToMembers(accountRef: account, groupIdHex: group, event: event, clientToken: token).messageIdHex
       }
     }
-    AsyncFunction("stageOutgoingFile") { (expectedAccount: String, source: String, destination: String, keyHex: String) async throws -> Double in
-      try await self.withAccount { kit, account in
-        guard account == expectedAccount else { throw problem("AccountClosed") }
+    AsyncFunction("stageOutgoingFile") { (expectedAccount: String, source: String, destination: String, keyHex: String, transfer: String) async throws -> Double in
+      try await self.withAccount(expectedAccount) { kit, account in
         let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path + "/"
         let sourceURL = URL(fileURLWithPath: source).standardizedFileURL
         let destinationURL = URL(fileURLWithPath: destination)
@@ -1028,34 +1060,25 @@ public final class BoopMarmotModule: Module {
           guard resolvedSource.path.hasPrefix(home), sourceValues.isSymbolicLink != true,
                 sourceValues.isRegularFile == true else { throw problem("InvalidMediaPath") }
         }
+        let control = try self.registerUpload(transfer)
+        defer { _ = self.uploadLock.withLock { self.uploads.removeValue(forKey: transfer) } }
+        self.sendEvent("attachmentProgress", ["transfer": transfer, "received": 0.0, "state": "preparing"])
         return Double(try await kit.stageOutgoingFile(accountRef: account, sourcePath: sourceURL.path,
-          destination: target.path, keyHex: keyHex))
+          destination: target.path, keyHex: keyHex, control: control))
       }
     }
-    AsyncFunction("sendQueuedMedia") { (expectedAccount: String, group: String, files: [[String: String]], caption: String?, token: String, server: String?, reply: String?) async throws -> Document in
-      try await self.withAccount { kit, account in
-        guard account == expectedAccount else { throw problem("AccountClosed") }
-        switch try kit.localSendStatus(accountRef: account, groupIdHex: group, clientToken: token) {
-        case .queued, .engineOwned, .completed: return ["id": "", "blobs": []]
-        case .rejected: throw problem("MediaSendNotAccepted")
-        case nil: break
-        }
+    AsyncFunction("sendQueuedMedia") { (expectedAccount: String, group: String, files: [[String: String]], caption: String?, token: String, server: String?, tags: [[String]]) async throws -> Document in
+      try await self.withAccount(expectedAccount) { kit, account in
         let state = try await kit.groupDetails(accountRef: account, groupIdHex: group)
         guard state.group.encryptedMedia.version == .v2 else { throw problem("MediaNotConfigured") }
         let inputs = try self.sealedUploadInputs(account, files)
-        let tags = try inputs.enumerated().map { index, input in
+        let metadata = try inputs.enumerated().map { index, input in
           let file = files[index]
           guard let size = input.expectedSize else { throw problem("InvalidMediaPath") }
           return mediaMetadata(index, size, mediaDuration(file["duration"]),
             mediaWaveform(file["waveform"]), mediaPresentation(file["presentation"], input.mediaType))
         }
-        let control = MediaFileTransferControlFfi()
-        let registered = self.uploadLock.withLock {
-          guard self.uploads[token] == nil else { return false }
-          self.uploads[token] = control
-          return true
-        }
-        guard registered else { throw problem("TransferInProgress") }
+        let control = try self.registerUpload(token)
         let total = inputs.reduce(0.0) { $0 + Double($1.expectedSize ?? 0) } * 3
         let progress = Task { [weak self] in
           while !Task.isCancelled {
@@ -1069,9 +1092,10 @@ public final class BoopMarmotModule: Module {
           _ = self.uploadLock.withLock { self.uploads.removeValue(forKey: token) }
         }
         do {
-          let result = try await kit.sendQueuedMedia(accountRef: account, groupIdHex: group,
-            attachments: inputs, caption: caption, blossomServer: server, messageTags: tags,
-            replyTo: reply, control: control, clientToken: token)
+          let request = MediaFileUploadRequestFfi(attachments: inputs, caption: caption, send: true,
+            blossomServer: server, messageTags: metadata + tags)
+          let result = try await kit.uploadMediaFilesWithClientToken(accountRef: account, groupIdHex: group,
+            request: request, control: control, clientToken: token)
           guard let acceptance = result.acceptance else { throw problem("MediaSendNotAccepted") }
           return ["id": acceptance.messageIdHex, "blobs": result.upload.attachments.compactMap { item -> Document? in
             guard let locator = item.reference.locators.first else { return nil }
@@ -1088,8 +1112,7 @@ public final class BoopMarmotModule: Module {
       }
     }
     AsyncFunction("saveDraft") { (expectedAccount: String, group: String, text: String, reply: String?) async throws in
-      try await self.withAccount { kit, account in
-        guard account == expectedAccount else { throw problem("AccountClosed") }
+      try await self.withAccount(expectedAccount) { kit, account in
         try retryDraftEdit {
           let selected = try kit.selectedMessageDraft(accountRef: account, groupIdHex: group)
           if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1102,12 +1125,9 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("sendSpecial") { (group: String, kind: UInt64, body: String, reply: String?, _: String) async throws -> String in
-      guard kind == 24884 else { throw problem("InvalidApplicationEvent") }
-      return try await self.withAccount { kit, account in
-        let tags = reply.map { [["e", $0, "", "reply"]] } ?? []
-        _ = try await kit.sendCustomEvent(accountRef: account, groupIdHex: group, kind: kind, tags: tags, content: body)
-        return ""
+    AsyncFunction("announceGroupCall") { (owner: String, group: String, body: String) async throws in
+      try await self.withAccount(owner) { kit, account in
+        _ = try await kit.sendCustomEvent(accountRef: account, groupIdHex: group, kind: 24884, tags: [], content: body)
       }
     }
     AsyncFunction("cancelUpload") { (token: String) -> Bool in
@@ -1194,22 +1214,22 @@ public final class BoopMarmotModule: Module {
         return result
       }
     }
-    AsyncFunction("retainedAttachmentBytes") { (group: String, id: String, source: String, index: UInt32) async throws -> Double? in
-      try await self.withAccount { kit, account in
+    AsyncFunction("retainedAttachmentBytes") { (owner: String, group: String, id: String, source: String, index: UInt32) async throws -> Double? in
+      try await self.withAccount(owner) { kit, account in
         let target = AttachmentLocalTargetFfi(messageIdHex: id, sourceMessageIdHex: source, attachmentIndex: index)
         let asset = try await kit.attachmentLocalAssets(accountRef: account, groupIdHex: group, targets: [target]).first
         guard let asset, asset.reference != nil else { return nil }
         return Double(asset.byteCount)
       }
     }
-    AsyncFunction("attachmentTransferState") { (group: String, id: String, source: String, index: UInt32) async throws -> String? in
-      try await self.withAccount { kit, account in
+    AsyncFunction("attachmentTransferState") { (owner: String, group: String, id: String, source: String, index: UInt32) async throws -> String? in
+      try await self.withAccount(owner) { kit, account in
         let target = AttachmentLocalTargetFfi(messageIdHex: id, sourceMessageIdHex: source, attachmentIndex: index)
         return try await kit.attachmentTransferSnapshot(accountRef: account, groupIdHex: group, targets: [target]).items.first.map { wireName($0.state) }
       }
     }
-    AsyncFunction("controlAttachment") { (group: String, id: String, source: String, index: UInt32, action: String) async throws -> Bool in
-      try await self.withAccount { kit, account in
+    AsyncFunction("controlAttachment") { (owner: String, group: String, id: String, source: String, index: UInt32, action: String) async throws -> Bool in
+      try await self.withAccount(owner) { kit, account in
         let target = AttachmentLocalTargetFfi(messageIdHex: id, sourceMessageIdHex: source, attachmentIndex: index)
         guard let reference = try await kit.attachmentTransferSnapshot(accountRef: account, groupIdHex: group, targets: [target]).items.first?.reference else { return false }
         return try await kit.controlAttachment(accountRef: account, reference: reference, control: action == "remove" ? .remove : .cancel)
@@ -1223,19 +1243,18 @@ public final class BoopMarmotModule: Module {
         )
       }
     }
-    AsyncFunction("interruptAttachmentTransfer") { (group: String, id: String, source: String, index: UInt32, transfer: String) async throws in
-      _ = (group, id, source, index)
+    AsyncFunction("interruptAttachmentTransfer") { (transfer: String) async throws in
       guard let attempt = self.attachmentLock.withLock({ self.attachmentAdmissions[transfer] }) else { return }
       await attempt.cancel()
     }
-    AsyncFunction("downloadAttachment") { (group: String, id: String, source: String, index: UInt32, transfer: String) async throws -> String in
+    AsyncFunction("downloadAttachment") { (owner: String, group: String, id: String, source: String, index: UInt32, transfer: String) async throws -> String in
       let attempt = self.attachmentLock.withLock { self.attachmentAdmissions[transfer] }
       defer { _ = self.attachmentLock.withLock { self.attachmentAdmissions.removeValue(forKey: transfer) } }
       guard let attempt else { return "cancelled" }
       let foreground = self.attachmentLock.withLock { (self.isForeground, self.foregroundGeneration) }
       guard await attempt.start(isForeground: foreground.0, generation: foreground.1) else { return "cancelled" }
       return try await withAttachmentAttempt(attempt) {
-        try await self.withAccount { kit, account in
+        try await self.withAccount(owner) { kit, account in
         let target = AttachmentLocalTargetFfi(messageIdHex: id, sourceMessageIdHex: source, attachmentIndex: index)
         let before = try await kit.attachmentTransferSnapshot(accountRef: account, groupIdHex: group, targets: [target]).items.first
         let currentForeground = self.attachmentLock.withLock { (self.isForeground, self.foregroundGeneration) }
@@ -1320,43 +1339,43 @@ public final class BoopMarmotModule: Module {
         }
       }
     }
-    AsyncFunction("openAttachment") { (group: String, id: String, source: String, index: UInt32) async throws -> Document? in
-      try await self.withAccount { kit, account in
+    AsyncFunction("openAttachment") { (owner: String, group: String, id: String, source: String, index: UInt32) async throws -> Document? in
+      try await self.withAccount(owner) { kit, account in
         let target = AttachmentLocalTargetFfi(messageIdHex: id, sourceMessageIdHex: source, attachmentIndex: index)
         let handoff = try await kit.openAttachmentHandoff(accountRef: account, groupIdHex: group, target: target, control: MediaFileTransferControlFfi())
         return handoff.map { ["lease": $0.lease, "path": $0.path, "type": $0.mediaType, "name": $0.fileName] }
       }
     }
-    AsyncFunction("releaseAttachment") { (lease: String) async throws in
-      try await self.withAccount { kit, _ in try await kit.releaseAttachmentHandoff(lease: lease) }
+    AsyncFunction("releaseAttachment") { (owner: String, lease: String) async throws in
+      try await self.withAccount(owner) { kit, _ in try await kit.releaseAttachmentHandoff(lease: lease) }
     }
-    AsyncFunction("storageUsage") { () async throws -> Double in
-      try await self.withAccount { kit, account in
+    AsyncFunction("storageUsage") { (owner: String) async throws -> Double in
+      try await self.withAccount(owner) { kit, account in
         let usage = try await kit.attachmentStorageUsage(accountRef: account)
         return Double(usage.mediaBytes) + Double(usage.legacyBytes)
       }
     }
-    AsyncFunction("clearDownloads") { () async throws in
-      try await self.withAccount { kit, account in
+    AsyncFunction("clearDownloads") { (owner: String) async throws in
+      try await self.withAccount(owner) { kit, account in
         _ = try await kit.removeAttachmentsOlderThan(accountRef: account, receivedBefore: UInt64(Date().timeIntervalSince1970) + 1, groupIdHex: nil)
       }
     }
-    AsyncFunction("editMessage") { (group: String, id: String, content: String) async throws in
-      try await self.withAccount { _ = try await $0.editMessage(accountRef: $1, groupIdHex: group, targetMessageId: id, content: content) }
+    AsyncFunction("editMessage") { (owner: String, group: String, id: String, content: String) async throws in
+      try await self.withAccount(owner) { _ = try await $0.editMessage(accountRef: $1, groupIdHex: group, targetMessageId: id, content: content) }
     }
-    AsyncFunction("editLocalMessageWithClientToken") { (group: String, originalToken: String, content: String, editToken: String) async throws -> String in
-      try await self.withAccount { kit, account in
+    AsyncFunction("editLocalMessageWithClientToken") { (owner: String, group: String, originalToken: String, content: String, editToken: String) async throws -> String in
+      try await self.withAccount(owner) { kit, account in
         try await kit.editLocalMessageWithClientToken(accountRef: account, groupIdHex: group,
           originalClientToken: originalToken, content: content, editClientToken: editToken).messageIdHex
       }
     }
-    AsyncFunction("existingDirectConversation") { (peer: String) async throws -> String? in
-      try await self.withAccount { kit, account in
+    AsyncFunction("existingDirectConversation") { (owner: String, peer: String) async throws -> String? in
+      try await self.withAccount(owner) { kit, account in
         try await kit.existingDirectConversation(accountRef: account, peerAccountId: peer).flatMap { $0.reusable ? $0.groupIdHex : nil }
       }
     }
-    AsyncFunction("sharedMediaPage") { (group: String?, sender: String?, after: Double?, before: Double?, caption: String?, token: String?, baseline: String?) async throws -> Document in
-      try await self.withAccount { kit, account in
+    AsyncFunction("sharedMediaPage") { (owner: String, group: String?, sender: String?, after: Double?, before: Double?, caption: String?, token: String?, baseline: String?) async throws -> Document in
+      try await self.withAccount(owner) { kit, account in
         let groupOnly = group != nil && sender == nil && after == nil && before == nil
         let versionScope = groupOnly ? "group:\(group ?? "")" : "account"
         let queryScope = "\(versionScope):\(group ?? ""):\(sender ?? ""):\(String(describing: after)):\(String(describing: before)):\(caption ?? "")"
@@ -1495,8 +1514,8 @@ public final class BoopMarmotModule: Module {
         return ["rows": rows, "next": bridgeValue(next), "baseline": baselineId, "restart": false]
       }
     }
-    AsyncFunction("sharedMediaChanges") { (baseline: String) async throws -> String in
-      try await self.withAccount { kit, account in
+    AsyncFunction("sharedMediaChanges") { (owner: String, baseline: String) async throws -> String in
+      try await self.withAccount(owner) { kit, account in
         guard let saved = self.historyLock.withLock({ self.sharedMediaVersions[baseline]?.version }) else {
           return "restart"
         }
@@ -1530,7 +1549,7 @@ public final class BoopMarmotModule: Module {
       }
     }
     AsyncFunction("recentVoiceNotes") { (sender: String, since: UInt64, onlyOutgoing: Bool, token: String?) async throws -> Document in
-      try await self.withAccount { kit, account in
+      try await self.withAccount(sender) { kit, account in
         let scope = "voice:\(sender):\(since):\(onlyOutgoing)"
         let cursor: AccountAttachmentCursor? = try self.historyLock.withLock {
           guard let token else { return nil }
@@ -1587,42 +1606,42 @@ public final class BoopMarmotModule: Module {
         return ["rows": notes, "next": bridgeValue(next)]
       }
     }
-    AsyncFunction("discardFailedSend") { (group: String, id: String) async throws -> String in
-      try await self.withAccount {
+    AsyncFunction("discardFailedSend") { (owner: String, group: String, id: String) async throws -> String in
+      try await self.withAccount(owner) {
         try await wireName($0.discardFailedSend(accountRef: $1, groupIdHex: group, messageIdHex: id).outcome)
       }
     }
-    AsyncFunction("deleteMessage") { (group: String, id: String) async throws in
-      try await self.withAccount { _ = try await $0.deleteMessage(accountRef: $1, groupIdHex: group, targetMessageId: id) }
+    AsyncFunction("deleteMessage") { (owner: String, group: String, id: String) async throws in
+      try await self.withAccount(owner) { _ = try await $0.deleteMessage(accountRef: $1, groupIdHex: group, targetMessageId: id) }
     }
-    AsyncFunction("reportMessage") { (group: String, id: String, spam: Bool) async throws in
-      try await self.withAccount {
+    AsyncFunction("reportMessage") { (owner: String, group: String, id: String, spam: Bool) async throws in
+      try await self.withAccount(owner) {
         _ = try await $0.reportMessage(accountRef: $1, groupIdHex: group, messageId: id, reason: spam ? .spam : .other, explanation: "")
       }
     }
-    AsyncFunction("reactToMessage") { (group: String, id: String, emoji: String, remove: Bool) async throws in
-      try await self.withAccount { kit, account in
+    AsyncFunction("reactToMessage") { (owner: String, group: String, id: String, emoji: String, remove: Bool) async throws in
+      try await self.withAccount(owner) { kit, account in
         if remove { _ = try await kit.unreactFromMessageMatching(accountRef: account, groupIdHex: group, targetMessageId: id, emoji: emoji) }
         else { _ = try await kit.reactToMessage(accountRef: account, groupIdHex: group, targetMessageId: id, emoji: emoji) }
       }
     }
-    AsyncFunction("markRead") { (group: String, id: String) async throws in
-      try await self.withAccount { _ = try $0.markTimelineMessageRead(accountRef: $1, groupIdHex: group, messageIdHex: id) }
+    AsyncFunction("markRead") { (owner: String, group: String, id: String) async throws in
+      try await self.withAccount(owner) { _ = try $0.markTimelineMessageRead(accountRef: $1, groupIdHex: group, messageIdHex: id) }
     }
-    AsyncFunction("setArchived") { (group: String, archived: Bool) async throws in
-      try await self.withAccount { _ = try await $0.setGroupArchived(accountRef: $1, groupIdHex: group, archived: archived) }
+    AsyncFunction("setArchived") { (owner: String, group: String, archived: Bool) async throws in
+      try await self.withAccount(owner) { _ = try await $0.setGroupArchived(accountRef: $1, groupIdHex: group, archived: archived) }
     }
-    AsyncFunction("setPinned") { (groups: [String], pinned: Bool) async throws in
-      try await protocolCall { try await self.runtime.setPinned(groups, pinned) }
+    AsyncFunction("setPinned") { (owner: String, groups: [String], pinned: Bool) async throws in
+      try await protocolCall { try await self.runtime.setPinned(owner: owner, groups, pinned) }
     }
-    AsyncFunction("reorderPinnedChats") { (visibleOrder: [String]) async throws in
-      try await protocolCall { try await self.runtime.reorderPinnedChats(visibleOrder) }
+    AsyncFunction("reorderPinnedChats") { (owner: String, visibleOrder: [String]) async throws in
+      try await protocolCall { try await self.runtime.reorderPinnedChats(owner: owner, visibleOrder) }
     }
-    AsyncFunction("setChatMuted") { (group: String, until: Int64?) async throws in
-      try await self.withAccount { _ = try $0.setChatMuted(accountRef: $1, groupIdHex: group, mutedUntilMs: until) }
+    AsyncFunction("setChatMuted") { (owner: String, group: String, until: Int64?) async throws in
+      try await self.withAccount(owner) { _ = try $0.setChatMuted(accountRef: $1, groupIdHex: group, mutedUntilMs: until) }
     }
-    AsyncFunction("clearChatMuted") { (group: String) async throws in
-      try await self.withAccount { _ = try $0.clearChatMuted(accountRef: $1, groupIdHex: group) }
+    AsyncFunction("clearChatMuted") { (owner: String, group: String) async throws in
+      try await self.withAccount(owner) { _ = try $0.clearChatMuted(accountRef: $1, groupIdHex: group) }
     }
     AsyncFunction("watchBlockedUsers") { (owner: String, id: String) async throws in
       try await self.withObservation(id) {
@@ -1648,21 +1667,31 @@ public final class BoopMarmotModule: Module {
         return self.blockListDocument(snapshot)
       }
     }
-    AsyncFunction("retryConversation") { (group: String) async throws in
-      try await self.withAccount { _ = try await $0.retryGroupConvergence(accountRef: $1, groupIdHex: group) }
+    AsyncFunction("retryConversation") { (owner: String, group: String) async throws in
+      try await self.withAccount(owner) { _ = try await $0.retryGroupConvergence(accountRef: $1, groupIdHex: group) }
     }
-    AsyncFunction("sendQueuedPoll") { (expectedAccount: String, group: String, question: String, options: [String], multiple: Bool, expiresAt: UInt64?, token: String) async throws -> String in
-      try await self.withAccount { kit, account in
-        guard account == expectedAccount else { throw problem("AccountClosed") }
-        return try await kit.createPollWithClientToken(accountRef: account, groupIdHex: group, question: question,
-          options: options, multiple: multiple, endsAt: expiresAt, clientToken: token).messageIdHex
+    AsyncFunction("sendQueuedPoll") { (expectedAccount: String, group: String, question: String, options: [String], multiple: Bool, expiresAt: UInt64?, token: String, tags: [[String]]) async throws -> String in
+      try await self.withAccount(expectedAccount) { kit, account in
+        let poll = PendingPollFfi(question: question, options: options,
+          pollType: multiple ? .multipleChoice : .singleChoice, endsAt: expiresAt)
+        return try await kit.submitPoll(accountRef: account, groupIdHex: group,
+          poll: poll, tags: tags, clientToken: token).messageIdHex
       }
     }
-    AsyncFunction("vote") { (group: String, message: String, selected: [String]) async throws in
-      try await self.withAccount { _ = try await $0.castPollVote(accountRef: $1, groupIdHex: group, pollEventId: message, optionIds: selected) }
+    AsyncFunction("vote") { (owner: String, group: String, message: String, selected: [String]) async throws in
+      try await self.withAccount(owner) { kit, _ in
+        if selected.isEmpty {
+          _ = try await kit.withdrawPollVote(accountRef: owner, groupIdHex: group, pollEventId: message)
+        } else {
+          _ = try await kit.castPollVote(accountRef: owner, groupIdHex: group, pollEventId: message, optionIds: selected)
+        }
+      }
     }
     AsyncFunction("accountIsUnlinked") { (account: String) async throws -> Bool in
       try await protocolCall { try await self.runtime.accountIsUnlinked(account) }
+    }
+    AsyncFunction("dismissHistoryNotice") { (account: String, id: String) async throws -> Bool in
+      try await self.withSecurityAccount(account) { try await $0.dismissHistoryNotice(accountRef: account, noticeId: id) }
     }
     AsyncFunction("accountRecoveryStatus") { (account: String) async throws -> Document in
       try await self.withSecurityAccount(account) { kit in
@@ -1781,9 +1810,9 @@ public final class BoopMarmotModule: Module {
         Int(try await kit.removedDeviceLeftoverChats(accountRef: account))
       }
     }
-    AsyncFunction("chatsClosedToLinkedDevices") { (account: String) async throws -> Int in
+    AsyncFunction("chatsClosedToLinkedDevices") { (account: String) async throws -> [Document] in
       try await self.withSecurityAccount(account) { kit in
-        Int(try await kit.chatsClosedToLinkedDevices(accountRef: account))
+        try await kit.chatsClosedToLinkedDevices(accountRef: account).map(closedChatWire)
       }
     }
     AsyncFunction("resetDeviceGroupForRepair") { (account: String) async throws -> Document in
@@ -1803,7 +1832,7 @@ public final class BoopMarmotModule: Module {
     }
     AsyncFunction("accountDevicesActivation") { (account: String, group: String) async throws -> Document in
       try await self.withSecurityAccount(account) { kit in
-        accountDevicesActivationWire(try await kit.accountDevicesActivation(accountRef: account, groupIdHex: group))
+        accountDevicesReadinessWire(try await kit.accountDevicesActivation(accountRef: account, groupIdHex: group))
       }
     }
     AsyncFunction("enableAccountDevices") { (account: String, group: String) async throws in
@@ -1814,9 +1843,10 @@ public final class BoopMarmotModule: Module {
     OnDestroy { Task { try? await self.closeAccount(closeRuntime: true) } }
   }
 
-  private func closeAccount(closeRuntime: Bool = false, pauseMessaging: Bool = false) async throws {
+  private func closeAccount(owner: String? = nil, closeRuntime: Bool = false, pauseMessaging: Bool = false) async throws {
     try await Task {
       try await socialLifecycleGate.withLock {
+        if let owner, !(await self.runtime.ownsSession(owner)) { return }
         try await self.closeAccountBody(closeRuntime: closeRuntime, pauseMessaging: pauseMessaging)
       }
     }.value
@@ -1832,8 +1862,8 @@ public final class BoopMarmotModule: Module {
       } catch { NSLog("[BoopMarmot] Social shutdown failed: %@", String(describing: error)) }
     }
     if closeRuntime {
-      let ids = securityObservationLock.withLock { Array(securityObservations.keys) }
-      for id in ids { await stopAccountSecurityEvents(id) }
+      let ids = accountObservationLock.withLock { Array(accountObservations.keys) }
+      for id in ids { await stopAccountEvents(id) }
     }
     defer {
       historyLock.withLock {
@@ -1855,9 +1885,18 @@ public final class BoopMarmotModule: Module {
     }
   }
 
-  private func sealedUploadInputs(_ account: String, _ files: [[String: String]]) throws -> [SealedMediaFileUploadAttachmentRequestFfi] {
+  private func registerUpload(_ token: String) throws -> MediaFileTransferControlFfi {
+    try uploadLock.withLock {
+      guard uploads[token] == nil else { throw problem("TransferInProgress") }
+      let control = MediaFileTransferControlFfi()
+      uploads[token] = control
+      return control
+    }
+  }
+
+  private func sealedUploadInputs(_ account: String, _ files: [[String: String]]) throws -> [MediaFileUploadAttachmentRequestFfi] {
     let base = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path + "/"
-    guard !files.isEmpty, files.count <= 16 else { throw problem("InvalidMedia") }
+    guard !files.isEmpty, files.count <= 64 else { throw problem("InvalidMedia") }
     return try files.map { file in
       guard let raw = file["path"], let name = file["name"], let type = file["type"],
             let rawSize = file["size"], let size = UInt64(rawSize),
@@ -1870,11 +1909,9 @@ public final class BoopMarmotModule: Module {
       guard path.hasPrefix(base), resource.isSymbolicLink != true, resource.isRegularFile == true else {
         throw problem("InvalidMediaPath")
       }
-      let attributes = try FileManager.default.attributesOfItem(atPath: path)
-      guard size <= 900 * 1024 * 1024 - 16, let storedSize = attributes[.size] as? NSNumber,
-            storedSize.uint64Value == size + 36 else { throw problem("InvalidMediaPath") }
+      guard size > 0, size <= maxFileMediaCiphertextBytes() - 16 else { throw problem("InvalidMediaPath") }
       try requireOutgoingStagePath(account, URL(fileURLWithPath: path))
-      return SealedMediaFileUploadAttachmentRequestFfi(sourcePath: path, keyHex: keyHex,
+      return MediaFileUploadAttachmentRequestFfi(sourcePath: path, sealedKeyHex: keyHex,
         expectedSize: size, fileName: name, mediaType: type,
         dim: file["dimensions"], thumbhash: file["thumbhash"])
     }
@@ -2063,57 +2100,61 @@ public final class BoopMarmotModule: Module {
     }
   }
 
-  private func startAccountSecurityEvents(_ id: String, _ account: String) async throws {
-    let (events, unlinked) = try await runtime.beginSecurityEvents(account)
-    await stopAccountSecurityEvents(id)
-    securityObservationLock.withLock {
+  private func startAccountEvents(_ id: String, _ account: String) async throws {
+    let (events, unlinked) = try await runtime.beginAccountEvents(account)
+    await stopAccountEvents(id)
+    accountObservationLock.withLock {
       let task = Task { [weak self] in
         do {
           while !Task.isCancelled, let event = try await events.nextCancellable() {
             guard !Task.isCancelled, let module = self else { break }
-            guard let (eventAccount, kind) = module.securityEvent(event), eventAccount == account else { continue }
+            guard let (eventAccount, kind) = module.accountEvent(event), eventAccount == account else { continue }
             if kind == "deviceUnlinked" {
               try? await module.retireSocialOwner(account)
             }
-            module.sendEvent("accountSecurityEvent", ["account": account, "subscriptionId": id, "kind": kind])
+            var payload: Document = ["account": account, "subscriptionId": id, "kind": kind]
+            if case .inviteDeliveryChanged(_, _, let delivery) = event {
+              payload["group"] = delivery.groupIdHex
+            }
+            module.sendEvent("accountEvent", payload)
           }
         } catch {
           // Closing the runtime or canceling the task ends the receive.
         }
         guard let self else { return }
-        let removed = self.securityObservationLock.withLock {
-          guard let current = self.securityObservations[id], current.events === events else { return false }
-          self.securityObservations.removeValue(forKey: id)
+        let removed = self.accountObservationLock.withLock {
+          guard let current = self.accountObservations[id], current.events === events else { return false }
+          self.accountObservations.removeValue(forKey: id)
           return true
         }
-        if removed { self.sendEvent("accountSecurityEvent", ["account": account, "subscriptionId": id, "kind": "ended"]) }
+        if removed { self.sendEvent("accountEvent", ["account": account, "subscriptionId": id, "kind": "ended"]) }
       }
-      securityObservations[id] = (account, events, task)
+      accountObservations[id] = (account, events, task)
     }
     // Subscription is established before the persisted-state read in Runtime;
     // queued events cover an unlink racing this initial snapshot.
     if unlinked {
       try? await retireSocialOwner(account)
-      sendEvent("accountSecurityEvent", ["account": account, "subscriptionId": id, "kind": "deviceUnlinked"])
+      sendEvent("accountEvent", ["account": account, "subscriptionId": id, "kind": "deviceUnlinked"])
     }
   }
 
-  private func stopAccountSecurityEvents(_ id: String) async {
-    let observation = securityObservationLock.withLock { securityObservations.removeValue(forKey: id) }
+  private func stopAccountEvents(_ id: String) async {
+    let observation = accountObservationLock.withLock { accountObservations.removeValue(forKey: id) }
     guard let observation else { return }
     observation.task.cancel()
     await observation.task.value
-    sendEvent("accountSecurityEvent", ["account": observation.account, "subscriptionId": id, "kind": "ended"])
+    sendEvent("accountEvent", ["account": observation.account, "subscriptionId": id, "kind": "ended"])
   }
 
-  private func stopAccountSecurityEvents(for account: String) async {
-    let ids = securityObservationLock.withLock {
-      securityObservations.filter { $0.value.account == account }.map(\.key)
+  private func stopAccountEvents(for account: String) async {
+    let ids = accountObservationLock.withLock {
+      accountObservations.filter { $0.value.account == account }.map(\.key)
     }
-    for id in ids { await stopAccountSecurityEvents(id) }
+    for id in ids { await stopAccountEvents(id) }
   }
 
-  private func securityEvent(_ event: MarmotEventFfi) -> (String, String)? {
+  private func accountEvent(_ event: MarmotEventFfi) -> (String, String)? {
     switch event {
     case .linkedDevicesChanged(let accountIdHex, _): return (accountIdHex, "linkedDevicesChanged")
     case .keyPackageRefreshOverdueChanged(let accountIdHex, _): return (accountIdHex, "keyPackageRefreshOverdueChanged")
@@ -2121,8 +2162,10 @@ public final class BoopMarmotModule: Module {
     case .compromiseWarningChanged(let accountIdHex, _): return (accountIdHex, "compromiseWarningChanged")
     case .deviceLinkChanged(let accountIdHex, _): return (accountIdHex, "deviceLinkChanged")
     case .chatHistoryImportsChanged(let accountIdHex, _): return (accountIdHex, "chatHistoryImportsChanged")
-    case .recoveryStatusChanged(let accountIdHex, _): return (accountIdHex, "recoveryStatusChanged")
+    case .historyNoticesChanged(let accountIdHex, _), .recoveryStatusChanged(let accountIdHex, _): return (accountIdHex, "recoveryStatusChanged")
     case .deviceUnlinked(let accountIdHex, _): return (accountIdHex, "deviceUnlinked")
+    case .relayHealthChanged(let accountIdHex, _): return (accountIdHex, "relayHealthChanged")
+    case .inviteDeliveryChanged(let accountIdHex, _, _): return (accountIdHex, "inviteDeliveryChanged")
     default: return nil
     }
   }
@@ -2144,9 +2187,9 @@ public final class BoopMarmotModule: Module {
       "siblingsNotReached": outcome.siblingsNotReached]
   }
 
-  private func withAccount<T>(_ call: (Marmot, String) async throws -> T) async throws -> T {
+  private func withAccount<T>(_ expected: String, _ call: (Marmot, String) async throws -> T) async throws -> T {
     try await protocolCall {
-      let account = try await runtime.beginAccountCall()
+      let account = try await runtime.beginAccountCall(expected)
       do {
         let result = try await call(account.kit, account.key)
         await runtime.endCall()
@@ -2157,6 +2200,14 @@ public final class BoopMarmotModule: Module {
       }
     }
   }
+}
+
+private func backupDocument(_ settings: BackupSettingsFfi, _ restore: BackupRestoreStatusFfi) -> Document {
+  ["enabled": settings.enabled, "thisDeviceWrites": settings.thisDeviceWrites,
+   "phase": wireName(restore.phase), "operation": bridgeValue(restore.operation),
+   "imported": Double(restore.importedEvents),
+   "failed": Double(restore.failedArchives) + Double(restore.failedBundles),
+   "skipped": Double(restore.skippedBundles)]
 }
 
 private func nextAttachmentSnapshot(
@@ -2365,27 +2416,29 @@ actor Runtime {
   private var latestWindows: [String: Document] = [:]
   private var observers: [String: Task<Void, Never>] = [:]
 
-  func account() throws -> Account {
-    guard let active, !changingAccount else { throw problem("AccountClosed") }
+  func ownsSession(_ owner: String) -> Bool { (active?.key ?? signerAccount) == owner }
+
+  func account(_ expected: String? = nil) throws -> Account {
+    guard let active, !changingAccount, expected == nil || expected == active.key else { throw problem("AccountClosed") }
     guard try availableSigner(active.kit, active.key) else { throw problem("AccountSignedOut") }
     return active
   }
 
-  func beginAccountCall() throws -> Account {
-    let current = try account()
+  func beginAccountCall(_ expected: String? = nil) throws -> Account {
+    let current = try account(expected)
     accountCalls += 1
     return current
   }
 
-  func setPinned(_ groups: [String], _ pinned: Bool) throws {
-    let account = try account()
+  func setPinned(owner: String, _ groups: [String], _ pinned: Bool) throws {
+    let account = try account(owner)
     for group in groups.reversed() {
       _ = try account.kit.setChatPinned(accountRef: account.key, groupIdHex: group, pinned: pinned)
     }
   }
 
-  func reorderPinnedChats(_ visibleOrder: [String]) throws {
-    let account = try account()
+  func reorderPinnedChats(owner: String, _ visibleOrder: [String]) throws {
+    let account = try account(owner)
     let current = try account.kit.chatList(accountRef: account.key, includeArchived: true)
       .filter { $0.pinned }.map { $0.groupIdHex }
     let requested = Set(visibleOrder)
@@ -2582,7 +2635,7 @@ actor Runtime {
     return result
   }
 
-  func beginSecurityEvents(_ key: String) throws -> (EventsSubscription, Bool) {
+  func beginAccountEvents(_ key: String) throws -> (EventsSubscription, Bool) {
     guard signerAccount == key else { throw problem("AccountClosed") }
     let kit = try existingRuntime()
     let events = kit.subscribeEvents()
@@ -2670,7 +2723,7 @@ actor Runtime {
     let relays = next.general.filter { seen.insert($0).inserted }
     let opened = try Marmot.newWithConfiguration(rootPath: root.resolvingSymlinksInPath().path, relayUrls: relays, options: MarmotOptions(
       clientName: "Boop", devicePlatform: "iOS", attachmentAcquisitionMode: .hostManaged,
-      acquirePublicAvatars: false, chatReadRelays: next.chatRead, chatAccount: next.chatAccount, deployment: deployment
+      disablePublicAvatarAcquisition: true, chatAccount: next.chatAccount, chatReadRelays: next.chatRead ?? [], deployment: deployment
     ))
     kit = opened
     configuration = next
@@ -2681,6 +2734,7 @@ actor Runtime {
   private func startRuntime(_ kit: Marmot) async throws {
     if started { return }
     do {
+      try await kit.setRuntimeBackupBackgroundConditions(wifi: false, charging: false)
       try await kit.start()
       started = true
     } catch {
@@ -2743,7 +2797,7 @@ actor Runtime {
     return try await current.createIdentityWithInitialProfile(profile: profile, defaultRelays: general, bootstrapRelays: general, inboxRelays: inbox).account.accountIdHex
   }
 
-  func onboarding(key: String, action: String, step: String?, revision: String?, epoch: String?) async throws -> Document? {
+  func onboarding(key: String, action: String, step: String?, revision: String?, epoch: String?, progress: (@Sendable (String) -> Void)?) async throws -> Document? {
     guard transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     let kit = try existingRuntime()
     changingAccount = true
@@ -2760,6 +2814,23 @@ actor Runtime {
       default: throw problem("InvalidOnboardingStep")
       }
     }
+    var watcher: Task<Void, Never>?
+    if let progress {
+      let subscription = try kit.subscribeOnboarding(accountRef: key)
+      watcher = Task {
+        var last: OnboardingStepFfi?
+        var state = subscription.snapshot()
+        while !Task.isCancelled && state.accountIdHex == key {
+          if let current = state.steps.first(where: { $0.status != .passed && $0.status != .skipped })?.step, last != current {
+            last = current
+            progress(wireName(current))
+          }
+          guard let next = try? await subscription.nextCancellable() else { break }
+          state = next
+        }
+      }
+    }
+    defer { watcher?.cancel() }
     let snapshot: OnboardingSnapshotFfi?
     switch action {
     case "read": snapshot = try kit.onboardingSnapshot(accountRef: key)
@@ -2794,7 +2865,10 @@ actor Runtime {
     }
     return ["ready": snapshot.ready, "revision": String(snapshot.revision), "epoch": bridgeValue(snapshot.recoveryEpoch),
       "proposal": bridgeValue(proposal), "deviceNotice": bridgeValue(notice),
-      "steps": snapshot.steps.map { ["step": wireName($0.step), "status": wireName($0.status), "actions": $0.actions.map { wireName($0) }] }]
+      "steps": snapshot.steps.map { row -> Document in
+        ["step": wireName(row.step), "status": wireName(row.status),
+         "issues": Array(Set(row.findings.map { wireName($0.issue) })), "actions": row.actions.map { wireName($0) }]
+      }]
   }
 
   func beginAccountTransition(_ key: String, operation: AccountTransitionOperation) throws {
@@ -2902,6 +2976,7 @@ actor Runtime {
     while changingAccount { await withCheckedContinuation { transitionWaiters.append($0) } }
     changingAccount = true
     defer { endTransition() }
+    let closing = active
     active = nil
     for id in Array(windows.keys) {
       await closeWindow(id)
@@ -2918,6 +2993,8 @@ actor Runtime {
     } else if pauseMessaging, started, let configuration {
       try await stopRuntime()
       _ = try await prepare(configuration, start: false)
+    } else if let closing {
+      try await closing.kit.setRuntimeBackupBackgroundConditions(wifi: false, charging: false)
     }
   }
 
@@ -2967,8 +3044,9 @@ actor Runtime {
     }
   }
 
-  func openChatList(id: String, view: String, invitations: Bool, search: String?) async throws -> Document {
-    let account = try account()
+  func openChatList(owner: String, id: String, view: String, invitations: Bool, search: String?) async throws -> Document {
+    let account = try beginAccountCall(owner)
+    defer { endCall() }
     let views: [String: ChatListViewFfi] = ["chats": .chats, "archived": .archived, "left": .left, "unread": .unread]
     guard let selected = views[view] else { throw problem("InvalidView") }
     let pending = ChatListFilterNodeFfi.condition(condition: .pendingInvite)
@@ -2980,13 +3058,15 @@ actor Runtime {
     return try await install(.chatList(handle), id: id, account: account)
   }
 
-  func openAttention(id: String) async throws -> Document {
-    let account = try account()
+  func openAttention(owner: String, id: String) async throws -> Document {
+    let account = try beginAccountCall(owner)
+    defer { endCall() }
     let handle = try await account.kit.subscribeAccountAttention()
     return try await install(.attention(handle, account.key), id: id, account: account)
   }
-  func openGroupState(id: String, group: String, roster: Bool) async throws -> Document {
-    let account = try account()
+  func openGroupState(owner: String, id: String, group: String, roster: Bool) async throws -> Document {
+    let account = try beginAccountCall(owner)
+    defer { endCall() }
     let handle = try await account.kit.subscribeGroupState(accountRef: account.key, groupIdHex: group)
     let read: @Sendable () async throws -> Document = {
       if roster { return try await rosterDocument(account.kit, account.key, group) }
@@ -2996,8 +3076,9 @@ actor Runtime {
     return try await install(.groupState(GroupStateWindow(generation: id, handle: handle, details: details, kind: roster ? "groupRoster" : "groupState", read: read)), id: id, account: account)
   }
 
-  func openGroupCall(id: String, group: String) async throws -> Document {
-    let account = try account()
+  func openGroupCall(owner: String, id: String, group: String) async throws -> Document {
+    let account = try beginAccountCall(owner)
+    defer { endCall() }
     let kinds: [UInt64] = [24884]
     let handle = try await account.kit.subscribeMessages(accountRef: account.key, groupIdHex: group, limit: 64, kinds: kinds)
     let window = GroupCallWindow(generation: id, handle: handle) {
@@ -3006,8 +3087,8 @@ actor Runtime {
     return try await install(.groupCall(window), id: id, account: account)
   }
 
-  func openConversation(id: String, group: String, target: String?, speculative: Bool) async throws -> Document {
-    let account = try beginAccountCall()
+  func openConversation(owner: String, id: String, group: String, target: String?, speculative: Bool) async throws -> Document {
+    let account = try beginAccountCall(owner)
     let started = ProcessInfo.processInfo.systemUptime
     let rows: UInt32 = speculative ? 56 : target == nil ? 100 : 40
     do {
@@ -3102,11 +3183,15 @@ func problem(_ code: String) -> Exception {
 private func errorCode(_ error: Error) -> String {
   if let error = error as? Exception { return error.code }
   if let error = error as? MarmotKitError {
+    if case .MissingKeyPackage(_, .obsoleteOnly) = error { return "ObsoleteKeyPackage" }
     if case .InvalidIdentity(let details) = error, details == "identity backup exceeds the supported scrypt cost" {
       return "BackupCost"
     }
     if case .Runtime(let details) = error {
       switch details {
+      case "device group refused: recovery_words_mismatch": return "RecoveryMismatch"
+      case "device group refused: recovery_words_not_started": return "RecoverySetupExpired"
+      case "device group refused: backup_recovery_words": return "InvalidRecoveryPhrase"
       case "device group refused: device_group_busy": return "DeviceGroupBusy"
       case "device group refused: device_link_pending": return "DeviceLinkPending"
       case "device group refused: roster_unavailable": return "DeviceRosterUnavailable"

@@ -185,7 +185,8 @@ test("Always only loads visible accepted messages and rechecks block and lock st
     deleted: false,
     attachments: [],
   });
-  const clear = viewport.update(peer, [
+  const view = viewport.open(peer);
+  view.update([
     row("visible", page),
     row("blocked", "https://blocked.example.com/", blocked),
     row("sealed", "https://hidden.example.com/", peer, 24881),
@@ -215,7 +216,7 @@ test("Always only loads visible accepted messages and rechecks block and lock st
   submit("visible", page);
   await Bun.sleep(0);
   expect(calls).toEqual([page]);
-  clear();
+  view.close();
   expect(viewport.authorizePreview(target)).toBe(false);
 });
 
@@ -348,4 +349,36 @@ test("clearing link previews deletes cached files and discards the result of an 
   expect(previews.snapshot(page)).toBeUndefined();
   expect(previews.snapshot(savedUrl)).toBeUndefined();
   expect(openLinkPreviewCache(db, () => {}).cached(savedUrl)).toBeUndefined();
+});
+
+test("delivery-only window deltas never revoke a visible link and a stale screen cannot reacquire it", () => {
+  const viewport = createMarmotViewport(
+    own,
+    () => true,
+    () => false,
+  );
+  const row = {
+    id: target.id,
+    text: target.url,
+    sender: peer,
+    eventKind: 9,
+    deleted: false,
+    attachments: [],
+  };
+  const states: boolean[] = [];
+  viewport.subscribe(() => states.push(viewport.authorizePreview(target)));
+  const first = viewport.open(target.peer);
+  first.update([row]);
+  first.update([{ ...row }]);
+  first.update([row, { ...row, id: "second", text: "message" }]);
+  expect(states).toEqual([true, true]);
+  const second = viewport.open("another");
+  second.update([row]);
+  first.update([row]);
+  first.close();
+  expect(viewport.authorizePreview(target)).toBe(false);
+  expect(viewport.incomingText(row.id)?.group).toBe("another");
+  second.update([{ ...row, deleted: true }]);
+  expect(viewport.incomingText(row.id)).toBeUndefined();
+  second.close();
 });

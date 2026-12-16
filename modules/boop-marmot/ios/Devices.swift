@@ -89,8 +89,31 @@ func chatHistoryImportWire(_ value: ChatHistoryImportFfi) -> Document {
   return ["groupIdHex": value.groupIdHex, "state": state]
 }
 
-func accountDevicesActivationWire(_ value: AccountDevicesActivationFfi) -> Document {
-  ["kind": accountDevicesActivationKind(value)]
+private func deviceBlock(_ value: AccountDevicesBlockFfi) -> String {
+  switch value {
+  case .needsUpdate: return "needsUpdate"
+  case .needsReplacement: return "needsReplacement"
+  case .deviceLimitExceeded: return "deviceLimitExceeded"
+  }
+}
+
+func accountDevicesReadinessWire(_ value: AccountDevicesReadinessFfi) -> Document {
+  ["activation": accountDevicesActivationKind(value.activation),
+   "ownAccount": bridgeValue(value.ownAccount.map(deviceBlock)),
+   "blockingAccounts": value.blockingAccounts.map {
+     ["account": $0.accountIdHex, "reason": deviceBlock($0.block)]
+   }]
+}
+
+func closedChatWire(_ value: ChatClosedToLinkedDevicesFfi) -> Document {
+  let reason: String
+  switch value.reason {
+  case .accountDevicesOff: reason = "accountDevicesOff"
+  case .chatRelays: reason = "chatRelays"
+  case .deviceLimitReached: reason = "deviceLimitReached"
+  }
+  return ["groupIdHex": value.groupIdHex, "reason": reason,
+          "activation": accountDevicesActivationKind(value.activation)]
 }
 
 private func deviceLinkPromptWire(_ value: DeviceLinkPromptFfi) -> Document {
@@ -140,7 +163,6 @@ private func deviceLinkEndReasonWire(_ value: DeviceLinkEndReasonFfi) -> Documen
   case .cannotLink: return ["kind": "cannotLink"]
   case .rejected: return ["kind": "rejected"]
   case .linkFailed: return ["kind": "linkFailed"]
-  @unknown default: return ["kind": "unsupported", "nativeKind": String(describing: value)]
   }
 }
 
@@ -170,7 +192,6 @@ private func compromiseWarningReasonWire(_ value: CompromiseWarningReasonFfi) ->
   switch value {
   case .rejectedSignIn: return ["kind": "rejectedSignIn"]
   case .foreignOwnSlotKeyPackage: return ["kind": "foreignOwnSlotKeyPackage"]
-  @unknown default: return ["kind": "unsupported", "nativeKind": String(describing: value)]
   }
 }
 
@@ -188,7 +209,7 @@ private func accountDevicesActivationKind(_ value: AccountDevicesActivationFfi) 
 
 private func linkChatProgressWire(_ value: LinkChatProgressFfi) -> Document {
   ["slotIdHex": value.slotIdHex, "onNewDevice": value.onNewDevice,
-    "total": Int(value.total), "remaining": Int(value.remaining)]
+    "total": Int(value.total), "remaining": Int(value.remaining), "closed": Int(value.closed)]
 }
 
 private func deviceGroupMoveWire(_ value: DeviceGroupMoveViewFfi) -> Document {

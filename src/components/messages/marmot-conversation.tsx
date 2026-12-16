@@ -1,3 +1,4 @@
+import { HistoryNotice } from "./history-notice";
 import {
   acceptedAttachments,
   delivery,
@@ -110,12 +111,14 @@ import {
   mentionWireOffset,
   projectMentions,
 } from "@/core/messaging/mentions";
-import { timeLockKind } from "@/core/messaging/special-messages/timelock";
+import {
+  timeLockKind,
+  locationKind,
+} from "@/core/messaging/special-messages/kinds";
 import { createAttachmentPresentation } from "@/core/marmot/attachment-presentation";
 import { retryableSubmission } from "@/core/marmot/retryable-submission";
 import { speechSource } from "@/core/speech/service";
 import {
-  marmot,
   type MarmotGroupInvitation,
   type MarmotMessage,
   type MarmotUpload,
@@ -170,9 +173,8 @@ import {
 } from "@/core/marmot/conversation-lifecycle";
 
 import type { OutgoingMessage } from "@/core/marmot/outgoing-queue";
-import { outgoingReplyId } from "@/core/marmot/outgoing-types";
+import { recipientAccounts } from "@/core/marmot/outgoing-types";
 
-const locationKind = 24883;
 const roundNoteResolution = { width: 640, height: 480 };
 function subscribeForeground(listener: () => void) {
   const subscription = AppState.addEventListener("change", listener);
@@ -183,8 +185,15 @@ const noVisibleMessages: ReadonlySet<string> = new Set();
 
 export function OpenMarmotDirect({ peer }: { peer: string }) {
   const { t } = useTranslation(namespaces);
-  const { features, marmotSession, identity, privacy, lock, isCurrent } =
-    useLocal();
+  const {
+    features,
+    marmotSession,
+    marmotChats,
+    identity,
+    privacy,
+    lock,
+    isCurrent,
+  } = useLocal();
   const focused = useIsFocused();
   const foreground = useSyncExternalStore(subscribeForeground, isForeground);
   const locked = useSyncExternalStore(lock.subscribe, lock.getState).locked;
@@ -231,7 +240,7 @@ export function OpenMarmotDirect({ peer }: { peer: string }) {
     const visible = () => navigation.isFocused() && isForeground();
     void open(revision, () => {
       if (!authorized() || !visible()) throw { code: "ChatOpeningInterrupted" };
-      return marmot.startDirect(identity.publicKey, peer);
+      return marmotChats.startDirect(peer);
     })
       .then((group) => {
         if (observing && authorized() && visible()) {
@@ -264,6 +273,7 @@ export function OpenMarmotDirect({ peer }: { peer: string }) {
     lock,
     locked,
     marmotSession,
+    marmotChats,
     navigation,
     open,
     peer,
@@ -325,8 +335,8 @@ function outgoingText({ request }: OutgoingMessage) {
       return request.text;
     case "poll":
       return request.question;
-    case "special":
-      return request.eventKind === locationKind ? "" : request.body;
+    case "location":
+      return "";
     case "media":
       return request.caption ?? "";
     case "later":
@@ -403,6 +413,8 @@ function MarmotConversationContent({
     features,
     lock,
     marmotViewport,
+    marmotChats,
+    marmotMedia,
     derivedText,
     chatPreferences,
     marmotSession,
@@ -687,7 +699,7 @@ function MarmotConversationContent({
   const presentation = useMemo(
     () =>
       createAttachmentPresentation(
-        marmot,
+        marmotMedia,
         downloads,
         (target) => {
           const [group, message, source, index] = target;
@@ -732,6 +744,7 @@ function MarmotConversationContent({
     [
       chatPreferences,
       downloads,
+      marmotMedia,
       id,
       identity.publicKey,
       lock,
@@ -846,7 +859,11 @@ function MarmotConversationContent({
           unheard,
           eventName,
           missingQuote,
-          (row.system || row.deleted || missingQuote) && t,
+          (row.system ||
+            row.deleted ||
+            missingQuote ||
+            row.eventKind === 1068) &&
+            t,
         ];
         // Quote plans are cached separately. Their labels and relative
         // timestamps are formatted against the current presentation.
@@ -873,11 +890,13 @@ function MarmotConversationContent({
                 .join(" · ")
             : row.deleted
               ? deletionLabel(row.deletionSource)
-              : row.eventKind === timeLockKind ||
-                  row.eventKind === locationKind ||
-                  row.poll
-                ? ""
-                : row.text,
+              : row.eventKind === 1068 && (!row.poll || row.invalidationStatus)
+                ? t("messages:marmot.unsupportedPoll")
+                : row.eventKind === timeLockKind ||
+                    row.eventKind === locationKind ||
+                    row.poll
+                  ? ""
+                  : row.text,
           location:
             row.eventKind === locationKind && !row.deleted
               ? messageLocation(row)
@@ -986,25 +1005,30 @@ function MarmotConversationContent({
     if (peer && locallyInitiated && !blocked)
       privacy.noteInitiatedMessage(peer);
   }, [peer, locallyInitiated, blocked, privacy]);
+  const canPresentText = Boolean(
+    snapshot &&
+    !snapshot.invited &&
+    focused &&
+    foreground &&
+    !blocked &&
+    !locked,
+  );
+  const viewport = useRef<ReturnType<typeof marmotViewport.open>>(undefined);
   useLayoutEffect(() => {
-    if (!snapshot || snapshot.invited || !focused || !foreground || blocked)
-      return;
-    return marmotViewport.update(
-      id,
-      snapshot.messages.filter(
-        (row) => visible.has(row.id) && !hidden.includes(row.id),
-      ),
+    if (!canPresentText) return;
+    const owner = marmotViewport.open(id);
+    viewport.current = owner;
+    return () => {
+      viewport.current = undefined;
+      owner.close();
+    };
+  }, [canPresentText, id, marmotViewport]);
+  useLayoutEffect(() => {
+    if (!canPresentText || !rows) return;
+    viewport.current?.update(
+      rows.filter((row) => visible.has(row.id) && !hidden.includes(row.id)),
     );
-  }, [
-    id,
-    snapshot,
-    focused,
-    foreground,
-    blocked,
-    visible,
-    hidden,
-    marmotViewport,
-  ]);
+  }, [canPresentText, hidden, id, marmotViewport, rows, visible]);
   const visibleIds = useMemo(() => [...visible], [visible]);
   const translated = useMessageTranslations(
     messages,
@@ -1085,21 +1109,21 @@ function MarmotConversationContent({
       },
     ];
   }, [groupCreatedAt, id, self, showGroupCreation, t, translated.displayed]);
-  const visibleEchoes = useMemo(
-    () =>
-      new Set(
-        timeline.flatMap(({ row }) =>
-          row?.sender === self && row.token && delivery(row) !== "failed"
-            ? [row.token]
-            : [],
-        ),
-      ),
-    [self, timeline],
-  );
+  const visibleEchoes = useMemo(() => {
+    const echoes = new Map<string, string | null>();
+    for (const { row } of timeline) {
+      if (row?.sender !== self || !row.token) continue;
+      const status = delivery(row);
+      if (status !== "failed")
+        echoes.set(row.token, status === "pending" ? null : row.id);
+    }
+    return echoes;
+  }, [self, timeline]);
   useEffect(() => {
     if (!blocked && !locked) outgoingMessages.reconcile(id, visibleEchoes);
   }, [blocked, id, locked, outgoingMessages, queuedSends, visibleEchoes]);
   const sourceUnavailable = (send: OutgoingMessage) =>
+    send.failure === "refused" ||
     Boolean(send.sourcePeer && privacy.isBlocked(send.sourcePeer));
   const localSends =
     blocked || locked
@@ -1157,13 +1181,14 @@ function MarmotConversationContent({
               rowKey: key,
               direction: "outgoing",
               user: { _id: self },
-              text: unavailable
-                ? t("messages:unavailable")
-                : outgoingText(send),
+              text:
+                send.failure === "refused"
+                  ? t("messages:audienceChanged")
+                  : unavailable
+                    ? t("messages:unavailable")
+                    : outgoingText(send),
               location:
-                !unavailable &&
-                send.request.kind === "special" &&
-                send.request.eventKind === locationKind
+                !unavailable && send.request.kind === "location"
                   ? (locationFromText(send.request.body) ?? undefined)
                   : undefined,
               createdAt: send.createdAt,
@@ -1239,15 +1264,20 @@ function MarmotConversationContent({
   const run = (fn: () => Promise<unknown>) => {
     if (canDispatch()) void fn().catch(showError);
   };
-  function sendSpecial(
-    kind: 24881 | 24883,
-    body: string,
-    target: string | null,
-  ) {
-    return outgoingMessages.enqueue(id, {
-      kind: "special",
-      eventKind: kind,
+  async function recipients() {
+    const members = peer
+      ? [self, peer]
+      : (await marmotChats.groupMemberIds([id]))[id];
+    return recipientAccounts(self, members);
+  }
+  async function sendLocation(body: string) {
+    const target = composerReply();
+    const audience = await recipients();
+    if (!canEnqueueText()) return;
+    await outgoingMessages.enqueue(id, {
+      kind: "location",
       body,
+      recipients: audience,
       reply: target,
       peer: peer ?? undefined,
     });
@@ -1303,7 +1333,7 @@ function MarmotConversationContent({
                 row.sender === self &&
                 row.invalidationStatus === "local_publish_failed"
               ) {
-                const outcome = await marmot.discardFailedSend(id, row.id);
+                const outcome = await marmotChats.discardFailedSend(id, row.id);
                 if (marmotSession.revision() !== accountRevision) return;
                 if (outcome !== "discarded") continue;
               } else chatPreferences.hide(id, row.id);
@@ -1327,7 +1357,7 @@ function MarmotConversationContent({
               if (!canDispatch()) return;
               const current = deletionTargets(new Set([row.id]))?.[0];
               if (!current || !canDeleteForEveryone(current)) continue;
-              await marmot.deleteMessage(id, row.id);
+              await marmotChats.deleteMessage(id, row.id);
               derivedText.remove(id, [row.id]);
               speech.invalidateMessage(id, row.id);
               downloads.invalidate(id, row.id);
@@ -1352,7 +1382,7 @@ function MarmotConversationContent({
             deferredDraft.current = draft;
             return false;
           }
-          await marmot.saveDraft(self, id, text, target);
+          await marmotChats.saveDraft(id, text, target);
           return true;
         })
         .then((saved) => {
@@ -1397,7 +1427,7 @@ function MarmotConversationContent({
       id,
       isCurrent,
       marmotSession,
-      self,
+      marmotChats,
       t,
       translateError,
     ],
@@ -1511,7 +1541,7 @@ function MarmotConversationContent({
     );
     if (latest._id === lastRead.current) return;
     lastRead.current = latest._id;
-    void marmot.markRead(id, latest._id).catch(() => {
+    void marmotChats.markRead(id, latest._id).catch(() => {
       if (lastRead.current === latest._id) lastRead.current = undefined;
     });
   }, [
@@ -1522,6 +1552,7 @@ function MarmotConversationContent({
     id,
     lock,
     locked,
+    marmotChats,
     messages,
     navigation,
     snapshot?.hasMoreAfter,
@@ -1643,23 +1674,32 @@ function MarmotConversationContent({
     }
   }
 
-  function sendLater(time: number) {
+  async function sendLater(time: number) {
     const text = draftText.trim();
     if (!canEnqueueText() || textDraftSubmitted.current || !text) return;
+    const revision = draftWriteRevision.current;
+    const target = composerReply();
+    textDraftSubmitted.current = true;
     try {
+      const audience = await recipients();
+      if (!canEnqueueText() || draftWriteRevision.current !== revision) {
+        textDraftSubmitted.current = false;
+        return;
+      }
       void outgoingMessages.enqueue(id, {
         kind: "later",
+        recipients: audience,
         text,
         requestedAt: time,
-        reply: composerReply(),
+        reply: target,
         peer: peer ?? undefined,
       });
-      textDraftSubmitted.current = true;
       setLater(null);
       setReply(null);
       saveDraft("", null);
     } catch (reason) {
-      showError(reason);
+      textDraftSubmitted.current = false;
+      if (canEnqueueText()) showError(reason);
     }
   }
 
@@ -2013,6 +2053,7 @@ function MarmotConversationContent({
       )}
       {!snapshot.invited && (
         <>
+          {!searching && !blocked && !locked && <HistoryNotice group={id} />}
           {searching && toolsActive && (
             <ConversationSearch
               group={id}
@@ -2153,14 +2194,22 @@ function MarmotConversationContent({
                   <Bubble
                     {...props}
                     isCustomViewBottom={overlayTime || props.isCustomViewBottom}
-                    formatTimeLabel={(item, label) =>
-                      item.isEdited
+                    formatTimeLabel={(item, label) => {
+                      const time = item.isEdited
                         ? label.replace(
                             kit.labels.edited + " ",
                             kit.labels.edited + " · ",
                           )
-                        : label
-                    }
+                        : label;
+                      const source = row?.historyImport;
+                      if (!source) return time;
+                      return t(
+                        source === "backup"
+                          ? "messages:marmot.fromBackup"
+                          : "messages:marmot.fromLinkedDevice",
+                        { time },
+                      );
+                    }}
                     mediaOverlay={
                       overlayTime
                         ? { background: <MediaTimestampBackground /> }
@@ -2415,11 +2464,9 @@ function MarmotConversationContent({
                     for (const item of attachments) {
                       if (item.type === "location") {
                         if (canEnqueueText())
-                          void sendSpecial(
-                            locationKind,
-                            locationText(item),
-                            outgoingReplyId(composerReply()),
-                          ).catch(showError);
+                          void sendLocation(locationText(item)).catch(
+                            showError,
+                          );
                       } else if (item.type === "file") {
                         files.push(
                           localAttachmentUpload(
@@ -2511,7 +2558,7 @@ function MarmotConversationContent({
                         );
                         pendingEdit.current = request;
                         run(async () => {
-                          await marmot.editLocalMessageWithClientToken(
+                          await marmotChats.editLocalMessageWithClientToken(
                             id,
                             row.row!.token!,
                             text,
@@ -2520,7 +2567,8 @@ function MarmotConversationContent({
                           if (pendingEdit.current === request)
                             pendingEdit.current = undefined;
                         });
-                      } else run(() => marmot.editMessage(id, row._id, text));
+                      } else
+                        run(() => marmotChats.editMessage(id, row._id, text));
                     }
                   : undefined
               }
@@ -2707,7 +2755,7 @@ function MarmotConversationContent({
                             tone: "primary",
                             onSelect: () =>
                               run(() =>
-                                marmot.reportMessage(id, row.id, "spam"),
+                                marmotChats.reportMessage(id, row.id, "spam"),
                               ),
                           },
                           {
@@ -2715,7 +2763,7 @@ function MarmotConversationContent({
                             tone: "neutral",
                             onSelect: () =>
                               run(() =>
-                                marmot.reportMessage(id, row.id, "other"),
+                                marmotChats.reportMessage(id, row.id, "other"),
                               ),
                           },
                         ],
@@ -2743,7 +2791,7 @@ function MarmotConversationContent({
                         )
                           retryOutgoing(send.id);
                       } else if (canSend)
-                        run(() => marmot.retryConversation(id));
+                        run(() => marmotChats.retryConversation(id));
                     }
                   : undefined
               }
@@ -2803,7 +2851,12 @@ function MarmotConversationContent({
                     (reaction) => reaction.emoji === emoji && reaction.own,
                   );
                   run(() =>
-                    marmot.reactToMessage(id, row._id, emoji, Boolean(own)),
+                    marmotChats.reactToMessage(
+                      id,
+                      row._id,
+                      emoji,
+                      Boolean(own),
+                    ),
                   );
                 },
               }}
@@ -2917,7 +2970,7 @@ function MarmotConversationContent({
                       duration={failedVoice.duration ?? undefined}
                       waveform={failedVoice.waveform ?? undefined}
                       progress={0}
-                      retry={() => run(() => marmot.retryConversation(id))}
+                      retry={() => run(() => marmotChats.retryConversation(id))}
                     />
                   );
                 if (row?.poll)
@@ -3029,6 +3082,14 @@ function MarmotConversationContent({
               group={id}
               peer={peer ?? undefined}
               cancel={() => setPanel(null)}
+              reply={composerReply()}
+              sent={() => {
+                setPanel(null);
+                if (composerReply()) {
+                  setReply(null);
+                  saveDraft(draftText, null);
+                }
+              }}
               canSend={canEnqueueText}
             />
           )}
@@ -3086,7 +3147,7 @@ function MarmotConversationContent({
 }
 
 function useMarmotInvitation(id: string, enabled: boolean) {
-  const { identity, isCurrent, lock } = useLocal();
+  const { identity, isCurrent, lock, marmotChats } = useLocal();
   const [loaded, setLoaded] = useState<{
     group: string;
     account: string;
@@ -3095,7 +3156,7 @@ function useMarmotInvitation(id: string, enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     let active = true;
-    void marmot
+    void marmotChats
       .groupInvitation(id)
       .then((preview) => {
         if (active && isCurrent() && !lock.getState().locked)
@@ -3105,7 +3166,7 @@ function useMarmotInvitation(id: string, enabled: boolean) {
     return () => {
       active = false;
     };
-  }, [enabled, id, identity.publicKey, isCurrent, lock]);
+  }, [enabled, id, identity.publicKey, isCurrent, lock, marmotChats]);
   return enabled &&
     loaded?.group === id &&
     loaded.account === identity.publicKey
@@ -3125,7 +3186,7 @@ function MarmotInvitationActions({
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
   const navigation = useNavigation();
-  const { privacy, isCurrent, lock } = useLocal();
+  const { privacy, isCurrent, lock, marmotChats } = useLocal();
   const translateError = useMarmotError();
   const [busy, setBusy] = useState(false);
   const responding = useRef(false);
@@ -3142,7 +3203,7 @@ function MarmotInvitationActions({
     responding.current = true;
     setBusy(true);
     try {
-      const latest = await marmot.groupInvitation(id);
+      const latest = await marmotChats.groupInvitation(id);
       if (!canRespond()) return;
       if (latest.inviter !== inviter) {
         dialog.show({ title: t("messages:marmot.inviteGone"), tone: "error" });
@@ -3155,7 +3216,7 @@ function MarmotInvitationActions({
         await privacy.blocks.block(inviter);
         if (!canRespond()) return;
       }
-      await marmot.respondToInvitation(id, accept);
+      await marmotChats.respondToInvitation(id, accept);
       if (!isCurrent()) return;
       if (accept && direct) privacy.approveInvitation(inviter);
       if (!accept && navigation.isFocused()) router.back();

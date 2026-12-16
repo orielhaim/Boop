@@ -36,25 +36,46 @@ export function createMarmotViewport(
       return item;
   }
   return {
-    update(group: string, rows: VisibleMessage[]) {
-      const next = {
-        group,
-        rows: new Map(
-          rows
-            .filter(
-              (row) =>
-                !row.deleted && (row.eventKind === 9 || row.eventKind === 1111),
+    open(group: string) {
+      const owner = { group, rows: new Map<string, VisibleMessage>() };
+      const previous = live;
+      live = owner;
+      if (previous?.rows.size) notify();
+      return {
+        update(rows: readonly VisibleMessage[]) {
+          if (live !== owner) return;
+          const next = new Map<string, VisibleMessage>();
+          let changed = false;
+          for (const row of rows) {
+            if (
+              row.deleted ||
+              row.invalidationStatus ||
+              (row.eventKind !== 9 && row.eventKind !== 1111)
             )
-            .map((row) => [row.id, row]),
-        ),
-      };
-      live = next;
-      notify();
-      return () => {
-        if (live === next) {
-          live = undefined;
+              continue;
+            next.set(row.id, row);
+            const before = owner.rows.get(row.id);
+            if (
+              !before ||
+              before.sender !== row.sender ||
+              before.text !== row.text ||
+              before.expiresAt !== row.expiresAt ||
+              before.attachments.length !== row.attachments.length
+            )
+              changed = true;
+          }
+          if (!changed && owner.rows.size === next.size) return;
+          // Replace eligibility atomically. Reactions and delivery updates
+          // must never momentarily revoke a still-visible preview or translation.
+          owner.rows = next;
           notify();
-        }
+        },
+        close() {
+          if (live !== owner) return;
+          live = undefined;
+          owner.rows.clear();
+          notify();
+        },
       };
     },
     subscribe(listener: () => void) {

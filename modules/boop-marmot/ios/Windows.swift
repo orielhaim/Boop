@@ -210,7 +210,7 @@ func groupDocument(_ kit: Marmot, _ account: String, _ group: String) async thro
     "membership": wireName(details.group.selfMembership),
     "pendingInvitation": details.group.pendingConfirmation,
     "kind": bridgeValue(chat.map { wireName($0.conversationKind) }),
-    "pendingLeave": details.group.leaveRequestPending, "leaveBlocked": details.group.leaveBlocked,
+    "pendingLeave": policy.leaveRequestPending, "leaveBlocked": policy.leaveBlocked,
     "createdAt": bridgeValue(chat.map { Double($0.conversationCreatedAt) }),
     "muted": notifications.muted, "mutedUntilMs": bridgeValue(notifications.mutedUntilMs.map(Double.init)),
     "archived": details.group.archived, "canEdit": policy.isSelfAdmin,
@@ -219,6 +219,9 @@ func groupDocument(_ kit: Marmot, _ account: String, _ group: String) async thro
     "canInvite": policy.canInvite, "canLeave": policy.canLeave,
     "canCancelLeave": policy.canCancelLeave, "canDisband": policy.canDisband,
     "canEnableDisbanding": policy.canEnableDisbanding,
+    "hasDisbandingBlockers": policy.hasDisbandingBlockers,
+    "ownAccountBlocksDisbanding": policy.ownAccountBlocksDisbanding,
+    "disbandingBlockers": policy.disbandingBlockers,
     "members": details.members.map { member -> Document in
       let perms = actions[member.memberIdHex]
       return memberDocument(member, kit).merging([
@@ -245,7 +248,9 @@ func rosterDocument(_ kit: Marmot, _ account: String, _ group: String) async thr
 func groupDiagnostics(_ kit: Marmot, _ account: String, _ group: String) async throws -> Document {
   let pending = try await kit.groupPendingCommit(accountRef: account, groupIdHex: group)
   let recovery = try await kit.groupRecoveryStatus(accountRef: account, groupIdHex: group)
-  return ["commit": bridgeValue(pending.map { wireName($0.state) }),
+  let backup = try? await kit.backupHistoryAvailability(accountRef: account, groupIdHex: group)
+  try Task.checkCancellation()
+  return ["backupCatalogued": backup?.isEmpty == false, "commit": bridgeValue(pending.map { wireName($0.state) }),
           "automaticRecoveryFailed": recovery.automaticRecoveryFailed, "historyIncomplete": recovery.historyMayBeIncomplete,
           "rejoinOffers": recovery.rejoinInvitations.map {
             ["welcome": $0.welcomeIdHex, "inviter": $0.welcomerAccountIdHex, "token": $0.localStateToken]
@@ -306,7 +311,7 @@ private func project(_ snapshot: ChatListWindowSnapshotFfi) -> Document {
         "mutedUntilMs": bridgeValue(chat.mutedUntilMs.map(Double.init)),
         "archived": chat.archived,
         "unread": Double(chat.unreadCount),
-        "mentioned": chat.unreadMentionCount > 0,
+        "mentioned": chat.unreadMention,
         "manualUnread": chat.manuallyMarkedUnread,
         "updatedAt": Double(chat.activitySortAt),
         "previewSelection": selection,
@@ -383,12 +388,12 @@ private func project(_ snapshot: ConversationWindowSnapshotFfi) -> Document {
     "messages": snapshot.messages.compactMap { message -> Document? in
       let row = message.timeline
       let system = row.groupSystem.flatMap { $0.provenance == .authenticatedGroupState ? $0 : nil }
-      guard system != nil || row.poll != nil || [9, 1111, 24881, 24883].contains(row.kind) else { return nil }
+      guard system != nil || [9, 1068, 1111, 24881, 24883].contains(row.kind) else { return nil }
       return [
         "id": row.messageIdHex,
         "token": bridgeValue(row.clientToken),
         "sender": row.sender,
-        "text": row.plaintext,
+        "text": row.kind == 1068 && row.poll == nil ? "" : row.plaintext,
         "content": bridgeValue(row.kind == 9 || row.kind == 1111 ? messageContent(row.contentTokens) : nil),
         "sentAt": Double(row.timelineAt),
         "expiresAt": bridgeValue(row.retentionExpiresAt.map(Double.init)),
@@ -428,7 +433,7 @@ private func project(_ snapshot: ConversationWindowSnapshotFfi) -> Document {
         "sourceId": bridgeValue(row.sourceMessageIdHex),
         "poll": bridgeValue(row.poll.map { poll -> Document in
           ["question": poll.question, "multiple": poll.pollType == .multipleChoice, "open": poll.open,
-            "selected": poll.localSelection, "expiresAt": bridgeValue(poll.endsAt.map(Double.init)),
+            "participants": Double(poll.participants), "selected": poll.localSelection, "expiresAt": bridgeValue(poll.endsAt.map(Double.init)),
             "options": poll.options.map { option -> Document in ["id": option.id, "name": option.label, "votes": Double(option.votes)] }]
         }),
         "deleted": row.deleted,

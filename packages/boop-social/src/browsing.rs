@@ -268,7 +268,7 @@ impl SocialSession {
                     let read = store
                         .read_view()?
                         .with_state(&store.moderation, &store.lists)
-                        .with_distances(store.graph.distances());
+                        .with_neighborhood(store.graph.neighborhood());
                     project(read)
                 })
                 .await

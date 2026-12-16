@@ -57,6 +57,8 @@ export const he = {
   messenger: {
     resumeSetup: "סיום הכניסה",
     checkingSetup: "החשבון בבדיקה…",
+    setupRateLimited:
+      "שרת ממסר מגביל את קצב הבקשות. כדאי להמתין מעט לפני ניסיון נוסף.",
     setupRequestFailed:
       "לא ניתן היה להשלים את השלב. יש לבדוק את החיבור ולנסות שוב.",
     setupProfile: "בדיקת הפרופיל הציבורי",
@@ -331,6 +333,17 @@ export const he = {
       reportSpam: "דיווח על ספאם",
       reportOther: "דיווח מסיבה אחרת",
       newPoll: "סקר חדש",
+      pollPrivacy: "משתתפי השיחה יכולים לראות איך הצבעת.",
+      pollDurationError:
+        "יש להזין בין שעה אחת ל־720 שעות, או להשאיר את השדה ריק לסקר ללא הגבלת זמן.",
+      pollQuestionError: "יש לקצר את השאלה או להסיר תווי עיצוב.",
+      pollLabelError: "יש לקצר את האפשרויות או להסיר תווי עיצוב.",
+      pollChoicesError:
+        "יש להזין בין 2 ל־10 אפשרויות שונות, כל אחת בשורה נפרדת.",
+      pollParticipants: "מספר המצביעים: {{count}}",
+      pollCloses: "הסקר יסתיים ב־{{date}}",
+      withdrawVote: "ביטול ההצבעה שלי",
+      unsupportedPoll: "לא ניתן להציג את הסקר הזה.",
       pollQuestion: "שאלה",
       pollOptions: "אפשרויות, אחת בכל שורה",
       pollExpires: "סגירה לאחר מספר השעות הזה",
@@ -346,9 +359,13 @@ export const he = {
       pauseAttachment: "השהיה",
       newGroup: "קבוצה חדשה",
       selectGroupPeople: "בחירת אנשים",
+      inviteAdmins: "הזמנה כמנהלים",
+      inviteAdminsHelp:
+        "האנשים שייבחרו יוכלו לנהל חברים ולערוך את הקבוצה מיד עם הצטרפותם. יש לבדוק את הכתובות שלהם לפני ההמשך.",
       continueToGroupDetails: "המשך לפרטי הקבוצה",
       groupDescriptionOptional: "תיאור (לא חובה)",
       creatingGroup: "הקבוצה נוצרת…",
+      openCreated: "פתיחת הקבוצה",
       newDirect: "הודעה ישירה חדשה",
       invitations: "הזמנות",
       noInvitations: "אין הזמנות ממתינות",
@@ -412,6 +429,26 @@ export const he = {
       relayList: "ממסרי הקבוצה",
       viewGroupPhoto: "הצגת תמונת הקבוצה",
       groupHistoryIncomplete: "ייתכן שחלק מהיסטוריית השיחה חסר.",
+      historyNotice: {
+        account: "ייתכן שחלק מההודעות חסרות.",
+        review: "פרטים",
+        dismiss: "הסתרת ההתראה",
+        help: "הסתרת ההתראה במכשיר הזה לא תגרום לשחזור ההודעות החסרות.",
+        deliveryLoss: "לא ניתן היה לשמור או לשחזר חלק מההודעות הנכנסות.",
+        notificationLoss:
+          "המכשיר החמיץ עדכונים מהממסרים ולא הצליח לשחזר את כולם.",
+        epochGap:
+          "חסר עדכון בקבוצה. ייתכן שלא ניתן לקרוא חלק מההודעות במכשיר הזה.",
+        incrementalHistory:
+          "לא ניתן היה לאמת את כל ההודעות מאז הסנכרון האחרון.",
+        explicitRepair: "תיקון ההיסטוריה הסתיים, אך ייתכן שעדיין חסרות הודעות.",
+        knownEvent: "לא ניתן היה לאחזר הודעה חסרה.",
+        maintenanceBoundary:
+          "לא ניתן היה לוודא מתי הסתיים סנכרון השיחה לאחר ההצטרפות.",
+        beforeRejoin:
+          "המכשיר הצטרף מחדש לשיחה. הודעות שהמכשיר החמיץ לפני ההצטרפות מחדש אינן זמינות.",
+        unprovenHistory: "לא ניתן היה לאמת את מלוא ההיסטוריה.",
+      },
       stepDown: "ויתור על הרשאות ניהול",
       groupCommitUnconfirmed: "טרם התקבל אישור מהשרתים. Marmot ימשיך לבדוק.",
       disbanding: "הקבוצה בתהליך פירוק…",
@@ -448,7 +485,9 @@ export const he = {
       backupWriter: "גיבוי ממכשיר זה",
       beginBackup: "הגדרת גיבוי",
       keepRecoveryWords:
-        "יש לרשום את המילים ולשמור אותן במקום פרטי. הן פותחות את הגיבוי המוצפן.",
+        "יש לרשום את כל 24 המילים לפי הסדר ולשמור עליהן בסוד. כל מי שמחזיק במילים יכול לפתוח את הגיבוי המוצפן.",
+      savedRecoveryWords: "שמרתי את 24 המילים",
+      checkRecoveryWords: "יש להזין את שתי המילים הבאות לפי העותק שרשמת.",
       confirmRecoveryWord: "מילה {{position}}",
       enableBackups: "אישור והפעלת גיבויים",
       disableBackups: "כיבוי גיבויים",
@@ -460,13 +499,73 @@ export const he = {
         "הגיבוי לא התחיל. יש לבדוק שהמכשיר מחובר ל-Wi-Fi ולחשמל ושהגיע זמן הגיבוי.",
       restoreBackup: "שחזור היסטוריה זמינה",
       restoreScope: "אפשר לשחזר היסטוריה לשיחות שהמכשיר כבר חבר בהן.",
+      backupCatalogued:
+        "השיחה מופיעה בגיבוי. אפשר להזין את מילות השחזור כדי לאתר היסטוריה זמינה. ייתכן שחלק מההודעות לא יהיו זמינות.",
+      recoveryMismatch:
+        "יש לבדוק את מיקומן של שתי המילים בעותק שרשמת ולנסות שוב.",
+      recoveryExpired:
+        "תוקף ההגדרה פג. יש להתחיל שוב כדי לקבל מילות שחזור חדשות.",
+      invalidRecoveryPhrase:
+        "יש לבדוק את מילות השחזור ואת הסדר שלהן ולנסות שוב.",
+      restoreTotals: "פריטים שנכשלו {{failed}} · חבילות שדולגו {{skipped}}",
       recoveryWords: "מילות שחזור לגיבוי",
+      fromBackup: "שוחזר מהגיבוי · {{time}}",
+      fromLinkedDevice: "מכשיר מקושר · {{time}}",
       backup_discovering: "מחפש ארכיוני גיבוי",
       backup_restoring: "משחזר היסטוריה (יובאו {{count}} אירועים)",
       backup_complete: "השחזור הסתיים (יובאו {{count}} אירועים)",
       backup_partial: "חלק מההיסטוריה לא היה זמין (יובאו {{count}} אירועים)",
       backup_unavailable: "אין היסטוריה זמינה לשחזור",
       backup_cancelled: "השחזור בוטל (יובאו {{count}} אירועים)",
+      invites: {
+        title: "מסירת הזמנות",
+        help: "שרת ממסר יכול לשמור הזמנה עוד לפני שהיא נפתחה אצל הנמען. מצב המסירה לא משנה את החברות בקבוצה.",
+        unavailable: "לא ניתן לטעון את ההזמנות האחרונות.",
+        loading: "טוענים הזמנות…",
+        empty: "לא נשלחו הזמנות לאחרונה מהמכשיר הזה.",
+        stored:
+          "ההזמנה נשמרה בשרת ממסר עבור {{accepted}} מתוך {{total}} מכשירים",
+        ownDevice: "המכשיר המקושר שלך",
+        expired:
+          "תוקף נתוני ההזמנה פג ב־{{date}}. כדאי לבדוק אם יש צורך בהזמנה חדשה.",
+        dismissTitle: "להסתיר את ההודעה על פקיעת התוקף?",
+        dismissHelp:
+          "ההודעה תוסתר רק במכשיר הזה. החברות בקבוצה לא תשתנה ולא תישלח הזמנה חדשה.",
+        dismiss: "הסתרת ההודעה",
+        queued: "בתור לשליחה",
+        publishing: "מוסיפים לקבוצה",
+        group_commit_undelivered: "ממתינים לשינוי קודם בקבוצה",
+        group_catching_up: "ממתינים לסנכרון הקבוצה",
+        waiting: "ממתינים לאישור השינוי בקבוצה",
+        sending: "שולחים הזמנה",
+        undeliverable: "הזמן למסירת ההזמנה חלף",
+        cancelled: "ההזמנה בוטלה",
+        failed: "ההוספה לקבוצה נכשלה",
+        missing_key_package: "אין מפתחות זמינים להודעות",
+        obsolete_key_package: "הנמען צריך לעדכן את היישום",
+        invalid_key_package: "אימות מפתחות ההודעות של הנמען נכשל",
+        incompatible_key_package: "המפתחות של הנמען לא תומכים בשיחה הזאת",
+        missing_inbox_route: "אין שרת ממסר זמין לתיבת הדואר",
+        incomplete: "לא ניתן להשלים את החיפוש במדריך",
+        too_large: "ההזמנה חורגת ממגבלת הגודל של שרת הממסר",
+        not_group_admin: "רק מנהלים יכולים להזמין אנשים",
+        group_terminal: "הקבוצה כבר אינה פעילה",
+        group_unavailable: "הקבוצה לא זמינה",
+        no_usable_relay: "אין שרת ממסר זמין לקבוצה",
+        missing_required_capabilities:
+          "היישום של הנמען צריך לתמוך בתכונות הקבוצה",
+        blob_upload_failed: "העלאת נתוני הקבוצה המוצפנים נכשלה",
+        stage_failed: "לא ניתן להכין את ההזמנה",
+        no_inbox_relays: "לא נמצאו שרתי ממסר לתיבת הדואר",
+        refused_by_relays: "שרתי הממסר דחו את הניסיון האחרון",
+        relays_unreachable: "שרתי הממסר לא השיבו",
+        mixed: "אף שרת ממסר לא קיבל את הניסיון האחרון",
+        key_package_retired: "התוקף של מפתח ההזמנה של הנמען פג",
+        inbox_lookup_failed: "לא ניתן למצוא את תיבת הדואר של הנמען",
+        proof_of_work_required: "שרת הממסר דורש הוכחת עבודה נוספת",
+        superseded_by_group_change: "שינוי אחר בקבוצה נכנס לתוקף",
+        withdrawn: "השינוי בקבוצה בוטל",
+      },
       unavailableMembers: "מוזמנים לא זמינים",
       mentionSuggestions: "הצעות לחברי הקבוצה",
       missingInboxRoute: "לכתובת זו אין ממסר זמין לקבלת הזמנות.",
@@ -483,6 +582,12 @@ export const he = {
       eventGroupRenamed: "שם הקבוצה השתנה",
       eventGroupAvatar: "תמונת הקבוצה השתנתה",
       eventRetention: "משך הזמן עד להיעלמות הודעות השתנה",
+      eventGroupReinitialized: "הצפנת הקבוצה הופעלה מחדש",
+      disbandingBlocked:
+        "נדרש עדכון בחלק מהמכשירים כדי לאפשר את מחיקת הקבוצה לכולם.",
+      disbandingUpdate:
+        "כדי לאפשר את מחיקת הקבוצה לכולם יש לעדכן את היישום במכשירים שלך.",
+      eventTooLarge: "העדכון חורג ממגבלת הגודל של שרת הממסר.",
       eventDisbanded: "הקבוצה פורקה",
       eventGroupChanged: "הגדרות הקבוצה השתנו",
       groupMediaServers: "שרתי המדיה של הקבוצה",
@@ -525,6 +630,8 @@ export const he = {
     mediaPauseUpload: "השהיית ההעלאה",
     mediaResumeUpload: "העלאה מחדש",
     mediaUploadPaused: "ההעלאה הושהתה. בחידוש ההעלאה הקובץ יישלח מההתחלה.",
+    audienceChanged:
+      "חברים חדשים הצטרפו לפני שליחת ההודעה. כדאי לבדוק את רשימת החברים לפני שליחה מחדש.",
     mediaUploadFailed: "לא ניתן להעלות את הקובץ המוצפן.",
     mediaMirrorFailed: "הקובץ נשלח. שרת הגיבוי לא שמר עותק.",
     mediaVideoTooShort:
@@ -1313,6 +1420,46 @@ export const he = {
     publishGeneral: "הוספה לרשימה הציבורית",
     publishInbox: "הוספה לממסרי הקבלה",
     maxInbox: "אפשר לפרסם עד שלושה ממסרי קבלה.",
+    inviteDelivery: "הזמנות לשיחות",
+    inboxUnknown: "תיבת הדואר שפורסמה עדיין לא נטענה.",
+    inboxLocalOff: "קריאת שיחות מתיבת הדואר הזאת כבויה.",
+    inboxLocalHelp:
+      "במסך החיבורים יש לאפשר קריאה לשיחות בשרת ממסר שפורסם בתיבת הדואר.",
+    inboxCheck: "בדיקת הגישה לתיבת הדואר",
+    inboxChecking: "בודקים את הגישה לתיבת הדואר…",
+    inboxAlreadyChecking:
+      "בדיקת תיבת הדואר כבר מתבצעת. אפשר לנסות שוב בעוד רגע.",
+    inboxCheckHelp:
+      "בודקים אם שרתי הממסר הפעילים של תיבת הדואר מאפשרים לחשבון הזה לקבל הזמנות. התוצאה האחרונה מופיעה מתחת לכל כתובת.",
+    inboxWarning: {
+      inbox_list_empty: "כדי לקבל הזמנות יש לפרסם שרת ממסר בתיבת הדואר.",
+      no_allowed_inbox_relay:
+        "אי אפשר להשתמש בשרתי הממסר שפורסמו לתיבת הדואר. יש להוסיף שרת אחר.",
+      inbox_relays_not_allowed:
+        "אי אפשר להשתמש בחלק מכתובות תיבת הדואר שפורסמו.",
+      inbox_relay_failing: "חלק משרתי הממסר סירבו לאפשר גישה לתיבת הדואר.",
+      single_inbox_relay:
+        "קבלת ההזמנות תלויה בשרת ממסר אחד. כדאי להוסיף עוד שרת.",
+      unknown: "כדאי לבדוק את שרתי הממסר שפורסמו לתיבת הדואר.",
+    },
+    inboxStatus: {
+      healthy: "תיבת הדואר השיבה",
+      suspected: "לא ניתן לאמת גישה לתיבת הדואר",
+      unchecked: "הגישה לתיבת הדואר לא אומתה",
+      failing: "הגישה לתיבת הדואר נדחתה",
+      not_allowed: "שרת הממסר אינו זמין",
+    },
+    inboxFault: {
+      retired: "שרת שיצא משימוש",
+      invalid: "כתובת לא תקינה",
+      unsafe: "כתובת לא בטוחה",
+      authentication_required: "האימות נדחה",
+      payment_required: "נדרש תשלום",
+      restricted: "גישה מוגבלת",
+      unreachable: "אין גישה",
+      timed_out: "תם הזמן הקצוב",
+      unexplained: "סיבה לא ידועה",
+    },
     inboxUnverified: "לא ניתן לאמת את כל ממסרי הקבלה.",
     generalRequired: "יש לפרסם ממסר ציבורי נוסף לפני הסרת האחרון.",
     disableLast: "להשהות שיחות נכנסות?",
@@ -1342,6 +1489,8 @@ export const he = {
     currentIdentity: "הזהות הנוכחית",
     storedIdentities: "זהויות במכשיר הזה",
     importedIdentity: "הזהות המיובאת",
+    screenProtectionFailed:
+      "לא ניתן להגן על המסך. יש לסגור אותו ולנסות שוב כדי לגשת למידע הפרטי שלך.",
     backupFailed:
       "לא ניתן לפתוח או לשמור את גיבוי מפתח הזהות. כדאי לבדוק את הגיבוי ואת הסיסמה ולנסות שוב.",
     backupCost:

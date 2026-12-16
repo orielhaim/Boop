@@ -92,6 +92,7 @@ function fixture() {
     startFresh: async () => {},
     startedFresh: async () => false,
     chatHistoryImports: async () => [],
+    dismissHistoryNotice: async () => true,
     accountRecoveryStatus: async () => ({
       catchingUpGroupIdsHex: [],
       inboxCatchingUp: false,
@@ -99,11 +100,15 @@ function fixture() {
     }),
     keyPackageRefreshOverdue: async () => false,
     removedDeviceLeftoverChats: async () => 0,
-    chatsClosedToLinkedDevices: async () => 0,
+    chatsClosedToLinkedDevices: async () => [],
     resetDeviceGroupForRepair: async () => pairing,
     rotateKeyPackage: async () => {},
     dismissDeviceGroupMoveSibling: async () => pairing,
-    accountDevicesActivation: async () => ({ kind: "eligible" }),
+    accountDevicesActivation: async () => ({
+      activation: "eligible",
+      ownAccount: null,
+      blockingAccounts: [],
+    }),
     enableAccountDevices: async () => {},
   };
   let allowed = true;
@@ -136,6 +141,128 @@ function fixture() {
 }
 
 describe("MDK device controller", () => {
+  test("chat notices share recovery reads with Devices and refresh after stale dismissal", async () => {
+    const { controller, source, observers } = fixture();
+    const firstId = "ab".repeat(24);
+    const replacement = "cd".repeat(24);
+    let current = firstId;
+    let reads = 0;
+    source.accountRecoveryStatus = async () => {
+      reads++;
+      return {
+        catchingUpGroupIdsHex: [],
+        inboxCatchingUp: false,
+        notices: [
+          {
+            noticeId: current,
+            cause: "deliveryLoss",
+            groupIdHex: null,
+            parkedAtMs: null,
+          },
+        ],
+      };
+    };
+    source.dismissHistoryNotice = async (_account, id) => {
+      expect(id).toBe(firstId);
+      current = replacement;
+      return false;
+    };
+    controller.start();
+    const release = controller.observeHistory();
+    try {
+      observers[0]?.ready.resolve();
+      await drain();
+      expect(reads).toBe(1);
+      expect(controller.getState().projections.history).toBeUndefined();
+      const stop = controller.observeDetails();
+      await drain();
+      expect(reads).toBe(1);
+      stop();
+      await controller.dismissHistoryNotice(firstId);
+      await drain();
+      expect(
+        controller.getState().projections.recovery?.notices[0]?.noticeId,
+      ).toBe(replacement);
+      expect(reads).toBe(2);
+      release();
+      observers[0]?.receive("recoveryStatusChanged");
+      await drain();
+      expect(reads).toBe(2);
+    } finally {
+      release();
+      controller.stop();
+    }
+  });
+
+  test("a slow roster does not hold security warnings or start detail reads at login", async () => {
+    const { controller, observers, source } = fixture();
+    const roster = pending<Awaited<ReturnType<Source["linkedDevices"]>>>();
+    source.linkedDevices = () => roster.promise;
+    controller.start();
+    try {
+      observers[0]?.ready.resolve();
+      await drain();
+      expect(Object.keys(controller.getState().projections).sort()).toEqual([
+        "pairing",
+        "signIns",
+        "startedFresh",
+        "warnings",
+      ]);
+      observers[0]?.receive("chatHistoryImportsChanged");
+      await drain();
+      expect(controller.getState().projections.history).toBeUndefined();
+      roster.resolve([]);
+      await drain();
+      expect(Object.keys(controller.getState().projections)).toHaveLength(5);
+      const close = controller.observeDetails();
+      await drain();
+      expect(Object.keys(controller.getState().projections)).toHaveLength(10);
+      close();
+    } finally {
+      controller.stop();
+    }
+  });
+
+  test("detail screens share reads and discard results that arrive after the last blur", async () => {
+    const { controller, observers, source } = fixture();
+    const first =
+      pending<Awaited<ReturnType<Source["chatsClosedToLinkedDevices"]>>>();
+    let reads = 0;
+    source.chatsClosedToLinkedDevices = () =>
+      ++reads === 1 ? first.promise : Promise.resolve([]);
+    controller.start();
+    try {
+      observers[0]?.ready.resolve();
+      const close1 = controller.observeDetails();
+      await drain();
+      const close2 = controller.observeDetails();
+      close1();
+      close1();
+      await drain();
+      expect(reads).toBe(1);
+      expect(controller.getState().projections.recovery).toBeDefined();
+      close2();
+      observers[0]?.receive("deviceLinkChanged");
+      first.resolve([
+        {
+          groupIdHex: "ff",
+          reason: "deviceLimitReached",
+          activation: "alreadyEnabled",
+        },
+      ]);
+      await drain();
+      expect(reads).toBe(1);
+      expect(controller.getState().projections.closedChats).toBeUndefined();
+      const close3 = controller.observeDetails();
+      await drain();
+      expect(reads).toBe(2);
+      expect(controller.getState().projections.closedChats).toEqual([]);
+      close3();
+    } finally {
+      controller.stop();
+    }
+  });
+
   test("messaging startup defers background device reads while explicit security checks stay available", async () => {
     const { controller, observers, source, allowRefresh } = fixture();
     let reads = 0;

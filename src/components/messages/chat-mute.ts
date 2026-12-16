@@ -3,13 +3,12 @@ import { useTranslation } from "react-i18next";
 import { AppState } from "react-native";
 import { useDialog, type DialogAction } from "@/components/ui/dialog";
 import { chatMuteDurations, muteChats } from "@/core/marmot/chat-mute";
-import { marmot } from "@/core/marmot/native";
 import { useLocal } from "@/services/local-context";
 
 export function useMuteDuration() {
   const { t } = useTranslation(["messages", "common"]);
   const dialog = useDialog();
-  const { isCurrent, lock } = useLocal();
+  const { isCurrent, lock, marmotChats } = useLocal();
 
   return (groups: readonly string[], onUpdated?: () => void) => {
     const options: DialogAction[] = chatMuteDurations.map(({ label, ms }) => ({
@@ -23,7 +22,7 @@ export function useMuteDuration() {
           AppState.currentState !== "active"
         )
           return;
-        await muteChats(groups, ms, marmot.setChatMuted);
+        await muteChats(groups, ms, marmotChats.setChatMuted);
         if (!signal.aborted && isCurrent() && !lock.getState().locked)
           onUpdated?.();
       },

@@ -1,3 +1,5 @@
+import { locationKind } from "@/core/messaging/special-messages/kinds";
+import { recipientAccounts } from "@/core/marmot/outgoing-types";
 import { acceptedAttachments } from "@/core/marmot/message-projection";
 import {
   useCallback,
@@ -19,7 +21,6 @@ import { StyleSheet } from "react-native-unistyles";
 import { useDialog } from "@/components/ui/dialog";
 import { Action, Ink, Row } from "@/components/ui/kit";
 import {
-  marmot,
   type MarmotEditHistory,
   type MarmotMessage,
   type MarmotSearchResult,
@@ -100,8 +101,14 @@ export function ConversationSearch({
   onSelect(id: string, query: string): void;
 }) {
   const { t, i18n } = useTranslation(namespaces);
-  const { privacy, chatPreferences, isCurrent, lock, marmotSession } =
-    useLocal();
+  const {
+    privacy,
+    chatPreferences,
+    isCurrent,
+    lock,
+    marmotSession,
+    marmotChats,
+  } = useLocal();
   const navigation = useNavigation();
   const term = query.trim();
   const revision = useSyncExternalStore(
@@ -119,9 +126,18 @@ export function ConversationSearch({
           revision !== marmotSession.revision()
         )
           throw new Error("AccountClosed");
-        return marmot.searchConversation(group, term, before);
+        return marmotChats.searchConversation(group, term, before);
       }),
-    [group, isCurrent, lock, marmotSession, navigation, revision, term],
+    [
+      group,
+      isCurrent,
+      lock,
+      marmotSession,
+      marmotChats,
+      navigation,
+      revision,
+      term,
+    ],
   );
   useEffect(() => {
     if (!term) return;
@@ -229,13 +245,14 @@ export function MessageEditHistory({
 }) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
+  const { marmotChats } = useLocal();
   const [history, setHistory] = useState<MarmotEditHistory>();
   const [busy, setBusy] = useState(false);
   const load = useCallback(
     async (before?: { id: string; at: number }) => {
       setBusy(true);
       try {
-        const page = await marmot.editHistory(group, message, before);
+        const page = await marmotChats.editHistory(group, message, before);
         setHistory((old) => ({
           versions:
             before && old ? [...old.versions, ...page.versions] : page.versions,
@@ -250,11 +267,11 @@ export function MessageEditHistory({
         setBusy(false);
       }
     },
-    [dialog, group, message, t],
+    [dialog, group, message, t, marmotChats],
   );
   useEffect(() => {
     let active = true;
-    void marmot
+    void marmotChats
       .editHistory(group, message)
       .then((page) => {
         if (active) setHistory(page);
@@ -269,7 +286,7 @@ export function MessageEditHistory({
     return () => {
       active = false;
     };
-  }, [dialog, group, message, t]);
+  }, [dialog, group, message, t, marmotChats]);
   const oldest = history?.versions.at(-1);
   return (
     <View style={{ padding: space.sm }}>
@@ -311,8 +328,9 @@ export function ForwardMessage({
 }) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { privacy, outgoingMessages } = useLocal();
-  const open = useCallback(() => marmot.openChatList("chats"), []);
+  const { identity, privacy, outgoingMessages, marmotChats, marmotMedia } =
+    useLocal();
+  const open = marmotChats.openInbox;
   const { snapshot, window, error } = useMarmotWindow(open);
   const [busy, setBusy] = useState(false);
   const translateError = useMarmotError();
@@ -332,11 +350,19 @@ export function ForwardMessage({
     setBusy(true);
     const leases: string[] = [];
     try {
-      const details = await marmot.groupAccess(destination);
+      const details = await marmotChats.groupAccess(
+        destination,
+        row.eventKind === locationKind,
+      );
       if (
         details.membership !== "member" ||
         details.pendingInvitation ||
         details.unrecoverable ||
+        details.pendingLeave ||
+        details.disbanding ||
+        abort.signal.aborted ||
+        privacy.isBlocked(row.sender) ||
+        (peer && privacy.isBlocked(peer)) ||
         !canDispatch()
       )
         return;
@@ -348,7 +374,7 @@ export function ForwardMessage({
         if (!attachments.length) throw new Error("MediaUnavailable");
         for (const item of attachments) {
           if (!canDispatch() || privacy.isBlocked(row.sender)) return;
-          const file = await marmot.openAttachment(
+          const file = await marmotMedia.openAttachment(
             group,
             row.id,
             row.sourceId,
@@ -389,10 +415,10 @@ export function ForwardMessage({
           });
       } else if (onlyAttachment != null) {
         throw new Error("MediaUnavailable");
-      } else if (row.eventKind === 24883) {
+      } else if (row.eventKind === locationKind) {
         await outgoingMessages.enqueue(destination, {
-          kind: "special",
-          eventKind: 24883,
+          kind: "location",
+          recipients: recipientAccounts(identity.publicKey, details.members),
           body: row.text,
           reply: null,
           peer: peer ?? undefined,
@@ -415,7 +441,7 @@ export function ForwardMessage({
         dialog.show({ title: translateError(reason), tone: "error" });
     } finally {
       await Promise.allSettled(
-        leases.map((lease) => marmot.releaseAttachment(lease)),
+        leases.map((lease) => marmotMedia.releaseAttachment(lease)),
       );
       if (attempt.current === abort) attempt.current = undefined;
       setBusy(false);

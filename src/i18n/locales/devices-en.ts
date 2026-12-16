@@ -189,6 +189,20 @@ export const devicesEn = {
   historyImported: "History imported {{date}}",
   historyFrom: "From {{name}}",
   noHistory: "No history transfers are reported.",
+  syncInProgress: "Syncing conversations…",
+  syncExcluded: "Conversations excluded from this total: {{count}}",
+  conversationNumber: "Conversation {{number}}",
+  moreConversations: "Show more conversations",
+  unavailableRelays:
+    "This conversation needs a relay that can deliver the invitation.",
+  chatDeviceLimit:
+    "Your account has reached its device limit in this conversation.",
+  ownNeedsUpdate: "Update the app on your devices and reopen the conversation.",
+  ownNeedsReplacement: "One of your devices needs to rejoin this conversation.",
+  ownDeviceLimit: "Your account has too many devices in this conversation.",
+  needsUpdate: "Needs to update their app",
+  needsReplacement: "A device needs to rejoin",
+  memberDeviceLimit: "Too many devices in this conversation",
   closedChats: "Conversations that can’t take another linked device: {{count}}",
   leftoverChats: "Conversations that still include a removed device: {{count}}",
   leftoverHelp:
@@ -226,6 +240,8 @@ export const devicesEn = {
     "You can link later in Devices. Old conversations haven’t been restored.",
   startedFresh:
     "This installation started fresh. Conversations arrive through new invitations or later linking.",
+  activationRefused:
+    "Linked devices couldn’t be enabled. Review the group’s current requirements.",
   groupSupport: "Account devices",
   groupEnable: "Allow linked devices in this group",
   groupEnableHelp:

@@ -1,5 +1,6 @@
 import { marmotErrorCode } from "./errors";
 import type { MarmotUpload } from "./native";
+import type { StagedOutgoingFile } from "./outgoing-types";
 
 export function localAttachmentUpload(
   uri: string,
@@ -36,28 +37,20 @@ export function localAttachmentUpload(
 }
 
 // Expo's native string maps cannot represent undefined values.
-export function mediaUploadArguments(files: readonly MarmotUpload[]) {
-  return files.map(
-    ({
-      path,
-      name,
-      type,
-      dimensions,
-      thumbhash,
-      duration,
-      waveform,
-      presentation,
-    }): Record<string, string> => ({
-      path,
-      name,
-      type,
-      ...(dimensions !== undefined && { dimensions }),
-      ...(thumbhash !== undefined && { thumbhash }),
-      ...(duration !== undefined && { duration }),
-      ...(waveform !== undefined && { waveform }),
-      ...(presentation !== undefined && { presentation }),
-    }),
-  );
+export function mediaUploadArguments(
+  files: readonly StagedOutgoingFile[],
+  pathFor: (index: number) => string,
+) {
+  return files.map(({ file, key, size }, index) => {
+    const fields: Record<string, string> = {};
+    for (const [name, value] of Object.entries(file)) {
+      if (value !== undefined) fields[name] = value;
+    }
+    fields.path = pathFor(index);
+    fields.keyHex = key;
+    fields.size = String(size);
+    return fields;
+  });
 }
 
 export async function sendOnAttachmentServers<Result>({

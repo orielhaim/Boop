@@ -1,3 +1,4 @@
+import { HistoryNotice } from "./history-notice";
 import { DownloadsIndicator } from "@/components/downloads/indicator";
 import { CountBadge } from "@/components/kinetik/count-badge";
 import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
@@ -33,7 +34,7 @@ import { useIdentitySheet } from "@/components/people/identity-sheet";
 import { usePresentedPerson } from "@/components/people/use-person";
 import { toNpub } from "@/core/identity/keys";
 import { isChatMuted } from "@/core/marmot/chat-mute";
-import { marmot, type MarmotChatRow } from "@/core/marmot/native";
+import type { MarmotChatRow } from "@/core/marmot/native";
 import { presentChatPreview } from "@/core/marmot/chat-preview";
 import {
   hasMention,
@@ -140,7 +141,8 @@ export function MarmotInbox({
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
   const chooseMuteDuration = useMuteDuration();
-  const { identity, privacy, chatPreferences, conversations } = useLocal();
+  const { identity, privacy, chatPreferences, conversations, marmotChats } =
+    useLocal();
   const { byKey: contacts } = useContactDirectory(invitations);
   const focused = useIsFocused();
   const navigation = useNavigation();
@@ -174,8 +176,10 @@ export function MarmotInbox({
   } = useMarmotChatLists();
   const openSearch = useCallback(
     () =>
-      marmot.openChatList(archived ? "archived" : "chats", { search: term }),
-    [archived, term],
+      marmotChats.openChatList(archived ? "archived" : "chats", {
+        search: term,
+      }),
+    [archived, term, marmotChats],
   );
   const results = useMarmotWindow(openSearch, !invitations && Boolean(term));
   const { snapshot, window, error, retry } = invitations
@@ -412,6 +416,7 @@ export function MarmotInbox({
       }
     >
       {!invitations && <RelayConfigurationNotice feature="chats" />}
+      {!invitations && !archived && search === null && <HistoryNotice />}
       <ChatList<ChatRow>
         {...kit}
         labels={{
@@ -512,7 +517,7 @@ export function MarmotInbox({
             ? undefined
             : (selection, pinned) =>
                 update(
-                  marmot.setPinned(
+                  marmotChats.setPinned(
                     selection.map(({ id }) => id),
                     pinned,
                   ),
@@ -521,7 +526,7 @@ export function MarmotInbox({
         onReorderPinnedChats={
           invitations || archived || search !== null
             ? undefined
-            : (order) => update(marmot.reorderPinnedChats(order))
+            : (order) => update(marmotChats.reorderPinnedChats(order))
         }
         onMuteChats={
           invitations
@@ -531,7 +536,7 @@ export function MarmotInbox({
                 else
                   update(
                     Promise.all(
-                      selection.map(({ id }) => marmot.clearChatMuted(id)),
+                      selection.map(({ id }) => marmotChats.clearChatMuted(id)),
                     ),
                   );
               }
@@ -542,7 +547,9 @@ export function MarmotInbox({
             : (selection, value) =>
                 update(
                   Promise.all(
-                    selection.map(({ id }) => marmot.setArchived(id, value)),
+                    selection.map(({ id }) =>
+                      marmotChats.setArchived(id, value),
+                    ),
                   ),
                 )
         }

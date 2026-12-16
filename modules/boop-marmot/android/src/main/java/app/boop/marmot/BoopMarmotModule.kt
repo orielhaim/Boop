@@ -64,8 +64,8 @@ class BoopMarmotModule : Module() {
   private val shutdownTurn = Mutex()
   private val chatPins = Mutex()
   private val observer = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private data class SecurityObservation(val account: String, val events: EventsSubscription, val job: Job)
-  private val securityObservations = ConcurrentHashMap<String, SecurityObservation>()
+  private data class AccountObservation(val account: String, val events: EventsSubscription, val job: Job)
+  private val accountObservations = ConcurrentHashMap<String, AccountObservation>()
   private data class Observation(val ticket: CompletableJob, val accountScoped: Boolean)
   private val observations = ConcurrentHashMap<String, Observation>()
   private val directoryWork = ConcurrentHashMap<Job, Boolean>()
@@ -120,19 +120,19 @@ class BoopMarmotModule : Module() {
   }
 
   private fun ModuleDefinitionBuilder.defineSharedMedia() {
-    AsyncFunction("existingDirectConversation") Coroutine { peer: String ->
-      withSession { active ->
+    AsyncFunction("existingDirectConversation") Coroutine { owner: String, peer: String ->
+      withSession(owner) { active ->
         active.kit.existingDirectConversation(active.account, peer)?.takeIf { it.reusable }?.groupIdHex
       }
     }
-    AsyncFunction("sharedMediaPage") Coroutine { group: String?, sender: String?, after: Double?, before: Double?, caption: String?, token: String?, baseline: String? ->
-      withSession { active ->
+    AsyncFunction("sharedMediaPage") Coroutine { owner: String, group: String?, sender: String?, after: Double?, before: Double?, caption: String?, token: String?, baseline: String? ->
+      withSession(owner) { active ->
         val query = SharedMediaHistory.Query(group, sender, after?.toULong(), before?.toULong(), caption)
         sharedMedia.page(active.kit, active.account, query, token, baseline)
       }
     }
-    AsyncFunction("sharedMediaChanges") Coroutine { baseline: String ->
-      withSession { active -> sharedMedia.changes(active.kit, active.account, baseline) }
+    AsyncFunction("sharedMediaChanges") Coroutine { owner: String, baseline: String ->
+      withSession(owner) { active -> sharedMedia.changes(active.kit, active.account, baseline) }
     }
     AsyncFunction("sharedMediaRelease") Coroutine { handle: String ->
       sharedMedia.release(handle)
@@ -367,8 +367,8 @@ class BoopMarmotModule : Module() {
             socialSession(generation)
             if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
               throw problem("SocialCancelled")
-            source = active.beginPublicMediaUpload(token)
-            val stage = source ?: throw problem("SocialNativeFailure")
+            val stage = active.beginPublicMediaUpload(token)
+            source = stage
             val buffer = ByteBuffer.allocate(1024 * 1024)
             var uploaded = 0L
             var offset = 0uL
@@ -445,7 +445,7 @@ class BoopMarmotModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("BoopMarmot")
-    Events("windowChanged", "windowClosed", "attachmentProgress", "directorySearchResults", "relayLiveness", "blockedUsers", "backupRestore", "memoryPressure", "accountSecurityEvent")
+    Events("onboardingProgress", "windowChanged", "windowClosed", "attachmentProgress", "directorySearchResults", "relayLiveness", "blockedUsers", "backupRestore", "memoryPressure", "accountEvent")
     defineSocial()
     OnStartObserving("memoryPressure") {
       if (pressureContext == null) {
@@ -482,6 +482,28 @@ class BoopMarmotModule : Module() {
       }
     }
 
+    defineAccounts()
+    defineDirectory()
+    defineAccountLifecycle()
+    defineRelayCommands()
+    defineWindows()
+    defineGroups()
+    defineMediaInspection()
+    defineAttachments()
+    defineMessages()
+    defineModeration()
+    defineConversationActions()
+    defineSharedMedia()
+    defineOutgoingCommands()
+    defineBackupRestore()
+    defineDeviceCommands(this@BoopMarmotModule)
+    OnDestroy {
+      stopMemoryPressure()
+      observer.launch { try { shutdown(closeRuntime = true) } finally { observer.cancel() } }
+    }
+  }
+
+  private fun ModuleDefinitionBuilder.defineAccounts() {
     AsyncFunction("listAccounts") Coroutine { general: List<String>, discovery: List<String>, mediaOrigin: String? ->
       socialLifecycle.withLock {
         val accounts = withRuntime(general, discovery, mediaOrigin, reconfigure = false, start = false) { kit ->
@@ -494,11 +516,11 @@ class BoopMarmotModule : Module() {
         accounts
       }
     }
-    AsyncFunction("startAccountSecurityEvents") Coroutine { subscriptionId: String, account: String ->
-      startAccountSecurityEvents(subscriptionId, account)
+    AsyncFunction("startAccountEvents") Coroutine { subscriptionId: String, account: String ->
+      startAccountEvents(subscriptionId, account)
     }
-    AsyncFunction("stopAccountSecurityEvents") Coroutine { subscriptionId: String ->
-      stopAccountSecurityEvents(subscriptionId)
+    AsyncFunction("stopAccountEvents") Coroutine { subscriptionId: String ->
+      stopAccountEvents(subscriptionId)
     }
     AsyncFunction("prepareIdentityImport") Coroutine { token: String, input: String, password: String ->
       lifecycle.withLock {
@@ -537,14 +559,15 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("accountOnboarding") Coroutine { key: String, action: String, step: String?, revision: String?, epoch: String? ->
+    AsyncFunction("accountOnboarding") Coroutine { key: String, action: String, step: String?, revision: String?, epoch: String?, progressId: String? ->
       lifecycle.withLock {
         protocol {
           if (transitioningAccounts.isNotEmpty() || closingAccount) throw problem("AccountBusy")
           val kit = marmotRuntime ?: throw problem("AccountClosed")
           if (action != "read") startRuntime(kit)
           val selectedStep = { OnboardingStepFfi.valueOf(step?.uppercase() ?: throw problem("InvalidOnboardingStep")) }
-          val snapshot = when (action) {
+          val snapshot = withOnboardingProgress(kit, key, progressId) {
+            when (action) {
             "read" -> kit.onboardingSnapshot(key)
             "run" -> kit.runOnboarding(key)
             "retry" -> kit.retryOnboardingStep(key, selectedStep())
@@ -564,6 +587,7 @@ class BoopMarmotModule : Module() {
             "recover" -> { kit.recoverOnboarding(key, true); null }
             "cancel" -> { kit.cancelOnboarding(key); null }
             else -> throw problem("InvalidOnboardingAction")
+            }
           }
           snapshot?.let {
             mapOf("ready" to it.ready, "revision" to it.revision.toString(), "epoch" to it.recoveryEpoch,
@@ -576,6 +600,7 @@ class BoopMarmotModule : Module() {
               },
               "steps" to it.steps.map { row ->
                 mapOf("step" to row.step.name.lowercase(), "status" to row.status.name.lowercase(),
+                  "issues" to row.findings.map { it.issue.name.lowercase() }.distinct(),
                   "actions" to row.actions.map { action -> action.name.lowercase() })
               })
           }
@@ -600,6 +625,9 @@ class BoopMarmotModule : Module() {
         }
       }
     }
+  }
+
+  private fun ModuleDefinitionBuilder.defineDirectory() {
     AsyncFunction("readProfiles") Coroutine { owner: String, keys: List<String> ->
       withSigner(owner) { kit ->
         kit.cachedIdentityProjections(keys).mapNotNull { item ->
@@ -642,13 +670,13 @@ class BoopMarmotModule : Module() {
       }
     }
     Function("cancelObservation") { id: String -> observations.remove(id)?.ticket?.cancel(); Unit }
-    AsyncFunction("requestAvatarAssets") Coroutine { targets: List<String> ->
-      withSession { active ->
+    AsyncFunction("requestAvatarAssets") Coroutine { owner: String, targets: List<String> ->
+      withSession(owner) { active ->
         active.kit.requestAvatarAssets(active.account, targets).map { it.document() }
       }
     }
-    AsyncFunction("readAvatarAssets") Coroutine { references: List<String> ->
-      withSession { active ->
+    AsyncFunction("readAvatarAssets") Coroutine { owner: String, references: List<String> ->
+      withSession(owner) { active ->
         active.kit.readAvatarAssets(active.account, references, 4uL * 1024uL * 1024uL).map { asset ->
           val mime = asset.mediaType
           val uri = if (asset.bytes.isNotEmpty() && mime != null && mime in setOf("image/jpeg", "image/png", "image/webp", "image/gif")) {
@@ -666,6 +694,9 @@ class BoopMarmotModule : Module() {
     AsyncFunction("accountNetworkReady") Coroutine { key: String ->
       withSigner(key) { it.accountSetupReadiness(key) == AccountSetupReadinessFfi.NETWORK_READY }
     }
+  }
+
+  private fun ModuleDefinitionBuilder.defineAccountLifecycle() {
     AsyncFunction("removeAccount") Coroutine { key: String ->
       socialLifecycle.withLock {
         lifecycle.withLock {
@@ -721,7 +752,7 @@ class BoopMarmotModule : Module() {
             signerGenerationToDrain?.let { awaitSignerCalls(it) }
             lifecycle.withLock {
               val outcome = (marmotRuntime ?: throw problem("AccountClosed")).signOut(key, deleteKeyPackages)
-              securityObservations.filterValues { it.account == key }.keys.toList().forEach(::stopAccountSecurityEventsLocked)
+              accountObservations.filterValues { it.account == key }.keys.toList().forEach(::stopAccountEventsLocked)
               if (signerAccount == key) { signerAccount = null; signerGeneration++ }
               signOutOutcomeWire(outcome)
             }
@@ -749,7 +780,7 @@ class BoopMarmotModule : Module() {
             val outcome = lifecycle.withLock {
               if (closingAccount || session != null) throw problem("AccountBusy")
               val outcome = (marmotRuntime ?: throw problem("AccountClosed")).signOutAndWipe(key)
-              securityObservations.filterValues { it.account == key }.keys.toList().forEach(::stopAccountSecurityEventsLocked)
+              accountObservations.filterValues { it.account == key }.keys.toList().forEach(::stopAccountEventsLocked)
               if (signerAccount == key) { signerAccount = null; signerGeneration++ }
               outcome
             }
@@ -837,12 +868,22 @@ class BoopMarmotModule : Module() {
         if (password == null) kit.revealNsec(key) else kit.exportEncryptedSecretKey(key, password)
       }
     }
-    AsyncFunction("closeAccount") Coroutine { pauseMessaging: Boolean -> shutdown(pauseMessaging = pauseMessaging) }
-    AsyncFunction("shutdownRuntime").Coroutine<Unit> { shutdown(closeRuntime = true) }
-    AsyncFunction("catchUp").Coroutine<Unit> { withSession { it.kit.catchUpAccounts() } }
-    AsyncFunction("notifyConnectivityRestored").Coroutine<Unit> {
-      withSession { it.kit.notifyConnectivityRestored() }
+    AsyncFunction("closeAccount") Coroutine { owner: String, pauseMessaging: Boolean ->
+      withContext(NonCancellable + Dispatchers.IO) {
+        socialLifecycle.withLock {
+          val current = lifecycle.withLock { session?.account ?: signerAccount }
+          if (current == owner) shutdownLocked(false, pauseMessaging)
+        }
+      }
     }
+    AsyncFunction("shutdownRuntime").Coroutine<Unit> { shutdown(closeRuntime = true) }
+    AsyncFunction("catchUp") Coroutine { owner: String -> withSession(owner) { it.kit.catchUpAccounts() } }
+    AsyncFunction("notifyConnectivityRestored") Coroutine { owner: String ->
+      withSession(owner) { it.kit.notifyConnectivityRestored() }
+    }
+  }
+
+  private fun ModuleDefinitionBuilder.defineRelayCommands() {
     AsyncFunction("accountRelayLists") Coroutine { key: String ->
       withSigner(key) { kit ->
         val lists = kit.accountRelayLists(key)
@@ -853,6 +894,22 @@ class BoopMarmotModule : Module() {
         mapOf("general" to general, "write" to lists.nip65.relays, "inbox" to inbox,
           "bootstrap" to lists.bootstrapRelays, "allowed" to allowed,
           "retiredHosts" to kit.retiredRelayHosts())
+      }
+    }
+    AsyncFunction("accountInboxHealth") Coroutine { key: String, check: Boolean ->
+      withSession(key) { session ->
+        val health = if (check) session.kit.checkAccountRelays(key) else session.kit.accountRelayHealth(key)
+        mapOf(
+          "published" to (health.inboxList == RelayListPresenceFfi.PUBLISHED),
+          "warnings" to health.warnings.map { it.kind.name.lowercase() },
+          "rows" to health.rows.filter { RelayRoleFfi.INBOX in it.roles }.map { row ->
+            mapOf(
+              "url" to row.url, "state" to row.state.name.lowercase(),
+              "fault" to row.fault?.name?.lowercase(), "checking" to row.checking,
+              "checkedAt" to row.checkedAtUnix?.toDouble(),
+            )
+          },
+        )
       }
     }
     AsyncFunction("refreshAccountRelayLists") Coroutine { key: String, urls: List<String> ->
@@ -870,8 +927,8 @@ class BoopMarmotModule : Module() {
         Unit
       }
     }
-    AsyncFunction("reconnectMarmotRelay") Coroutine { url: String ->
-      withSession { it.kit.reconnectRelay(it.account, url); Unit }
+    AsyncFunction("reconnectMarmotRelay") Coroutine { owner: String, url: String ->
+      withSession(owner) { it.kit.reconnectRelay(it.account, url); Unit }
     }
     AsyncFunction("watchRelayLiveness") Coroutine { key: String, id: String ->
       withObservation(key, id) { kit ->
@@ -894,10 +951,11 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    defineBackupRestore()
+  }
 
-    AsyncFunction("openChatList") Coroutine { id: String, view: String, invitations: Boolean, search: String? ->
-      withSession { active ->
+  private fun ModuleDefinitionBuilder.defineWindows() {
+    AsyncFunction("openChatList") Coroutine { owner: String, id: String, view: String, invitations: Boolean, search: String? ->
+      withSession(owner) { active ->
         val selected = ChatListViewFfi.valueOf(view.uppercase())
         val pending = ChatListFilterNodeFfi.Condition(ChatListConditionFfi.PENDING_INVITE)
         val filter = when {
@@ -909,13 +967,13 @@ class BoopMarmotModule : Module() {
         install(active, id, ChatListWindow(handle))
       }
     }
-    AsyncFunction("openAttention") Coroutine { id: String ->
-      withSession { active ->
+    AsyncFunction("openAttention") Coroutine { owner: String, id: String ->
+      withSession(owner) { active ->
         install(active, id, AttentionWindow(active.kit.subscribeAccountAttention(), active.account))
       }
     }
-    AsyncFunction("openGroupState") Coroutine { id: String, group: String, roster: Boolean ->
-      withSession { active ->
+    AsyncFunction("openGroupState") Coroutine { owner: String, id: String, group: String, roster: Boolean ->
+      withSession(owner) { active ->
         val handle = active.kit.subscribeGroupState(active.account, group)
         val read: suspend () -> Document = {
           if (roster) rosterDocument(active.kit, active.account, group)
@@ -925,9 +983,9 @@ class BoopMarmotModule : Module() {
         install(active, id, GroupStateWindow(id, handle, details, if (roster) "groupRoster" else "groupState", read))
       }
     }
-    AsyncFunction("openConversation") Coroutine { id: String, group: String, target: String?, speculative: Boolean ->
+    AsyncFunction("openConversation") Coroutine { owner: String, id: String, group: String, target: String?, speculative: Boolean ->
       val requested = SystemClock.elapsedRealtime()
-      withSession { active ->
+      withSession(owner) { active ->
         val started = SystemClock.elapsedRealtime()
         val mode = when {
           target != null -> ConversationOpenModeFfi.MESSAGE
@@ -955,8 +1013,8 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("openGroupCall") Coroutine { id: String, group: String ->
-      withSession { active ->
+    AsyncFunction("openGroupCall") Coroutine { owner: String, id: String, group: String ->
+      withSession(owner) { active ->
         val kinds = listOf(24884uL)
         val handle = active.kit.subscribeMessages(active.account, group, 64u, kinds)
         install(active, id, GroupCallWindow(id, handle) { active.kit.messages(active.account, group, 64u, kinds) })
@@ -1002,35 +1060,38 @@ class BoopMarmotModule : Module() {
         (window as? ConversationWindow ?: throw problem("InvalidWindow")).jump(generation, sequence.toULong(), target)
       }
     }
+  }
 
+  private fun ModuleDefinitionBuilder.defineGroups() {
     AsyncFunction("startDirect") Coroutine { account: String, peer: String ->
       withSession(account) { it.kit.startDirectConversation(it.account, peer) }
     }
-    AsyncFunction("prewarmInvitees") Coroutine { members: List<String> ->
-      withSession { it.kit.prewarmGroupMemberKeyPackages(it.account, members); Unit }
+    AsyncFunction("prewarmInvitees") Coroutine { owner: String, members: List<String> ->
+      withSession(owner) { it.kit.prewarmGroupMemberKeyPackages(it.account, members); Unit }
     }
-    AsyncFunction("createGroup") Coroutine { name: String, description: String?, members: List<String>, image: String? ->
-      withSession {
+    AsyncFunction("createGroup") Coroutine { owner: String, name: String, description: String?, members: List<String>, image: String?, admins: List<String> ->
+      withSession(owner) {
         val initial = image?.let { path -> InitialGroupImageFfi(groupImageInput(path), "image/jpeg", null, null, null) }
-        val result = it.kit.createGroupWithInitialImageDetailed(it.account, name, members, description, initial)
+        val options = CreateGroupOptionsFfi(description, initial, 0uL, admins)
+        val result = it.kit.createGroupWithOptionsDetailed(it.account, name, members, options)
         mapOf("groupId" to result.created?.groupIdHex,
           "createdAt" to result.created?.chatListRow?.conversationCreatedAt?.toDouble(), "members" to result.memberOutcomes.map { member ->
           mapOf("account" to member.accountIdHex, "status" to member.status.name.lowercase(), "devices" to member.selectedDeviceCount.toInt())
         })
       }
     }
-    AsyncFunction("respondToInvitation") Coroutine { group: String, accept: Boolean ->
-      withSession {
+    AsyncFunction("respondToInvitation") Coroutine { owner: String, group: String, accept: Boolean ->
+      withSession(owner) {
         if (accept) it.kit.acceptGroupInvite(it.account, group)
         else it.kit.declineGroupInvite(it.account, group)
         Unit
       }
     }
-    AsyncFunction("groupDiagnostics") Coroutine { group: String ->
-      withSession { groupDiagnostics(it.kit, it.account, group) }
+    AsyncFunction("groupDiagnostics") Coroutine { owner: String, group: String ->
+      withSession(owner) { groupDiagnostics(it.kit, it.account, group) }
     }
-    AsyncFunction("groupAccess") Coroutine { group: String, includeMembers: Boolean ->
-      withSession<Document> {
+    AsyncFunction("groupAccess") Coroutine { owner: String, group: String, includeMembers: Boolean ->
+      withSession<Document>(owner) {
         val details = it.kit.groupDetails(it.account, group)
         val row = if (includeMembers) it.kit.chatListRow(it.account, group) else null
         mapOf(
@@ -1045,8 +1106,8 @@ class BoopMarmotModule : Module() {
         )
       }
     }
-    AsyncFunction("groupInvitation") Coroutine { group: String, preview: Boolean ->
-      withSession<Document> {
+    AsyncFunction("groupInvitation") Coroutine { owner: String, group: String, preview: Boolean ->
+      withSession<Document>(owner) {
         val details = it.kit.groupDetails(it.account, group)
         mapOf(
           "inviter" to details.group.welcomerAccountIdHex.takeIf { _ -> details.group.pendingConfirmation },
@@ -1058,27 +1119,27 @@ class BoopMarmotModule : Module() {
         )
       }
     }
-    AsyncFunction("groupMemberIds") Coroutine { groups: List<String> ->
-      withSession { it.kit.groupMemberIdsPage(it.account, groups).associate { row -> row.groupIdHex to row.memberIdsHex } }
+    AsyncFunction("groupMemberIds") Coroutine { owner: String, groups: List<String> ->
+      withSession(owner) { it.kit.groupMemberIdsPage(it.account, groups).associate { row -> row.groupIdHex to row.memberIdsHex } }
     }
-    AsyncFunction("updateGroup") Coroutine { group: String, name: String?, description: String? ->
-      withSession { it.kit.updateGroupProfile(it.account, group, name, description).acceptDisposition.name.lowercase() }
+    AsyncFunction("updateGroup") Coroutine { owner: String, group: String, name: String?, description: String? ->
+      withSession(owner) { it.kit.updateGroupProfile(it.account, group, name, description).acceptDisposition.name.lowercase() }
     }
-    AsyncFunction("updateGroupImage") Coroutine { group: String, path: String? ->
-      withSession {
+    AsyncFunction("updateGroupImage") Coroutine { owner: String, group: String, path: String? ->
+      withSession(owner) {
         val result = if (path == null) it.kit.clearGroupImage(it.account, group)
         else it.kit.updateGroupImage(it.account, group, groupImageInput(path), "image/jpeg")
         result.acceptDisposition.name.lowercase()
       }
     }
-    AsyncFunction("updateGroupMedia") Coroutine { group: String, origins: List<String> ->
-      withSession {
+    AsyncFunction("updateGroupMedia") Coroutine { owner: String, group: String, origins: List<String> ->
+      withSession(owner) {
         it.kit.replaceEncryptedMediaBlobEndpoints(it.account, group, origins.map { origin -> AppBlobEndpointFfi("blossom", origin) })
           .acceptDisposition.name.lowercase()
       }
     }
-    AsyncFunction("viewGroupImage") Coroutine { group: String, hash: String ->
-      withSession {
+    AsyncFunction("viewGroupImage") Coroutine { owner: String, group: String, hash: String ->
+      withSession(owner) {
         val details = it.kit.groupDetails(it.account, group).group
         if (details.pendingConfirmation || details.selfMembership != SelfMembershipFfi.MEMBER ||
           details.imageHashHex != hash) throw problem("MediaUnavailable")
@@ -1096,10 +1157,17 @@ class BoopMarmotModule : Module() {
         "data:$mime;base64,$encoded"
       }
     }
-    AsyncFunction("inviteMembers") Coroutine { group: String, members: List<String> ->
-      withSession { session ->
-        val result = session.kit.inviteMembersDetailed(session.account, group, members)
+    AsyncFunction("invitationReport") Coroutine { key: String, group: String ->
+      withSession(key) { invitationReport(it.kit, key, group) }
+    }
+    AsyncFunction("dismissExpiredInvitation") Coroutine { key: String, id: String ->
+      withSession(key) { it.kit.dismissExpiredInvitation(key, id) }
+    }
+    AsyncFunction("inviteMembers") Coroutine { key: String, group: String, members: List<String>, admins: List<String> ->
+      withSession(key) { session ->
+        val result = session.kit.inviteMembersWithPlan(key, group, members, admins)
         mapOf(
+          "planned" to (result.plan != null),
           "disposition" to result.invite.summary?.acceptDisposition?.name?.lowercase(),
           "members" to result.invite.memberOutcomes.map {
             mapOf("account" to it.accountIdHex, "status" to it.status.name.lowercase(), "devices" to it.selectedDeviceCount.toLong())
@@ -1107,8 +1175,8 @@ class BoopMarmotModule : Module() {
         )
       }
     }
-    AsyncFunction("changeMember") Coroutine { group: String, member: String, action: String ->
-      withSession {
+    AsyncFunction("changeMember") Coroutine { owner: String, group: String, member: String, action: String ->
+      withSession(owner) {
         val result = when (action) {
           "remove" -> it.kit.removeMembers(it.account, group, listOf(member))
           "promote" -> it.kit.promoteAdmin(it.account, group, member)
@@ -1119,8 +1187,8 @@ class BoopMarmotModule : Module() {
         result.acceptDisposition.name.lowercase()
       }
     }
-    AsyncFunction("changeMembership") Coroutine { group: String, action: String ->
-      withSession {
+    AsyncFunction("changeMembership") Coroutine { owner: String, group: String, action: String ->
+      withSession(owner) {
         when (action) {
           "leave" -> it.kit.leaveGroup(it.account, group).acceptDisposition.name.lowercase()
           "cancelLeave" -> { it.kit.cancelLeave(it.account, group); null }
@@ -1131,14 +1199,16 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("respondToRejoin") Coroutine { welcome: String, token: String? ->
-      withSession {
+    AsyncFunction("respondToRejoin") Coroutine { owner: String, welcome: String, token: String? ->
+      withSession(owner) {
         if (token == null) it.kit.declineGroupRejoin(it.account, welcome)
         else it.kit.confirmGroupRejoin(it.account, welcome, token)
         Unit
       }
     }
-    defineOutgoingCommands()
+  }
+
+  private fun ModuleDefinitionBuilder.defineMediaInspection() {
     AsyncFunction("audioMetadata") Coroutine { path: String ->
       protocol {
         val context = appContext.reactContext ?: throw problem("ContextUnavailable")
@@ -1211,21 +1281,24 @@ class BoopMarmotModule : Module() {
         } finally { thumbnail.recycle() }
       }
     }
-    AsyncFunction("retainedAttachmentBytes") Coroutine { group: String, id: String, source: String, index: Int ->
-      withSession { active ->
+  }
+
+  private fun ModuleDefinitionBuilder.defineAttachments() {
+    AsyncFunction("retainedAttachmentBytes") Coroutine { owner: String, group: String, id: String, source: String, index: Int ->
+      withSession(owner) { active ->
         val target = AttachmentLocalTargetFfi(id, source, index.toUInt())
         active.kit.attachmentLocalAssets(active.account, group, listOf(target))
           .firstOrNull()?.takeIf { it.reference != null }?.byteCount?.toDouble()
       }
     }
-    AsyncFunction("attachmentTransferState") Coroutine { group: String, id: String, source: String, index: Int ->
-      withSession { active ->
+    AsyncFunction("attachmentTransferState") Coroutine { owner: String, group: String, id: String, source: String, index: Int ->
+      withSession(owner) { active ->
         val target = AttachmentLocalTargetFfi(id, source, index.toUInt())
         active.kit.attachmentTransferSnapshot(active.account, group, listOf(target)).items.firstOrNull()?.state?.name?.lowercase()
       }
     }
-    AsyncFunction("controlAttachment") Coroutine { group: String, id: String, source: String, index: Int, action: String ->
-      withSession { active ->
+    AsyncFunction("controlAttachment") Coroutine { owner: String, group: String, id: String, source: String, index: Int, action: String ->
+      withSession(owner) { active ->
         val target = AttachmentLocalTargetFfi(id, source, index.toUInt())
         val item = active.kit.attachmentTransferSnapshot(active.account, group, listOf(target)).items.firstOrNull()
         val control = if (action == "remove") AttachmentControlFfi.REMOVE else AttachmentControlFfi.CANCEL
@@ -1237,15 +1310,15 @@ class BoopMarmotModule : Module() {
       attachmentAdmissions[transfer] = admission
       if (!downloadsForeground) admission.set(true)
     }
-    AsyncFunction("interruptAttachmentTransfer") Coroutine { group: String, id: String, source: String, index: Int, transfer: String ->
+    AsyncFunction("interruptAttachmentTransfer") Coroutine { transfer: String ->
       val admission = attachmentAdmissions[transfer] ?: return@Coroutine
       admission.set(true)
       attachmentControls[transfer]?.cancel()
     }
-    AsyncFunction("downloadAttachment") Coroutine { group: String, id: String, source: String, index: Int, transfer: String ->
+    AsyncFunction("downloadAttachment") Coroutine { owner: String, group: String, id: String, source: String, index: Int, transfer: String ->
       val admission = attachmentAdmissions[transfer] ?: throw problem("MediaUnavailable")
       try {
-        withSession { active ->
+        withSession(owner) { active ->
           if (admission.get()) return@withSession "cancelled"
           val target = AttachmentLocalTargetFfi(id, source, index.toUInt())
           val before = active.kit.attachmentTransferSnapshot(active.account, group, listOf(target)).items.firstOrNull()
@@ -1325,8 +1398,8 @@ class BoopMarmotModule : Module() {
         attachmentAdmissions.remove(transfer)
       }
     }
-    AsyncFunction("openAttachment") Coroutine { group: String, id: String, source: String, index: Int ->
-      withSession {
+    AsyncFunction("openAttachment") Coroutine { owner: String, group: String, id: String, source: String, index: Int ->
+      withSession(owner) {
         MediaFileTransferControlFfi().use { control ->
           it.kit.openAttachmentHandoff(it.account, group, AttachmentLocalTargetFfi(id, source, index.toUInt()), control)?.let { file ->
             val registered = try {
@@ -1349,12 +1422,13 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("releaseAttachment") Coroutine { lease: String ->
+    AsyncFunction("releaseAttachment") Coroutine { owner: String, lease: String ->
       AttachmentHandoffProvider.release(lease)
-      withSession { it.kit.releaseAttachmentHandoff(lease) }
+      withSession(owner) { it.kit.releaseAttachmentHandoff(lease) }
     }
     AsyncFunction("handoffAttachment") Coroutine { lease: String, share: Boolean, excludeBoop: Boolean ->
-      val result = withSession { active ->
+      // The handoff provider checks the opaque lease against both account and generation.
+      val result = withSession(null) { active ->
         withContext(Dispatchers.Main.immediate) {
           if (attachmentHandoff != null) throw problem("TransferInProgress")
           if (!downloadsForeground) throw problem("MediaUnavailable")
@@ -1397,17 +1471,17 @@ class BoopMarmotModule : Module() {
         result?.complete(Unit)
       }
     }
-    AsyncFunction("storageUsage").Coroutine<Double> {
-      withSession {
+    AsyncFunction("storageUsage") Coroutine { owner: String ->
+      withSession(owner) {
         val usage = it.kit.attachmentStorageUsage(it.account)
         (usage.mediaBytes + usage.legacyBytes).toDouble()
       }
     }
-    AsyncFunction("clearDownloads").Coroutine<Unit> {
-      withSession { it.kit.removeAttachmentsOlderThan(it.account, (System.currentTimeMillis() / 1_000 + 1).toULong(), null); Unit }
+    AsyncFunction("clearDownloads") Coroutine { owner: String ->
+      withSession(owner) { it.kit.removeAttachmentsOlderThan(it.account, (System.currentTimeMillis() / 1_000 + 1).toULong(), null); Unit }
     }
     AsyncFunction("recentVoiceNotes") Coroutine { sender: String, since: Double, onlyOutgoing: Boolean, token: String? ->
-      withSession { active ->
+      withSession(sender) { active ->
         val scope = "voice:$sender:${since.toLong()}:$onlyOutgoing"
         val cursor = token?.let {
           val saved = accountAttachmentHistoryCursors.remove(it) ?: throw problem("AttachmentHistoryCursorMismatch")
@@ -1468,15 +1542,17 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("editMessage") Coroutine { group: String, id: String, content: String ->
-      withSession { it.kit.editMessage(it.account, group, id, content); Unit }
+  }
+
+  private fun ModuleDefinitionBuilder.defineMessages() {
+    AsyncFunction("editMessage") Coroutine { owner: String, group: String, id: String, content: String ->
+      withSession(owner) { it.kit.editMessage(it.account, group, id, content); Unit }
     }
-    AsyncFunction("editLocalMessageWithClientToken") Coroutine { group: String, originalToken: String, content: String, editToken: String ->
-      withSession { it.kit.editLocalMessageWithClientToken(it.account, group, originalToken, content, editToken).messageIdHex }
+    AsyncFunction("editLocalMessageWithClientToken") Coroutine { owner: String, group: String, originalToken: String, content: String, editToken: String ->
+      withSession(owner) { it.kit.editLocalMessageWithClientToken(it.account, group, originalToken, content, editToken).messageIdHex }
     }
-    defineSharedMedia()
-    AsyncFunction("searchConversation") Coroutine { group: String, text: String, before: Double?, id: String? ->
-      withSession {
+    AsyncFunction("searchConversation") Coroutine { owner: String, group: String, text: String, before: Double?, id: String? ->
+      withSession(owner) {
         val query = TimelineMessageQueryFfi(group, text, null, null, null,
           attachmentType = 0u, cursorGroupId = null, before = before?.toULong(),
           beforeMessageId = id, after = null, afterMessageId = null, limit = 40u)
@@ -1487,64 +1563,67 @@ class BoopMarmotModule : Module() {
       accountAttachmentHistoryCursors.remove(token)?.cursor?.destroy()
       Unit
     }
-    AsyncFunction("editHistory") Coroutine { group: String, message: String, before: Double?, id: String? ->
-      withSession {
+    AsyncFunction("editHistory") Coroutine { owner: String, group: String, message: String, before: Double?, id: String? ->
+      withSession(owner) {
         val page = it.kit.messageEditHistory(it.account, group, message, before?.toULong(), id, 25u)
         mapOf("more" to page.hasMoreBefore, "versions" to page.versions.map { row ->
           mapOf("id" to row.messageIdHex, "text" to row.plaintext, "at" to row.editedAt.toDouble())
         })
       }
     }
-    AsyncFunction("discardFailedSend") Coroutine { group: String, id: String ->
-      withSession {
+    AsyncFunction("discardFailedSend") Coroutine { owner: String, group: String, id: String ->
+      withSession(owner) {
         it.kit.discardFailedSend(it.account, group, id).outcome.name.lowercase()
       }
     }
-    AsyncFunction("deleteMessage") Coroutine { group: String, id: String ->
-      withSession { it.kit.deleteMessage(it.account, group, id); Unit }
+    AsyncFunction("deleteMessage") Coroutine { owner: String, group: String, id: String ->
+      withSession(owner) { it.kit.deleteMessage(it.account, group, id); Unit }
     }
-    AsyncFunction("reportMessage") Coroutine { group: String, id: String, spam: Boolean ->
-      withSession {
+    AsyncFunction("reportMessage") Coroutine { owner: String, group: String, id: String, spam: Boolean ->
+      withSession(owner) {
         val reason = if (spam) ReportReasonFfi.SPAM else ReportReasonFfi.OTHER
         it.kit.reportMessage(it.account, group, id, reason, "")
         Unit
       }
     }
-    AsyncFunction("reactToMessage") Coroutine { group: String, id: String, emoji: String, remove: Boolean ->
-      withSession {
+    AsyncFunction("reactToMessage") Coroutine { owner: String, group: String, id: String, emoji: String, remove: Boolean ->
+      withSession(owner) {
         if (remove) it.kit.unreactFromMessageMatching(it.account, group, id, emoji)
         else it.kit.reactToMessage(it.account, group, id, emoji)
         Unit
       }
     }
-    AsyncFunction("markRead") Coroutine { group: String, id: String ->
-      withSession { it.kit.markTimelineMessageRead(it.account, group, id); Unit }
+    AsyncFunction("markRead") Coroutine { owner: String, group: String, id: String ->
+      withSession(owner) { it.kit.markTimelineMessageRead(it.account, group, id); Unit }
     }
-    AsyncFunction("setArchived") Coroutine { group: String, archived: Boolean ->
-      withSession { it.kit.setGroupArchived(it.account, group, archived); Unit }
+    AsyncFunction("setArchived") Coroutine { owner: String, group: String, archived: Boolean ->
+      withSession(owner) { it.kit.setGroupArchived(it.account, group, archived); Unit }
     }
-    AsyncFunction("setPinned") Coroutine { groups: List<String>, pinned: Boolean ->
-      withSession { active ->
+    AsyncFunction("setPinned") Coroutine { owner: String, groups: List<String>, pinned: Boolean ->
+      withSession(owner) { active ->
         chatPins.withLock {
           for (group in groups.asReversed()) active.kit.setChatPinned(active.account, group, pinned)
         }
       }
     }
-    AsyncFunction("reorderPinnedChats") Coroutine { visibleOrder: List<String> ->
-      withSession { active ->
+    AsyncFunction("reorderPinnedChats") Coroutine { owner: String, visibleOrder: List<String> ->
+      withSession(owner) { active ->
         chatPins.withLock {
           reorderPinnedChats(active.kit, active.account, visibleOrder)
         }
       }
     }
-    AsyncFunction("setChatMuted") Coroutine { group: String, until: Long? ->
-      withSession {
+    AsyncFunction("setChatMuted") Coroutine { owner: String, group: String, until: Long? ->
+      withSession(owner) {
         it.kit.setChatMuted(it.account, group, until); Unit
       }
     }
-    AsyncFunction("clearChatMuted") Coroutine { group: String ->
-      withSession { it.kit.clearChatMuted(it.account, group); Unit }
+    AsyncFunction("clearChatMuted") Coroutine { owner: String, group: String ->
+      withSession(owner) { it.kit.clearChatMuted(it.account, group); Unit }
     }
+  }
+
+  private fun ModuleDefinitionBuilder.defineModeration() {
     AsyncFunction("watchBlockedUsers") Coroutine { owner: String, id: String ->
       withObservation(owner, id) { kit ->
         kit.subscribeBlockedUsers(owner).use { stream ->
@@ -1569,42 +1648,50 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("retryConversation") Coroutine { group: String ->
-      withSession { it.kit.retryGroupConvergence(it.account, group); Unit }
+  }
+
+  private fun ModuleDefinitionBuilder.defineConversationActions() {
+    AsyncFunction("retryConversation") Coroutine { owner: String, group: String ->
+      withSession(owner) { it.kit.retryGroupConvergence(it.account, group); Unit }
     }
-    AsyncFunction("vote") Coroutine { group: String, message: String, selected: List<String> ->
-      withSession { it.kit.castPollVote(it.account, group, message, selected); Unit }
-    }
-    defineDeviceCommands(this@BoopMarmotModule)
-    OnDestroy {
-      stopMemoryPressure()
-      observer.launch { try { shutdown(closeRuntime = true) } finally { observer.cancel() } }
+    AsyncFunction("vote") Coroutine { owner: String, group: String, message: String, selected: List<String> ->
+      withSession(owner) {
+        if (selected.isEmpty()) it.kit.withdrawPollVote(owner, group, message)
+        else it.kit.castPollVote(owner, group, message, selected)
+        Unit
+      }
     }
   }
 
   private fun ModuleDefinitionBuilder.defineOutgoingCommands() {
     AsyncFunction("queuedSendStatus") Coroutine { account: String, group: String, token: String ->
       withSession(account) { active ->
-        when (active.kit.localSendStatus(active.account, group, token)) {
-          null -> "absent"
-          LocalSendStatusFfi.Queued -> "admitted"
-          LocalSendStatusFfi.EngineOwned, is LocalSendStatusFfi.Completed -> "owned"
-          LocalSendStatusFfi.Rejected -> "rejected"
+        when (val status = active.kit.localSendStatus(active.account, group, token)) {
+          null -> mapOf("state" to "absent")
+          is LocalSendStatusFfi.Queued -> mapOf("state" to "admitted", "id" to status.messageIdHex)
+          is LocalSendStatusFfi.EngineOwned -> mapOf("state" to "owned", "id" to status.messageIdHex)
+          is LocalSendStatusFfi.Completed -> mapOf("state" to "completed")
+          LocalSendStatusFfi.Rejected -> mapOf("state" to "rejected")
+          LocalSendStatusFfi.RefusedNewMembers -> mapOf("state" to "refused")
         }
       }
     }
-    AsyncFunction("sendQueuedText") Coroutine { account: String, group: String, text: String, token: String, reply: String? ->
+    AsyncFunction("sendQueuedText") Coroutine { account: String, group: String, text: String, token: String, reply: String?, tags: List<List<String>> ->
       withSession(account) { active ->
-        active.kit.sendQueuedText(active.account, group, text, token, reply).messageIdHex
+        val receipt = if (reply == null) active.kit.submitTaggedText(active.account, group, text, tags, token)
+          else active.kit.submitTaggedReply(active.account, group, reply, text, tags, token)
+        receipt.messageIdHex
       }
     }
-    AsyncFunction("sendQueuedSpecial") Coroutine { account: String, group: String, kind: Int, body: String, reply: String?, token: String ->
+    AsyncFunction("sendQueuedSpecial") Coroutine { account: String, group: String, kind: Int, body: String, tags: List<List<String>>, recipients: List<String>, token: String ->
       withSession(account) { active ->
         if (kind != 24881 && kind != 24883) throw problem("InvalidApplicationEvent")
-        active.kit.sendQueuedSpecial(active.account, group, kind.toULong(), body, reply, token).messageIdHex
+        if (account !in recipients) throw problem("InvalidApplicationEvent")
+        val event = MemberBoundEventFfi(kind.toULong(), tags, body, recipients)
+        active.kit.submitCustomEventToMembers(account, group, event, token).messageIdHex
       }
     }
-    AsyncFunction("stageOutgoingFile") Coroutine { account: String, source: String, destination: String, keyHex: String ->
+    AsyncFunction("stageOutgoingFile") Coroutine { account: String, source: String, destination: String, keyHex: String, transfer: String ->
       withSession(account) { active ->
         val context = appContext.reactContext ?: throw problem("ContextUnavailable")
         val base = File(context.applicationInfo.dataDir).canonicalFile.toPath()
@@ -1617,28 +1704,24 @@ class BoopMarmotModule : Module() {
         if ((targetExists && (!target.isFile || Files.isSymbolicLink(target.toPath()))) ||
           (!targetExists && (!sourceFile.toPath().startsWith(base) || !sourceFile.isFile)) ||
           !destinationParent.toPath().startsWith(base)) throw problem("InvalidMediaPath")
-        active.kit.stageOutgoingFile(active.account, sourceFile.path, target.path, keyHex).toDouble()
+        withUploadControl(active, transfer) { control ->
+          sendEvent("attachmentProgress", mapOf("transfer" to transfer, "received" to 0.0, "state" to "preparing"))
+          active.kit.stageOutgoingFile(active.account, sourceFile.path, target.path, keyHex, control).toDouble()
+        }
       }
     }
-    AsyncFunction("sendQueuedMedia") Coroutine { account: String, group: String, files: List<Map<String, String>>, caption: String?, token: String, server: String?, reply: String? ->
+    AsyncFunction("sendQueuedMedia") Coroutine { account: String, group: String, files: List<Map<String, String>>, caption: String?, token: String, server: String?, tags: List<List<String>> ->
       withSession(account) { active ->
-        when (active.kit.localSendStatus(active.account, group, token)) {
-          LocalSendStatusFfi.Queued, LocalSendStatusFfi.EngineOwned, is LocalSendStatusFfi.Completed ->
-            return@withSession mapOf("id" to "", "blobs" to emptyList<Any>())
-          LocalSendStatusFfi.Rejected -> throw problem("MediaSendNotAccepted")
-          null -> Unit
-        }
         if (active.kit.groupDetails(active.account, group).group.encryptedMedia.version != EncryptedMediaVersionFfi.V2)
           throw problem("MediaNotConfigured")
         val inputs = sealedUploadInputs(active.account, files)
-        val tags = inputs.mapIndexed { index, input ->
+        val metadata = inputs.mapIndexed { index, input ->
           val file = files[index]
           mediaMetadata(index, input.expectedSize ?: throw problem("InvalidMediaPath"),
             mediaDuration(file["duration"]), mediaWaveform(file["waveform"]),
             mediaPresentation(file["presentation"], input.mediaType))
         }
-        MediaFileTransferControlFfi().use { control ->
-          registerUpload(active, token, control)
+        withUploadControl(active, token) { control ->
           val total = inputs.sumOf { it.expectedSize?.toLong() ?: 0L } * 3.0
           try {
             coroutineScope {
@@ -1652,7 +1735,8 @@ class BoopMarmotModule : Module() {
                 }
               }
               try {
-                val result = active.kit.sendQueuedMedia(active.account, group, inputs, caption, server, tags, reply, control, token)
+                val request = MediaFileUploadRequestFfi(inputs, caption, true, server, metadata + tags)
+                val result = active.kit.uploadMediaFilesWithClientToken(active.account, group, request, control, token)
                 mapOf("id" to (result.acceptance?.messageIdHex ?: throw problem("MediaSendNotAccepted")),
                   "blobs" to result.upload.attachments.mapNotNull { item ->
                     item.reference.locators.firstOrNull()?.let { locator ->
@@ -1669,8 +1753,6 @@ class BoopMarmotModule : Module() {
               error.details.startsWith("blob store request failed: upload failed for all Blossom servers:"))
               throw problem("UploadEndpointFailed")
             throw error
-          } finally {
-            synchronized(uploads) { uploads.remove(token) }
           }
         }
       }
@@ -1688,33 +1770,37 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("sendSpecial") Coroutine { group: String, kind: Int, body: String, reply: String?, _: String ->
-      if (kind != 24884) throw problem("InvalidApplicationEvent")
-      withSession {
-        val tags = reply?.let { target -> listOf(listOf("e", target, "", "reply")) } ?: emptyList()
-        it.kit.sendCustomEvent(it.account, group, kind.toULong(), tags, body)
-        ""
+    AsyncFunction("announceGroupCall") Coroutine { account: String, group: String, body: String ->
+      withSession(account) {
+        it.kit.sendCustomEvent(account, group, 24884uL, emptyList(), body)
+        Unit
       }
     }
     AsyncFunction("cancelUpload") Coroutine { token: String ->
       synchronized(uploads) { uploads[token]?.also { it.cancel() } != null }
     }
-    AsyncFunction("sendQueuedPoll") Coroutine { account: String, group: String, question: String, options: List<String>, multiple: Boolean, expiresAt: Double?, token: String ->
+    AsyncFunction("sendQueuedPoll") Coroutine { account: String, group: String, question: String, options: List<String>, multiple: Boolean, expiresAt: Double?, token: String, tags: List<List<String>> ->
       withSession(account) {
-        it.kit.createPollWithClientToken(it.account, group, question, options, multiple, expiresAt?.toULong(), token).messageIdHex
+        val type = if (multiple) PollTypeFfi.MULTIPLE_CHOICE else PollTypeFfi.SINGLE_CHOICE
+        it.kit.submitPoll(it.account, group, PendingPollFfi(question, options, type, expiresAt?.toULong()), tags, token).messageIdHex
       }
     }
   }
 
+  private fun backupDocument(settings: BackupSettingsFfi, restore: BackupRestoreStatusFfi): Document = mapOf(
+    "enabled" to settings.enabled, "thisDeviceWrites" to settings.thisDeviceWrites,
+    "phase" to restore.phase.name.lowercase(), "operation" to restore.operation,
+    "imported" to restore.importedEvents.toDouble(),
+    "failed" to (restore.failedArchives + restore.failedBundles).toDouble(),
+    "skipped" to restore.skippedBundles.toDouble(),
+  )
+
   private fun ModuleDefinitionBuilder.defineBackupRestore() {
-    AsyncFunction("backupState").Coroutine<Document> {
-      this@BoopMarmotModule.withSession {
+    AsyncFunction("backupState") Coroutine { owner: String ->
+      this@BoopMarmotModule.withSession(owner) {
         val settings = it.kit.backupSettings(it.account)
         val restore = it.kit.backupRestoreStatus(it.account)
-        mapOf("enabled" to settings.enabled, "thisDeviceWrites" to settings.thisDeviceWrites,
-          "phase" to restore.phase.name.lowercase(), "operation" to restore.operation,
-          "imported" to restore.importedEvents.toDouble(),
-          "failed" to (restore.failedArchives + restore.failedBundles).toDouble())
+        backupDocument(settings, restore)
       }
     }
     AsyncFunction("watchBackupRestore") Coroutine { owner: String, id: String ->
@@ -1722,14 +1808,7 @@ class BoopMarmotModule : Module() {
         kit.watchBackupRestore(owner).use { stream ->
           suspend fun emit(restore: BackupRestoreStatusFfi) {
             val settings = kit.backupSettings(owner)
-            this@BoopMarmotModule.sendEvent("backupRestore", mapOf("id" to id, "rows" to mapOf(
-              "enabled" to settings.enabled,
-              "thisDeviceWrites" to settings.thisDeviceWrites,
-              "phase" to restore.phase.name.lowercase(),
-              "operation" to restore.operation,
-              "imported" to restore.importedEvents.toDouble(),
-              "failed" to (restore.failedArchives + restore.failedBundles).toDouble(),
-            )))
+            this@BoopMarmotModule.sendEvent("backupRestore", mapOf("id" to id, "rows" to backupDocument(settings, restore)))
           }
           currentCoroutineContext().ensureActive()
           val initial = stream.snapshot() ?: throw problem("BackupRestoreUnavailable")
@@ -1742,14 +1821,14 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("beginBackup").Coroutine<Document> {
-      this@BoopMarmotModule.withSession {
+    AsyncFunction("beginBackup") Coroutine { owner: String ->
+      this@BoopMarmotModule.withSession(owner) {
         val setup = it.kit.beginRecoveryWords(it.account)
         mapOf("words" to setup.words, "positions" to setup.confirmPositions.map(UInt::toInt))
       }
     }
-    AsyncFunction("backupAction") Coroutine { action: String, words: List<String> ->
-      this@BoopMarmotModule.withSession {
+    AsyncFunction("backupAction") Coroutine { owner: String, action: String, words: List<String> ->
+      this@BoopMarmotModule.withSession(owner) {
         when (action) {
           "confirm" -> it.kit.confirmRecoveryWords(it.account, words)
           "cancel" -> it.kit.cancelRecoveryWords(it.account)
@@ -1761,31 +1840,32 @@ class BoopMarmotModule : Module() {
         Unit
       }
     }
-    AsyncFunction("backupConditions") Coroutine { wifi: Boolean, charging: Boolean ->
-      this@BoopMarmotModule.withSession { it.kit.setRuntimeBackupBackgroundConditions(wifi, charging) }
+    AsyncFunction("backupConditions") Coroutine { owner: String, wifi: Boolean, charging: Boolean ->
+      this@BoopMarmotModule.withSession(owner) { it.kit.setRuntimeBackupBackgroundConditions(wifi, charging) }
     }
-    AsyncFunction("backupNow").Coroutine<String> {
-      this@BoopMarmotModule.withSession { it.kit.runDueBackupPass(it.account).name.lowercase() }
+    AsyncFunction("backupNow") Coroutine { owner: String ->
+      this@BoopMarmotModule.withSession(owner) { it.kit.runDueBackupPass(it.account).name.lowercase() }
     }
   }
 
   private fun dimensions(width: Int, height: Int): String? =
     if (width > 0 && height > 0) "${width}x$height" else null
 
-  private fun sealedUploadInputs(account: String, files: List<Map<String, String>>): List<SealedMediaFileUploadAttachmentRequestFfi> {
+  private fun sealedUploadInputs(account: String, files: List<Map<String, String>>): List<MediaFileUploadAttachmentRequestFfi> {
     val context = appContext.reactContext ?: throw problem("ContextUnavailable")
     val base = File(context.applicationInfo.dataDir).canonicalFile.toPath()
-    if (files.isEmpty() || files.size > 16) throw problem("InvalidMedia")
+    if (files.isEmpty() || files.size > 64) throw problem("InvalidMedia")
     return files.map { file ->
-      val path = File(file.getValue("path")).canonicalFile
+      val input = File(file.getValue("path"))
+      if (Files.isSymbolicLink(input.toPath())) throw problem("InvalidMediaPath")
+      val path = input.canonicalFile
       val size = file.getValue("size").toULongOrNull() ?: throw problem("InvalidMediaPath")
       val keyHex = file.getValue("keyHex")
       if (!Regex("[0-9a-fA-F]{64}").matches(keyHex) || !path.toPath().startsWith(base) || !path.isFile ||
-        size > 900uL * 1024uL * 1024uL - 16uL || path.length().toULong() != size + 36uL)
+        size == 0uL || size > maxFileMediaCiphertextBytes() - 16uL)
         throw problem("InvalidMediaPath")
-      val context = appContext.reactContext ?: throw problem("ContextUnavailable")
       requireOutgoingStagePath(account, path, context.filesDir)
-      SealedMediaFileUploadAttachmentRequestFfi(
+      MediaFileUploadAttachmentRequestFfi(
         path.path, keyHex, size, file.getValue("name"), file.getValue("type"),
         file["dimensions"], file["thumbhash"],
       )
@@ -1934,6 +2014,7 @@ class BoopMarmotModule : Module() {
     } finally {
       active.callsDrained.await()
       AttachmentHandoffProvider.retire(active.account, active.generation)
+      if (!closeRuntime && !pauseMessaging) active.kit.setRuntimeBackupBackgroundConditions(false, false)
       lifecycle.withLock {
         if (closeRuntime) stopRuntime()
         else if (pauseMessaging) pauseRuntime()
@@ -1960,7 +2041,7 @@ class BoopMarmotModule : Module() {
   private fun isDebuggable() =
     ((appContext.reactContext?.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
-  private suspend fun <T> withSession(expectedAccount: String? = null, work: suspend (Session) -> T): T = protocol {
+  private suspend fun <T> withSession(expectedAccount: String?, work: suspend (Session) -> T): T = protocol {
     val active = lifecycle.withLock {
       requireSession().also {
         if (expectedAccount != null && it.account != expectedAccount) throw problem("AccountClosed")
@@ -1989,9 +2070,9 @@ class BoopMarmotModule : Module() {
     }
   }
 
-  private suspend fun registerUpload(
-    active: Session, token: String, control: MediaFileTransferControlFfi,
-  ) {
+  private suspend fun <T> withUploadControl(
+    active: Session, token: String, work: suspend (MediaFileTransferControlFfi) -> T,
+  ): T = MediaFileTransferControlFfi().use { control ->
     lifecycle.withLock {
       if (session !== active || active.closing) throw problem("AccountClosed")
       requireEligibleAccount(active.kit, active.account)
@@ -1999,6 +2080,11 @@ class BoopMarmotModule : Module() {
         if (uploads.containsKey(token)) throw problem("TransferInProgress")
         uploads[token] = control
       }
+    }
+    try {
+      work(control)
+    } finally {
+      synchronized(uploads) { uploads.remove(token) }
     }
   }
   private suspend fun <T> withWindow(id: String, work: suspend (NativeWindow) -> T): T = protocol {
@@ -2036,7 +2122,7 @@ class BoopMarmotModule : Module() {
 
   private suspend fun stopRuntime() {
     discardImport()
-    securityObservations.keys.toList().forEach(::stopAccountSecurityEventsLocked)
+    accountObservations.keys.toList().forEach(::stopAccountEventsLocked)
     val kit = marmotRuntime ?: return
     marmotRuntime = null
     runtimeConfiguration = null
@@ -2059,8 +2145,8 @@ class BoopMarmotModule : Module() {
         MarmotOptions(
           clientName = "Boop", devicePlatform = "Android",
           attachmentAcquisitionMode = AttachmentAcquisitionModeFfi.HOST_MANAGED,
-          acquirePublicAvatars = false,
-          chatReadRelays = configuration.chatRead,
+          disablePublicAvatarAcquisition = true,
+          chatReadRelays = configuration.chatRead.orEmpty(),
           chatAccount = configuration.chatAccount,
           deployment = marmotDeploymentNeutral().copy(
             keychainService = "app.boop.accounts",
@@ -2110,9 +2196,33 @@ class BoopMarmotModule : Module() {
     }
   }
 
+  private suspend fun <T> withOnboardingProgress(kit: Marmot, key: String, id: String?, command: suspend () -> T): T {
+    if (id == null) return command()
+    return coroutineScope {
+      kit.subscribeOnboarding(key).use { subscription ->
+        val watch = launch(start = CoroutineStart.UNDISPATCHED) {
+          var step: OnboardingStepFfi? = null
+          var snapshot = subscription.snapshot()
+          while (isActive && snapshot.accountIdHex == key) {
+            val current = snapshot.steps.firstOrNull {
+              it.status != OnboardingStatusFfi.PASSED && it.status != OnboardingStatusFfi.SKIPPED
+            }?.step
+            if (current != null && step != current) {
+              step = current
+              sendEvent("onboardingProgress", mapOf("id" to id, "step" to current.name.lowercase()))
+            }
+            snapshot = subscription.next() ?: break
+          }
+        }
+        try { command() } finally { watch.cancelAndJoin() }
+      }
+    }
+  }
+
   private suspend fun startRuntime(kit: Marmot) {
     if (runtimeStarted) return
     try {
+      kit.setRuntimeBackupBackgroundConditions(false, false)
       kit.start()
       runtimeStarted = true
     } catch (error: Throwable) {
@@ -2584,12 +2694,12 @@ class BoopMarmotModule : Module() {
     lifecycle.withLock { unlinkedLocked() }
   }
 
-  private suspend fun startAccountSecurityEvents(id: String, account: String) {
+  private suspend fun startAccountEvents(id: String, account: String) {
     val (kit, unlinked) = lifecycle.withLock {
       protocol {
         if (closingAccount || signerAccount != account) throw problem("AccountClosed")
         val kit = marmotRuntime ?: throw problem("AccountClosed")
-        stopAccountSecurityEventsLocked(id)
+        stopAccountEventsLocked(id)
         // Subscribe before reading durable state so a concurrent unlink is either
         // present in this snapshot or queued on the event stream.
         val events = kit.subscribeEvents()
@@ -2598,61 +2708,52 @@ class BoopMarmotModule : Module() {
           try {
             while (isActive) {
               val event = events.next() ?: break
-              val kind = securityEventKind(event) ?: continue
-              val eventAccount = when (event) {
-                is MarmotEventFfi.LinkedDevicesChanged -> event.accountIdHex
-                is MarmotEventFfi.KeyPackageRefreshOverdueChanged -> event.accountIdHex
-                is MarmotEventFfi.UnrecognizedSignInsChanged -> event.accountIdHex
-                is MarmotEventFfi.CompromiseWarningChanged -> event.accountIdHex
-                is MarmotEventFfi.DeviceLinkChanged -> event.accountIdHex
-                is MarmotEventFfi.ChatHistoryImportsChanged -> event.accountIdHex
-                is MarmotEventFfi.RecoveryStatusChanged -> event.accountIdHex
-                is MarmotEventFfi.DeviceUnlinked -> event.accountIdHex
+              val (eventAccount, kind) = when (event) {
+                is MarmotEventFfi.LinkedDevicesChanged -> event.accountIdHex to "linkedDevicesChanged"
+                is MarmotEventFfi.KeyPackageRefreshOverdueChanged -> event.accountIdHex to "keyPackageRefreshOverdueChanged"
+                is MarmotEventFfi.UnrecognizedSignInsChanged -> event.accountIdHex to "unrecognizedSignInsChanged"
+                is MarmotEventFfi.CompromiseWarningChanged -> event.accountIdHex to "compromiseWarningChanged"
+                is MarmotEventFfi.DeviceLinkChanged -> event.accountIdHex to "deviceLinkChanged"
+                is MarmotEventFfi.ChatHistoryImportsChanged -> event.accountIdHex to "chatHistoryImportsChanged"
+                is MarmotEventFfi.RecoveryStatusChanged -> event.accountIdHex to "recoveryStatusChanged"
+                is MarmotEventFfi.HistoryNoticesChanged -> event.accountIdHex to "recoveryStatusChanged"
+                is MarmotEventFfi.DeviceUnlinked -> event.accountIdHex to "deviceUnlinked"
+                is MarmotEventFfi.RelayHealthChanged -> event.accountIdHex to "relayHealthChanged"
+                is MarmotEventFfi.InviteDeliveryChanged -> event.accountIdHex to "inviteDeliveryChanged"
                 else -> continue
               }
-              if (eventAccount == account && securityObservations[id]?.job === ownJob) {
+              if (eventAccount == account && accountObservations[id]?.job === ownJob) {
                 if (event is MarmotEventFfi.DeviceUnlinked && !retireAfterUnlink(account, kit)) continue
-                if (!isActive || securityObservations[id]?.job !== ownJob) continue
-                sendEvent("accountSecurityEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to kind))
+                if (!isActive || accountObservations[id]?.job !== ownJob) continue
+                val group = (event as? MarmotEventFfi.InviteDeliveryChanged)?.delivery?.groupIdHex
+                sendEvent("accountEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to kind, "group" to group))
               }
             }
           } finally {
-            val current = securityObservations[id]
-            if (current != null && current.job === ownJob && securityObservations.remove(id, current)) sendEvent("accountSecurityEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to "ended"))
+            val current = accountObservations[id]
+            if (current != null && current.job === ownJob && accountObservations.remove(id, current)) sendEvent("accountEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to "ended"))
             events.close()
           }
         }
-        securityObservations[id] = SecurityObservation(account, events, job)
+        accountObservations[id] = AccountObservation(account, events, job)
         job.start()
         val summary = kit.listAccounts().singleOrNull { it.accountIdHex == account && it.localSigning }
-          ?: run { stopAccountSecurityEventsLocked(id); throw problem("IdentityMismatch") }
+          ?: run { stopAccountEventsLocked(id); throw problem("IdentityMismatch") }
         kit to summary.unlinked
       }
     }
     if (unlinked && retireAfterUnlink(account, kit)) {
-      sendEvent("accountSecurityEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to "deviceUnlinked"))
+      sendEvent("accountEvent", mapOf("account" to account, "subscriptionId" to id, "kind" to "deviceUnlinked"))
     }
   }
 
-  private suspend fun stopAccountSecurityEvents(id: String) = lifecycle.withLock { stopAccountSecurityEventsLocked(id) }
+  private suspend fun stopAccountEvents(id: String) = lifecycle.withLock { stopAccountEventsLocked(id) }
 
-  private fun stopAccountSecurityEventsLocked(id: String) {
-    val observation = securityObservations.remove(id) ?: return
+  private fun stopAccountEventsLocked(id: String) {
+    val observation = accountObservations.remove(id) ?: return
     observation.job.cancel()
     observation.events.close()
-    sendEvent("accountSecurityEvent", mapOf("account" to observation.account, "subscriptionId" to id, "kind" to "ended"))
-  }
-
-  private fun securityEventKind(event: MarmotEventFfi): String? = when (event) {
-    is MarmotEventFfi.LinkedDevicesChanged -> "linkedDevicesChanged"
-    is MarmotEventFfi.KeyPackageRefreshOverdueChanged -> "keyPackageRefreshOverdueChanged"
-    is MarmotEventFfi.UnrecognizedSignInsChanged -> "unrecognizedSignInsChanged"
-    is MarmotEventFfi.CompromiseWarningChanged -> "compromiseWarningChanged"
-    is MarmotEventFfi.DeviceLinkChanged -> "deviceLinkChanged"
-    is MarmotEventFfi.ChatHistoryImportsChanged -> "chatHistoryImportsChanged"
-    is MarmotEventFfi.RecoveryStatusChanged -> "recoveryStatusChanged"
-    is MarmotEventFfi.DeviceUnlinked -> "deviceUnlinked"
-    else -> null
+    sendEvent("accountEvent", mapOf("account" to observation.account, "subscriptionId" to id, "kind" to "ended"))
   }
 
   private fun BlockListSnapshotFfi.document(): Document =
@@ -2739,8 +2840,12 @@ private class AttachmentTransferControl(
 
 internal fun problem(code: String) = CodedException(code, code, null)
 internal fun errorCode(error: Exception) = when (error) {
+  is MarmotKitException.MissingKeyPackage -> if (error.reason == MissingKeyPackageReasonFfi.OBSOLETE_ONLY) "ObsoleteKeyPackage" else "MissingKeyPackage"
   is MarmotKitException.InvalidIdentity -> if (error.details == "identity backup exceeds the supported scrypt cost") "BackupCost" else "InvalidIdentity"
   is MarmotKitException.Runtime -> when (error.details) {
+    "device group refused: recovery_words_mismatch" -> "RecoveryMismatch"
+    "device group refused: recovery_words_not_started" -> "RecoverySetupExpired"
+    "device group refused: backup_recovery_words" -> "InvalidRecoveryPhrase"
     "device group refused: device_group_busy" -> "DeviceGroupBusy"
     "device group refused: device_link_pending" -> "DeviceLinkPending"
     "device group refused: roster_unavailable" -> "DeviceRosterUnavailable"

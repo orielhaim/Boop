@@ -30,6 +30,10 @@ import {
 } from "@/components/ui/list-group";
 import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
 import { Switch } from "@/components/ui/switch";
+import {
+  useMarmotQuery,
+  useMarmotRefresh,
+} from "@/components/messages/use-marmot-query";
 import { marmotRelays, type MarmotRelayLists } from "@/core/marmot/native";
 import type { RelayEdit } from "@/core/nostr/account-relays";
 import {
@@ -40,7 +44,7 @@ import {
 import { relayUrl } from "@/core/nostr/relays";
 import { reconnectSocialRelay } from "@/core/social/native";
 import { directionFor, namespaces, resolveLanguage } from "@/i18n";
-import { isolateText } from "@/i18n/format";
+import { formatDateTime, isolateText } from "@/i18n/format";
 import { useFeatureConfiguration, useLocal } from "@/services/local-context";
 import { useTheme } from "@/theme";
 
@@ -77,7 +81,7 @@ export function useRelayManagement({ live = false } = {}) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
   const focused = useIsFocused();
-  const { accountRelays, relays, marmotSession } = useLocal();
+  const { accountRelays, relays, marmotSession, identity } = useLocal();
   const { enabled } = useFeatureConfiguration();
   const {
     lists,
@@ -229,6 +233,7 @@ export function useRelayManagement({ live = false } = {}) {
         else if (runtime === "ready")
           targets.push(
             marmotRelays.reconnect(
+              identity.publicKey,
               nativeByUrl.get(relay.url)?.url ?? relay.url,
             ),
           );
@@ -640,7 +645,7 @@ export function RelayAddress({
 
 export function PublishedRelaySettings() {
   const { t } = useTranslation(namespaces);
-  const { lists, busy, error, incomingCalls, commit, confirm } =
+  const { lists, busy, error, incomingCalls, commit, confirm, eligible } =
     useRelayManagement();
   return (
     <Screen
@@ -648,18 +653,22 @@ export function PublishedRelaySettings() {
         <ScreenHeader title={t("connections:publishedRelays")} />
       }
     >
-      <PublishedRelays {...{ lists, busy, incomingCalls, commit, confirm }} />
+      <PublishedRelays
+        {...{ lists, busy, incomingCalls, commit, confirm, eligible }}
+      />
       {error && <SettingsDescription>{error}</SettingsDescription>}
     </Screen>
   );
 }
 function PublishedRelays({
+  eligible,
   lists,
   busy,
   incomingCalls,
   commit,
   confirm,
 }: {
+  eligible: FeatureRelay[];
   lists: MarmotRelayLists | undefined;
   busy: boolean;
   incomingCalls: boolean;
@@ -672,7 +681,43 @@ function PublishedRelays({
     edit: RelayEdit,
   ) => Promise<boolean>;
 }) {
-  const { t } = useTranslation(namespaces);
+  const { t, i18n } = useTranslation(namespaces);
+  const { identity } = useLocal();
+  const language = resolveLanguage(i18n.resolvedLanguage);
+  const query = useMarmotQuery(marmotRelays.inboxHealth, "relayHealthChanged");
+  const health = query.active ? query.value : undefined;
+  const reading = new Set(
+    eligible
+      .filter((r) => r.enabled && r.read && r.purposes.includes("chats"))
+      .map((r) => normalize(r.url)),
+  );
+  const byUrl = new Map(health?.rows.map((row) => [normalize(row.url), row]));
+  const checkable = health?.rows.some(
+    (row) => reading.has(normalize(row.url)) && row.state !== "not_allowed",
+  );
+  // RelayHealthChanged omits checking and timestamps. A successful probe
+  // can finish with the same state and leave no event to clear its spinner.
+  const probing = query.error
+    ? query.error === "RelayCheckRunning"
+    : health?.rows.some((row) => row.checking);
+  const checking = query.phase === "command" || probing;
+  useMarmotRefresh(query, probing ? 1_500 : undefined);
+  function inboxDetail(url: string) {
+    const row = byUrl.get(url);
+    if (!row) return;
+    if (!reading.has(url) && row.state !== "not_allowed")
+      return t("connections:inboxLocalOff");
+    if (row.checking && probing) return t("connections:inboxChecking");
+    const state = t(`connections:inboxStatus.${row.state}`);
+    const reason =
+      row.fault && (row.state === "failing" || row.state === "not_allowed")
+        ? t(`connections:inboxFault.${row.fault}`)
+        : undefined;
+    const time = row.checkedAt
+      ? formatDateTime(row.checkedAt * 1000, language)
+      : undefined;
+    return [state, reason, time].filter(Boolean).join(" · ");
+  }
   const [input, setInput] = useState("");
   const [error, setError] = useState("");
   const published = {
@@ -720,10 +765,77 @@ function PublishedRelays({
   return (
     <>
       <SettingsDescription>{t("connections:advancedHelp")}</SettingsDescription>
+      {query.active && (
+        <ListGroup title={t("connections:inviteDelivery")}>
+          {health && !health.published && (
+            <ListRow icon="connection" title={t("connections:inboxUnknown")} />
+          )}
+          {health?.warnings.map((warning) => (
+            <ListRow
+              key={warning}
+              icon={warning === "single_inbox_relay" ? "connection" : "warning"}
+              title={t(`connections:inboxWarning.${warning}`)}
+            />
+          ))}
+          {health?.published &&
+            !checkable &&
+            health.rows.some((row) => row.state !== "not_allowed") && (
+              <ListRow
+                icon="warning"
+                title={t("connections:inboxLocalOff")}
+                detail={t("connections:inboxLocalHelp")}
+                detailLines={4}
+              />
+            )}
+          {!health &&
+            (query.error ? (
+              <ListRow
+                icon="refresh"
+                title={t("common:retry")}
+                onPress={query.refresh}
+                disabled={query.busy}
+              />
+            ) : (
+              <ListRow title={t("connections:loading")} />
+            ))}
+          {checkable && (
+            <ListRow
+              icon="refresh"
+              title={t(
+                checking
+                  ? "connections:inboxChecking"
+                  : "connections:inboxCheck",
+              )}
+              detail={t("connections:inboxCheckHelp")}
+              detailLines={4}
+              disabled={busy || checking}
+              onPress={() =>
+                void query.run(() =>
+                  marmotRelays.inboxHealth(identity.publicKey, true),
+                )
+              }
+            />
+          )}
+          {query.error && (
+            <ListRow
+              icon="warning"
+              title={t(
+                query.error === "RelayCheckRunning"
+                  ? "connections:inboxAlreadyChecking"
+                  : "connections:inboxUnverified",
+              )}
+            />
+          )}
+        </ListGroup>
+      )}
       <ListGroup title={t("connections:publishedRelays")}>
         {addresses.map((url) => (
           <View key={url}>
-            <ListRow title={isolateText(url)} />
+            <ListRow
+              title={isolateText(url)}
+              detail={inboxDetail(url)}
+              detailLines={3}
+            />
             {declarations.map((list) => (
               <PreferenceToggle
                 key={list}

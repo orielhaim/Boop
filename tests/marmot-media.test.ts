@@ -88,13 +88,11 @@ test("camera metadata is normalized before the encrypted file-send bridge", () =
     "image/*",
     "image",
   );
-  expect(mediaUploadArguments([capture])).toEqual([
-    {
-      path: "/data/user/0/app.boop/cache/camera shot.jpg",
-      name: "image.jpg",
-      type: "image/jpeg",
-    },
-  ]);
+  expect(capture).toEqual({
+    path: "/data/user/0/app.boop/cache/camera shot.jpg",
+    name: "image.jpg",
+    type: "image/jpeg",
+  });
   expect(
     localAttachmentUpload(
       "file:///cache/video.mp4",
@@ -105,37 +103,51 @@ test("camera metadata is normalized before the encrypted file-send bridge", () =
   ).toEqual({ path: "/cache/video.mp4", name: "clip.mp4", type: "video/mp4" });
 });
 
-test("picked music crosses the native string-map boundary without undefined image metadata", () => {
-  expect(
-    mediaUploadArguments([
+test("a staged album keeps the requested slot order, keys and string metadata across the bridge", () => {
+  const a = "a".repeat(64);
+  const b = "b".repeat(64);
+  const files = mediaUploadArguments(
+    [
       {
-        path: "/cache/track.mp3",
-        name: "track.mp3",
-        type: "audio/mpeg",
-        dimensions: undefined,
-        duration: "120",
+        file: {
+          name: "track.mp3",
+          type: "audio/mpeg",
+          dimensions: undefined,
+          duration: "120",
+        },
+        key: a,
+        size: 123,
       },
       {
-        path: "/cache/voice.m4a",
-        name: "voice.m4a",
-        type: "audio/mp4",
-        presentation: "voice",
-        waveform: "0,15,31",
+        file: {
+          name: "voice.m4a",
+          type: "audio/mp4",
+          presentation: "voice",
+          waveform: "0,15,31",
+        },
+        key: b,
+        size: 456,
       },
-    ]),
-  ).toStrictEqual([
+    ],
+    (index) => "/staging/" + index + ".stage",
+  );
+  expect(files).toStrictEqual([
     {
-      path: "/cache/track.mp3",
+      path: "/staging/0.stage",
       name: "track.mp3",
       type: "audio/mpeg",
       duration: "120",
+      keyHex: a,
+      size: "123",
     },
     {
-      path: "/cache/voice.m4a",
+      path: "/staging/1.stage",
       name: "voice.m4a",
       type: "audio/mp4",
       presentation: "voice",
       waveform: "0,15,31",
+      keyHex: b,
+      size: "456",
     },
   ]);
 });

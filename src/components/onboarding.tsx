@@ -1,11 +1,10 @@
 import { randomUUID } from "expo-crypto";
 import { getDocumentAsync } from "expo-document-picker";
 import { File } from "expo-file-system";
-import * as ScreenCapture from "expo-screen-capture";
+import { protectSecrets } from "@/core/security/native-auth";
 import {
   type ComponentRef,
   useEffect,
-  useId,
   useRef,
   useState,
   useSyncExternalStore,
@@ -68,9 +67,6 @@ const secureInput = {
   autoComplete: "off",
   importantForAutofill: "no",
 } as const;
-
-// Serialize release and reacquisition of iOS's window-scoped privacy blur.
-let protectionTurn = Promise.resolve();
 
 export function Onboarding(props: {
   data: Welcome;
@@ -153,7 +149,6 @@ function WelcomeForm({
   const [formTop, setFormTop] = useState(0);
   const working = useRef(false);
   const pickerGeneration = useRef(0);
-  const protection = useId();
   const intro = useSharedValue(0);
   const form = useSharedValue(0);
   const formScroll = useSharedValue(0);
@@ -221,21 +216,10 @@ function WelcomeForm({
 
   useEffect(() => {
     if (mode !== "signIn") return;
-    let live = true;
-    let switcher = false;
-    const applied = protectionTurn
-      .then(async () => {
-        if (!live) return;
-        await ScreenCapture.preventScreenCaptureAsync(protection);
-        if (Platform.OS === "ios" && !data.lock.getState().enabled) {
-          await ScreenCapture.enableAppSwitcherProtectionAsync(1);
-          switcher = true;
-        }
-        if (live) setProtectedWindow(true);
-      })
-      .catch(() => {
-        if (live) setNotice("protection");
-      });
+    const release = protectSecrets(
+      () => setProtectedWindow(true),
+      () => setNotice("protection"),
+    );
     const state = AppState.addEventListener("change", (next) => {
       if (next !== "active") {
         setInput("");
@@ -249,7 +233,7 @@ function WelcomeForm({
       }
     });
     return () => {
-      live = false;
+      release();
       pickerGeneration.current += 1;
       if (importToken.current)
         void marmotAccounts
@@ -257,15 +241,8 @@ function WelcomeForm({
           .catch(() => undefined);
       importToken.current = undefined;
       state.remove();
-      protectionTurn = applied
-        .then(async () => {
-          await ScreenCapture.allowScreenCaptureAsync(protection);
-          if (switcher && !data.lock.getState().enabled)
-            await ScreenCapture.disableAppSwitcherProtectionAsync();
-        })
-        .catch(() => undefined);
     };
-  }, [data.lock, mode, protection]);
+  }, [mode]);
 
   function back() {
     if (hold || working.current) return;
@@ -682,7 +659,7 @@ function WelcomeForm({
                     >
                       {t(
                         notice === "protection"
-                          ? "security:backupFailed"
+                          ? "security:screenProtectionFailed"
                           : `messenger:${notice}`,
                       )}
                     </Animated.Text>

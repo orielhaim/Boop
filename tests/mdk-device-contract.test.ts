@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
-  accountDevicesActivationSchema,
+  accountDevicesReadinessSchema,
+  closedChatSchema,
   chatHistoryImportSchema,
   compromiseWarningSchema,
   deviceLinkPromptStateSchema,
@@ -96,7 +97,13 @@ describe("MDK device boundary schemas", () => {
       ],
       deviceGroupStalled: true,
       chatProgress: [
-        { slotIdHex: slot, onNewDevice: true, total: 3, remaining: 2 },
+        {
+          slotIdHex: slot,
+          onNewDevice: true,
+          total: 3,
+          remaining: 2,
+          closed: 5,
+        },
       ],
     };
     expectEqual(deviceLinkSnapshotSchema.parse(snapshot), snapshot);
@@ -154,8 +161,68 @@ describe("MDK device boundary schemas", () => {
       "membersNeedUpdate",
       "devicesNeedReplacement",
       "deviceLimitExceeded",
-    ])
-      expectEqual(accountDevicesActivationSchema.parse({ kind }), { kind });
+    ]) {
+      const readiness = {
+        activation: kind,
+        ownAccount: null,
+        blockingAccounts: [],
+      };
+      expectEqual(accountDevicesReadinessSchema.parse(readiness), readiness);
+    }
+  });
+
+  it("keeps closed conversations out of the eligible total and validates per-account reasons", () => {
+    const progress = {
+      slotIdHex: slot,
+      onNewDevice: false,
+      total: 0,
+      remaining: 0,
+      closed: 4,
+    };
+    const snapshot = {
+      newDevice: null,
+      prompts: [],
+      moves: [],
+      deviceGroupStalled: false,
+      chatProgress: [progress],
+    };
+    expectEqual(deviceLinkSnapshotSchema.parse(snapshot), snapshot);
+    expect(
+      deviceLinkSnapshotSchema.safeParse({
+        ...snapshot,
+        chatProgress: [{ ...progress, remaining: 1 }],
+      }).success,
+    ).toBe(false);
+    for (const reason of [
+      "accountDevicesOff",
+      "chatRelays",
+      "deviceLimitReached",
+    ]) {
+      const entry = {
+        groupIdHex: "01ab",
+        reason,
+        activation: "membersNeedUpdate",
+      };
+      expectEqual(closedChatSchema.parse(entry), entry);
+    }
+    const readiness = {
+      activation: "devicesNeedReplacement",
+      ownAccount: "needsReplacement",
+      blockingAccounts: [{ account: slot, reason: "needsUpdate" }],
+    };
+    expectEqual(accountDevicesReadinessSchema.parse(readiness), readiness);
+    expect(
+      accountDevicesReadinessSchema.safeParse({
+        ...readiness,
+        blockingAccounts: [{ account: "", reason: "needsUpdate" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      accountDevicesReadinessSchema.safeParse({
+        ...readiness,
+        ownAccount: "eligible",
+      }).success,
+    ).toBe(false);
   });
 
   it("normalizes new native reasons without misreading malformed known states", () => {
