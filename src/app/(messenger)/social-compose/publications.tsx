@@ -1,17 +1,23 @@
 import { useIsFocused, router } from "expo-router";
 import { LegendList } from "@legendapp/list/react-native";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import {
   Action,
   Card,
   Empty,
+  Icon,
   IconButton,
+  tapFeedback,
   Ink,
   Screen,
 } from "@/components/ui/kit";
+import { publicationPostTarget } from "@/core/social/compose";
+import { isolateText } from "@/i18n/format";
+import { useSocialNavigation } from "@/components/social/navigation";
+import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
 import { useDialog } from "@/components/ui/dialog";
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { SocialEmptyState } from "@/components/social/empty-state";
@@ -36,7 +42,8 @@ function mayCancel(state: SocialPublication["state"]) {
 
 function hostLabel(value: string) {
   try {
-    return new URL(value).host;
+    const url = new URL(value);
+    return url.host + (url.pathname === "/" ? "" : url.pathname);
   } catch {
     return value;
   }
@@ -57,7 +64,7 @@ function Publications({
   status,
 }: ReturnType<typeof useSocialSession>) {
   const { social } = useLocal();
-  const { t } = useTranslation("social");
+  const { t, i18n } = useTranslation("social");
   const { colors } = useTheme();
   const dialog = useDialog();
   const focused = useIsFocused();
@@ -151,82 +158,202 @@ function Publications({
     [dialog, t, update],
   );
 
+  const navigation = useSocialNavigation();
+  const formatter = useMemo(
+    () =>
+      new Intl.DateTimeFormat(i18n.resolvedLanguage, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }),
+    [i18n.resolvedLanguage],
+  );
+  const [expandedToken, setExpandedToken] = useState<string>();
   const renderPublication = useCallback(
-    ({ item }: { item: SocialPublication }) => (
-      <Card style={styles.publicationCard}>
-        <View style={styles.statusRow}>
-          <View
-            style={[
-              styles.statusDot,
-              {
-                backgroundColor:
-                  item.state === "rejected"
-                    ? colors.danger
-                    : item.state === "replicated" ||
-                        item.state === "acknowledged"
-                      ? colors.positive
-                      : colors.accent,
-              },
-            ]}
-          />
-          <Ink kind="label" style={styles.stateText}>
-            {t(`composer.state.${item.state}`)}
-          </Ink>
-        </View>
-        {item.event_id ? (
-          <Ink kind="caption" muted numberOfLines={1}>
-            {t("composer.event")}: {item.event_id}
-          </Ink>
-        ) : null}
-        {item.state === "possibly_published" ? (
-          <Ink kind="caption" style={{ color: colors.warning }}>
-            {t("composer.uncertainHelp")}
-          </Ink>
-        ) : null}
-        <Ink kind="caption" muted>
-          {t("composer.stateHelp")}
-        </Ink>
-        {item.relays.length ? (
-          <View style={styles.relayList}>
-            {item.relays.slice(0, 4).map((relay) => (
-              <Ink key={relay.url} kind="caption" muted numberOfLines={1}>
-                {hostLabel(relay.url)} · {t(`composer.relay.${relay.state}`)}
-              </Ink>
-            ))}
-            {item.relays.length > 4 ? (
+    ({ item }: { item: SocialPublication }) => {
+      const destinations = item.relays.filter((relay) => !relay.sender_copy);
+      const acknowledged = destinations.filter(
+        (relay) => relay.state === "acknowledged",
+      ).length;
+      const expanded = expandedToken === item.token;
+      const target = publicationPostTarget(item);
+      const danger = item.state === "rejected";
+      const uncertain = mayRetry(item.state);
+      const complete = acknowledged > 0 && acknowledged === item.relays.length;
+      const color = danger
+        ? colors.danger
+        : uncertain
+          ? colors.warning
+          : complete
+            ? colors.positive
+            : colors.accent;
+      const state = t(`composer.state.${item.state}`);
+      const hasDetails = Boolean(item.event_id || item.relays.length);
+      const canRetry = !item.cancelled && mayRetry(item.state);
+      const canCancel = !item.cancelled && mayCancel(item.state);
+      const count = destinations.length
+        ? t("composer.acceptances", {
+            received: acknowledged,
+            total: destinations.length,
+          })
+        : undefined;
+      return (
+        <Card style={styles.publicationCard}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded, disabled: !hasDetails }}
+            disabled={!hasDetails}
+            style={({ pressed }) => [styles.summary, pressed && styles.pressed]}
+            onPress={() => {
+              tapFeedback();
+              setExpandedToken((current) =>
+                current === item.token ? undefined : item.token,
+              );
+            }}
+          >
+            <View style={styles.statusIcon}>
+              <Icon
+                name={
+                  item.private_post_id
+                    ? "timedLock"
+                    : danger
+                      ? "warning"
+                      : complete
+                        ? "checkCircle"
+                        : uncertain
+                          ? "time"
+                          : item.cancelled
+                            ? "close"
+                            : "connection"
+                }
+                color={color}
+                weight="duotone"
+                size={24}
+              />
+            </View>
+            <View style={styles.copy}>
+              <Ink kind="label">{state}</Ink>
               <Ink kind="caption" muted>
-                {t("composer.moreRelays", {
-                  count: item.relays.length - 4,
-                })}
+                {formatter.format(item.created_at * 1000)}
               </Ink>
+              {count ? (
+                <Ink kind="caption" style={{ color }}>
+                  {count}
+                </Ink>
+              ) : null}
+            </View>
+            {hasDetails ? (
+              <Icon
+                name={expanded ? "collapse" : "expand"}
+                color={colors.muted}
+                size={18}
+              />
             ) : null}
-          </View>
-        ) : null}
-        <View style={styles.actions}>
-          {mayRetry(item.state) ? (
-            <Action
-              variant="soft"
-              disabled={working !== undefined}
-              onPress={() => void update(item, "retry_publication")}
-            >
-              {working === item.token
-                ? t("composer.working")
-                : t("composer.retry")}
-            </Action>
+          </Pressable>
+          {item.state === "possibly_published" ? (
+            <Ink kind="caption" style={styles.uncertain}>
+              {t("composer.uncertainHelp")}
+            </Ink>
           ) : null}
-          {mayCancel(item.state) ? (
-            <Action
-              variant="soft"
-              disabled={working !== undefined}
-              onPress={() => void confirmCancel(item)}
-            >
-              {t("composer.cancelPublication")}
-            </Action>
+          {expanded ? (
+            <View style={styles.relayList}>
+              {item.relays.map((relay) => (
+                <View
+                  style={styles.relay}
+                  key={relay.url + String(relay.sender_copy)}
+                >
+                  <View
+                    style={[
+                      styles.dot,
+                      {
+                        backgroundColor:
+                          relay.state === "acknowledged"
+                            ? colors.positive
+                            : relay.state === "rejected"
+                              ? colors.danger
+                              : colors.muted,
+                      },
+                    ]}
+                  />
+                  <Ink kind="caption" selectable style={styles.host}>
+                    {item.private_post_id
+                      ? t(
+                          relay.sender_copy
+                            ? "composer.copyDestination"
+                            : "composer.recipientDestination",
+                        ) + " · "
+                      : null}
+                    {isolateText(hostLabel(relay.url))}
+                  </Ink>
+                  <Ink kind="caption" muted style={styles.status}>
+                    {t(`composer.relay.${relay.state}`)}
+                  </Ink>
+                </View>
+              ))}
+              {item.event_id ? (
+                <View style={styles.event}>
+                  <Ink kind="label">{t("composer.event")}</Ink>
+                  <Ink kind="caption" muted selectable style={styles.hash}>
+                    {item.event_id}
+                  </Ink>
+                </View>
+              ) : null}
+            </View>
           ) : null}
-        </View>
-      </Card>
-    ),
-    [colors, confirmCancel, t, update, working],
+          {target || canRetry || canCancel ? (
+            <View style={styles.actions}>
+              {target ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    tapFeedback();
+                    navigation.onTarget(target);
+                  }}
+                  style={({ pressed }) => [
+                    styles.open,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Icon name="chat" size={17} color={colors.accent} />
+                  <Ink kind="label" style={{ color: colors.accent }}>
+                    {t("post.openPost")}
+                  </Ink>
+                </Pressable>
+              ) : null}
+              {canRetry ? (
+                <Action
+                  variant="soft"
+                  disabled={working !== undefined}
+                  onPress={() => void update(item, "retry_publication")}
+                >
+                  {working === item.token
+                    ? t("composer.working")
+                    : t("composer.retry")}
+                </Action>
+              ) : null}
+              {canCancel ? (
+                <Action
+                  variant="soft"
+                  disabled={working !== undefined}
+                  onPress={() => void confirmCancel(item)}
+                >
+                  {t("composer.cancelPublication")}
+                </Action>
+              ) : null}
+            </View>
+          ) : null}
+        </Card>
+      );
+    },
+    [
+      colors,
+      confirmCancel,
+      expandedToken,
+      formatter,
+      navigation,
+      t,
+      update,
+      working,
+    ],
   );
 
   return (
@@ -254,18 +381,22 @@ function Publications({
         getItemType={publicationItemType}
         recycleItems
         contentContainerStyle={styles.page}
-        refreshing={loading}
+        estimatedItemSize={153}
+        refreshing={loading && publications.length > 0}
         onRefresh={refresh}
         ListHeaderComponent={
-          <Ink kind="caption" muted>
-            {t("composer.publicationHelp")}
-          </Ink>
+          <View style={styles.intro}>
+            <Ink kind="caption" muted>
+              {t("composer.publicationHelp")}
+            </Ink>
+            <Ink kind="caption" muted>
+              {t("composer.stateHelp")}
+            </Ink>
+          </View>
         }
         ListEmptyComponent={
           loading ? (
-            <Card>
-              <Ink muted>{t("composer.loading")}</Ink>
-            </Card>
+            <LoadingSkeleton label={t("composer.loading")} layout="posts" />
           ) : failed ? (
             <Empty
               icon="warning"
@@ -299,16 +430,71 @@ function Publications({
 }
 
 const styles = StyleSheet.create(({ colors }) => ({
-  page: { padding: space.lg, gap: space.md },
-  publicationCard: { gap: space.sm },
-  statusRow: { flexDirection: "row", alignItems: "center", gap: space.sm },
-  statusDot: { width: 9, height: 9, borderRadius: 5 },
-  stateText: { flex: 1 },
-  relayList: {
-    borderTopWidth: 1,
-    borderTopColor: colors.line,
-    paddingTop: space.sm,
-    gap: 3,
+  page: { paddingHorizontal: space.lg, paddingBottom: space.xl },
+  intro: {
+    paddingVertical: space.md,
+    paddingHorizontal: space.xs,
+    gap: space.xs,
   },
-  actions: { flexDirection: "row", gap: space.sm, flexWrap: "wrap" },
+  publicationCard: { marginBottom: space.md },
+  summary: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.md,
+    padding: space.lg,
+    minHeight: 64,
+  },
+  pressed: { backgroundColor: colors.pressed },
+  statusIcon: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: colors.recessed,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  copy: { flex: 1, gap: 2 },
+  relayList: {
+    marginHorizontal: space.lg,
+    paddingVertical: space.sm,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.line,
+    gap: space.xs,
+  },
+  relay: {
+    flexDirection: "row",
+    gap: space.sm,
+    alignItems: "center",
+    minHeight: 30,
+  },
+  dot: { width: 6, height: 6, borderRadius: 3 },
+  host: { flex: 1 },
+  status: { maxWidth: "48%", textAlign: "auto" },
+  event: { gap: space.xs, paddingVertical: space.sm },
+  hash: { writingDirection: "ltr" },
+  uncertain: {
+    paddingHorizontal: space.lg,
+    paddingBottom: space.md,
+    color: colors.warning,
+  },
+  actions: {
+    marginHorizontal: space.md,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.line,
+    paddingVertical: space.xs,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    flexWrap: "wrap",
+  },
+  open: {
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: space.sm,
+    flexGrow: 1,
+    paddingHorizontal: space.sm,
+    borderRadius: 16,
+  },
 }));

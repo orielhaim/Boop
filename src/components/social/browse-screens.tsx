@@ -8,12 +8,12 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { Pressable, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
-import { Avatar, Icon, Ink, Search } from "@/components/ui/kit";
+import { Empty, Avatar, Icon, Ink, Search } from "@/components/ui/kit";
 import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
-import { CompactAction, QuietState } from "@/components/ui/messenger-ui";
+import { CompactAction } from "@/components/ui/messenger-ui";
 import { useSocialRelaySearch } from "@/components/settings/social-settings-state";
 import {
   usePersonIdentity,
@@ -33,7 +33,6 @@ import { SocialEmptyState } from "@/components/social/empty-state";
 import { useSocialNavigation } from "@/components/social/navigation";
 import {
   browseSocial,
-  type SocialDiscoveryResult,
   type SocialConnectionDirection,
   type SocialConnections,
   type SocialListInventory,
@@ -184,7 +183,9 @@ export function SocialSearchScreen() {
       ) : (
         <ProfileResult
           profile={hit.profile}
-          onPress={() => navigation.onProfile(hit.profile.public_key)}
+          onPress={() =>
+            navigation.onProfile(hit.profile.public_key, hit.profile)
+          }
         />
       ),
     [navigation],
@@ -781,9 +782,9 @@ export function SocialConnectionsScreen({
       }
       ListEmptyComponent={
         visiblePage && !loading ? (
-          <QuietState icon="people" title={t("noConnections")} />
+          <Empty compact icon="people" title={t("noConnections")} />
         ) : status === "failed" ? (
-          <QuietState icon="warning" title={t("profileUnavailable")} />
+          <Empty compact icon="warning" title={t("profileUnavailable")} />
         ) : null
       }
       ListFooterComponent={
@@ -836,142 +837,6 @@ function SocialConnectionRow({
       />
       <Ink numberOfLines={1}>{name}</Ink>
     </Pressable>
-  );
-}
-
-export function SocialDiscoveryHeader({
-  refreshKey = 0,
-  active,
-}: {
-  refreshKey?: number;
-  active: boolean;
-}) {
-  const { session, status } = useSocialSession();
-  const relays = useSocialRelays();
-  const { t } = useTranslation("socialBrowse");
-  const navigation = useSocialNavigation();
-  const [discovery, setDiscovery] = useState<SocialDiscoveryResult | null>(
-    null,
-  );
-  const [discoveryGeneration, setDiscoveryGeneration] = useState<string>();
-
-  useEffect(() => {
-    if (!active || !session || status !== "active") return;
-    const controller = new AbortController();
-    void browseSocial(session, { kind: "discover" }, controller.signal)
-      .then((value) => {
-        if (!controller.signal.aborted) {
-          setDiscovery(value);
-          setDiscoveryGeneration(session.generation);
-        }
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [active, refreshKey, relays, session, status]);
-
-  const currentDiscovery =
-    session && status === "active" && discoveryGeneration === session.generation
-      ? discovery
-      : null;
-  const people = (currentDiscovery?.candidates ?? [])
-    .flatMap(({ profile }) => {
-      const label = profile.display_name?.trim() || profile.name?.trim();
-      return label
-        ? [
-            {
-              kind: "profile" as const,
-              key: profile.public_key,
-              label,
-              publicKey: profile.public_key,
-            },
-          ]
-        : [];
-    })
-    .slice(0, 5);
-  const topics = currentDiscovery?.topics ?? [];
-  const communities = currentDiscovery?.communities ?? [];
-  const suggestions = [
-    ...people,
-    ...topics.map(({ hashtag }) => ({
-      kind: "topic" as const,
-      key: hashtag,
-      label: `#${hashtag}`,
-      hashtag,
-    })),
-    ...communities.map(({ coordinate, name }) => ({
-      kind: "community" as const,
-      key: coordinate,
-      label: name,
-      coordinate,
-    })),
-  ];
-  if (!suggestions.length) return null;
-  return (
-    <View style={styles.discovery}>
-      <View style={styles.suggestions}>
-        <Ink kind="caption" muted>
-          {t("discoverSuggestions")}
-        </Ink>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.discoveryShelf}
-        >
-          {suggestions.map((suggestion) => {
-            const icon =
-              suggestion.kind === "profile"
-                ? "person"
-                : suggestion.kind === "topic"
-                  ? "hashtag"
-                  : "people";
-            const onPress = () => {
-              switch (suggestion.kind) {
-                case "profile":
-                  navigation.onProfile(suggestion.publicKey);
-                  break;
-                case "topic":
-                  navigation.onHashtag(suggestion.hashtag);
-                  break;
-                case "community":
-                  navigation.openFeed(
-                    { kind: "community", coordinate: suggestion.coordinate },
-                    suggestion.label,
-                  );
-                  break;
-              }
-            };
-            return (
-              <Pressable
-                key={`${suggestion.kind}:${suggestion.key}`}
-                accessibilityRole="button"
-                accessibilityLabel={suggestion.label}
-                onPress={onPress}
-                style={styles.discoveryCard}
-              >
-                {suggestion.kind === "profile" ? (
-                  <Avatar
-                    name={suggestion.label}
-                    publicKey={suggestion.publicKey}
-                    size="sm"
-                    autoLoad={false}
-                  />
-                ) : (
-                  <Icon name={icon} />
-                )}
-                <View style={styles.discoveryCardCopy}>
-                  <Ink kind="label" numberOfLines={1}>
-                    {suggestion.label}
-                  </Ink>
-                  <Ink kind="caption" muted>
-                    {t(`suggestionKind.${suggestion.kind}`)}
-                  </Ink>
-                </View>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      </View>
-    </View>
   );
 }
 
@@ -1550,28 +1415,6 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     gap: space.md,
     paddingHorizontal: space.sm,
   },
-  discovery: {
-    paddingHorizontal: space.lg,
-    paddingTop: space.xs,
-    paddingBottom: space.sm,
-    gap: space.xs,
-  },
-  suggestions: { gap: space.xs },
-  discoveryShelf: { gap: space.sm, paddingEnd: space.lg },
-  discoveryCard: {
-    width: 166,
-    minHeight: 62,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: space.sm,
-    paddingHorizontal: space.sm,
-    paddingVertical: space.xs,
-    borderRadius: space.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    backgroundColor: colors.raised,
-  },
-  discoveryCardCopy: { flex: 1, gap: 2 },
   notification: {
     flexDirection: "row",
     alignItems: "center",

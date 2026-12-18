@@ -56,96 +56,12 @@ import { useFeatureEnabled, useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
 import { CountBadge } from "@/components/kinetik/count-badge";
 import { countSecurityItems } from "@/components/devices/presentation";
+import { categoryRows } from "@/components/settings/directory";
+import { SettingsSearch } from "@/components/settings/search";
 
 const bannerOverlap = 44;
 const titleTravel = 24;
 const fogTail = 56;
-
-const categoryRows = [
-  {
-    category: "features",
-    titleKey: "settings:featuresAndLayout",
-    detailKey: "settings:categoryFeaturesHelp",
-    route: "/settings/features",
-  },
-  {
-    category: "social",
-    titleKey: "social:title",
-    detailKey: "social:settings.description",
-    route: "/settings/social",
-  },
-  {
-    category: "appearance",
-    titleKey: "settings:appearance",
-    detailKey: "settings:categoryAppearanceHelp",
-    route: "/settings/appearance",
-  },
-  {
-    category: "calls",
-    titleKey: "settings:calls",
-    detailKey: "settings:categoryCallsHelp",
-    route: "/settings/calls",
-  },
-  {
-    category: "audio",
-    titleKey: "audio:settings",
-    detailKey: "settings:categoryAudioHelp",
-    route: "/settings/playback",
-  },
-  {
-    category: "storage",
-    titleKey: "storage:title",
-    detailKey: "settings:categoryStorageHelp",
-    route: "/settings/storage",
-  },
-  {
-    category: "language",
-    titleKey: "settings:language",
-    detailKey: "settings:categoryLanguageHelp",
-    route: "/settings/language",
-  },
-  {
-    category: "identity",
-    titleKey: "settings:identity",
-    detailKey: "settings:categoryIdentityHelp",
-    route: "/settings/identity",
-  },
-  {
-    category: "devices",
-    titleKey: "devices:title",
-    detailKey: "devices:category",
-    route: "/settings/devices",
-  },
-  {
-    category: "privacy",
-    titleKey: "settings:privacy",
-    detailKey: "settings:categoryPrivacyHelp",
-    route: "/settings/privacy",
-  },
-  {
-    category: "connections",
-    titleKey: "settings:connections",
-    detailKey: "settings:categoryConnectionsHelp",
-    route: "/settings/connections",
-  },
-  {
-    category: "plugins",
-    titleKey: "settings:plugins",
-    detailKey: "settings:torrentsDescription",
-    route: "/settings/plugins",
-  },
-  {
-    category: "about",
-    titleKey: "settings:about",
-    detailKey: "settings:categoryAboutHelp",
-    route: "/settings/about",
-  },
-] as const satisfies readonly {
-  category: SettingsCategory;
-  titleKey: string;
-  detailKey: string;
-  route: Parameters<typeof router.push>[0];
-}[];
 
 function CategoryRow({
   category,
@@ -177,7 +93,7 @@ function BannerAction({
   label,
   onPress,
 }: {
-  icon: "edit" | "qr";
+  icon: "edit" | "qr" | "search";
   label: string;
   onPress: () => void;
 }) {
@@ -199,7 +115,7 @@ function BannerAction({
         elevation="none"
         lensTint
         pointerEvents="none"
-        style={[styles.bannerButton, icon === "qr" && styles.iconButton]}
+        style={[styles.bannerButton, icon !== "edit" && styles.iconButton]}
       >
         <Icon name={icon} size={20} />
         {icon === "edit" && (
@@ -219,6 +135,8 @@ export default function Settings() {
     (stack) => stack.scenesByKey[key]?.activity !== "inactive",
   );
   const socialEnabled = useFeatureEnabled("social");
+  const [searching, setSearching] = useState(false);
+  const closeSearch = useCallback(() => setSearching(false), []);
   const { colors } = useTheme();
   const { height } = useWindowDimensions();
   const { top } = useSafeAreaInsets();
@@ -334,7 +252,10 @@ export default function Settings() {
                   pointerEvents="none"
                   style={[styles.banner, { height: bannerHeight }]}
                 >
-                  <ProfileBannerArtwork source={banner} />
+                  <ProfileBannerArtwork
+                    source={banner}
+                    identityKey={identity.publicKey}
+                  />
                 </GlassBackdropLayer>
                 <SafeAreaView
                   edges={["top", "left", "right"]}
@@ -469,10 +390,15 @@ export default function Settings() {
                 {t("navigation:settings")}
               </Ink>
             </Animated.View>
-            <View pointerEvents="none" style={styles.headerSpacer} />
+            <BannerAction
+              icon="search"
+              label={t("settings:search")}
+              onPress={() => setSearching(true)}
+            />
           </SafeAreaView>
         </View>
       </GlassBackdropProvider>
+      <SettingsSearch open={searching} close={closeSearch} />
     </ScreenInsets>
   );
 }
@@ -506,8 +432,9 @@ const styles = StyleSheet.create((theme) => ({
     paddingTop: theme.space.sm,
   },
   title: { flex: 1, alignItems: "center" },
-  headerSpacer: { width: backButtonSize },
   bannerActions: {
+    marginEnd: backButtonSize + theme.space.sm,
+    marginStart: backButtonSize + theme.space.sm,
     flexDirection: "row",
     gap: theme.space.sm,
     flexShrink: 1,

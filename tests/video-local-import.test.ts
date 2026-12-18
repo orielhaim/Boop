@@ -209,6 +209,32 @@ test("retirement while media inspection is pending deletes the not-yet-transferr
   ).toEqual([]);
 });
 
+test("leaving a pending file import cannot open a player over the next screen", async () => {
+  reset();
+  const controller = new AbortController();
+  const started = Promise.withResolvers<void>();
+  const inspection = Promise.withResolvers<{
+    dimensions: { width: number; height: number };
+  }>();
+  inspect = () => {
+    started.resolve();
+    return inspection.promise;
+  };
+  const pending = openLocalVideo(inputUri, "movie.mp4", "video/mp4", {
+    signal: controller.signal,
+  });
+  await started.promise;
+  controller.abort();
+  inspection.resolve({ dimensions: { width: 640, height: 360 } });
+  expect(await pending).toBe(false);
+  expect(opened).toHaveLength(0);
+  expect(
+    [...files.keys()].filter((path) =>
+      path.startsWith("file:///cache/video-imports/"),
+    ),
+  ).toHaveLength(0);
+});
+
 test("a failed controller handoff retains cleanup ownership in the importer", async () => {
   reset();
   throwOnOpen = true;

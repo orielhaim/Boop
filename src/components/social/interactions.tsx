@@ -24,23 +24,15 @@ import {
 } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
-import {
-  GlassSheet,
-  GlassSheetContent,
-  GlassSheetTitle,
-} from "@/components/glassyui/glass-sheet";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { ActionMenu, type ActionMenuProps } from "@/components/ui/action-menu";
+import { ListRow } from "@/components/ui/list-group";
+import { LikeBurst } from "./like-burst";
+import { PollOption } from "@/components/ui/poll";
 import { NumberFlow } from "@/components/ui/molecules/number-flow";
 import { usePersonIdentity } from "@/components/people/use-person";
-import { ListRow } from "@/components/ui/list-group";
 import type { IconName } from "@/components/ui/icon";
-import {
-  Avatar,
-  Icon,
-  IconButton,
-  Ink,
-  tapFeedback,
-} from "@/components/ui/kit";
+import { Avatar, Icon, Ink, tapFeedback } from "@/components/ui/kit";
 import { useTheme } from "@/theme";
 import { mediaMaterial } from "@/theme/tokens";
 import { useDialog, type DialogAction } from "@/components/ui/dialog";
@@ -54,21 +46,12 @@ import {
 import { createAuthorModeration } from "@/core/social/author-moderation-requests";
 import { SocialBridgeError } from "@/core/social/errors";
 import { browseSocial } from "@/core/social/native";
-import type {
-  SocialPost,
-  SocialSessionHandle,
-  SocialTarget,
-} from "@/core/social/native";
+import type { SocialPost, SocialSessionHandle } from "@/core/social/native";
+import { targetForPost } from "@/core/social/compose";
 import { useSocialNavigation } from "./navigation";
 import { useSocialSession } from "./use-window";
 import { postReference, ShareToChat } from "./share-to-chat";
 import { useChatsEnabled, useLocal } from "@/services/local-context";
-
-export function targetForPost(post: SocialPost): SocialTarget {
-  return post.coordinate
-    ? { kind: "address", coordinate: post.coordinate }
-    : { kind: "event", id: post.id };
-}
 
 function entryForPost(post: SocialPost) {
   return post.coordinate
@@ -220,6 +203,7 @@ type PostInteractionsProps = {
   active?: boolean;
   allowHideRecommendation?: boolean;
   detail?: boolean;
+  afterActions?: ReactNode;
   menuStyle?: ActionMenuProps["style"];
   previewReaction: (reaction: { label: string; url: string }) => void;
   media?: { reply: () => void; share: () => void; close: () => void };
@@ -229,14 +213,20 @@ type PostTray = "repost_menu" | "likes" | "reposts_and_quotes";
 const emptyActions: ReadonlySet<string> = new Set();
 const unsubscribeInactivePost = () => {};
 
-type CountFormats = { full: Intl.NumberFormat; compact: Intl.NumberFormat };
+type CountFormats = {
+  zero: string;
+  full: Intl.NumberFormat;
+  compact: Intl.NumberFormat;
+};
 const countFormatsByLocale = new Map<string | undefined, CountFormats>();
 
 function formatsForLocale(locale: string | undefined) {
   let formats = countFormatsByLocale.get(locale);
   if (!formats) {
+    const full = new Intl.NumberFormat(locale);
     formats = {
-      full: new Intl.NumberFormat(locale),
+      full,
+      zero: full.format(0),
       compact: new Intl.NumberFormat(locale, {
         notation: "compact",
         maximumFractionDigits: 1,
@@ -263,6 +253,7 @@ function PostInteractions({
   session,
   allowHideRecommendation,
   detail,
+  afterActions,
   menuStyle,
   previewReaction,
   media,
@@ -299,6 +290,8 @@ function PostInteractions({
   const [recommendationHidden, setRecommendationHidden] = useState(false);
   const target = targetForPost(post);
   const poll = post.poll;
+  const observedVotes =
+    poll?.choices.reduce((sum, choice) => sum + choice.known_votes, 0) ?? 0;
   const pollDeadline = poll?.ends_at ?? null;
   const [closedDeadline, setClosedDeadline] = useState<number>();
   const pollClosed = pollDeadline !== null && pollDeadline === closedDeadline;
@@ -810,51 +803,34 @@ function PostInteractions({
                     : "post.pollSelect",
             )}
           </Ink>
-          {poll.choices.map(({ choice, known_votes, selected: voted }) => {
-            const checked = selected.has(choice.id);
-            return (
-              <Pressable
-                key={choice.id}
-                accessibilityRole="checkbox"
-                accessibilityState={{
-                  checked: voted || checked,
-                  disabled: !canMutate || hasVoted || pollClosed,
-                }}
-                disabled={
-                  !canMutate ||
-                  hasVoted ||
-                  pollClosed ||
-                  busy ||
-                  lockedActions.has("vote")
-                }
-                onPress={() =>
-                  setSelected((current) => {
-                    const next = new Set(current);
-                    if (next.has(choice.id)) next.delete(choice.id);
-                    else if (post.poll?.multiple) next.add(choice.id);
-                    else {
-                      next.clear();
-                      next.add(choice.id);
-                    }
-                    return next;
-                  })
-                }
-                style={[
-                  styles.choice,
-                  (checked || voted) && styles.choiceSelected,
-                ]}
-              >
-                <Icon
-                  name={checked || voted ? "checkCircle" : "check"}
-                  size={18}
-                />
-                <Ink style={styles.choiceLabel}>{choice.label}</Ink>
-                <Ink kind="caption" muted>
-                  {t("post.knownVotes", { count: known_votes })}
-                </Ink>
-              </Pressable>
-            );
-          })}
+          {poll.choices.map(({ choice, known_votes, selected: voted }) => (
+            <PollOption
+              key={choice.id}
+              title={choice.label}
+              votes={t("post.knownVotes", { count: known_votes })}
+              share={observedVotes ? known_votes / observedVotes : 0}
+              selected={voted || selected.has(choice.id)}
+              multiple={poll.multiple}
+              disabled={
+                !canMutate ||
+                hasVoted ||
+                pollClosed ||
+                busy ||
+                lockedActions.has("vote")
+              }
+              onPress={() =>
+                setSelected((current) => {
+                  const next = new Set(current);
+                  if (next.has(choice.id)) next.delete(choice.id);
+                  else {
+                    if (!poll.multiple) next.clear();
+                    next.add(choice.id);
+                  }
+                  return next;
+                })
+              }
+            />
+          ))}
           {selected.size && !hasVoted && !pollClosed ? (
             <Pressable
               accessibilityRole="button"
@@ -871,16 +847,16 @@ function PostInteractions({
         </View>
       ) : null}
       <View style={[styles.actions, media && styles.mediaActions]}>
-        <CountedPostAction
+        <PostAction
           icon="reply"
           label={t("post.replyAction")}
           count={post.engagement.known_replies}
           formats={countFormats}
           disabled={!canInteract}
-          onPress={media?.reply ?? (() => navigation.compose("reply", target))}
+          onPress={media?.reply ?? (() => navigation.reply(post))}
           media={Boolean(media)}
         />
-        <CountedPostAction
+        <PostAction
           icon="repeat"
           label={t(reposted ? "post.repostedByYou" : "post.repost")}
           count={post.engagement.known_reposts}
@@ -892,7 +868,7 @@ function PostInteractions({
           onLongPress={() => void openTray("reposts_and_quotes")}
           media={Boolean(media)}
         />
-        <CountedPostAction
+        <PostAction
           icon="heart"
           label={t(
             likeUnavailable
@@ -916,63 +892,58 @@ function PostInteractions({
           onLongPress={() => void openTray("likes")}
           media={Boolean(media)}
         />
-        <View style={media ? styles.mediaIconSlot : styles.iconSlot}>
-          <IconButton
-            icon="bookmark"
-            label={t("post.bookmark")}
-            disabled={
-              !canMutate ||
-              busy ||
-              lockedActions.has("bookmark:public") ||
-              lockedActions.has("bookmark:private")
-            }
-            onPress={() =>
-              void dialog
-                .show({
-                  title: t("post.bookmarkWhere"),
-                  actions: [
-                    { label: t("cancel"), tone: "cancel" },
-                    {
-                      label: t("post.publicBookmark"),
-                      run: () => bookmark("public"),
-                    },
-                    {
-                      label: t("post.privateBookmark"),
-                      run: () => bookmark("private"),
-                    },
-                    {
-                      label: t("post.bookmarkList"),
-                      onSelect: () => void chooseBookmarkList(),
-                    },
-                  ],
-                })
-                .catch(() => {})
-            }
-            tone="plain"
-            iconSize={20}
-            iconColor={media ? colors.onMedia : undefined}
-          />
-        </View>
-        <View style={media ? styles.mediaIconSlot : styles.iconSlot}>
-          <IconButton
-            icon="share"
-            label={t("media.sharePost")}
-            disabled={detail && !canInteract}
-            tone="plain"
-            iconSize={20}
-            iconColor={media ? colors.onMedia : undefined}
-            onPress={() => {
-              if (chatsEnabled) {
-                setShareMounted(true);
-                setShareOpen(true);
-              } else
-                void Share.share({ message: postReference(post) }).catch(
-                  () => {},
-                );
-            }}
-          />
-        </View>
+        <PostAction
+          formats={countFormats}
+          media={Boolean(media)}
+          icon="bookmark"
+          label={t("post.bookmark")}
+          disabled={
+            !canMutate ||
+            busy ||
+            lockedActions.has("bookmark:public") ||
+            lockedActions.has("bookmark:private")
+          }
+          onPress={() =>
+            void dialog
+              .show({
+                title: t("post.bookmarkWhere"),
+                actions: [
+                  { label: t("cancel"), tone: "cancel" },
+                  {
+                    label: t("post.publicBookmark"),
+                    run: () => bookmark("public"),
+                  },
+                  {
+                    label: t("post.privateBookmark"),
+                    run: () => bookmark("private"),
+                  },
+                  {
+                    label: t("post.bookmarkList"),
+                    onSelect: () => void chooseBookmarkList(),
+                  },
+                ],
+              })
+              .catch(() => {})
+          }
+        />
+        <PostAction
+          formats={countFormats}
+          media={Boolean(media)}
+          icon="share"
+          label={t("media.sharePost")}
+          disabled={Boolean(detail && !canInteract)}
+          onPress={() => {
+            if (chatsEnabled) {
+              setShareMounted(true);
+              setShareOpen(true);
+            } else
+              void Share.share({ message: postReference(post) }).catch(
+                () => {},
+              );
+          }}
+        />
       </View>
+      {afterActions}
       {shareMounted ? (
         <ShareToChat
           post={post}
@@ -996,135 +967,128 @@ function PostInteractions({
           <Icon name="next" size={16} />
         </Pressable>
       ) : null}
-      {!media && (post.engagement.scan_limited || post.poll?.scan_limited) ? (
-        <Ink kind="caption" muted>
-          {t("post.engagementPartial")}
-        </Ink>
-      ) : null}
       {tray ? (
-        <GlassSheet open={detailsOpen} onOpenChange={closeDetails}>
-          <GlassSheetContent
-            onDismiss={detailsDismissed}
-            showCloseButton={tray !== "repost_menu"}
-          >
-            {tray === "repost_menu" ? (
-              <>
-                <ListRow
-                  icon="repeat"
-                  title={t(reposted ? "post.repostedByYou" : "post.repost")}
-                  showChevron={false}
-                  disabled={!canRepost}
-                  onPress={() =>
-                    finishDetails(() => {
-                      void act(
-                        () => publishRepost(owner.current?.signal),
-                        "repost",
-                      );
-                    })
-                  }
-                />
-                <ListRow
-                  icon="quote"
-                  title={t("post.quoteAction")}
-                  showChevron={false}
-                  disabled={!canInteract}
-                  onPress={() =>
-                    finishDetails(() => {
-                      media?.close();
-                      navigation.compose("quote", target);
-                    })
-                  }
-                />
-              </>
-            ) : (
-              <>
-                <GlassSheetTitle>
-                  {t(tray === "likes" ? "post.likes" : "post.repostsAndQuotes")}
-                </GlassSheetTitle>
-                <ScrollView style={styles.entries}>
-                  {!details ? (
-                    <Ink muted>
-                      {t(detailsFailed ? "post.actionFailed" : "post.loading")}
-                    </Ink>
+        <GlassSheet
+          onDismiss={detailsDismissed}
+          title={
+            tray === "repost_menu"
+              ? undefined
+              : t(tray === "likes" ? "post.likes" : "post.repostsAndQuotes")
+          }
+          open={detailsOpen}
+          onOpenChange={closeDetails}
+        >
+          {tray === "repost_menu" ? (
+            <>
+              <ListRow
+                icon="repeat"
+                title={t(reposted ? "post.repostedByYou" : "post.repost")}
+                showChevron={false}
+                disabled={!canRepost}
+                onPress={() =>
+                  finishDetails(() => {
+                    void act(
+                      () => publishRepost(owner.current?.signal),
+                      "repost",
+                    );
+                  })
+                }
+              />
+              <ListRow
+                icon="quote"
+                title={t("post.quoteAction")}
+                showChevron={false}
+                disabled={!canInteract}
+                onPress={() =>
+                  finishDetails(() => {
+                    media?.close();
+                    navigation.quote(target);
+                  })
+                }
+              />
+            </>
+          ) : (
+            <ScrollView style={styles.entries}>
+              {!details ? (
+                <Ink muted>
+                  {t(detailsFailed ? "post.actionFailed" : "post.loading")}
+                </Ink>
+              ) : (
+                <>
+                  {details.entries.length ? (
+                    details.entries.map((entry) => (
+                      <EngagementPerson
+                        key={entry.author}
+                        publicKey={entry.author}
+                        activity={
+                          entry.reposted && entry.quoted
+                            ? t("post.repostedAndQuoted")
+                            : entry.quoted
+                              ? t("post.quotedByPerson")
+                              : entry.reposted
+                                ? t("post.repostedByPerson")
+                                : undefined
+                        }
+                        onPress={() =>
+                          finishDetails(() => {
+                            media?.close();
+                            navigation.onProfile(entry.author);
+                          })
+                        }
+                      />
+                    ))
                   ) : (
-                    <>
-                      {details.entries.length ? (
-                        details.entries.map((entry) => (
-                          <EngagementPerson
-                            key={entry.author}
-                            publicKey={entry.author}
-                            activity={
-                              entry.reposted && entry.quoted
-                                ? t("post.repostedAndQuoted")
-                                : entry.quoted
-                                  ? t("post.quotedByPerson")
-                                  : entry.reposted
-                                    ? t("post.repostedByPerson")
-                                    : undefined
-                            }
-                            onPress={() =>
-                              finishDetails(() => {
-                                media?.close();
-                                navigation.onProfile(entry.author);
-                              })
-                            }
-                          />
-                        ))
-                      ) : (
-                        <Ink kind="caption" muted>
-                          {t("post.noEngagementDetails")}
-                        </Ink>
-                      )}
-                      {details.scan_limited ||
-                      !details.relay_coverage.length ||
-                      details.relay_coverage.some(
-                        ({ state }) => state !== "complete",
-                      ) ? (
-                        <Ink kind="caption" muted>
-                          {t("post.engagementPartial")}
-                        </Ink>
-                      ) : null}
-                    </>
+                    <Ink kind="caption" muted>
+                      {t(tray === "likes" ? "post.noLikes" : "post.noReposts")}
+                    </Ink>
                   )}
-                  {otherReactions.length ? (
-                    <View style={styles.reactionSummary}>
-                      <Ink kind="caption" muted>
-                        {t("post.otherReactions")}
-                      </Ink>
-                      {otherReactions.map(({ reaction, known_count }) => {
-                        const label =
-                          reaction.text +
-                          " " +
-                          countFormats.full.format(known_count);
-                        const url = reaction.emoji_url;
-                        return url ? (
-                          <Pressable
-                            key={reaction.text + url}
-                            accessibilityRole="button"
-                            accessibilityLabel={t("post.customReaction", {
-                              label,
-                            })}
-                            onPress={() =>
-                              finishDetails(() =>
-                                previewReaction({ label, url }),
-                              )
-                            }
-                            style={styles.reactionDetail}
-                          >
-                            <Ink kind="caption">{label}</Ink>
-                          </Pressable>
-                        ) : (
-                          <Ink key={reaction.text} kind="caption" muted>
-                            {label}
-                          </Ink>
-                        );
-                      })}
-                    </View>
+                  {post.engagement.scan_limited ||
+                  details.scan_limited ||
+                  !details.relay_coverage.length ||
+                  details.relay_coverage.some(
+                    ({ state }) => state !== "complete",
+                  ) ? (
+                    <Ink kind="caption" muted>
+                      {t("post.engagementPartial")}
+                    </Ink>
                   ) : null}
-                </ScrollView>
-              </>
-            )}
-          </GlassSheetContent>
+                </>
+              )}
+              {otherReactions.length ? (
+                <View style={styles.reactionSummary}>
+                  <Ink kind="caption" muted>
+                    {t("post.otherReactions")}
+                  </Ink>
+                  {otherReactions.map(({ reaction, known_count }) => {
+                    const label =
+                      reaction.text +
+                      " " +
+                      countFormats.full.format(known_count);
+                    const url = reaction.emoji_url;
+                    return url ? (
+                      <Pressable
+                        key={reaction.text + url}
+                        accessibilityRole="button"
+                        accessibilityLabel={t("post.customReaction", {
+                          label,
+                        })}
+                        onPress={() =>
+                          finishDetails(() => previewReaction({ label, url }))
+                        }
+                        style={styles.reactionDetail}
+                      >
+                        <Ink kind="caption">{label}</Ink>
+                      </Pressable>
+                    ) : (
+                      <Ink key={reaction.text} kind="caption" muted>
+                        {label}
+                      </Ink>
+                    );
+                  })}
+                </View>
+              ) : null}
+            </ScrollView>
+          )}
         </GlassSheet>
       ) : null}
     </>
@@ -1319,7 +1283,7 @@ export function SocialFollowButton({
   ...props
 }: FollowProps) {
   const action = useFollowAction({ publicKey, following, active });
-  return <FollowControl action={action} {...props} />;
+  return <FollowControl action={action} compact {...props} />;
 }
 
 function FollowControl({
@@ -1329,7 +1293,8 @@ function FollowControl({
   media = false,
   iconOnly = false,
   buttonStyle,
-}: FollowControlProps & { action: FollowAction }) {
+  compact = false,
+}: FollowControlProps & { action: FollowAction; compact?: boolean }) {
   const { t } = useTranslation("social");
   const { current, toggle, unavailable } = action;
   const inactive = disabled || !active || unavailable;
@@ -1341,15 +1306,41 @@ function FollowControl({
       accessibilityState={{ disabled: inactive }}
       disabled={inactive}
       onPress={toggle}
-      style={[
-        styles.follow,
-        current && styles.following,
-        media && current && styles.mediaFollow,
-        iconOnly && styles.iconFollow,
-        buttonStyle,
+      style={({ pressed }) => [
+        compact
+          ? styles.postFollowTouch
+          : [
+              styles.follow,
+              current && styles.following,
+              iconOnly && styles.iconFollow,
+              buttonStyle,
+            ],
+        pressed && styles.actionPressed,
       ]}
     >
-      {iconOnly ? (
+      {compact ? (
+        <View
+          style={[
+            styles.postFollow,
+            current && styles.postFollowing,
+            media && styles.mediaFollow,
+          ]}
+        >
+          <Ink
+            kind="caption"
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.85}
+            style={[
+              styles.postFollowText,
+              current && styles.postFollowingText,
+              media && styles.mediaFollowText,
+            ]}
+          >
+            {label}
+          </Ink>
+        </View>
+      ) : iconOnly ? (
         <Icon name={current ? "check" : "addPerson"} size={18} />
       ) : (
         <Ink
@@ -1357,7 +1348,7 @@ function FollowControl({
           numberOfLines={1}
           adjustsFontSizeToFit
           minimumFontScale={0.85}
-          style={media ? styles.mediaFollowText : !current && styles.followText}
+          style={!current && styles.followText}
         >
           {label}
         </Ink>
@@ -1397,7 +1388,7 @@ function EngagementPerson({
   );
 }
 
-function CountedPostAction({
+function PostAction({
   icon,
   label,
   count,
@@ -1412,7 +1403,7 @@ function CountedPostAction({
 }: {
   icon: IconName;
   label: string;
-  count: number;
+  count?: number;
   initialCount?: number;
   formats: CountFormats;
   active?: boolean;
@@ -1422,9 +1413,17 @@ function CountedPostAction({
   onLongPress?: () => void;
   media?: boolean;
 }) {
-  const { colors } = useTheme();
-  const fullCount = formats.full.format(count);
-  const displayCount = count < 1000 ? fullCount : formats.compact.format(count);
+  const { colors, reduceMotion } = useTheme();
+  const fullCount =
+    count === undefined
+      ? undefined
+      : count === 0
+        ? formats.zero
+        : formats.full.format(count);
+  const displayCount =
+    count !== undefined && count >= 1000
+      ? formats.compact.format(count)
+      : fullCount;
   const openDetails =
     longPressLabel && onLongPress
       ? () => {
@@ -1454,7 +1453,9 @@ function CountedPostAction({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
-      accessibilityValue={{ text: fullCount }}
+      accessibilityValue={
+        fullCount === undefined ? undefined : { text: fullCount }
+      }
       accessibilityState={{ disabled: unavailable, selected: active }}
       accessibilityActions={
         openDetails ? [{ name: "details", label: longPressLabel }] : undefined
@@ -1477,19 +1478,23 @@ function CountedPostAction({
             }
       }
       style={({ pressed }) => [
-        styles.countedAction,
-        media && styles.mediaCountedAction,
-        icon === "heart" && unavailable && styles.unavailableAction,
+        styles.action,
+        media && styles.mediaAction,
+        unavailable && styles.unavailableAction,
         pressed && styles.actionPressed,
       ]}
     >
-      <Icon
-        name={icon}
-        size={20}
-        color={actionColor}
-        weight={liked ? "fill" : undefined}
-      />
-      {initialCount !== undefined ? (
+      {liked && initialCount !== undefined && !reduceMotion ? (
+        <LikeBurst color={actionColor} />
+      ) : (
+        <Icon
+          name={icon}
+          size={20}
+          color={actionColor}
+          weight={liked ? "fill" : undefined}
+        />
+      )}
+      {count !== undefined && initialCount !== undefined && !reduceMotion ? (
         <NumberFlow
           value={count}
           initialValue={initialCount}
@@ -1499,7 +1504,7 @@ function CountedPostAction({
           color={countColor}
           style={styles.actionCount}
         />
-      ) : count > 0 ? (
+      ) : count !== undefined && count > 0 ? (
         <Ink
           kind="caption"
           numberOfLines={1}
@@ -1524,27 +1529,20 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     alignItems: "center",
   },
   mediaActions: { gap: space.xs },
-  mediaCountedAction: {
+  mediaAction: {
     backgroundColor: "rgba(82, 88, 108, 0.52)",
     borderRadius: 24,
     paddingHorizontal: space.xs,
   },
-  mediaIconSlot: {
-    minWidth: 46,
-    alignItems: "center",
-    backgroundColor: "rgba(82, 88, 108, 0.52)",
-    borderRadius: 24,
-  },
-  countedAction: {
+  action: {
     flex: 1,
     minWidth: 44,
-    minHeight: 46,
+    minHeight: 48,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: space.xs,
   },
-  iconSlot: { flex: 1, minWidth: 46, alignItems: "center" },
   actionCount: { flexShrink: 1 },
   actionPressed: { opacity: 0.6 },
   unavailableAction: { opacity: 0.45 },
@@ -1568,21 +1566,6 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     borderRadius: 14,
     padding: space.sm,
   },
-  choice: {
-    minHeight: 44,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: space.sm,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    borderRadius: 12,
-    paddingHorizontal: space.sm,
-  },
-  choiceSelected: {
-    borderColor: colors.accent,
-    backgroundColor: colors.selected,
-  },
-  choiceLabel: { flex: 1 },
   vote: {
     alignSelf: "flex-start",
     minHeight: 44,
@@ -1608,6 +1591,22 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     gap: space.sm,
   },
   entryName: { flexShrink: 1 },
+  postFollowTouch: {
+    minHeight: 48,
+    minWidth: 48,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  postFollow: {
+    minHeight: 30,
+    justifyContent: "center",
+    borderRadius: 16,
+    paddingHorizontal: space.md,
+    backgroundColor: colors.selected,
+  },
+  postFollowText: { fontWeight: "600", color: colors.accent },
+  postFollowing: { backgroundColor: colors.recessed },
+  postFollowingText: { color: colors.muted },
   follow: {
     minHeight: 40,
     minWidth: 100,

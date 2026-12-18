@@ -138,6 +138,7 @@ export default function TranslationModels() {
 
   return (
     <Screen
+      keyboardAware
       navigationHeader={<ScreenHeader title={t("translation:manageModels")} />}
     >
       <SettingsDescription>{t("translation:modelHelp")}</SettingsDescription>

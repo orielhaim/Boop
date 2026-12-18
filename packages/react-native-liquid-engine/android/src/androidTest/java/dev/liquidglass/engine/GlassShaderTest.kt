@@ -40,6 +40,21 @@ class GlassShaderTest {
   }
 
   @Test
+  fun coatingReachesTheSamePixelsBeforeDroppingTheSource() {
+    val start = render(32f, 0f, coatingProgress = 0f)
+    val middle = render(32f, 0f, coatingProgress = 0.5f)
+    val end = render(32f, 0f, coatingProgress = 1f)
+    val settled = render(32f, 0f, translucent = true)
+    for (channel in 0..3) {
+      assertTrue("Premultiplied colors must interpolate at the bridge",
+        kotlin.math.abs((start[0][channel] + end[0][channel]) * 0.5f - middle[0][channel]) <= 2f)
+      assertTrue("Releasing the source changed the settled pixel",
+        kotlin.math.abs(end[0][channel] - settled[0][channel]) <= 2)
+    }
+    assertTrue(start[0][3] > middle[0][3] && middle[0][3] > end[0][3])
+  }
+
+  @Test
   fun retainedOpticalRegionReadsNewSourceDisplayLists() {
     val renderer = HardwareRenderer()
     val source = RenderNode("Test live source")
@@ -200,6 +215,7 @@ class GlassShaderTest {
     blurRadius: Float = 0f,
     outputClip: Rect? = null,
     translucent: Boolean = false,
+    coatingProgress: Float = 0f,
   ): List<List<Int>> {
     val size = 96
     val renderer = HardwareRenderer()
@@ -236,6 +252,7 @@ class GlassShaderTest {
         val transforms = FloatArray(32)
         transforms[0] = 1f
         transforms[4] = 1f
+        shader.setFloatUniform("coatingProgress", coatingProgress)
         shader.setIntUniform("shapeCount", if (magnification > 0f) 1 else 2)
         shader.setFloatUniform("shapeRect", rects)
         shader.setFloatUniform("shapeRadii", FloatArray(32) { 16f })
@@ -243,7 +260,7 @@ class GlassShaderTest {
         shader.setFloatUniform("mergeRadius", merge)
         shader.setFloatUniform("optics", 0f, strength, 12f, 6f)
         shader.setFloatUniform("colorControls", 1f, 1f, 1f, 0f)
-        if (translucent) {
+        if (translucent || coatingProgress>0f) {
           shader.setFloatUniform("lighting", 0.6f, 0f, 6f, 0.6f)
         } else {
           shader.setFloatUniform("lighting", 0f, 0f, 0f, 0f)

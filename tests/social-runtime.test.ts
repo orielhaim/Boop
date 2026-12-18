@@ -11,6 +11,7 @@ test("a brief disable retires the old Social generation before reactivation", as
   let generation = 0;
   const runtime = createSocialRuntime({
     account,
+    canRetainPresentation: () => false,
     enabled: () => enabled,
     authorized: () => enabled,
     relays: () => [],
@@ -59,6 +60,7 @@ test("a brief background transition revokes and restores the same Social session
   const events: string[] = [];
   const runtime = createSocialRuntime({
     account,
+    canRetainPresentation: () => true,
     enabled: () => true,
     authorized: () => foreground,
     relays: () => [],
@@ -79,8 +81,15 @@ test("a brief background transition revokes and restores the same Social session
     },
   });
   await runtime.sync();
+  const handle = runtime.getState().session;
+  if (!handle) throw new Error("Expected an authorized Social session");
   foreground = false;
   const suspending = runtime.sync();
+  expect(runtime.getState()).toEqual({
+    status: "paused",
+    session: null,
+    presentation: handle,
+  });
   foreground = true;
   const resuming = runtime.sync();
   await Promise.all([suspending, resuming]);
@@ -91,13 +100,15 @@ test("a brief background transition revokes and restores the same Social session
     "authorize:false",
     "authorize:true",
   ]);
-  expect(runtime.getState().status).toBe("active");
+  expect(runtime.getState()).toEqual({ status: "active", session: handle });
+  expect(runtime.getState().session).toBe(handle);
 });
 
 test("queued enabled syncs do not revoke a live feed window", async () => {
   const events: string[] = [];
   const runtime = createSocialRuntime({
     account,
+    canRetainPresentation: () => false,
     enabled: () => true,
     authorized: () => true,
     relays: () => [],
@@ -121,3 +132,41 @@ test("queued enabled syncs do not revoke a live feed window", async () => {
     session: { account, generation: "7" },
   });
 });
+
+for (const reason of ["lock", "disable", "stop"]) {
+  test(
+    "a paused Social presentation is cleared immediately on " + reason,
+    async () => {
+      let enabled = true,
+        foreground = true,
+        unlocked = true;
+      const runtime = createSocialRuntime({
+        account,
+        enabled: () => enabled,
+        authorized: () => foreground && unlocked,
+        canRetainPresentation: () => !foreground && unlocked,
+        relays: () => [],
+        bridge: {
+          async activate() {
+            return { account, generation: "1" };
+          },
+          async configure() {},
+          async authorize() {},
+          async retire() {},
+        },
+      });
+      await runtime.sync();
+      foreground = false;
+      await runtime.sync();
+      await runtime.sync();
+      expect(runtime.getState().status).toBe("paused");
+      if (reason === "lock") unlocked = false;
+      if (reason === "disable") enabled = false;
+      const work = reason === "stop" ? runtime.stop() : runtime.sync();
+      expect(runtime.getState()).toEqual({ session: null, status: "inactive" });
+      await work;
+      expect(runtime.getState()).toEqual({ session: null, status: "inactive" });
+      await runtime.stop();
+    },
+  );
+}

@@ -38,7 +38,7 @@ export function ScreenHeader({
       <Ink
         kind="heading"
         accessibilityRole="header"
-        numberOfLines={1}
+        numberOfLines={2}
         style={styles.title}
       >
         {title}
@@ -50,7 +50,7 @@ export function ScreenHeader({
 
 const styles = StyleSheet.create({
   row: {
-    minHeight: 52,
+    minHeight: 56,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: space.lg,
@@ -58,5 +58,5 @@ const styles = StyleSheet.create({
   },
   side: { flex: 1, minWidth: backButtonSize, alignItems: "flex-start" },
   trailing: { alignItems: "flex-end" },
-  title: { flexShrink: 1, textAlign: "center" },
+  title: { flexShrink: 1, textAlign: "center", paddingVertical: space.xs },
 });

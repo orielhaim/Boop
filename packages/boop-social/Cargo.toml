@@ -3,7 +3,7 @@ name = "boop-social"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "An offline-first Rust SDK for public Nostr social apps"
+description = "An offline-first Rust SDK for Nostr social apps"
 license = "Apache-2.0"
 readme = "README.md"
 publish = false
@@ -31,7 +31,7 @@ futures = "0.3.31"
 ipnet = "2.12"
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 linkify = "0.12"
-nostr = { version = "=0.45.8", features = ["os-rng"] }
+nostr = { version = "=0.45.8", features = ["os-rng", "nip59"] }
 nostr-blossom = { version = "=0.45.2", git = "https://github.com/orielhaim/nostr.git", rev = "bf5fb7b400d5bd88d03b344392a96cdcaf4b7de3" }
 nostr-sdk = "=0.45.7"
 nostr-gossip = "=0.45.1"
@@ -47,9 +47,10 @@ reqwest = { version = "0.12.28", default-features = false, features = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 nostrdb = { version = "=0.10.0", git = "https://github.com/orielhaim/nostrdb-rs.git", rev = "edb2835eb6f2ab3a609000007b730f4cbfee7983" }
-rusqlite = { version = "=0.43.0", default-features = false, features = [
+rusqlite = { version = "=0.44.0", default-features = false, features = [
   "bundled-sqlcipher-vendored-openssl",
   "cache",
+  "jiff",
 ] }
 thiserror = "2.0"
 tokio = { version = "1.48", features = [
@@ -77,7 +78,6 @@ url = "2.5"
 zeroize = "1.8"
 
 [dev-dependencies]
-nostr = { version = "=0.45.8", features = ["nip44"] }
 nostr-sdk = { version = "=0.45.7", features = ["local-relay"] }
 rstest = { version = "0.29.0", default-features = false }
 tokio = { version = "1.48", features = ["test-util"] }

@@ -67,9 +67,9 @@ impl TestSigner {
 
 #[async_trait::async_trait]
 impl HostSigner for TestSigner {
-    async fn transform_private_list(
+    async fn transform_cipher(
         &self,
-        _request: boop_social::PrivateListCipher,
+        _request: boop_social::CipherRequest,
     ) -> Result<String, HostError> {
         Err(HostError::IdentityUnavailable)
     }

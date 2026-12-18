@@ -48,6 +48,9 @@ enum BrowseRequest {
     Reference {
         target: ContentTarget,
     },
+    PrivateReplyContext {
+        target: crate::PrivateReplyTarget,
+    },
     HiddenPost {
         event_id: String,
     },
@@ -141,6 +144,12 @@ impl SocialSession {
                     },
                     cancellation,
                 )
+                .await?,
+            ),
+            BrowseRequest::PrivateReplyContext { target } => write(
+                self.cached_moderated_read(cancellation, move |read| {
+                    crate::private_replies::reply_context(&read, &target)
+                })
                 .await?,
             ),
             BrowseRequest::Reference { target } => {

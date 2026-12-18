@@ -14,7 +14,8 @@ import { DirectionalTabs } from "@/components/navigation/directional-tabs";
 import { dockPhysicalOrder } from "@/components/navigation/dock-geometry";
 import {
   resolveTabPressTarget,
-  tabActionMotion,
+  tabActionVisibility,
+  nextPrimaryTab,
   type TabFrame,
 } from "@/components/navigation/tab-travel";
 import { TabFabVisibility } from "@/components/navigation/tab-fab-visibility";
@@ -28,11 +29,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { StyleSheet, View } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
-import Animated, {
-  useAnimatedStyle,
-  useDerivedValue,
-  useSharedValue,
-} from "react-native-reanimated";
+import { useDerivedValue, useSharedValue } from "react-native-reanimated";
 import { useScreenAnimation } from "react-native-screen-transitions";
 import { scheduleOnUI } from "react-native-worklets";
 import { Icon, tapFeedback } from "@/components/ui/kit";
@@ -76,7 +73,9 @@ function DockNavigator() {
   const { pageIntent } = dockMotion;
   const focused = useIsFocused();
   const bottomOffset = useTabBarBottomOffset();
-  const keyboardVisible = useKeyboardState((state) => state.isVisible);
+  const keyboardVisible = useKeyboardState(
+    (state) => focused && state.isVisible,
+  );
   const { t, i18n } = useTranslation(namespaces);
   const direction = directionFor(resolveLanguage(i18n.resolvedLanguage));
   const { colors, reduceMotion, theme } = useTheme();
@@ -91,6 +90,12 @@ function DockNavigator() {
   const chatsEnabled = layout.primary.includes("chats");
   const showIdentitySheet = useIdentitySheet();
   const [chatsVisible, setChatsVisible] = useState(true);
+  const [peopleVisible, setPeopleVisible] = useState(false);
+  const [callsVisible, setCallsVisible] = useState(false);
+  const fabVisibility = useMemo(
+    () => ({ setChatsVisible, setCallsVisible, setPeopleVisible }),
+    [],
+  );
   const { inbox, inboxEmpty } = useMarmotChatLists();
   const chatsCanShowFab =
     chatsVisible && Boolean(inbox.snapshot) && !inboxEmpty;
@@ -200,6 +205,26 @@ function DockNavigator() {
   const active = activeRoute?.name;
   const tabFrame = useSharedValue<TabFrame>({ to: active, sign: 1 });
   const tabProgress = useSharedValue(1);
+  // The router commits late in a slide. The backdrop follows the pages,
+  // including an interrupted swipe back to the outgoing tab.
+  const socialPresence = useDerivedValue(() =>
+    tabActionVisibility(tabFrame.get(), tabProgress.get(), ["social"]),
+  );
+  const prepare = nextPrimaryTab(state);
+  useEffect(() => {
+    if (!focused || !prepare || !active || active === "index") return;
+    const idle = requestIdleCallback(() => {
+      const current = navigation.getState();
+      if (!navigation.isFocused() || nextPrimaryTab(current) !== prepare)
+        return;
+      navigation.dispatch({
+        type: "PRELOAD",
+        target: current.key,
+        payload: { name: prepare },
+      });
+    });
+    return () => cancelIdleCallback(idle);
+  }, [active, focused, navigation, prepare]);
   const stackAnimation = useScreenAnimation();
   const settingsCovered = useDerivedValue(() => {
     const next = stackAnimation.get()?.next;
@@ -210,8 +235,7 @@ function DockNavigator() {
 
   useLayoutEffect(() => {
     if (!focused || active !== "index") return;
-    // Replace the launch route within this navigator so the stack keeps
-    // exactly one mounted tab scene.
+    // Replace the launch route without adding a second tab navigator.
     navigation.dispatchSync({
       type: "REPLACE",
       payload: {
@@ -249,12 +273,32 @@ function DockNavigator() {
     });
   }, [layout.callsInsidePeople, navigation, state]);
 
+  const commitTab = useCallback(
+    (name: string) => {
+      const intent = pageIntent.get();
+      if (!intent?.confirmed || intent.name !== name || !navigation.isFocused())
+        return;
+      const current = navigation.getState();
+      if (
+        !current.routeNames.includes(name) ||
+        current.routes[current.index]?.name === name
+      )
+        return;
+      navigation.dispatchSync({
+        type: "JUMP_TO",
+        payload: { name },
+        target: current.key,
+      });
+    },
+    [navigation, pageIntent],
+  );
+
   const selectTab = useCallback(
     (name: string) => {
       function cancelSelection() {
         scheduleOnUI(() => {
           "worklet";
-          if (pageIntent.get() !== name) return;
+          if (pageIntent.get()?.name !== name) return;
           pageIntent.set(undefined);
           animateDockSelection(
             dockMotion,
@@ -285,12 +329,12 @@ function DockNavigator() {
         canPreventDefault: true,
       });
       if (event.defaultPrevented || target.selected) return cancelSelection();
-      navigation.dispatchSync({
-        type: "JUMP_TO",
-        payload: { name },
-        target: current.key,
-      });
       tapFeedback();
+      scheduleOnUI(() => {
+        "worklet";
+        if (pageIntent.get()?.name === name)
+          pageIntent.set({ name, confirmed: true });
+      });
     },
     [dockMotion, features, navigation, order, pageIntent, reduceMotion],
   );
@@ -318,6 +362,7 @@ function DockNavigator() {
       socialChild={layout.social ? tab("social") : undefined}
       socialPlacement={layout.socialPlacement}
       socialActive={active === "social"}
+      socialPresence={socialPresence}
       primaryLabel={t("navigation:showPrimaryTabs")}
       bottomOffset={bottomOffset}
       hidden={focused && keyboardVisible}
@@ -345,72 +390,73 @@ function DockNavigator() {
       {primary.map(tab)}
     </ExpandableDock>
   );
-  const params = activeRoute?.params;
+  const params = state.routes.find((item) => item.name === "people")?.params;
+  const peopleCalls = !!(
+    layout.callsInsidePeople &&
+    params &&
+    "section" in params &&
+    params.section === "calls"
+  );
   const callsActive =
     (active === "calls" && layout.primary.includes("calls")) ||
-    (active === "people" &&
-      layout.callsInsidePeople &&
-      params &&
-      "section" in params &&
-      params.section === "calls");
+    (active === "people" && peopleCalls);
   const socialActive = active === "social" && layout.social === "social";
   const socialTermsAccepted = useSocialTermsAccepted();
   const fabTabs = useMemo(
     () => [
-      ...layout.primary.filter((name) => name !== "chats" || chatsCanShowFab),
+      ...layout.primary.filter((name) =>
+        name === "chats"
+          ? chatsCanShowFab
+          : name === "people" && !peopleCalls
+            ? peopleVisible
+            : callsVisible,
+      ),
       ...(layout.social && socialTermsAccepted ? [layout.social] : []),
     ],
-    [chatsCanShowFab, layout.primary, layout.social, socialTermsAccepted],
+    [
+      chatsCanShowFab,
+      layout.primary,
+      layout.social,
+      socialTermsAccepted,
+      peopleCalls,
+      peopleVisible,
+      callsVisible,
+    ],
   );
   const hideFabForKeyboard = focused && keyboardVisible;
   const fabInteractive =
     focused && !hideFabForKeyboard && fabTabs.some((name) => name === active);
-  const fabMotion = useAnimatedStyle(() => {
-    const tab = tabActionMotion(tabFrame.get(), tabProgress.get(), fabTabs);
+  const fabPresence = useDerivedValue(() => {
+    const tab = tabActionVisibility(tabFrame.get(), tabProgress.get(), fabTabs);
     const cover = Math.max(
       0,
       Math.min(1, stackAnimation.get()?.next?.progress ?? 0),
     );
-    return {
-      opacity: hideFabForKeyboard ? 0 : tab.opacity * (1 - cover),
-      transform: [{ translateX: `${tab.x}%` }],
-    };
+    return hideFabForKeyboard ? 0 : tab * (1 - cover);
   });
   const actionColor = colors.outgoingInk;
-  const scanAction = {
-    label: t("contacts:scanQr"),
-    icon: <Icon name="qr" color={actionColor} />,
-    onSelect: () =>
-      router.push(
-        callsActive
-          ? { pathname: "/scan", params: { action: "call" } }
-          : "/scan",
-      ),
-  };
-  const fabProps =
-    active === "people" || callsActive
+  const fabProps = callsActive
+    ? {
+        mode: "action" as const,
+        label: t("calls:newCall"),
+        onPress: () => showIdentitySheet("newCall"),
+      }
+    : active === "people"
       ? {
           mode: "menu" as const,
-          label: callsActive
-            ? t("calls:newCall")
-            : t("contacts:contactActions"),
-          actions: callsActive
-            ? [
-                scanAction,
-                {
-                  label: t("calls:enterId"),
-                  icon: <Icon name="keyboard" color={actionColor} />,
-                  onSelect: () => router.push("/dial-address"),
-                },
-              ]
-            : [
-                {
-                  label: t("navigation:addContact"),
-                  icon: <Icon name="addPerson" color={actionColor} />,
-                  onSelect: () => router.push("/add-contact"),
-                },
-                scanAction,
-              ],
+          label: t("contacts:contactActions"),
+          actions: [
+            {
+              label: t("navigation:addContact"),
+              icon: <Icon name="addPerson" color={actionColor} />,
+              onSelect: () => showIdentitySheet("addContact"),
+            },
+            {
+              label: t("contacts:scanQr"),
+              icon: <Icon name="qr" color={actionColor} />,
+              onSelect: () => showIdentitySheet("scan"),
+            },
+          ],
         }
       : socialActive
         ? {
@@ -429,15 +475,15 @@ function DockNavigator() {
       <TabBarInsetProvider bottomOffset={keyboardVisible ? null : bottomOffset}>
         <View style={styles.navigator}>
           <NavigationContent>
-            <TabFabVisibility.Provider value={{ setChatsVisible }}>
+            <TabFabVisibility.Provider value={fabVisibility}>
               <GlassBackdropTarget>
                 <DirectionalTabs
                   active={active}
+                  onHandoff={commitTab}
                   focused={focused}
                   frame={tabFrame}
                   progress={tabProgress}
                   order={order}
-                  warmRoutes={order}
                   style={{ direction }}
                   reduceMotion={reduceMotion}
                 />
@@ -448,24 +494,25 @@ function DockNavigator() {
               pointerEvents="box-none"
               style={StyleSheet.absoluteFill}
             >
-              <Animated.View
+              <View
                 pointerEvents={fabInteractive ? "box-none" : "none"}
                 accessibilityElementsHidden={!fabInteractive}
                 importantForAccessibility={
                   fabInteractive ? "auto" : "no-hide-descendants"
                 }
-                style={[styles.fabContent, fabMotion]}
+                style={styles.fabContent}
               >
                 <MorphFab
                   {...fabProps}
                   interactive={fabInteractive}
+                  presence={fabPresence}
                   closeLabel={t("common:close")}
                   rtl={direction === "rtl"}
                   trigger={
                     <Icon name="add" size={29} color={colors.outgoingInk} />
                   }
                 />
-              </Animated.View>
+              </View>
             </ScreenInsets>
             {dock}
           </NavigationContent>

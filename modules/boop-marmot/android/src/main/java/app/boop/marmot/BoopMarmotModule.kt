@@ -30,6 +30,7 @@ import app.boop.social.ffi.SocialWindow
 import app.boop.social.ffi.SocialCancellation
 import app.boop.social.ffi.RelayConfig
 import app.boop.social.ffi.relayCheckHealth
+import app.boop.social.ffi.ReplyOrder
 import app.boop.social.ffi.WindowActivity
 import app.boop.social.ffi.WindowRevision
 import app.boop.social.ffi.PublicMediaDownload
@@ -286,6 +287,19 @@ class BoopMarmotModule : Module() {
           "previous" -> mapOf("revision" to socialRevision(window.loadPrevious(revision)), "target" to null)
           "refresh" -> mapOf("revision" to socialRevision(window.refresh(revision)), "target" to null)
           "anchor" -> mapOf("revision" to socialRevision(window.setAnchor(revision, target ?: throw problem("SocialInvalidArgument"))), "target" to null)
+          "order_replies" -> {
+            val order = when (target) {
+              "newest" -> ReplyOrder.NEWEST
+              "popular" -> ReplyOrder.POPULAR
+              "private" -> ReplyOrder.PRIVATE
+              else -> throw problem("SocialInvalidArgument")
+            }
+            mapOf("revision" to socialRevision(window.orderReplies(revision, order)), "target" to null)
+          }
+          "private_older", "private_newer" -> {
+            val next = window.pagePrivateReplies(revision, target ?: throw problem("SocialInvalidArgument"), command == "private_older")
+            mapOf("revision" to socialRevision(next), "target" to null)
+          }
           "reveal" -> {
             val result = window.revealReply(revision, target ?: throw problem("SocialInvalidArgument"))
             mapOf("revision" to socialRevision(result.revision), "target" to result.target)
@@ -2290,8 +2304,14 @@ class BoopMarmotModule : Module() {
         signWithMdk = { key, event ->
           withSignerLease(key) { kit -> kit.signNostrEvent(key, event) }
         },
-        cipherWithMdk = { key, payload, encrypt ->
-          withSignerLease(key) { kit -> kit.nostrCipher(key, key, payload, encrypt || !payload.contains("?iv="), encrypt) }
+        cipherWithMdk = { request ->
+          withSignerLease(request.account) { kit ->
+            try {
+              kit.nostrCipher(request.account, request.peer, request.payload, request.nip44, request.encrypt)
+            } catch (_: MarmotKitException.InvalidIdentity) {
+              throw HostException.SigningFailed()
+            }
+          }
         },
         readBlockList = { key -> readSocialModeration(key, null) },
         waitForBlockListChange = ::readSocialModeration,

@@ -141,9 +141,10 @@ const preview = z.object({
   excerpt: optionalText,
   visibility,
 });
-const reference = z.object({ target, preview: preview.nullable() });
-const cachedReference = reference.extend({
-  preview_attachment: attachment.nullable(),
+const reference = z.object({
+  target,
+  preview: preview.nullable(),
+  preview_attachment: attachment.optional(),
 });
 export const reactionLabelSchema = z.object({ text, emoji_url: optionalText });
 const reaction = reactionLabelSchema;
@@ -168,6 +169,40 @@ const poll = z.object({
   ),
   scan_limited: z.boolean(),
 });
+export const publicationStateSchema = z.enum([
+  "queued",
+  "signing",
+  "signed",
+  "publishing",
+  "acknowledged",
+  "partially_replicated",
+  "replicated",
+  "retry_pending",
+  "rejected",
+  "possibly_published",
+  "cancelled",
+]);
+export const privateReplyTargetSchema = z.strictObject({
+  post_id: hexId,
+  parent_id: hexId.nullable(),
+});
+const privateReply = z.object({
+  id: hexId,
+  target: privateReplyTargetSchema,
+  author: hexId,
+  author_name: optionalText,
+  peer: hexId,
+  peer_name: optionalText,
+  created_at: count,
+  text,
+  parent_excerpt: optionalText,
+  older: z.boolean(),
+  newer: z.boolean(),
+  delivery: publicationStateSchema.nullable(),
+});
+export type PrivateReplyTarget = z.infer<typeof privateReplyTargetSchema>;
+export type PrivateReply = z.infer<typeof privateReply>;
+
 const post = z.object({
   id: hexId,
   coordinate: optionalText,
@@ -181,7 +216,7 @@ const post = z.object({
   attachments: z.array(attachment),
   mentions: z.array(profile),
   references: z.array(reference),
-  reply_to: target.nullable(),
+  reply_to: reference.nullable(),
   thread_root: target.nullable(),
   quote: reference.nullable(),
   repost: reference.nullable(),
@@ -194,29 +229,28 @@ const post = z.object({
     muted: z.boolean(),
     social_distance: count.nullable(),
   }),
-  publication: z
-    .enum([
-      "queued",
-      "signing",
-      "signed",
-      "publishing",
-      "acknowledged",
-      "partially_replicated",
-      "replicated",
-      "retry_pending",
-      "rejected",
-      "possibly_published",
-      "cancelled",
-    ])
-    .nullable(),
+  publication: publicationStateSchema.nullable(),
   visibility,
 });
+const replyOrder = z.enum(["newest", "popular", "private"]);
+export type ReplyOrder = z.infer<typeof replyOrder>;
+const outgoingReply = z.object({
+  id: hexId,
+  post_id: hexId,
+  text,
+  created_at: unsignedMetadata,
+  failed: z.boolean(),
+});
+export type OutgoingReply = z.infer<typeof outgoingReply>;
 const thread = z.object({
+  outgoing_replies: z.array(outgoingReply),
+  order: replyOrder,
   focus: target,
   focus_id: hexId.nullable(),
   root: target,
   root_id: hexId.nullable(),
   ancestors: z.array(hexId),
+  private_replies: z.array(privateReply),
   replies: z.array(
     z.object({
       post_id: hexId,
@@ -299,7 +333,6 @@ export type SocialProfile = z.infer<typeof profile>;
 export type SocialAttachment = z.infer<typeof attachment>;
 export type SocialDocument = z.infer<typeof document>;
 export type SocialContentReference = z.infer<typeof reference>;
-export type SocialCachedReference = z.infer<typeof cachedReference>;
 export type SocialSnapshot = z.infer<typeof snapshotSchema>;
 export type SocialUpdate = z.infer<typeof updateSchema>;
 export type SocialRevision = z.infer<typeof revisionSchema>;
@@ -356,8 +389,15 @@ export const browseResults = {
     }),
     relay_coverage: z.array(relayCoverage),
   }),
-  reference: cachedReference,
-  hidden_post: cachedReference,
+  reference,
+  private_reply_context: z.object({
+    id: hexId,
+    author: z.object({ public_key: hexId, name: optionalText }),
+    recipient: z.object({ public_key: hexId, name: optionalText }),
+    excerpt: text,
+    expires_at: count.nullable(),
+  }),
+  hidden_post: reference,
   muted_accounts: z.array(profile),
   connections: z.object({
     public_keys: z.array(hexId),
@@ -441,6 +481,7 @@ type BrowseInputs = {
   hidden_post: { event_id: string };
   muted_accounts: { public_keys: string[] };
   reference: { target: z.input<typeof target> };
+  private_reply_context: { target: PrivateReplyTarget };
   connections: {
     public_key: string;
     direction: SocialConnectionDirection;

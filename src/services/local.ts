@@ -328,6 +328,11 @@ async function start() {
       account: account.key,
       enabled: socialEnabled,
       authorized: socialAuthorized,
+      canRetainPresentation: () =>
+        socialTerms.getState() &&
+        !lock.getState().locked &&
+        AppState.currentState !== "active" &&
+        accountRelays.snapshot().lists !== undefined,
       relays: () => socialRelayConfiguration(accountRelays.snapshot().eligible),
       bridge: {
         activate: activateSocial,

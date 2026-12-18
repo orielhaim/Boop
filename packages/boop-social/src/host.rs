@@ -16,12 +16,16 @@ pub enum SigningPurpose {
     PublicList,
     PublicReport,
     PublicLikeWithdrawal,
+    PrivateSeal,
+    PrivateInboxAuth,
 }
 
 #[derive(uniffi::Record)]
-pub struct PrivateListCipher {
+pub struct CipherRequest {
     pub account: String,
     pub generation: u64,
+    pub peer: String,
+    pub nip44: bool,
     pub encrypt: bool,
     pub payload: String,
 }
@@ -71,8 +75,7 @@ pub trait HostSigner: Send + Sync {
         kind: IdentityKind,
     ) -> Result<HostIdentityState, HostError>;
     async fn mutate_identity(&self, request: HostIdentityRequest) -> Result<(), HostError>;
-    async fn transform_private_list(&self, request: PrivateListCipher)
-    -> Result<String, HostError>;
+    async fn transform_cipher(&self, request: CipherRequest) -> Result<String, HostError>;
     async fn block_list(
         &self,
         account: String,
@@ -116,12 +119,25 @@ impl AccountSigner {
         encrypt: bool,
         payload: String,
     ) -> Result<String, SocialError> {
+        let nip44 = encrypt || !payload.contains("?iv=");
+        self.cipher(self.account, nip44, encrypt, payload).await
+    }
+
+    pub(crate) async fn cipher(
+        &self,
+        peer: PublicKey,
+        nip44: bool,
+        encrypt: bool,
+        payload: String,
+    ) -> Result<String, SocialError> {
         self.authorize().await?;
         let output = self
             .host
-            .transform_private_list(PrivateListCipher {
+            .transform_cipher(CipherRequest {
                 account: self.account.to_hex(),
                 generation: self.generation,
+                peer: peer.to_hex(),
+                nip44,
                 encrypt,
                 payload,
             })
@@ -145,6 +161,35 @@ impl AccountSigner {
         event.ensure_id();
         self.sign_for(event, SigningPurpose::PublicMediaUpload)
             .await
+    }
+
+    pub(crate) async fn sign_inbox_auth(
+        &self,
+        url: nostr::prelude::RelayUrl,
+        challenge: &str,
+    ) -> Result<Event, SocialError> {
+        use nostr::prelude::{ClientAuthentication, FinalizeUnsignedEvent, IntoEventBuilder};
+        if challenge.is_empty() || challenge.len() > 1024 || challenge.chars().any(char::is_control)
+        {
+            return Err(SocialError::Unauthorized);
+        }
+        let mut event = ClientAuthentication::new(challenge, url)
+            .into_event_builder()
+            .finalize_unsigned(self.account);
+        event.ensure_id();
+        self.sign_for(event, SigningPurpose::PrivateInboxAuth).await
+    }
+
+    pub(crate) async fn sign_seal(&self, mut event: UnsignedEvent) -> Result<Event, SocialError> {
+        if event.kind != Kind::Seal
+            || event.pubkey != self.account
+            || !event.tags.is_empty()
+            || !crate::private_events::ciphertext(&event.content)
+        {
+            return Err(SocialError::Unauthorized);
+        }
+        event.ensure_id();
+        self.sign_for(event, SigningPurpose::PrivateSeal).await
     }
 
     async fn sign_for(

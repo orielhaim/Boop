@@ -2,14 +2,23 @@ import { router } from "expo-router";
 import { useMemo } from "react";
 import { Linking } from "react-native";
 import { useTranslation } from "react-i18next";
+import { socialWebURL } from "@/core/social/post-preview";
+import { useOpenReply } from "./reply";
 import { useDialog } from "@/components/ui/dialog";
-import { type SocialFeedSource, type SocialTarget } from "@/core/social/native";
+import { useLocal } from "@/services/local-context";
+import {
+  type SocialFeedSource,
+  type SocialTarget,
+  type SocialProfile,
+} from "@/core/social/native";
 
 const pathname = "/social-browse/[view]" as const;
 
 export function useSocialNavigation() {
   const { t } = useTranslation("social");
   const dialog = useDialog();
+  const reply = useOpenReply();
+  const { profiles, social } = useLocal();
 
   return useMemo(() => {
     function openFeed(source: SocialFeedSource, title: string) {
@@ -18,28 +27,46 @@ export function useSocialNavigation() {
         params: { view: "feed", source: JSON.stringify(source), title },
       });
     }
-    function onTarget(target: SocialTarget, reply?: string) {
+    function onTarget(target: SocialTarget) {
       router.push({
         pathname,
-        params: { view: "thread", target: JSON.stringify(target), reply },
+        params: { view: "thread", target: JSON.stringify(target) },
       });
     }
-    function compose(mode?: "reply" | "quote", target?: SocialTarget) {
+    function quote(target: SocialTarget) {
       router.push({
         pathname: "/social-compose",
-        params: mode && target ? { mode, target: JSON.stringify(target) } : {},
+        params: { mode: "quote", target: JSON.stringify(target) },
       });
     }
     return {
       openFeed,
       onTarget,
-      compose,
+      reply,
+      quote,
       publications: () => router.push("/social-compose/publications"),
-      onProfile: (key: string) =>
+      onProfile(key: string, author?: SocialProfile) {
+        // Reuse verified, already-visible text while the shared person screen
+        // refreshes its full profile. Never replace a contact's local override.
+        if (
+          author?.public_key === key &&
+          author.metadata_event_id &&
+          social.getState().session
+        ) {
+          profiles.presentVerified([
+            {
+              key,
+              name: author.name ?? undefined,
+              displayName: author.display_name ?? undefined,
+              about: author.about ?? undefined,
+            },
+          ]);
+        }
         router.push({
           pathname: "/person/[key]",
           params: { key, profileOrigin: "social" },
-        }),
+        });
+      },
       connections: (
         key: string,
         direction: "following" | "followers" | "shared",
@@ -55,32 +82,22 @@ export function useSocialNavigation() {
         router.push({ pathname, params: { view: "notifications" } }),
       library: () => router.push({ pathname, params: { view: "library" } }),
       openLink: (value: string) => {
-        try {
-          const url = new URL(value);
-          if (
-            !["https:", "http:"].includes(url.protocol) ||
-            !url.host ||
-            url.username ||
-            url.password
-          )
-            return;
-          void dialog.show({
-            title: t("openLink"),
-            message: url.host,
-            actions: [
-              { label: t("cancel"), tone: "cancel" },
-              {
-                label: t("openLink"),
-                onSelect: () => {
-                  void Linking.openURL(url.href).catch(() => {});
-                },
+        const url = socialWebURL(value);
+        if (!url) return;
+        void dialog.show({
+          title: t("openLink"),
+          message: url.host,
+          actions: [
+            { label: t("cancel"), tone: "cancel" },
+            {
+              label: t("openLink"),
+              onSelect: () => {
+                void Linking.openURL(url.href).catch(() => {});
               },
-            ],
-          });
-        } catch {
-          // Skip invalid URLs without giving them to the OS.
-        }
+            },
+          ],
+        });
       },
     };
-  }, [dialog, t]);
+  }, [dialog, profiles, social, reply, t]);
 }

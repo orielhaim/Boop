@@ -7,7 +7,7 @@ import {
   cachedSocialReference,
   openSocialThread,
   type SocialWindow,
-  type SocialCachedReference,
+  type SocialContentReference,
   type SocialTarget,
 } from "@/core/social/native";
 import { applySocialUpdate } from "@/core/social/projection";
@@ -52,7 +52,7 @@ function ObservedSocialReference({
   const navigation = useSocialNavigation();
   const [cached, setCached] = useState<{
     key: string;
-    reference: SocialCachedReference;
+    reference: SocialContentReference;
   }>();
   const [now, setNow] = useState(() => Date.now());
 

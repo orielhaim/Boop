@@ -22,6 +22,6 @@ export function useCallAddress() {
       return "calls:unavailable";
 
     submitted.current = true;
-    router.replace({ pathname: "/call/[key]", params: { key } });
+    router.push({ pathname: "/call/[key]", params: { key } });
   };
 }

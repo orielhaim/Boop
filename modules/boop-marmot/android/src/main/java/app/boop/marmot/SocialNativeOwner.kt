@@ -1,5 +1,6 @@
 package app.boop.marmot
 
+import app.boop.social.ffi.CipherRequest
 import app.boop.social.ffi.SocialEngine
 import app.boop.social.ffi.SocialOptions
 import app.boop.social.ffi.SocialSession
@@ -19,7 +20,7 @@ internal class SocialNativeOwner(
   private val storageRoot: String,
   private val accountEligible: suspend (String) -> Boolean,
   private val signWithMdk: suspend (String, String) -> String,
-  private val cipherWithMdk: suspend (String, String, Boolean) -> String,
+  private val cipherWithMdk: suspend (CipherRequest) -> String,
   private val readBlockList: suspend (String) -> HostModerationSnapshot,
   private val waitForBlockListChange: suspend (String, ULong) -> HostModerationSnapshot,
   private val postNotification: suspend (HostNotification, () -> Unit) -> Unit,

@@ -8,7 +8,7 @@ actor SocialHostSigner: HostSigner {
   private let eligible: @Sendable (String) async throws -> Bool
   private let signWithMdk: @Sendable (String, String) async throws -> String
   private let writeIdentity: @Sendable (HostIdentityRequest, SocialDispatchCheck) async throws -> Void
-  private let cipherWithMdk: @Sendable (String, String, Bool) async throws -> String
+  private let cipherWithMdk: @Sendable (CipherRequest) async throws -> String
   private let readBlockList: @Sendable (String) async throws -> HostModerationSnapshot
   private let waitForBlockListChange: @Sendable (String, UInt64) async throws -> HostModerationSnapshot
   private let readAuthoritativeIdentity: @Sendable (String, IdentityKind) async throws -> String?
@@ -22,7 +22,7 @@ actor SocialHostSigner: HostSigner {
     eligible: @escaping @Sendable (String) async throws -> Bool,
     signWithMdk: @escaping @Sendable (String, String) async throws -> String,
     writeIdentity: @escaping @Sendable (HostIdentityRequest, SocialDispatchCheck) async throws -> Void,
-    cipherWithMdk: @escaping @Sendable (String, String, Bool) async throws -> String,
+    cipherWithMdk: @escaping @Sendable (CipherRequest) async throws -> String,
     readBlockList: @escaping @Sendable (String) async throws -> HostModerationSnapshot,
     waitForBlockListChange: @escaping @Sendable (String, UInt64) async throws -> HostModerationSnapshot,
     readAuthoritativeIdentity: @escaping @Sendable (String, IdentityKind) async throws -> String?,
@@ -91,6 +91,15 @@ actor SocialHostSigner: HostSigner {
       throw HostError.Unauthorized
     }
     switch request.purpose {
+    case .privateInboxAuth where kind == 22242:
+      guard event["content"] as? String == "", let stamp = event["created_at"] as? Int,
+        abs(Double(stamp) - Date().timeIntervalSince1970) <= 60,
+        let tags = event["tags"] as? [[String]], tags.count == 2,
+        tags[0].count == 2, tags[0][0] == "challenge", (1...1024).contains(tags[0][1].utf8.count),
+        tags[1].count == 2, tags[1][0] == "relay", tags[1][1].hasPrefix("wss://")
+      else { throw HostError.Unauthorized }
+    case .privateSeal where kind == 13 && (event["tags"] as? [Any])?.isEmpty == true &&
+      (event["content"] as? String).map({ (132...32768).contains($0.utf8.count) && $0.hasPrefix("A") }) == true: break
     case .publicEvent where [1, 6, 7, 16, 20, 21, 22, 1018, 1068, 1111, 30023, 34235, 34236].contains(kind): break
     case .publicMediaUpload where kind == 24242 && permitsPublicMediaUpload(event): break
     case .publicList where [10001, 10003, 10015, 30000, 30003, 30004, 30005, 30006, 30007, 30015, 39089, 39092].contains(kind): break
@@ -118,11 +127,12 @@ actor SocialHostSigner: HostSigner {
     return signature
   }
 
-  func transformPrivateList(request: PrivateListCipher) async throws -> String {
+  func transformCipher(request: CipherRequest) async throws -> String {
     let check = try await authorization(account: request.account, generation: request.generation)
+    guard request.nip44 || (!request.encrypt && request.peer == account) else { throw HostError.Unauthorized }
     let transformed: String
     do {
-      transformed = try await cipherWithMdk(account, request.payload, request.encrypt)
+      transformed = try await cipherWithMdk(request)
     } catch is CancellationError {
       throw HostError.Cancelled
     } catch let error as HostError {
@@ -387,8 +397,8 @@ actor SocialNativeOwner {
         writeIdentity: { request, check in
           try await runtime.socialMutateIdentity(request, foreground: foreground, check: check)
         },
-        cipherWithMdk: { account, payload, encrypt in
-          try await runtime.socialCipher(account: account, payload: payload, encrypt: encrypt, foreground: foreground)
+        cipherWithMdk: { request in
+          try await runtime.socialCipher(request, foreground: foreground)
         },
         readBlockList: { account in
           try await runtime.socialBlockList(account: account, foreground: foreground)

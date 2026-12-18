@@ -19,11 +19,7 @@ import { AccessibilityInfo, Keyboard, Share, View } from "react-native";
 import Animated from "react-native-reanimated";
 import { StyleSheet } from "react-native-unistyles";
 import { AvatarPicker } from "@/components/avatars/picker";
-import {
-  GlassSheet,
-  GlassSheetContent,
-  GlassSheetTitle,
-} from "@/components/glassyui/glass-sheet";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import {
   useDismissProfile,
@@ -33,15 +29,14 @@ import { SharedMediaLibrary } from "@/components/shared-media/library";
 import { type ProfileTab } from "@/components/shared-media/profile-tabs";
 import { type ActionMenuProps } from "@/components/ui/action-menu";
 import { useDialog } from "@/components/ui/dialog";
+import { useContactRemoval } from "./contact-removal";
 import { Action, Empty, Ink, Screen } from "@/components/ui/kit";
-import { QuietState } from "@/components/ui/messenger-ui";
 import { useBlockAction } from "@/components/ui/privacy-actions";
 import { AuraLift } from "@/components/ui/organisms/aura-lift";
 import { useAvatar } from "@/core/avatars/use-avatar";
 import { parsePublicIdentity, toNpub } from "@/core/identity/keys";
 import {
   contactByKey,
-  removeContact,
   saveContact,
   updateContactPreferences,
 } from "@/db/queries";
@@ -123,6 +118,7 @@ function ProfileContent({
 }) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
+  const confirmRemoval = useContactRemoval();
   const {
     avatars,
     contacts,
@@ -536,19 +532,7 @@ function ProfileContent({
         image: "person.crop.circle.badge.minus",
         title: t("messenger:removePerson"),
         attributes: { destructive: true },
-        run: () =>
-          void dialog.show({
-            title: t("messenger:removePerson"),
-            dismissible: false,
-            actions: [
-              { label: t("common:cancel"), tone: "cancel" },
-              {
-                label: t("messenger:removePerson"),
-                tone: "danger",
-                onSelect: () => write(() => removeContact(db, publicKey)),
-              },
-            ],
-          }),
+        run: () => confirmRemoval(publicKey, name),
       });
     }
   }
@@ -565,7 +549,7 @@ function ProfileContent({
   if (hasSocialTab)
     tabs.push({ key: "posts", label: t("social:profilePosts") });
   if (hasMediaTab)
-    tabs.push({ key: "media", label: t("messages:marmot.shortcutMedia") });
+    tabs.push({ key: "media", label: t("messages:sharedMedia.title") });
   tabs.push({ key: "groups", label: t("contacts:groupsTab") });
 
   const command = (
@@ -741,7 +725,11 @@ function ProfileContent({
                   <PersonGroups publicKey={publicKey} active={showingGroups} />
                 )}
                 {showingGroups && (!chatsEnabled || restricted) && (
-                  <QuietState icon="people" title={t("common:unavailable")} />
+                  <Empty
+                    compact
+                    icon="people"
+                    title={t("common:unavailable")}
+                  />
                 )}
               </View>
             </Animated.ScrollView>
@@ -783,6 +771,7 @@ function ProfileContent({
       </SocialFollowScope>
       {contactEdit?.kind !== "saved" && (
         <GlassSheet
+          title={t("contacts:changeNickname")}
           open={
             focused &&
             lockState.active &&
@@ -794,38 +783,36 @@ function ProfileContent({
             if (!open) setContactEdit(undefined);
           }}
         >
-          <GlassSheetContent>
-            {contactEditor && (
-              <>
-                <GlassSheetTitle>
-                  {t("contacts:changeNickname")}
-                </GlassSheetTitle>
-                <GlassInput
-                  label={t("contacts:nickname")}
-                  value={contactEditor.name}
-                  onChangeText={(name) => {
-                    setContactEdit({ ...contactEditor, name });
-                    setContactEditorError(false);
-                  }}
-                  maxLength={128}
-                />
-                {contactEditorError && (
-                  <Ink
-                    accessibilityRole="alert"
-                    accessibilityLiveRegion="polite"
-                  >
-                    {t("contacts:saveError")}
-                  </Ink>
-                )}
-                <Action
-                  size="lg"
-                  onPress={() => saveProfileContact(contactEditor)}
-                >
-                  {t("common:save")}
-                </Action>
-              </>
-            )}
-          </GlassSheetContent>
+          {contactEditor && (
+            <>
+              <GlassInput
+                label={t("contacts:nickname")}
+                autoFocus
+                returnKeyType="done"
+                onSubmitEditing={() => saveProfileContact(contactEditor)}
+                hint={
+                  contactEditorError
+                    ? t("contacts:saveError")
+                    : t("messenger:nicknameHelp")
+                }
+                invalid={contactEditorError}
+                value={contactEditor.name}
+                onChangeText={(name) => {
+                  setContactEdit({ ...contactEditor, name });
+                  setContactEditorError(false);
+                }}
+                maxLength={128}
+              />
+              <Action
+                size="lg"
+                variant="prominent"
+                style={{ alignSelf: "stretch" }}
+                onPress={() => saveProfileContact(contactEditor)}
+              >
+                {t("common:save")}
+              </Action>
+            </>
+          )}
         </GlassSheet>
       )}
       <ProfileIdentitySheet

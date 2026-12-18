@@ -19,6 +19,8 @@ mod notifications;
 mod personalization;
 mod polls;
 mod presentation;
+mod private_events;
+mod private_replies;
 mod protocol;
 mod publication;
 mod recommend;
@@ -49,7 +51,7 @@ pub use graph::{
     DiscoveryCandidate, DiscoveryCandidates, GraphConnections, GraphDirection, GraphRelationship,
 };
 pub use host::{
-    HostIdentityState, HostModerationSnapshot, HostMuteList, HostSigner, PrivateListCipher,
+    CipherRequest, HostIdentityState, HostModerationSnapshot, HostMuteList, HostSigner,
     SignEventRequest, SigningPurpose,
 };
 pub use identity::{
@@ -73,8 +75,11 @@ pub use presentation::{
     AuthorRelationship, ContentReference, ContentTarget, EngagementSummary, PostKind, PostPreview,
     PostView, PostVisibility, ProfileSummary, ReactionLabel, ReactionSummary,
 };
+pub use private_replies::{PrivateReply, PrivateReplyTarget};
 pub use protocol::{EventReference, PublicEventClass, PublicEventInfo};
-pub use publication::{Publication, PublicationState, RelayPublication, RelayPublicationState};
+pub use publication::{
+    OutgoingReply, Publication, PublicationState, RelayPublication, RelayPublicationState,
+};
 pub use relay::RequestPriority;
 pub use relay::{RelayConnectionStatus, RelayHealth, relay_check_health};
 pub use routing::RelayConfig;
@@ -86,7 +91,7 @@ pub use search::{
 pub use session::SocialSession;
 pub use settings::{DiscoverEngagement, DiscoverEngagementStatus};
 pub use sync::{Coverage, CoverageState, RelayReadCoverage, SyncQuery};
-pub use thread::{ThreadContext, ThreadReply, ThreadView};
+pub use thread::{ReplyOrder, ThreadContext, ThreadReply, ThreadView};
 pub use window::{
     PendingContent, SocialWindow, WindowActivity, WindowContinuation, WindowDelta, WindowInfo,
     WindowNavigation, WindowRevision, WindowSnapshot, WindowSync, WindowUpdate,

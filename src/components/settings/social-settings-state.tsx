@@ -185,7 +185,7 @@ export function SocialSettingsScreen({
   const { settings, failed, retry } = useSocialSettings();
   return (
     <SocialTermsGate>
-      <Screen navigationHeader={<ScreenHeader title={title} />}>
+      <Screen keyboardAware navigationHeader={<ScreenHeader title={title} />}>
         {settings ? (
           children
         ) : (

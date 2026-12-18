@@ -1,95 +1,103 @@
 import * as Clipboard from "expo-clipboard";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { View } from "react-native";
+import { ScrollView, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import {
-  GlassSheet,
-  GlassSheetContent,
-} from "@/components/glassyui/glass-sheet";
+  GlassTray,
+  GlassTrayScreen,
+  useGlassTray,
+} from "@/components/glassyui/glass-tray";
 import { Ink } from "@/components/ui/kit";
 import { CompactAction } from "@/components/ui/messenger-ui";
 import { AddressSheetContent } from "./address-sheet";
 
-export function ProfileIdentitySheet({
-  address,
-  nip05,
-  verified,
-  mode,
-  onChange,
-}: {
+type IdentityDetails = {
   address: string;
   nip05?: string | null;
   verified: boolean;
-  mode: "details" | "qr" | null;
-  onChange: (mode: "details" | "qr" | null) => void;
+};
+type Mode = "details" | "qr" | null;
+
+export function ProfileIdentitySheet({
+  mode,
+  onChange,
+  ...details
+}: IdentityDetails & {
+  mode: Mode;
+  onChange: (mode: Mode) => void;
 }) {
   const { t } = useTranslation("contacts");
+  return (
+    <GlassTray
+      open={mode !== null}
+      initialScreen={mode ?? "details"}
+      presentation="sheet"
+      onOpenChange={() => onChange(null)}
+    >
+      <GlassTrayScreen name="details" title={t("identityDetails")}>
+        <ProfileDetails {...details} />
+      </GlassTrayScreen>
+      <GlassTrayScreen name="qr" title={t("publicKeyLabel")}>
+        <ScrollView>
+          <AddressSheetContent address={details.address} showQr />
+        </ScrollView>
+      </GlassTrayScreen>
+    </GlassTray>
+  );
+}
+
+function ProfileDetails({ address, nip05, verified }: IdentityDetails) {
+  const { t } = useTranslation("contacts");
+  const { push } = useGlassTray();
   const [copied, setCopied] = useState<boolean>();
   return (
-    <GlassSheet
-      open={mode !== null}
-      onOpenChange={(open) => {
-        if (!open) {
-          onChange(null);
-          setCopied(undefined);
-        }
-      }}
-    >
-      <GlassSheetContent>
-        <AddressSheetContent
-          address={address}
-          title={mode === "qr" ? undefined : t("identityDetails")}
-          showQr={mode === "qr"}
-          onShowQr={() => onChange("qr")}
-          details={
-            mode !== "qr" && (
-              <>
-                {nip05 && (
-                  <View style={styles.section}>
-                    <View style={styles.identifierRow}>
-                      <View style={styles.identifier}>
-                        <Ink kind="label">{t("nip05Identifier")}</Ink>
-                        <Ink selectable style={styles.claim}>
-                          {nip05}
-                        </Ink>
-                      </View>
-                      <CompactAction
-                        icon="copy"
-                        iconOnly
-                        label={t("copyIdentifier")}
-                        onPress={() => {
-                          void Clipboard.setStringAsync(nip05)
-                            .then(setCopied)
-                            .catch(() => setCopied(false));
-                        }}
-                      />
-                    </View>
-                    <Ink kind="caption" muted>
-                      {t(
-                        verified
-                          ? "nip05VerifiedDetail"
-                          : "nip05UnverifiedDetail",
-                      )}
+    <ScrollView keyboardShouldPersistTaps="handled">
+      <AddressSheetContent
+        address={address}
+        showQr={false}
+        onShowQr={() => push("qr")}
+        details={
+          <>
+            {nip05 && (
+              <View style={styles.section}>
+                <View style={styles.identifierRow}>
+                  <View style={styles.identifier}>
+                    <Ink kind="label">{t("nip05Identifier")}</Ink>
+                    <Ink selectable style={styles.claim}>
+                      {nip05}
                     </Ink>
-                    {copied !== undefined && (
-                      <Ink kind="caption" accessibilityLiveRegion="polite">
-                        {t(
-                          copied ? "identifierCopied" : "identifierCopyFailed",
-                        )}
-                      </Ink>
-                    )}
                   </View>
-                )}
-                <Ink kind="label" style={styles.publicKey}>
-                  {t("publicKeyLabel")}
+                  <CompactAction
+                    icon="copy"
+                    iconOnly
+                    label={t("copyIdentifier")}
+                    onPress={() => {
+                      void Clipboard.setStringAsync(nip05)
+                        .then(setCopied)
+                        .catch(() => setCopied(false));
+                    }}
+                  />
+                </View>
+                <Ink kind="caption" muted>
+                  {t(
+                    verified ? "nip05VerifiedDetail" : "nip05UnverifiedDetail",
+                  )}
                 </Ink>
-              </>
-            )
-          }
-        />
-      </GlassSheetContent>
-    </GlassSheet>
+                {copied !== undefined && (
+                  <Ink kind="caption" accessibilityLiveRegion="polite">
+                    {t(copied ? "identifierCopied" : "identifierCopyFailed")}
+                  </Ink>
+                )}
+              </View>
+            )}
+            <Ink kind="label" style={styles.publicKey}>
+              {t("publicKeyLabel")}
+            </Ink>
+          </>
+        }
+      />
+    </ScrollView>
   );
 }
 

@@ -1,67 +1,92 @@
 import { File } from "expo-file-system";
-import { router, useLocalSearchParams, usePathname } from "expo-router";
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { router, useIsFocused, useLocalSearchParams } from "expo-router";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
+import { View } from "react-native";
+import { StyleSheet } from "react-native-unistyles";
+import { ScreenHeader } from "@/components/navigation/screen-header";
+import { Action, Empty, Screen } from "@/components/ui/kit";
+import { LoadingStatus } from "@/components/ui/loading-status";
 import { audioFile } from "@/core/audio/types";
+import { isIncomingMediaIntentUri } from "@/core/video/intent";
 import { openLocalVideo } from "@/core/video/open";
 import { videoFile } from "@/core/video/types";
 import { useLocal } from "@/services/local-context";
-import { useWindowDialog } from "@/components/ui/dialog";
+
+function leave() {
+  if (router.canGoBack()) router.back();
+  else router.replace("/");
+}
 
 export default function IncomingFileRoute() {
-  const dialog = useWindowDialog();
   const { uri: parameter } = useLocalSearchParams<{ uri?: string }>();
-  const uri = typeof parameter === "string" ? parameter : undefined;
-  const { lock } = useLocal();
-  const lockState = useSyncExternalStore(lock.subscribe, lock.getState);
-  const opened = useRef<string | undefined>(undefined);
-  const pendingVideo = useRef<
-    { uri: string; name?: string; type: string } | undefined
-  >(undefined);
-  const pathname = usePathname();
-  const { t } = useTranslation("video");
+  const uri =
+    typeof parameter === "string" && isIncomingMediaIntentUri(parameter)
+      ? parameter
+      : undefined;
+  const { lock, isCurrent } = useLocal();
+  const state = useSyncExternalStore(lock.subscribe, lock.getState);
+  const focused = useIsFocused();
+  const { t } = useTranslation(["video", "common"]);
+  const [failure, setFailure] = useState<string>();
+  const failed = !uri || failure === uri;
 
   useEffect(() => {
-    if (!uri || lockState.locked || !lockState.active || opened.current === uri)
-      return;
-    opened.current = uri;
-    try {
-      const file = new File(uri);
-      const type = file.type;
-      const name = file.name || undefined;
-      if (audioFile(name ?? "", type)) {
-        router.replace({
-          pathname: "/audio-player",
-          params: { incomingAudio: uri },
-        });
-        return;
+    if (!uri || failed || !focused || !state.active || state.locked) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function open(value: string) {
+      try {
+        const file = new File(value);
+        const type = file.type;
+        const name = file.name;
+        if (audioFile(name, type)) {
+          router.replace({
+            pathname: "/audio-player",
+            params: { incomingAudio: value },
+          });
+          return;
+        }
+        // Android already handed this file to Boop. Sending it back to the
+        // external player chooser here could reopen the same intent in a loop.
+        const opened =
+          videoFile(name, type) &&
+          (await openLocalVideo(value, name, type, {
+            signal,
+            openInBoop: true,
+          }));
+        if (signal.aborted || !isCurrent()) return;
+        if (!opened) setFailure(value);
+      } catch {
+        if (!signal.aborted && isCurrent()) setFailure(value);
       }
-      if (!videoFile(name ?? "", type)) {
-        void dialog.show({ title: t("settings.openFailed"), tone: "error" });
-        router.replace("/settings");
-        return;
-      }
-      pendingVideo.current = { uri, name, type };
-      router.replace("/settings");
-    } catch {
-      void dialog.show({ title: t("settings.openFailed"), tone: "error" });
-      router.replace("/settings");
     }
-  }, [dialog, lockState.active, lockState.locked, t, uri]);
+    void open(uri);
+    return () => controller.abort();
+  }, [failed, focused, isCurrent, state.active, state.locked, uri]);
 
-  useEffect(() => {
-    const pending = pendingVideo.current;
-    if (!pending || pathname !== "/settings") return;
-    pendingVideo.current = undefined;
-    void openLocalVideo(pending.uri, pending.name, pending.type)
-      .then((success) => {
-        if (!success)
-          void dialog.show({ title: t("settings.openFailed"), tone: "error" });
-      })
-      .catch(() =>
-        dialog.show({ title: t("settings.openFailed"), tone: "error" }),
-      );
-  }, [dialog, pathname, t]);
-
-  return null;
+  return (
+    <Screen
+      scroll={false}
+      navigationHeader={
+        <ScreenHeader title={t("viewer.title")} onBack={leave} />
+      }
+    >
+      <View style={styles.center}>
+        {failed ? (
+          <Empty icon="file" title={t("settings.openFailed")} detail="">
+            <Action onPress={uri ? () => setFailure(undefined) : leave}>
+              {t(uri ? "common:retry" : "common:back")}
+            </Action>
+          </Empty>
+        ) : (
+          <LoadingStatus label={t("viewer.loading")} />
+        )}
+      </View>
+    </Screen>
+  );
 }
+
+const styles = StyleSheet.create(({ space }) => ({
+  center: { flex: 1, padding: space.lg, justifyContent: "center" },
+}));

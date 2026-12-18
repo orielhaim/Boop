@@ -9,6 +9,8 @@ import {
   decimal,
   encodeTarget,
   hexId,
+  privateReplyTargetSchema,
+  publicationStateSchema,
   reactionLabelSchema,
   relayCoverage,
   targetSchema,
@@ -51,12 +53,17 @@ const content = z
   .union([
     z.object({ Post: z.object({ post }) }),
     z.object({ Reply: z.object({ post, parent: targetSchema }) }),
+    z.strictObject({
+      PrivateReply: z.strictObject({ text, target: privateReplyTargetSchema }),
+    }),
     z.object({ Quote: z.object({ post, target: targetSchema }) }),
     z.object({ Poll: z.object({ poll }) }),
     z.object({ Article: z.object({ article }) }),
   ])
   .transform((value) => {
     if ("Post" in value) return { kind: "post" as const, ...value.Post };
+    if ("PrivateReply" in value)
+      return { kind: "private_reply" as const, ...value.PrivateReply };
     if ("Reply" in value) return { kind: "reply" as const, ...value.Reply };
     if ("Quote" in value) return { kind: "quote" as const, ...value.Quote };
     if ("Poll" in value) return { kind: "poll" as const, ...value.Poll };
@@ -69,27 +76,24 @@ const draft = z.object({
   updated_at: integer,
   content,
 });
+const editorDraft = draft.omit({ content: true }).extend({
+  kind: z.enum(["post", "quote", "reply", "private_reply", "poll", "article"]),
+  preview: text,
+  attachments: integer,
+  published_event: hexId.nullable(),
+});
 const publication = z.object({
   token: text,
+  created_at: integer,
   event_id: hexId.nullable(),
-  state: z.enum([
-    "queued",
-    "signing",
-    "signed",
-    "publishing",
-    "acknowledged",
-    "partially_replicated",
-    "replicated",
-    "retry_pending",
-    "rejected",
-    "possibly_published",
-    "cancelled",
-  ]),
+  private_post_id: hexId.nullable(),
+  state: publicationStateSchema,
   cancelled: z.boolean(),
   local_cache_pending: z.boolean(),
   relays: z.array(
     z.object({
       url: text,
+      sender_copy: z.boolean(),
       state: z.enum([
         "pending",
         "publishing",
@@ -167,6 +171,7 @@ export const socialReportReasonSchema = z.enum([
 ]);
 
 export type SocialDraft = z.infer<typeof draft>;
+export type SocialDraftPreview = z.infer<typeof editorDraft>;
 export type SocialDraftContent = SocialDraft["content"];
 export type SocialPostAttachment = z.infer<typeof attachment>;
 export type SocialPublication = z.infer<typeof publication>;
@@ -228,7 +233,7 @@ const results = {
   }),
   set_notification_device_alerts: z.boolean(),
   retry_notification_delivery: z.null(),
-  drafts: z.array(draft),
+  drafts: z.array(editorDraft),
   read_draft: draft.nullable(),
   create_draft: draft,
   update_draft: draft,
@@ -319,6 +324,8 @@ function encodeContent(value: SocialDraftContent) {
   switch (value.kind) {
     case "post":
       return { Post: { post: value.post } };
+    case "private_reply":
+      return { PrivateReply: { target: value.target, text: value.text } };
     case "reply":
       return {
         Reply: { post: value.post, parent: encodeTarget(value.parent) },
@@ -361,10 +368,6 @@ function encode(request: Request) {
   if ("target" in request)
     return { ...request, target: encodeTarget(request.target) };
   return request;
-}
-
-export function draftPublicationToken({ id, revision }: DraftRevision) {
-  return `draft:${id}:${revision}`;
 }
 
 export function socialAction<Kind extends Request["kind"]>(

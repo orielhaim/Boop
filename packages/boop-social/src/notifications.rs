@@ -1311,18 +1311,16 @@ pub(crate) async fn observe_inbox(
 
 fn delivery_retry(db: &Connection, now: jiff::Timestamp) -> Result<Option<Duration>, SocialError> {
     let cutoff = crate::time::shift(now, -DELIVERY_AGE).as_second();
-    let next: Option<i64> = db
+    let next: Option<jiff::Timestamp> = db
         .query_row(
             "SELECT min(delivery_due) FROM social_notifications n
              WHERE read=0 AND delivered IN (0,4) AND created_at>=?1
              AND NOT EXISTS(SELECT 1 FROM social_notification_pending p WHERE p.event_id=n.event_id)",
             [cutoff],
-            |row| row.get(0),
+            |row|row.get(0),
         )
         .map_err(private_error)?;
-    Ok(next
-        .and_then(|next| crate::time::from_seconds(next as u64))
-        .map(|next| Duration::try_from(next - now).unwrap_or_default()))
+    Ok(next.map(|next| Duration::try_from(next - now).unwrap_or_default()))
 }
 
 async fn deliver_one(

@@ -9,11 +9,7 @@ import Animated, {
   ReduceMotion,
 } from "react-native-reanimated";
 import { useStore } from "zustand";
-import {
-  GlassSheet,
-  GlassSheetContent,
-  GlassSheetTitle,
-} from "@/components/glassyui/glass-sheet";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { Action, Avatar, Icon, Ink, Row, Search } from "@/components/ui/kit";
 import {
   callCapacity,
@@ -155,206 +151,197 @@ export function ConferenceSheet({
     (member) => member.camera?.watching,
   ).length;
   return (
-    <GlassSheet open={open} onOpenChange={setOpen}>
-      <GlassSheetContent>
-        <GlassSheetTitle>
-          {t(mode === "add" ? "calls:addParticipant" : "calls:participants")}
-        </GlassSheetTitle>
-        <ScrollView
-          keyboardShouldPersistTaps="handled"
-          style={styles.sheet}
-          contentContainerStyle={styles.sheetContent}
-        >
-          {mode === "add" ? (
-            <>
-              <Search
-                autoCapitalize="none"
-                value={query}
-                onChangeText={setQuery}
-                accessibilityLabel={t("calls:findParticipant")}
-                placeholder={t("calls:findParticipant")}
-              />
-              {occupied && (
-                <Ink kind="caption">
-                  {t(
-                    pending
-                      ? "calls:invitationInProgress"
-                      : "calls:conferenceFull",
-                  )}
-                </Ink>
-              )}
-              {!group && key && !peers.byKey.has(key) && !unavailable(key) && (
-                <Action variant="prominent" onPress={() => invite(key)}>
-                  {t("calls:inviteAddress")}
-                </Action>
-              )}
-              {found
-                .filter((key) => !unavailable(key) && !privacy.isBlocked(key))
-                .map((key) => (
-                  <DirectoryInvitee key={key} publicKey={key} invite={invite} />
-                ))}
-              {contacts.map((contact) => {
-                const joined = peers.members.some(
-                  (member) => member.key === contact.publicKey,
-                );
-                const sent = invitations.some(
-                  (item) =>
-                    item.key === contact.publicKey &&
-                    (item.phase === "inviting" ||
-                      item.phase === "ringing" ||
-                      item.phase === "connecting"),
-                );
-                return (
-                  <Row
-                    key={contact.publicKey}
-                    title={contact.name}
-                    detail={
-                      joined
-                        ? t("calls:inCall")
-                        : sent
-                          ? t("calls:inviting")
-                          : undefined
-                    }
-                    leading={
-                      <Avatar
-                        name={contact.name}
-                        publicKey={contact.publicKey}
-                      />
-                    }
-                    trailing={
-                      !unavailable(contact.publicKey) ? (
-                        <Icon name="add" />
-                      ) : undefined
-                    }
-                    onPress={
-                      unavailable(contact.publicKey)
-                        ? undefined
-                        : () => invite(contact.publicKey)
-                    }
-                  />
-                );
-              })}
-            </>
-          ) : (
-            <>
-              {peers.members.map((member) => (
-                <View key={member.key} style={styles.rosterRow}>
-                  <Row
-                    title={member.name}
-                    detail={
-                      member.muted ? t("calls:micMuted") : t("calls:inCall")
-                    }
-                    leading={
-                      <Avatar name={member.name} publicKey={member.key} />
-                    }
-                    onPress={() => {
-                      setOpen(false);
-                      router.push({
-                        pathname: "/person/[key]",
-                        params: { key: member.key },
-                      });
-                    }}
-                  />
-                  <View style={styles.actions}>
-                    <Action
-                      onPress={() =>
-                        calling.silence(member.key, !member.silenced)
-                      }
-                    >
-                      {t(
-                        member.silenced
-                          ? "calls:restoreAudio"
-                          : "calls:silence",
-                      )}
-                    </Action>
-                    <Action
-                      onPress={() =>
-                        calling.volume(
-                          member.key,
-                          member.volume === 100
-                            ? 50
-                            : member.volume === 50
-                              ? 25
-                              : 100,
-                        )
-                      }
-                    >
-                      {t("calls:volumePercent", { count: member.volume })}
-                    </Action>
-                    {member.camera &&
-                      (member.camera.watching ||
-                        watched < watchedVideoLimit) && (
-                        <Action
-                          onPress={() =>
-                            void calling
-                              .video()
-                              ?.watch?.(member.key, !member.camera?.watching)
-                          }
-                        >
-                          {t(
-                            member.camera.watching
-                              ? "calls:stopWatching"
-                              : "calls:watch",
-                          )}
-                        </Action>
-                      )}
-                  </View>
-                </View>
+    <GlassSheet
+      title={t(mode === "add" ? "calls:addParticipant" : "calls:participants")}
+      open={open}
+      onOpenChange={setOpen}
+    >
+      <ScrollView
+        keyboardShouldPersistTaps="handled"
+        style={styles.sheet}
+        contentContainerStyle={styles.sheetContent}
+      >
+        {mode === "add" ? (
+          <>
+            <Search
+              autoCapitalize="none"
+              value={query}
+              onChangeText={setQuery}
+              accessibilityLabel={t("calls:findParticipant")}
+              placeholder={t("calls:findParticipant")}
+            />
+            {occupied && (
+              <Ink kind="caption">
+                {t(
+                  pending
+                    ? "calls:invitationInProgress"
+                    : "calls:conferenceFull",
+                )}
+              </Ink>
+            )}
+            {!group && key && !peers.byKey.has(key) && !unavailable(key) && (
+              <Action variant="prominent" onPress={() => invite(key)}>
+                {t("calls:inviteAddress")}
+              </Action>
+            )}
+            {found
+              .filter((key) => !unavailable(key) && !privacy.isBlocked(key))
+              .map((key) => (
+                <DirectoryInvitee key={key} publicKey={key} invite={invite} />
               ))}
-              {invitations.map((item) => {
-                const contact = peers.byKey.get(item.key);
-                const name = nameOrAddress(
-                  contact?.name || profile(item.key)?.name,
-                  item.key,
-                );
-                return (
-                  <Row
-                    key={item.id}
-                    title={name}
-                    detail={t(`calls:${phaseKeys[item.phase]}`)}
-                    leading={<Avatar name={name} publicKey={item.key} />}
-                  />
-                );
-              })}
-              {pending && (
-                <Action onPress={calling.cancelInvitation}>
-                  {t("calls:cancelInvitation")}
-                </Action>
-              )}
-              {activeVideo?.conference && (
+            {contacts.map((contact) => {
+              const joined = peers.members.some(
+                (member) => member.key === contact.publicKey,
+              );
+              const sent = invitations.some(
+                (item) =>
+                  item.key === contact.publicKey &&
+                  (item.phase === "inviting" ||
+                    item.phase === "ringing" ||
+                    item.phase === "connecting"),
+              );
+              return (
+                <Row
+                  key={contact.publicKey}
+                  title={contact.name}
+                  detail={
+                    joined
+                      ? t("calls:inCall")
+                      : sent
+                        ? t("calls:inviting")
+                        : undefined
+                  }
+                  leading={
+                    <Avatar name={contact.name} publicKey={contact.publicKey} />
+                  }
+                  trailing={
+                    !unavailable(contact.publicKey) ? (
+                      <Icon name="add" />
+                    ) : undefined
+                  }
+                  onPress={
+                    unavailable(contact.publicKey)
+                      ? undefined
+                      : () => invite(contact.publicKey)
+                  }
+                />
+              );
+            })}
+          </>
+        ) : (
+          <>
+            {peers.members.map((member) => (
+              <View key={member.key} style={styles.rosterRow}>
+                <Row
+                  title={member.name}
+                  detail={
+                    member.muted ? t("calls:micMuted") : t("calls:inCall")
+                  }
+                  leading={<Avatar name={member.name} publicKey={member.key} />}
+                  onPress={() => {
+                    setOpen(false);
+                    router.push({
+                      pathname: "/person/[key]",
+                      params: { key: member.key },
+                    });
+                  }}
+                />
                 <View style={styles.actions}>
                   <Action
-                    onPress={() => {
-                      calling
-                        .video()
-                        ?.mode?.(
-                          activeVideo.conference?.mode === "grid"
-                            ? "focus"
-                            : "grid",
-                        );
-                      setOpen(false);
-                    }}
+                    onPress={() =>
+                      calling.silence(member.key, !member.silenced)
+                    }
                   >
                     {t(
-                      activeVideo.conference.mode === "grid"
-                        ? "calls:focusView"
-                        : "calls:gridView",
+                      member.silenced ? "calls:restoreAudio" : "calls:silence",
                     )}
                   </Action>
                   <Action
-                    onPress={() => {
-                      calling.video()?.focus?.(null);
-                      setOpen(false);
-                    }}
+                    onPress={() =>
+                      calling.volume(
+                        member.key,
+                        member.volume === 100
+                          ? 50
+                          : member.volume === 50
+                            ? 25
+                            : 100,
+                      )
+                    }
                   >
-                    {t("calls:automaticFocus")}
+                    {t("calls:volumePercent", { count: member.volume })}
                   </Action>
+                  {member.camera &&
+                    (member.camera.watching || watched < watchedVideoLimit) && (
+                      <Action
+                        onPress={() =>
+                          void calling
+                            .video()
+                            ?.watch?.(member.key, !member.camera?.watching)
+                        }
+                      >
+                        {t(
+                          member.camera.watching
+                            ? "calls:stopWatching"
+                            : "calls:watch",
+                        )}
+                      </Action>
+                    )}
                 </View>
-              )}
-            </>
-          )}
-        </ScrollView>
-      </GlassSheetContent>
+              </View>
+            ))}
+            {invitations.map((item) => {
+              const contact = peers.byKey.get(item.key);
+              const name = nameOrAddress(
+                contact?.name || profile(item.key)?.name,
+                item.key,
+              );
+              return (
+                <Row
+                  key={item.id}
+                  title={name}
+                  detail={t(`calls:${phaseKeys[item.phase]}`)}
+                  leading={<Avatar name={name} publicKey={item.key} />}
+                />
+              );
+            })}
+            {pending && (
+              <Action onPress={calling.cancelInvitation}>
+                {t("calls:cancelInvitation")}
+              </Action>
+            )}
+            {activeVideo?.conference && (
+              <View style={styles.actions}>
+                <Action
+                  onPress={() => {
+                    calling
+                      .video()
+                      ?.mode?.(
+                        activeVideo.conference?.mode === "grid"
+                          ? "focus"
+                          : "grid",
+                      );
+                    setOpen(false);
+                  }}
+                >
+                  {t(
+                    activeVideo.conference.mode === "grid"
+                      ? "calls:focusView"
+                      : "calls:gridView",
+                  )}
+                </Action>
+                <Action
+                  onPress={() => {
+                    calling.video()?.focus?.(null);
+                    setOpen(false);
+                  }}
+                >
+                  {t("calls:automaticFocus")}
+                </Action>
+              </View>
+            )}
+          </>
+        )}
+      </ScrollView>
     </GlassSheet>
   );
 }

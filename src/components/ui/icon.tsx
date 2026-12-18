@@ -8,6 +8,7 @@ import { ArrowDownLeftIcon } from "phosphor-react-native/src/icons/ArrowDownLeft
 import { ArrowLeftIcon } from "phosphor-react-native/src/icons/ArrowLeft";
 import { ArrowRightIcon } from "phosphor-react-native/src/icons/ArrowRight";
 import { ArrowSquareOutIcon } from "phosphor-react-native/src/icons/ArrowSquareOut";
+import { ArrowsInSimpleIcon } from "phosphor-react-native/src/icons/ArrowsInSimple";
 import { ArrowsOutSimpleIcon } from "phosphor-react-native/src/icons/ArrowsOutSimple";
 import { ArrowUpRightIcon } from "phosphor-react-native/src/icons/ArrowUpRight";
 import { AndroidLogoIcon } from "phosphor-react-native/src/icons/AndroidLogo";
@@ -30,6 +31,8 @@ import { CheckIcon } from "phosphor-react-native/src/icons/Check";
 import { ClockCounterClockwiseIcon } from "phosphor-react-native/src/icons/ClockCounterClockwise";
 import { ClosedCaptioningIcon } from "phosphor-react-native/src/icons/ClosedCaptioning";
 import { CopyIcon } from "phosphor-react-native/src/icons/Copy";
+import { ClipboardTextIcon } from "phosphor-react-native/src/icons/ClipboardText";
+import { BluetoothIcon } from "phosphor-react-native/src/icons/Bluetooth";
 import { DotsThreeIcon } from "phosphor-react-native/src/icons/DotsThree";
 import { DotsThreeVerticalIcon } from "phosphor-react-native/src/icons/DotsThreeVertical";
 import { DotsSixVerticalIcon } from "phosphor-react-native/src/icons/DotsSixVertical";
@@ -193,6 +196,7 @@ const icons = {
   audio: HeadphonesIcon,
   qr: QrCodeIcon,
   copy: CopyIcon,
+  paste: ClipboardTextIcon,
   send: PaperPlaneTiltIcon,
   reply: ArrowBendUpLeftIcon,
   forward: ArrowBendUpRightIcon,
@@ -207,9 +211,11 @@ const icons = {
   cameraOff: VideoCameraSlashIcon,
   cameraSwitch: CameraRotateIcon,
   speaker: SpeakerHighIcon,
+  bluetooth: BluetoothIcon,
   speakerOff: SpeakerSlashIcon,
   captions: ClosedCaptioningIcon,
   fullscreen: ArrowsOutSimpleIcon,
+  exitFullscreen: ArrowsInSimpleIcon,
   pictureInPicture: PictureInPictureIcon,
   history: ClockCounterClockwiseIcon,
   timedLock: LockKeyIcon,

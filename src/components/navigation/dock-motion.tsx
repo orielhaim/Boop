@@ -8,6 +8,7 @@ import {
 } from "react-native-reanimated";
 import { useTheme } from "@/theme";
 import { MORPH_SPRING } from "./dock-geometry";
+import type { TabIntent } from "./tab-travel";
 
 type DockMotion = {
   minimized: SharedValue<number>;
@@ -17,7 +18,7 @@ type DockMotion = {
   selectedName: SharedValue<string | undefined>;
   socialSelected: SharedValue<number>;
   committedRoute: SharedValue<string | undefined>;
-  pageIntent: SharedValue<string | undefined>;
+  pageIntent: SharedValue<TabIntent | undefined>;
   slideTarget: SharedValue<number>;
   slideIndex: SharedValue<number>;
   dragging: SharedValue<boolean>;
@@ -34,7 +35,7 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
   const selectedName = useSharedValue<string | undefined>(undefined);
   const socialSelected = useSharedValue(0);
   const committedRoute = useSharedValue<string | undefined>(undefined);
-  const pageIntent = useSharedValue<string | undefined>(undefined);
+  const pageIntent = useSharedValue<TabIntent | undefined>(undefined);
   const slideTarget = useSharedValue(0);
   const slideIndex = useSharedValue(0);
   const dragging = useSharedValue(false);

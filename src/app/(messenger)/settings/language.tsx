@@ -114,7 +114,7 @@ export default function LanguageSettings() {
             onPress={() => router.push("/settings/language/translation")}
           />
           <ListRow
-            icon="language"
+            icon="microphone"
             title={t("speech:title")}
             onPress={() =>
               router.push("/settings/language/voice-transcription")

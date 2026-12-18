@@ -18,6 +18,14 @@ Place dialog callers under the current window's boundary. Use `DialogModal` for 
 
 Use `PreferenceToggle` in grouped settings and the controlled `Switch` elsewhere. Label standalone switches and disable changes while an operation that cannot run concurrently is pending.
 
+## Editors and pickers
+
+Use `GlassSheet` for a short, single-step editor and `GlassTray` for related steps with their own Back navigation. A tray owns the keyboard inset and the exit animation. Use `Screen keyboardAware` for longer forms. Keep the submit action reachable when the keyboard is open and show validation near the field that needs attention.
+
+Open the new chat, new call, contact, and public QR flows through `useIdentitySheet`. Keep identity-key import and export in their protected window. Use the same `QrViewfinder` for camera lifecycle and framing. Only the caller decides which QR payloads are valid.
+
+Keep the appearance preview and chat on the same conversation palette and backdrop. Settings search uses the localized category list and nested destinations in `src/components/settings/directory.ts`. Mirror each route's feature guard when adding a shortcut.
+
 ## Verify UI changes
 
 Open **Settings → Appearance → Design lab** in a development build. Exercise both themes, RTL, font scaling, Reduce Motion, Reduce Transparency, and App Lock where relevant. Verify native transitions in a release build. See [AGENTS.md](AGENTS.md) for platform validation limits.

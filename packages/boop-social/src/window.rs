@@ -545,6 +545,61 @@ impl SocialWindow {
         self.command(revision, Command::Reveal(Some(id))).await
     }
 
+    pub async fn order_replies(
+        self: Arc<Self>,
+        revision: WindowRevision,
+        order: crate::ReplyOrder,
+    ) -> Result<WindowRevision, SocialError> {
+        if !matches!(&self.source, WindowSource::Thread(_)) {
+            return Err(SocialError::InvalidConfiguration);
+        }
+        self.edit(revision, false, move |window, state, store, op| {
+            window.check_visibility(&state.visibility)?;
+            if state.thread_layout.order != order {
+                state.thread_layout = ThreadLayout::default();
+                state.thread_layout.order = order;
+                state.navigation = None;
+                state.navigation_target = None;
+                window.project(state, store, op, None)?;
+            }
+            Ok(state.snapshot.revision)
+        })
+        .await
+    }
+
+    pub async fn page_private_replies(
+        self: Arc<Self>,
+        revision: WindowRevision,
+        id: String,
+        older: bool,
+    ) -> Result<WindowRevision, SocialError> {
+        self.edit(revision, false, move |window, state, store, op| {
+            window.check_visibility(&state.visibility)?;
+            let reply = state
+                .snapshot
+                .info
+                .thread
+                .as_ref()
+                .and_then(|t| {
+                    t.private_replies
+                        .iter()
+                        .find(|r| r.id == id && if older { r.older } else { r.newer })
+                })
+                .ok_or(SocialError::InvalidConfiguration)?;
+            state.thread_layout.private_cursors.insert(
+                reply.target.post_id.clone(),
+                crate::private_replies::Cursor {
+                    created_at: reply.created_at,
+                    id,
+                    older,
+                },
+            );
+            window.project(state, store, op, None)?;
+            Ok(state.snapshot.revision)
+        })
+        .await
+    }
+
     pub fn set_activity(
         &self,
         activity: WindowActivity,
@@ -644,15 +699,18 @@ impl SocialWindow {
                     let stop = policy.child_token();
                     let activity_operation = stop.child_token();
                     let mut state = State::new(page)?;
-                    let (changes, moderation_revision, private_list_revision, personalization_changes, discover_engagement) = session
+                    let (changes, moderation_revision, private_list_revision, local_changes, discover_engagement) = session
                         .with_store(&operation, |store| {
                             Ok((
                                 store.changes.subscribe(),
                                 store.moderation_revision.clone(),
                                 matches!(&source, WindowSource::Feed(feed) if private_list_coordinate(feed, viewer).is_some())
                                     .then(|| store.private_list_revision.clone()),
-                                matches!(&source, WindowSource::Feed(Source::Discover))
-                                    .then(|| store.personalization_changes.subscribe()),
+                                match &source {
+                                    WindowSource::Thread(_)=>Some(store.thread_reply_changes.subscribe()),
+                                    WindowSource::Feed(Source::Discover)=>Some(store.personalization_changes.subscribe()),
+                                    _=>None,
+                                },
                                 matches!(&source, WindowSource::Feed(Source::Discover))
                                     .then(|| store.discover_engagement.subscribe()),
                             ))
@@ -697,7 +755,7 @@ impl SocialWindow {
                     session.tasks.spawn_on(
                         async move {
                             tokio::join!(
-                                observe_store(weak.clone(), changes, personalization_changes, discover_engagement, stop),
+                                observe_store(weak.clone(), changes, local_changes, discover_engagement, stop),
                                 network_future
                             );
                             if let Some(window) = weak.upgrade() {
@@ -942,12 +1000,27 @@ impl SocialWindow {
                         Some(Command::Reveal(target)) => Some(ThreadCommand::Reveal(target)),
                         Some(Command::Refresh) | None => None,
                     };
-                    let projection = crate::thread::project(
+                    let mut projection = crate::thread::project(
                         &read,
                         target,
                         state.page,
                         &mut state.thread_layout,
                         command,
+                        operation,
+                    )?;
+                    if projection.view.context.order != crate::ReplyOrder::Private {
+                        projection.view.context.outgoing_replies =
+                            crate::publication::outgoing_replies(
+                                &store.private,
+                                &projection.view.posts,
+                                &projection.view.context.ancestors,
+                            )?;
+                    }
+                    projection.view.context.private_replies = crate::private_replies::project(
+                        &read,
+                        &projection.view.posts,
+                        &projection.view.context.ancestors,
+                        &mut state.thread_layout.private_cursors,
                         operation,
                     )?;
                     state.seek_older = state.thread_layout.waiting_for_page();
@@ -1176,7 +1249,16 @@ impl SocialWindow {
         state.history_lane = history_lane;
         state.history_complete = history_complete;
         state.sync = info.sync;
-        info.next = WindowContinuation::next(state, info.next_cached, &plan.network);
+        info.next = if !info.next_cached
+            && info
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.order == crate::ReplyOrder::Private)
+        {
+            WindowContinuation::Exhausted
+        } else {
+            WindowContinuation::next(state, info.next_cached, &plan.network)
+        };
         state.reset_epoch = store.reset_epoch;
         state.visibility.moderation = moderation;
         state.visibility.private_list = store.private_list_revision.load(Ordering::Acquire);
@@ -1900,7 +1982,7 @@ impl State {
 async fn observe_store(
     window: Weak<SocialWindow>,
     mut changes: watch::Receiver<u64>,
-    mut personalization: Option<watch::Receiver<u64>>,
+    mut local_changes: Option<watch::Receiver<u64>>,
     mut discover_engagement: Option<watch::Receiver<crate::DiscoverEngagementStatus>>,
     stop: CancellationToken,
 ) {
@@ -1933,13 +2015,18 @@ async fn observe_store(
                     false
                 }
                 result = async {
-                    if let Some(changes) = personalization.as_mut() {
+                    if let Some(changes) = local_changes.as_mut() {
                         changes.changed().await
                     } else {
                         std::future::pending().await
                     }
                 } => {
                     if result.is_err() { break; }
+                    tokio::select!{
+                        ()=stop.cancelled()=>break,
+                        ()=tokio::time::sleep(COALESCE)=>{},
+                    }
+                    if let Some(changes)=local_changes.as_mut(){changes.borrow_and_update();}
                     true
                 }
                 result = async {

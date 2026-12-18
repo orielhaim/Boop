@@ -2,6 +2,7 @@ param(
   [Parameter(Mandatory)][string]$AgentDevice,
   [Parameter(Mandatory)][string]$Serial,
   [Parameter(Mandatory)][string]$OutputDirectory,
+  [ValidatePattern('^com\.orielhaim\.boop(?:\.[a-z][a-z0-9_]*)*$')][string]$ApplicationId = 'com.orielhaim.boop',
   [ValidateRange(1, 500)][int]$Flings = 12,
   [int]$X = 520,
   [int]$StartY = 1710,
@@ -12,7 +13,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-$package = 'com.orielhaim.boop'
+$package = $ApplicationId
 $adb = (Get-Command adb -CommandType Application).Source
 $output = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $remoteTrace = "/data/misc/perfetto-traces/boop-$([guid]::NewGuid().ToString('N')).pftrace"
@@ -73,6 +74,8 @@ $processId = (& $adb -s $Serial shell pidof $package).Trim()
 if (!$processId) { throw 'Open a populated Social feed before capturing.' }
 $renderer = (& $adb -s $Serial shell dumpsys SurfaceFlinger | Select-String '^GLES:' | Select-Object -First 1).Line
 @{
+  applicationId = $ApplicationId
+  processId = [int]$processId
   device = $Serial
   build = & $adb -s $Serial shell getprop ro.build.fingerprint
   renderer = $renderer

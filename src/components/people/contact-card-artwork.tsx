@@ -1,23 +1,45 @@
+import { useEffect } from "react";
 import { View } from "react-native";
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from "react-native-reanimated";
 import { StyleSheet } from "react-native-unistyles";
 import { Icon } from "@/components/ui/kit";
-import { useTheme } from "@/theme";
+import { spring, useTheme } from "@/theme";
 
 export function ContactCardArtwork() {
-  const { colors } = useTheme();
+  const { colors, reduceMotion } = useTheme();
+  const spread = useSharedValue(reduceMotion ? 1 : 0);
+  useEffect(() => {
+    spread.set(reduceMotion ? 1 : withSpring(1, { ...spring, damping: 16 }));
+  }, [spread, reduceMotion]);
+  const back = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: 31 * (1 - spread.get()) },
+      { rotate: `${-18 * spread.get()}deg` },
+    ],
+  }));
+  const middle = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: -31 * (1 - spread.get()) },
+      { rotate: `${16 * spread.get()}deg` },
+    ],
+  }));
 
   return (
     <View style={styles.scene}>
-      <View style={[styles.card, styles.backCard]}>
+      <Animated.View style={[styles.card, styles.backCard, back]}>
         <View style={styles.indexTab} />
         <View style={styles.ghostPortrait} />
         <View style={[styles.line, styles.longLine]} />
-      </View>
-      <View style={[styles.card, styles.middleCard]}>
+      </Animated.View>
+      <Animated.View style={[styles.card, styles.middleCard, middle]}>
         <View style={styles.ghostPortrait} />
         <View style={[styles.line, styles.longLine]} />
         <View style={[styles.line, styles.shortLine]} />
-      </View>
+      </Animated.View>
       <View style={[styles.card, styles.frontCard]}>
         <View style={styles.portrait}>
           <Icon
@@ -55,7 +77,6 @@ const styles = StyleSheet.create(({ colors, radius }) => ({
     start: "11%",
     top: 28,
     backgroundColor: colors.recessed,
-    transform: [{ rotate: "-18deg" }],
   },
   indexTab: {
     position: "absolute",
@@ -71,7 +92,6 @@ const styles = StyleSheet.create(({ colors, radius }) => ({
     end: "11%",
     top: 25,
     backgroundColor: colors.raised,
-    transform: [{ rotate: "16deg" }],
   },
   frontCard: {
     start: "27.5%",

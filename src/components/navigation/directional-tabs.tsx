@@ -5,37 +5,36 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
-  useState,
 } from "react";
 import { AppState, type ViewStyle } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import Animated, {
   cancelAnimation,
+  Easing,
   type SharedValue,
   useAnimatedReaction,
   useAnimatedStyle,
   useSharedValue,
-  withSpring,
+  withTiming,
 } from "react-native-reanimated";
-import { scheduleOnUI } from "react-native-worklets";
-import { motion } from "@/theme/tokens";
+import { scheduleOnRN, scheduleOnUI } from "react-native-worklets";
 import { useDockMotion } from "./dock-motion";
-import { nextTabTravel, type TabFrame } from "./tab-travel";
+import { nextTabTravel, tabToFocus, type TabFrame } from "./tab-travel";
 
 export function DirectionalTabs({
   active,
+  onHandoff,
   focused,
   order,
-  warmRoutes,
   style,
   reduceMotion,
   frame,
   progress,
 }: {
   active: string | undefined;
+  onHandoff: (name: string) => void;
   focused: boolean;
   order: string[];
-  warmRoutes: readonly string[];
   style: ViewStyle;
   reduceMotion: boolean;
   frame: SharedValue<TabFrame>;
@@ -46,12 +45,6 @@ export function DirectionalTabs({
   const { pageIntent, committedRoute } = useDockMotion();
   const foreground = useSharedValue(true);
   const ready = useSharedValue<readonly string[]>([]);
-  const [warm, setWarm] = useState(false);
-
-  useEffect(() => {
-    const task = requestIdleCallback(() => setWarm(true));
-    return () => cancelIdleCallback(task);
-  }, []);
 
   useLayoutEffect(() => {
     const orderChanged = previousOrderKey.current !== orderKey;
@@ -59,7 +52,7 @@ export function DirectionalTabs({
     scheduleOnUI(() => {
       "worklet";
       committedRoute.set(active);
-      if (orderChanged || pageIntent.get() === active)
+      if (!focused || orderChanged || pageIntent.get()?.name === active)
         pageIntent.set(undefined);
       if (orderChanged) {
         ready.set(ready.get().filter((name) => order.includes(name)));
@@ -71,6 +64,7 @@ export function DirectionalTabs({
   }, [
     active,
     committedRoute,
+    focused,
     frame,
     order,
     orderKey,
@@ -82,7 +76,7 @@ export function DirectionalTabs({
   useAnimatedReaction(
     () => {
       const instant = reduceMotion || !foreground.get();
-      const requested = pageIntent.get();
+      const requested = pageIntent.get()?.name;
       return {
         instant,
         to:
@@ -103,9 +97,31 @@ export function DirectionalTabs({
       cancelAnimation(progress);
       frame.set(travel.frame);
       progress.set(travel.kind === "settle" ? 1 : travel.start);
-      if (travel.kind === "slide") progress.set(withSpring(1, motion.travel));
+      if (travel.kind === "slide")
+        progress.set(
+          withTiming(1, {
+            duration: 205 * (1 - travel.start),
+            easing: Easing.bezier(0.25, 0.04, 0.22, 1),
+          }),
+        );
     },
   );
+  useAnimatedReaction(
+    () => {
+      const intent = pageIntent.get();
+      if (!intent?.confirmed) return;
+      return tabToFocus(
+        intent,
+        frame.get(),
+        progress.get(),
+        !reduceMotion && foreground.get() && ready.get().includes(intent.name),
+      );
+    },
+    (name, previous) => {
+      if (name && name !== previous) scheduleOnRN(onHandoff, name);
+    },
+  );
+
   useEffect(() => {
     const listener = AppState.addEventListener("change", (state) => {
       foreground.set(state === "active");
@@ -131,15 +147,9 @@ export function DirectionalTabs({
   );
 
   const render = useCallback<NonNullable<TabSlotProps["renderFn"]>>(
-    (descriptor, { isFocused, loaded }) => {
+    (descriptor, { isFocused }) => {
       const { name } = descriptor.route;
       if (!order.includes(name)) return null;
-      if (
-        !isFocused &&
-        !((warm || name === "social") && warmRoutes.includes(name)) &&
-        (!loaded || !order.includes(name))
-      )
-        return null;
       return (
         <TabScene
           key={descriptor.route.key}
@@ -153,7 +163,7 @@ export function DirectionalTabs({
         </TabScene>
       );
     },
-    [focused, frame, markReady, order, progress, warm, warmRoutes],
+    [focused, frame, markReady, order, progress],
   );
 
   return (

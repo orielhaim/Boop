@@ -38,14 +38,14 @@ export type GlassButtonProps = Omit<PressableProps, "children" | "style"> & {
 
 const SIZE_STYLE = {
   sm: { gap: 6, minHeight: 32, paddingHorizontal: 13 },
-  md: { gap: 8, minHeight: 44, paddingHorizontal: 22 },
+  md: { gap: 8, minHeight: 48, paddingHorizontal: 20 },
   lg: { gap: 10, minHeight: 52, paddingHorizontal: 32 },
 } as const;
 
 const LABEL_SIZE = { sm: 13, md: 15, lg: 17 } as const;
 
-// A small button still answers a 44-point touch.
-const HIT_SLOP = { sm: 6, md: 0, lg: 0 } as const;
+// A small button still answers a 48-point touch.
+const HIT_SLOP = { sm: 8, md: 0, lg: 0 } as const;
 
 /**
  * A glass button that rests as a slab just above the page. A press sets it down, its shadow
@@ -219,7 +219,13 @@ export const GlassButton = forwardRef<
               {
                 translateY: press.interpolate({
                   inputRange: [0, 1],
-                  outputRange: [0, 1.5],
+                  outputRange: [0, reduceMotion ? 0 : 1],
+                }),
+              },
+              {
+                scale: press.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [1, reduceMotion ? 1 : 0.974],
                 }),
               },
             ],

@@ -256,7 +256,7 @@ impl Drop for CheckpointLease {
     }
 }
 
-type ProgressRow = (i64, Option<i64>, Option<i64>, Option<i64>);
+type ProgressRow = (i64, Option<UtcTimestamp>, Option<i64>, Option<UtcTimestamp>);
 
 fn read_progress(db: &Connection, relay: &str, scope: &str) -> Result<StoredProgress, SocialError> {
     let row: Option<ProgressRow> = db
@@ -272,8 +272,7 @@ fn read_progress(db: &Connection, relay: &str, scope: &str) -> Result<StoredProg
         StoredProgress::default(),
         |(through, since, width, coverage_since)| {
             let resume = since
-                .and_then(|value| u64::try_from(value).ok())
-                .and_then(time::from_seconds)
+                .filter(|at| *at >= UtcTimestamp::UNIX_EPOCH)
                 .zip(width)
                 .map(|(since, width)| Continuation {
                     since,
@@ -282,9 +281,7 @@ fn read_progress(db: &Connection, relay: &str, scope: &str) -> Result<StoredProg
             StoredProgress {
                 through: u64::try_from(through).ok(),
                 resume,
-                coverage_since: coverage_since
-                    .and_then(|value| u64::try_from(value).ok())
-                    .and_then(time::from_seconds),
+                coverage_since: coverage_since.filter(|at| *at >= UtcTimestamp::UNIX_EPOCH),
             }
         },
     ))
@@ -1025,6 +1022,20 @@ pub(crate) async fn req_matching(
     operation: &Operation,
     options: MatchEventOptions,
 ) -> Response {
+    request_page(peer, filters, max, operation, options, |event| {
+        protocol::validate(event).is_ok()
+    })
+    .await
+}
+
+pub(crate) async fn request_page(
+    peer: &Peer,
+    filters: &[Filter],
+    max: usize,
+    operation: &Operation,
+    options: MatchEventOptions,
+    admit: impl Fn(&Event) -> bool,
+) -> Response {
     let id = SubscriptionId::generate();
     let mut receiver = peer.frames();
     let mut response = Response::default();
@@ -1045,7 +1056,7 @@ pub(crate) async fn req_matching(
                             event,
                         }) if *subscription_id == id => {
                             total += 1;
-                            if protocol::validate(&event).is_err()
+                            if !admit(&event)
                                 || !filters
                                     .iter()
                                     .any(|filter| filter.match_event(&event, options))
@@ -1491,20 +1502,26 @@ pub(crate) async fn history_observed(
             invalid: response.invalid,
             used_negentropy: negotiated,
         };
-        for event in response.events {
-            observe(&event);
+        for chunk in response.events.chunks(crate::ingestion::COMMIT_BATCH) {
             match session
-                .commit_history(
-                    event,
+                .commit_batch(
+                    chunk,
                     relay_url,
-                    scope.page.as_ref(),
-                    cache_epoch,
+                    Some((cache_epoch, scope.page.as_ref())),
                     operation,
                 )
                 .await
             {
-                Ok((_, true)) => report.previously_observed += 1,
-                Ok((_, false)) => report.received += 1,
+                Ok(events) => {
+                    for (event, previous) in events {
+                        observe(&event);
+                        if previous {
+                            report.previously_observed += 1
+                        } else {
+                            report.received += 1
+                        }
+                    }
+                }
                 Err(error) => {
                     report.state = CoverageState::from_error(&error);
                     break;
@@ -1666,7 +1683,7 @@ pub(crate) async fn live(
             time::shift(*since, -OVERLAP).max(scope.range.since),
         ))
         .limit(LIMIT);
-    live_filters(session, peer, relay_url, &[filter], since, operation).await
+    live_filters(session, peer, relay_url, &[filter], since, operation, None).await
 }
 
 fn event_envelope_matches(text: &str, id: &SubscriptionId) -> bool {
@@ -1697,10 +1714,12 @@ pub(crate) async fn live_filters(
     filters: &[Filter],
     since: &mut UtcTimestamp,
     operation: &Operation,
+    mut inbox: Option<crate::private_events::Inbox>,
 ) -> Result<(), SocialError> {
     let id = SubscriptionId::generate();
     let mut receiver = peer.frames();
     let mut reached_eose = false;
+    let mut authenticated = false;
     let mut stored_complete = false;
     let mut stored_head = *since;
     let mut rejected_stored_event = false;
@@ -1730,6 +1749,10 @@ pub(crate) async fn live_filters(
                                 }
                             }
                             if !matches {
+                                continue;
+                            }
+                            if let Some(inbox) = inbox.as_mut() {
+                                inbox.accept(&event, operation).await?;
                                 continue;
                             }
                             if protocol::validate(&event).is_err() {
@@ -1762,13 +1785,33 @@ pub(crate) async fn live_filters(
                                 && filters.iter().zip(&stored_counts).all(|(filter, count)| {
                                     filter.limit.is_none_or(|limit| *count < limit)
                                 });
+                            if let Some(inbox) = inbox.as_mut() {
+                                inbox.finish(stored_complete, operation).await?;
+                            }
                             if stored_complete {
                                 *since = stored_head;
                             }
                         }
                         Ok(RelayMessage::Closed {
-                            subscription_id, ..
-                        }) if *subscription_id == id => return Err(SocialError::Relay),
+                            subscription_id,
+                            message,
+                        }) if *subscription_id == id => {
+                            if inbox.is_none()
+                                || authenticated
+                                || reached_eose
+                                || !message.starts_with("auth-required:")
+                            {
+                                return Err(SocialError::Relay);
+                            }
+                            let auth = operation.limited_to(session.options.deadline());
+                            peer.authenticate_inbox(session, &auth).await?;
+                            authenticated = true;
+                            peer.relay
+                                .subscribe(filters.to_vec())
+                                .with_id(id.clone())
+                                .await
+                                .map_err(|_| SocialError::Relay)?;
+                        }
                         Err(_) if !reached_eose && event_envelope_matches(&raw.text, &id) => {
                             rejected_stored_event = true;
                         }
@@ -1808,11 +1851,13 @@ pub(crate) async fn read_matching_observed(
 ) -> Result<CoverageState, SocialError> {
     operation.check()?;
     let response = req_many(peer, filters, LIMIT, operation).await;
-    for event in response.events {
-        let (committed, _) = session
-            .commit_from(event, Some(relay_url), operation)
-            .await?;
-        observe(&committed);
+    for chunk in response.events.chunks(crate::ingestion::COMMIT_BATCH) {
+        for (committed, _) in session
+            .commit_batch(chunk, relay_url, None, operation)
+            .await?
+        {
+            observe(&committed);
+        }
     }
     Ok(response.state)
 }

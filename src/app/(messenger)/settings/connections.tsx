@@ -15,6 +15,7 @@ export default function Connections() {
       <RelaySettings />
       <ListGroup>
         <ListRow
+          icon="storage"
           title={t("settings:mediaStorage")}
           onPress={() => router.push("/settings/connections/media-storage")}
         />

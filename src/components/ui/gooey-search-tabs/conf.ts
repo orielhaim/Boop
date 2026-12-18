@@ -1,5 +1,4 @@
 const GOOEY_SHADER = /* wgsl */ `
-uniform float2 u_resolution;
 uniform float4 u_search;
 uniform float4 u_right;
 uniform float  u_radius;

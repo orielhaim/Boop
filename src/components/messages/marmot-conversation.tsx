@@ -3,7 +3,7 @@ import {
   acceptedAttachments,
   delivery,
 } from "@/core/marmot/message-projection";
-import { quoteText } from "@/core/marmot/message-content";
+import { plainMessageText, quoteText } from "@/core/marmot/message-content";
 import { PreparedMessageText } from "./prepared-message-text";
 import { SocialReferencePreview } from "./social-reference-preview";
 import {
@@ -41,8 +41,9 @@ import { randomUUID } from "expo-crypto";
 import { File, Paths } from "expo-file-system";
 import { removeMediaFile } from "@/core/media/files";
 import { submitRecording, voiceClipName } from "@/core/marmot/recording";
-import { LinearGradient } from "expo-linear-gradient";
+import { ConversationBackdrop } from "./backdrop";
 import { router, useIsFocused, useNavigation, useRoute } from "expo-router";
+import { useNavigationState } from "expo-router/react-navigation";
 import { useBlankStackStore } from "react-native-screen-transitions";
 import {
   type ComponentRef,
@@ -58,7 +59,6 @@ import { useTranslation } from "react-i18next";
 import {
   AppState,
   BackHandler,
-  Image as BackgroundImage,
   Keyboard,
   Linking,
   Platform,
@@ -322,6 +322,7 @@ type ChatMessage = IMessage & {
   direction: "incoming" | "outgoing";
   originalText?: string;
   singleVisual?: boolean;
+  plainText?: boolean;
   openLaterPreview?: number;
 };
 
@@ -456,29 +457,33 @@ function MarmotConversationContent({
   useSyncExternalStore(privacy.subscribe, privacy.revision);
   const focused = useIsFocused();
   const route = useRoute();
-  const dismiss = useBlankStackStore((stack) => stack.requestDismiss);
-  const returnsToTabs = useBlankStackStore((stack) => {
-    const index = stack.routes.findIndex(({ key }) => key === route.key);
-    return stack.routes[index - 1]?.name === "(tabs)";
-  });
   const goBack = useCallback(() => {
     if (!navigation.isFocused()) return;
-    if (returnsToTabs && dismiss?.({ route, immediate: true })) return;
+    const state = navigation.getState();
+    if (
+      state &&
+      state.routes[state.index]?.key === route.key &&
+      state.index > 0
+    ) {
+      // The stack retains this chat for its exit animation. Give the inbox
+      // focus now so an immediate row press can interrupt that animation.
+      navigation.dispatchSync({
+        type: "POP",
+        source: route.key,
+        target: state.key,
+        payload: { count: 1 },
+      });
+      return;
+    }
     if (router.canGoBack()) router.back();
     else router.replace("/chats");
-  }, [dismiss, navigation, returnsToTabs, route]);
+  }, [navigation, route.key]);
   const reopenClosingRoute = useBlankStackStore(
     (stack) => stack.reopenClosingRoute,
   );
-  const subscribeNavigation = useCallback(
-    (notify: () => void) => navigation.addListener("state", notify),
-    [navigation],
+  const keepChatWindow = useNavigationState(
+    (state) => focused || conversationWindowActive(state, route.key, id),
   );
-  const keepChatWindow = useSyncExternalStore(subscribeNavigation, () => {
-    if (focused) return true;
-    const state = navigation.getState();
-    return Boolean(state && conversationWindowActive(state, route.key, id));
-  });
   const { miniHeight } = usePlayerPresentation();
   const {
     top: safeTop,
@@ -536,7 +541,7 @@ function MarmotConversationContent({
   }, [opening, snapshot]);
   const messageStyle = useChatPresentation();
   const kit = useChatAppearance(messageStyle);
-  const material = conversationMaterials[kit.colorScheme];
+  const material = conversationMaterials[kit.colorScheme][messageStyle.palette];
   const translateError = useMarmotError();
   const [reply, setReply] = useState<ChatMessage | null>(null);
   const replyRevision = useRef(0);
@@ -901,6 +906,14 @@ function MarmotConversationContent({
             row.eventKind === locationKind && !row.deleted
               ? messageLocation(row)
               : undefined,
+          plainText:
+            (row.eventKind === 9 || row.eventKind === 1111) &&
+            !row.system &&
+            !row.poll &&
+            !row.deleted &&
+            !row.invalidationStatus &&
+            !row.attachments.length &&
+            plainMessageText(row.text, row.content),
           pending: status === "pending",
           sent: status === "published" || status === "received",
           isFailed: status === "failed",
@@ -1080,10 +1093,10 @@ function MarmotConversationContent({
     composer === undefined &&
     outgoingMessages.hasSubmittedDraft(id, savedText, savedReply);
   const draftText = composer ?? (savedTextQueued ? "" : savedText);
-  const canInteract = canSend && focused && foreground && !locked;
-  const canEditText = canQueueText && focused && foreground && !locked;
-  const canCompose = canEditText;
-  const canAttach = canEditText;
+  // Capability controls what Chat Kit draws. Focus only controls interaction.
+  // Changing the toolbar configuration on blur replays the send/record morph.
+  const composerAvailable = canQueueText && foreground && !locked;
+  const canEditText = composerAvailable && focused;
   const groupCreatedAt = useMemo(
     () => chatPreferences.groupCreatedAt(id),
     [chatPreferences, id],
@@ -1192,6 +1205,10 @@ function MarmotConversationContent({
                   ? (locationFromText(send.request.body) ?? undefined)
                   : undefined,
               createdAt: send.createdAt,
+              plainText:
+                !unavailable &&
+                send.request.kind === "text" &&
+                plainMessageText(send.request.text),
               pending: !unavailable && send.status !== "failed",
               isFailed: unavailable || send.status === "failed",
               replyMessage:
@@ -1643,7 +1660,7 @@ function MarmotConversationContent({
   }
 
   async function sendMedia(files: MarmotUpload[], caption?: string) {
-    if (!canAttach || !canEnqueueText() || !files.length) return;
+    if (!canEnqueueText() || !files.length) return;
     const revision = draftWriteRevision.current;
     const currentReplyRevision = replyRevision.current;
     try {
@@ -1853,7 +1870,7 @@ function MarmotConversationContent({
     ...(!peer && canQueueText
       ? [{ id: "poll", title: t("messages:marmot.newPoll") }]
       : []),
-    ...(canCompose && draftText.trim()
+    ...(canEditText && draftText.trim()
       ? [{ id: "openLater", title: t("messages:openLater") }]
       : []),
   ];
@@ -2099,6 +2116,9 @@ function MarmotConversationContent({
           <AttachmentTrayBoundary tray={attachmentTray}>
             <Chat<ChatMessage>
               {...kit}
+              enableGestureHandlerRootView={false}
+              enableKeyboardProvider={false}
+              isConversationActive={keepChatWindow && !locked && foreground}
               labels={
                 peer
                   ? kit.labels
@@ -2184,6 +2204,10 @@ function MarmotConversationContent({
                 const pendingSend = message?.pending
                   ? byLocalId.get(message._id)
                   : undefined;
+                const plain =
+                  message?.plainText &&
+                  !message.originalText &&
+                  !message.isViewOnce;
                 const overlayTime =
                   !locked &&
                   !blocked &&
@@ -2193,6 +2217,22 @@ function MarmotConversationContent({
                 const bubble = (
                   <Bubble
                     {...props}
+                    renderMessageText={
+                      plain ? undefined : props.renderMessageText
+                    }
+                    renderCustomView={
+                      plain ? undefined : props.renderCustomView
+                    }
+                    messageTextProps={
+                      plain && row?.content
+                        ? {
+                            ...props.messageTextProps,
+                            url: false,
+                            email: false,
+                            phone: false,
+                          }
+                        : props.messageTextProps
+                    }
                     isCustomViewBottom={overlayTime || props.isCustomViewBottom}
                     formatTimeLabel={(item, label) => {
                       const time = item.isEdited
@@ -2301,6 +2341,7 @@ function MarmotConversationContent({
                   ) : null;
                 const socialReference =
                   row?.sourceId &&
+                  /nostr:/iu.test(row.text) &&
                   !currentMessage.isViewOnce &&
                   !row.deleted &&
                   !row.invalidationStatus &&
@@ -2375,21 +2416,23 @@ function MarmotConversationContent({
                     )}
                     <InputToolbar
                       {...props}
+                      isAttachButtonAlwaysVisible
+                      attachments={
+                        props.editMessage ? false : props.attachments
+                      }
                       renderSend={(sendProps) => {
                         if (props.editMessage)
-                          return canInteract ? <Send {...sendProps} /> : null;
-                        const send = {
-                          ...sendProps,
-                          text: canEditText ? sendProps.text : "",
-                          onSend: (messages: ChatMessage[]) => {
-                            if (canEnqueueText() && !textDraftSubmitted.current)
-                              sendProps.onSend?.(messages, true);
-                          },
-                        };
-                        if (!canAttach) return <Send {...send} />;
+                          return canSend ? <Send {...sendProps} /> : null;
                         return (
                           <SendMenu<ChatMessage>
-                            {...send}
+                            {...sendProps}
+                            onSend={(messages) => {
+                              if (
+                                canEnqueueText() &&
+                                !textDraftSubmitted.current
+                              )
+                                sendProps.onSend?.(messages, true);
+                            }}
                             onOpenLater={openLaterPicker}
                           />
                         );
@@ -2416,6 +2459,12 @@ function MarmotConversationContent({
                 saveDraft(text, reply?._id ?? null);
               }}
               listProps={{
+                // Attachment leases and playback state belong to the message that mounted the row.
+                recycleItems: false,
+                // Open cached conversations on the first commit. A saved or
+                // unread anchor still needs the measured viewport.
+                showImmediately:
+                  opening.cached && !snapshot.firstUnread && !initialMessage,
                 onStartReachedThreshold: 1.5,
                 onViewableItemsChanged: onVisible,
                 onScrollEndDrag: rememberScroll,
@@ -2449,12 +2498,12 @@ function MarmotConversationContent({
                     }),
               }}
               attachments={{
-                isEnabled: canAttach,
+                isEnabled: composerAvailable,
                 isGalleryGridEnabled: false,
                 renderAttachmentMenu: (props) => (
                   <AttachmentTrayTrigger
                     {...props}
-                    allowed={focused && !locked && canAttach}
+                    allowed={canEditText}
                     tray={attachmentTray}
                   />
                 ),
@@ -3048,7 +3097,7 @@ function MarmotConversationContent({
               }}
               onRecordingTakeChange={recordingChanged}
               audioRecording={{
-                isEnabled: canAttach,
+                isEnabled: composerAvailable,
                 isViewOnceEnabled: false,
                 canUseAudioSession: canRecord,
                 canReleaseAudioSession: audioSessionAvailable,
@@ -3061,7 +3110,7 @@ function MarmotConversationContent({
                 onAudioSessionChange: recordingSessionChanged,
               }}
               videoRecording={{
-                isEnabled: canAttach,
+                isEnabled: composerAvailable,
                 isViewOnceEnabled: false,
                 canUseCapture: canRecord,
                 onPermissionDenied: () =>
@@ -3074,9 +3123,7 @@ function MarmotConversationContent({
               }}
             />
           </AttachmentTrayBoundary>
-          {focused && !locked && canAttach && (
-            <AttachmentTray tray={attachmentTray} />
-          )}
+          {canEditText && <AttachmentTray tray={attachmentTray} />}
           {panel === "poll" && canQueueText && (
             <MarmotPollComposer
               group={id}
@@ -3093,7 +3140,7 @@ function MarmotConversationContent({
               canSend={canEnqueueText}
             />
           )}
-          {focused && foreground && !locked && canQueueText && (
+          {canEditText && (
             <OpenLaterTray
               openedAt={later}
               onCancel={() => setLater(null)}
@@ -3118,25 +3165,10 @@ function MarmotConversationContent({
   return (
     <View style={[styles.screen, { backgroundColor: kit.colors.background }]}>
       <GlassBackdropTarget>
-        <LinearGradient
-          pointerEvents="none"
-          colors={material.canvas}
-          start={{ x: 0.15, y: 0 }}
-          end={{ x: 0.85, y: 1 }}
-          style={StyleSheet.absoluteFill}
+        <ConversationBackdrop
+          material={material}
+          contours={messageStyle.contours && !kit.reducedTransparency}
         />
-        {!kit.reducedTransparency && (
-          <BackgroundImage
-            accessible={false}
-            source={require("../../../assets/images/chat-contours.png")}
-            resizeMode="cover"
-            style={[
-              StyleSheet.absoluteFill,
-              styles.contours,
-              { tintColor: material.contours },
-            ]}
-          />
-        )}
         <ScreenInsets edges={["top", "left", "right"]} style={styles.screen}>
           {conversation}
         </ScreenInsets>
@@ -3268,7 +3300,6 @@ const styles = StyleSheet.create({
   screen: { flex: 1 },
   chrome: { position: "absolute", zIndex: 1 },
   composeStatus: { alignItems: "center", padding: space.lg },
-  contours: { width: "100%", height: "100%", opacity: 0.25 },
   header: {
     flexDirection: "row",
     alignItems: "center",

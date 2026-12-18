@@ -17,6 +17,24 @@ The host authorizes each callback against the active account and generation. Kee
 - Interpret coverage per relay, filter, and time range. A successful historical read confirms committed local results for that scope. An interrupted, truncated, or uncommitted response leaves a gap.
 - Reuse the original operation token for a publication retry. A missing acknowledgment after dispatch leaves the outcome uncertain. Cancellation cannot retract an event already sent to a relay.
 
+### Conversation windows
+
+Open the event the reader selected, including when the event is itself a reply. The window returns the verified ancestors in display order, followed by the selected post and its descendants. Use `ThreadContext.replies` for parent relationships and branch order. The surrounding conversation root still supplies the NIP-10 or NIP-22 context. A sibling of the selected post stays outside this window.
+
+Use `order_replies` on the current window to select newest first, most popular, or private. Public sibling order is calculated before pagination. Popularity uses distinct public engagement from other accounts, excluding self-promotion, private events, withdrawn events and blocked authors. Private mode includes public anchors only where needed to show a private conversation.
+
+Render `ThreadContext.outgoing_replies` directly under their public parents while signing or delivery is pending. Each item has the final event ID. A verified copy replaces it without a duplicate and without accepting other pending arrivals. Only a verified public event can be an interaction target. Missing, restricted and withdrawn references have no displayable excerpt or media.
+
+### Private replies
+
+For a private reply to a public post, submit `DraftContent::PrivateReply` with the exact public event ID in `target.post_id` and a null `target.parent_id`. For later replies, keep that anchor and set `parent_id` to the private row's ID. The SDK derives the other account from the verified post or the existing two-person branch. A private parent locks the audience. Only text is supported because the Social media uploader creates public files.
+
+The unsigned [NIP-10](https://github.com/nostr-protocol/nips/blob/master/10.md) text note or [NIP-22](https://github.com/nostr-protocol/nips/blob/master/22.md) comment retains the public root and its immediate parent. Boop adds `["private", public_event_id, recipient_public_key]` **inside** the rumor to bind a specific version of the public post and the intended peer. Other clients need to understand this binding to participate. Never route on the inner thread's author tags. The host supplies [NIP-44](https://github.com/nostr-protocol/nips/blob/master/44.md) v2 through `transform_cipher` and signs only tagless kind-13 seals for `PrivateSeal`. The SDK generates two independent [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md) envelopes and commits both with the reply in one SQLCipher transaction. Each kind-1059 envelope exposes only the destination key as a routing tag.
+
+The account's configured Social write relays receive both copies. Delivery requires relay coverage shared with the receiving device. A relay accepting the sender copy alone never confirms delivery to the other account. Use `private_post_id` to reopen the thread from a receipt. Render `ThreadContext.private_replies` only alongside visible public posts. Use the private boundary row's ID with `page_private_replies` for older or newer results. Never use a private row as a public window target, engagement input or notification reference.
+
+Visible threads share a protected inbox on Social read relays. When a relay requires [NIP-42](https://github.com/nostr-protocol/nips/blob/master/42.md) for addressed reads, the SDK requests a challenge signature through `PrivateInboxAuth` on a dedicated connection. The host checks the configured relay and challenge before signing. Public subscriptions and envelope writes use separate connections. It fetches addressed envelopes, overlaps catch-up by the timestamp randomization interval and verifies both signatures, the unsigned ID, authorship and audience. Encrypted local records that arrive out of order stay hidden until the verified post and matching private ancestors are available. Suspending the last thread, locking the account or leaving the foreground stops reception.
+
 ### Discover
 
 Open `FeedSource::Discover` through the usual feed window API. The SDK samples posts and public engagement across multiple days on configured read relays. It resolves active discussions and ranks them alongside recent candidates and older cached posts. Every result must pass the same on-device eligibility policy. Relay sampling is independent of the local interest model. `Following` reads the signed follow graph in chronological order.
@@ -48,7 +66,7 @@ Run `cargo test --locked --lib graph::tests` for signed head replacement, clippi
 
 The SDK keeps the public event cache separate from encrypted drafts, receipts, list state, notification state, and checkpoints. Active network windows compact the public cache near its size limit, reclaiming space from older cached events while retaining the account's signed events and withdrawal evidence. Use the cache maintenance APIs for explicit compaction or reset. If private storage fills up, discard unused drafts or release completed receipts to reclaim space without dropping pending work.
 
-Keep private list references local. Use public Social relay configuration and media handles exclusively for public activity. Social media transfers check destinations and pin validated DNS addresses. A media fallback requires a known SHA-256 digest. Relay connections use public TLS endpoints without redirects or NIP-42 authentication. Enable plaintext loopback only for local relay fixtures.
+Keep private list references local. Use Social media handles only for public activity. Social media transfers check destinations and pin validated DNS addresses. A media fallback requires a known SHA-256 digest. Relay connections use public TLS endpoints without redirects. Only the separate private inbox can authenticate. Enable plaintext loopback only for local relay fixtures.
 
 ## Verify and build
 

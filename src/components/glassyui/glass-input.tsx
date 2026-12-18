@@ -1,4 +1,4 @@
-import type { ComponentRef } from "react";
+import type { ComponentRef, ReactNode } from "react";
 import { forwardRef, useCallback, useState } from "react";
 import {
   Text,
@@ -19,6 +19,8 @@ export type GlassInputProps = TextInputProps & {
   /** Text above the field. It also names the field for screen readers. */
   label?: string;
   compact?: boolean;
+  endAction?: ReactNode;
+  leading?: ReactNode;
 };
 
 /**
@@ -33,6 +35,8 @@ export const GlassInput = forwardRef<
     {
       editable = true,
       compact = false,
+      endAction,
+      leading,
       hint,
       invalid = false,
       label,
@@ -79,23 +83,41 @@ export const GlassInput = forwardRef<
             {label}
           </Text>
         ) : null}
-        <TextInput
-          ref={ref}
-          accessibilityHint={hint}
-          accessibilityLabel={label}
-          accessibilityState={{ disabled: !editable }}
-          editable={editable}
-          onBlur={handleBlur}
-          onFocus={handleFocus}
-          placeholderTextColor={colors.mutedForeground}
-          underlineColorAndroid="transparent"
-          style={[variant.input, !editable && variant.disabled, style]}
-          {...rest}
-        />
+        <View>
+          <TextInput
+            ref={ref}
+            accessibilityHint={hint}
+            accessibilityLabel={label}
+            accessibilityState={{ disabled: !editable }}
+            editable={editable}
+            onBlur={handleBlur}
+            onFocus={handleFocus}
+            placeholderTextColor={colors.mutedForeground}
+            underlineColorAndroid="transparent"
+            style={[
+              variant.input,
+              !!endAction && variant.withAction,
+              !!leading && variant.withLeading,
+              !editable && variant.disabled,
+              style,
+            ]}
+            {...rest}
+          />
+          {leading && (
+            <View pointerEvents="none" style={variant.leading}>
+              {leading}
+            </View>
+          )}
+          {endAction ? (
+            <View style={variant.endAction}>{endAction}</View>
+          ) : null}
+        </View>
         {hint ? (
           <Text
-            accessibilityElementsHidden
-            importantForAccessibility="no"
+            accessibilityRole={invalid ? "alert" : undefined}
+            accessibilityLiveRegion={invalid ? "polite" : "none"}
+            accessibilityElementsHidden={!invalid}
+            importantForAccessibility={invalid ? "yes" : "no"}
             style={variant.hint}
           >
             {hint}
@@ -110,6 +132,22 @@ GlassInput.displayName = "GlassInput";
 
 const styles = StyleSheet.create(({ glass, space, radius, type }) => ({
   disabled: { opacity: 0.45 },
+  endAction: {
+    position: "absolute",
+    end: space.xs,
+    top: 0,
+    bottom: 0,
+    justifyContent: "center",
+  },
+  withAction: { paddingEnd: 52 },
+  withLeading: { paddingStart: 44 },
+  leading: {
+    position: "absolute",
+    start: space.md,
+    top: 0,
+    bottom: 0,
+    justifyContent: "center",
+  },
   field: {
     alignSelf: "stretch",
     gap: space.sm,
@@ -129,7 +167,7 @@ const styles = StyleSheet.create(({ glass, space, radius, type }) => ({
     color: glass.foreground,
     backgroundColor: glass.controlSurface,
     boxShadow: glass.wellShadow,
-    minHeight: 44,
+    minHeight: 48,
     paddingHorizontal: space.lg,
     paddingVertical: space.md,
     variants: {

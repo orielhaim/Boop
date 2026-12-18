@@ -12,6 +12,7 @@ function loadEngineFile(name, loadDependency = require) {
   return exports;
 }
 
+// The first transform also loads Metro's Babel preset and worklet compiler.
 test("the Expo worklet transform preserves geometry helpers on the first render", () => {
   const materials = loadEngineFile("material.ts");
   const { packScene, packSceneOptics } = loadEngineFile(
@@ -34,7 +35,7 @@ test("the Expo worklet transform preserves geometry helpers on the first render"
     4, 8, 48, 24, 12, 12, 12, 12, 0, 0,
   ]);
   expect(packSceneOptics(frame, materials.glassMaterials.clear)[22]).toBe(5);
-});
+}, 15_000);
 
 test("Android glass recovers when Expo registers the native module after startup", () => {
   let nativeModule = null;

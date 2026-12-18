@@ -7,32 +7,49 @@ export function IllustratedEmptyState({
   artwork,
   title,
   detail,
+  compact = false,
   style,
   onLayout,
   children,
 }: Pick<ViewProps, "style" | "onLayout"> & {
   artwork: ReactNode;
   title: string;
-  detail: string;
+  detail?: string;
+  compact?: boolean;
   children?: ReactNode;
 }) {
   return (
-    <View onLayout={onLayout} style={[styles.container, style]}>
+    <View
+      onLayout={onLayout}
+      style={[styles.container, compact && styles.compact, style]}
+    >
       <View
         accessibilityElementsHidden
         importantForAccessibility="no-hide-descendants"
         pointerEvents="none"
-        style={styles.artwork}
+        style={[styles.artwork, compact && styles.compactArt]}
       >
         {artwork}
       </View>
       <View style={styles.copy}>
-        <Ink kind="heading" accessibilityRole="header" style={styles.text}>
+        <Ink
+          textBreakStrategy="balanced"
+          kind={compact ? "section" : "heading"}
+          accessibilityRole="header"
+          style={styles.text}
+        >
           {title}
         </Ink>
-        <Ink muted style={styles.text}>
-          {detail}
-        </Ink>
+        {detail && (
+          <Ink
+            kind={compact ? "description" : "body"}
+            textBreakStrategy="balanced"
+            muted
+            style={styles.text}
+          >
+            {detail}
+          </Ink>
+        )}
       </View>
       {children}
     </View>
@@ -55,6 +72,8 @@ const styles = StyleSheet.create(({ space }) => ({
     alignItems: "center",
     justifyContent: "center",
   },
+  compact: { gap: space.sm, paddingHorizontal: space.lg },
+  compactArt: { height: 88, transform: [{ scale: 0.58 }] },
   copy: { width: "100%", maxWidth: 320, gap: space.sm },
   text: { textAlign: "center" },
 }));

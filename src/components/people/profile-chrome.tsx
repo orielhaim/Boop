@@ -30,6 +30,7 @@ import {
 } from "@/components/ui/back-button";
 import { Ink, tapFeedback } from "@/components/ui/kit";
 import { useTheme } from "@/theme";
+import { useTabPosition } from "@/components/ui/use-tab-position";
 import { themes } from "@/theme/tokens";
 import { PersonAvatar } from "./person-avatar";
 import { ProfileActionControl, type ProfileAction } from "./profile-actions";
@@ -144,7 +145,7 @@ export function useProfileChrome(tab: PersonProfileTab, customBanner: boolean) {
         ? mediaProgress.get()
         : groupsProgress.get();
   });
-  const [tabHeight, setTabHeight] = useState(45);
+  const [tabHeight, setTabHeight] = useState(49);
   return {
     posts,
     media,
@@ -194,7 +195,13 @@ export function ProfileChrome({
 }) {
   const { t } = useTranslation(["contacts", "security"]);
   const { theme, reduceMotion, reduceTransparency } = useTheme();
-  const { headerTint } = themes[theme].conversation;
+  const { headerTint } = themes[theme].conversation.boop;
+  const tabPosition = useTabPosition(
+    Math.max(
+      0,
+      tabs.findIndex(({ key }) => key === tab),
+    ),
+  );
   const { offset, overviewHeight, progress, barHeight, setTabHeight } = chrome;
   const sourceId = useId();
   const [compact, setCompact] = useState(false);
@@ -258,6 +265,7 @@ export function ProfileChrome({
           <ProfileTabs
             tabs={tabs}
             value={tab}
+            position={tabPosition}
             onChange={onTabChange}
             underline
           />

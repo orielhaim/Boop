@@ -111,6 +111,7 @@ pub struct EngagementSummary {
 pub(crate) struct RecommendationEngagement {
     score: f64,
     personalized_score: f64,
+    pub(crate) popularity: u64,
     pub(crate) likes: u32,
     pub(crate) replies: u32,
     pub(crate) latest: u64,
@@ -170,12 +171,7 @@ pub struct PostPreview {
 pub struct ContentReference {
     pub target: ContentTarget,
     pub preview: Option<PostPreview>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct CachedReference {
-    pub target: ContentTarget,
-    pub preview: Option<PostPreview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_attachment: Option<MediaAttachment>,
 }
 
@@ -220,7 +216,7 @@ pub struct PostView {
     pub attachments: Vec<MediaAttachment>,
     pub mentions: Vec<ProfileSummary>,
     pub references: Vec<ContentReference>,
-    pub reply_to: Option<ContentTarget>,
+    pub reply_to: Option<ContentReference>,
     pub thread_root: Option<ContentTarget>,
     pub quote: Option<ContentReference>,
     pub repost: Option<ContentReference>,
@@ -354,7 +350,7 @@ pub(crate) struct ReplyReferences {
 
 pub(crate) fn reply_references(event: &Event) -> ReplyReferences {
     match event.kind {
-        Kind::TextNote => nip10_references(event),
+        Kind::TextNote => nip10_references(&event.tags),
         Kind::Comment => ReplyReferences {
             root: comment_address(event, true)
                 .or_else(|| nip22::extract_root(event).and_then(comment_reference)),
@@ -366,12 +362,12 @@ pub(crate) fn reply_references(event: &Event) -> ReplyReferences {
     }
 }
 
-fn nip10_references(event: &Event) -> ReplyReferences {
+pub(crate) fn nip10_references(tags: &nostr::prelude::Tags) -> ReplyReferences {
     let mut root: Option<Reference> = None;
     let mut parent: Option<Reference> = None;
     let mut positional = Vec::new();
     let mut marked = false;
-    for tag in event.tags.iter() {
+    for tag in tags.iter() {
         let [name, _, rest @ ..] = tag.as_slice() else {
             continue;
         };
@@ -571,10 +567,10 @@ pub(crate) fn post_kind(kind: Kind) -> bool {
 pub(crate) struct ReadView<'a> {
     pub(crate) db: &'a Ndb,
     pub(crate) transaction: Transaction,
-    private: &'a Connection,
-    viewer: PublicKey,
+    pub(crate) private: &'a Connection,
+    pub(crate) viewer: PublicKey,
     pub(crate) allow_loopback: bool,
-    moderation: Option<&'a crate::moderation::Moderation>,
+    pub(crate) moderation: Option<&'a crate::moderation::Moderation>,
     lists: Option<&'a crate::lists::ListCache>,
     neighborhood: Option<&'a crate::graph::Neighborhood>,
     arrivals: Option<(&'a crate::storage::WindowArrivals, u64, u64, bool)>,
@@ -795,13 +791,13 @@ impl<'a> ReadView<'a> {
     pub(crate) fn cached_reference(
         &self,
         value: &ContentTarget,
-    ) -> Result<CachedReference, SocialError> {
+    ) -> Result<ContentReference, SocialError> {
         let target = Target::parse(value)?;
         let Some(event) = self
             .resolve(&target)?
             .filter(|event| post_kind(event.kind) && target.matches(event))
         else {
-            return Ok(CachedReference {
+            return Ok(ContentReference {
                 target: target.view(),
                 preview: None,
                 preview_attachment: None,
@@ -822,15 +818,15 @@ impl<'a> ReadView<'a> {
             }
             None => (None, None),
         };
-        Ok(CachedReference {
+        Ok(ContentReference {
             target: target.view(),
             preview,
             preview_attachment,
         })
     }
 
-    pub(crate) fn cached_hidden_post(&self, id: EventId) -> Result<CachedReference, SocialError> {
-        let mut result = CachedReference {
+    pub(crate) fn cached_hidden_post(&self, id: EventId) -> Result<ContentReference, SocialError> {
+        let mut result = ContentReference {
             target: Target::Event(id).view(),
             preview: None,
             preview_attachment: None,
@@ -1254,15 +1250,34 @@ impl<'a> ReadView<'a> {
                 votes.entry(id).or_default().push(vote);
             }
         }
-        let preview = |reference: &Reference| {
+        // A whole page can reference one parent. Resolve its sanitized text
+        // and authenticated media metadata once, without starting a download.
+        let mut previews = HashMap::new();
+        let mut preview = |reference: &Reference| {
             let target = reference.target.view();
-            let preview = resolved
+            let Some(event) = resolved
                 .get(&reference.target)
                 .filter(|event| post_kind(event.kind) && reference.matches(event))
-                .map(|event| {
-                    make_preview(event, profiles[&event.pubkey].clone(), visibility(event))
-                });
-            ContentReference { target, preview }
+            else {
+                return ContentReference {
+                    target,
+                    preview: None,
+                    preview_attachment: None,
+                };
+            };
+            let (preview, preview_attachment) = previews.entry(event.id).or_insert_with(|| {
+                let state = visibility(event);
+                let body = make_preview(event, profiles[&event.pubkey].clone(), state);
+                let attachment = (state == PostVisibility::Visible)
+                    .then(|| media::attachments(event).into_iter().next())
+                    .flatten();
+                (body, attachment)
+            });
+            ContentReference {
+                target,
+                preview: Some(preview.clone()),
+                preview_attachment: preview_attachment.clone(),
+            }
         };
         for (event, input) in events.into_iter().zip(post_inputs) {
             let state = visibility(event);
@@ -1335,7 +1350,7 @@ impl<'a> ReadView<'a> {
                                 .is_none_or(|quote| quote.target != reference.target)
                                 && seen.insert(reference.target.clone())
                         })
-                        .map(preview),
+                        .map(&mut preview),
                 );
                 mentions.extend(
                     input
@@ -1368,15 +1383,19 @@ impl<'a> ReadView<'a> {
                 },
                 mentions,
                 references,
-                reply_to: input.reply.parent.map(|reference| reference.target.view()),
+                reply_to: if is_public_content {
+                    input.reply.parent.as_ref().map(&mut preview)
+                } else {
+                    None
+                },
                 thread_root: input.reply.root.map(|reference| reference.target.view()),
                 quote: if is_public_content {
-                    input.quote.as_ref().map(preview)
+                    input.quote.as_ref().map(&mut preview)
                 } else {
                     None
                 },
                 repost: if is_public_content {
-                    input.repost.as_ref().map(preview)
+                    input.repost.as_ref().map(&mut preview)
                 } else {
                     None
                 },
@@ -1540,6 +1559,7 @@ impl<'a> ReadView<'a> {
                 Some(crate::graph::Connection::Indirect { paths, .. }) if paths != 0 => 0.65,
                 _ => 0.25,
             };
+            summary.popularity += (actor.score * 100.0).round() as u64;
             summary.score = (summary.score + actor.score * 0.25).min(4.0);
             summary.personalized_score =
                 (summary.personalized_score + actor.score * trust).min(4.0);

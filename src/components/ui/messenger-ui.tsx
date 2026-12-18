@@ -29,33 +29,6 @@ export function CompactHeader({
   );
 }
 
-export function QuietState({
-  icon,
-  title,
-  detail,
-  children,
-}: {
-  icon: IconName;
-  title: string;
-  detail?: string;
-  children?: ReactNode;
-}) {
-  return (
-    <View style={styles.quiet}>
-      <Icon name={icon} size={24} />
-      <Ink kind="label" style={styles.center}>
-        {title}
-      </Ink>
-      {detail ? (
-        <Ink kind="caption" muted style={styles.center}>
-          {detail}
-        </Ink>
-      ) : null}
-      {children}
-    </View>
-  );
-}
-
 export function CompactAction({
   icon,
   label,
@@ -127,13 +100,6 @@ const styles = StyleSheet.create({
   wrapHeader: { flexWrap: "wrap" },
   wrapTitle: { flexShrink: 0 },
   trailing: { flexDirection: "row", gap: space.xs },
-  quiet: {
-    alignItems: "center",
-    gap: space.sm,
-    paddingHorizontal: space.xl,
-    paddingVertical: space.xl,
-  },
-  center: { textAlign: "center", maxWidth: 320 },
   action: {
     minHeight: 44,
     borderRadius: 13,

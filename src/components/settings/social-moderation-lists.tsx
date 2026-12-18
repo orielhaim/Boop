@@ -8,14 +8,25 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
+import Animated, { FadeIn, LinearTransition } from "react-native-reanimated";
+import { useTheme } from "@/theme";
+import { LoadingStatus } from "@/components/ui/loading-status";
 import { StyleSheet } from "react-native-unistyles";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import {
   SocialSettingsScreen,
   useSocialSettings,
 } from "@/components/settings/social-settings-state";
-import { Action, Avatar, Search } from "@/components/ui/kit";
+import {
+  Action,
+  Avatar,
+  Empty,
+  Icon,
+  Ink,
+  Search,
+  tapFeedback,
+} from "@/components/ui/kit";
 import {
   ListGroup,
   ListRow,
@@ -26,7 +37,7 @@ import { toNpub } from "@/core/identity/keys";
 import type { SocialModerationUpdate } from "@/core/social/mutations";
 import {
   browseSocial,
-  type SocialCachedReference,
+  type SocialContentReference,
   type SocialProfile,
   type SocialSessionHandle,
 } from "@/core/social/native";
@@ -43,7 +54,7 @@ type CachedListProps = ListProps & {
   focused: boolean;
   focusRevision: number;
 };
-type HiddenPreview = NonNullable<SocialCachedReference["preview"]>;
+type HiddenPreview = NonNullable<SocialContentReference["preview"]>;
 
 const pageSize = 24;
 const profileBatchSize = 32;
@@ -144,65 +155,103 @@ function MutedTerms({
   hashtags,
 }: ListProps & { hashtags: boolean }) {
   const { t } = useTranslation("social", { keyPrefix: "moderationLists" });
+  const { colors, reduceMotion } = useTheme();
   const [input, setInput] = useState("");
   const [limit, setLimit] = useState(pageSize);
   const entries = [...new Set(values)];
   const value = input.trim();
   const placeholder = t(hashtags ? "hashtagPlaceholder" : "wordPlaceholder");
-  const canAdd = Boolean(value && (!hashtags || !/^[#＃﹟]$/u.test(value)));
+  const term = hashtags ? value.replace(/^[#＃﹟]+/u, "") : value;
+  const canAdd = !!term && !entries.includes(term);
 
   async function add() {
     if (!canAdd || busy) return;
-    if (await change(value, true)) setInput("");
+    if (await change(value, true))
+      setInput((current) => (current.trim() === value ? "" : current));
   }
 
   return (
     <>
-      <View style={styles.entry}>
-        <View style={styles.input}>
-          <GlassInput
-            value={input}
-            onChangeText={setInput}
-            placeholder={placeholder}
-            accessibilityLabel={placeholder}
-            autoCapitalize="none"
-            autoCorrect={false}
-            editable={!busy}
-            onSubmitEditing={() => void add()}
-            returnKeyType="done"
+      <GlassInput
+        value={input}
+        onChangeText={setInput}
+        placeholder={placeholder}
+        leading={
+          <Icon
+            name={hashtags ? "hashtag" : "bellOff"}
+            size={19}
+            color={colors.muted}
           />
-        </View>
-        <Action disabled={!canAdd || busy} onPress={() => void add()}>
-          {t("add")}
-        </Action>
-      </View>
+        }
+        accessibilityLabel={placeholder}
+        autoCapitalize="none"
+        autoCorrect={false}
+        editable={!busy}
+        onSubmitEditing={() => void add()}
+        submitBehavior="submit"
+        returnKeyType="done"
+        endAction={
+          <Pressable
+            accessibilityLabel={t("add")}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: !canAdd || busy }}
+            onPress={() => {
+              tapFeedback();
+              void add();
+            }}
+            disabled={!canAdd || busy}
+            style={({ pressed }) => [styles.add, pressed && styles.pressed]}
+          >
+            <View style={[styles.plus, (!canAdd || busy) && styles.disabled]}>
+              <Icon
+                name="add"
+                size={18}
+                color={colors.outgoingInk}
+                weight="bold"
+              />
+            </View>
+          </Pressable>
+        }
+      />
       {entries.length ? (
-        <ListGroup>
+        <View style={styles.terms}>
           {entries.slice(0, limit).map((entry) => {
             const label = hashtags ? `#${entry}` : entry;
             return (
-              <ListRow
+              <Animated.View
                 key={entry}
-                title={label}
-                trailing={
-                  <Action
-                    variant="soft"
-                    size="sm"
-                    accessibilityLabel={t("removeValue", { value: label })}
-                    disabled={busy}
-                    onPress={() => void change(entry, false)}
-                  >
-                    {t("remove")}
-                  </Action>
-                }
-              />
+                style={styles.item}
+                entering={reduceMotion ? undefined : fade}
+                layout={reduceMotion ? undefined : move}
+              >
+                <Pressable
+                  disabled={busy}
+                  accessibilityRole="button"
+                  accessibilityLabel={t("removeValue", { value: label })}
+                  accessibilityState={{ disabled: busy }}
+                  onPress={() => {
+                    tapFeedback();
+                    void change(entry, false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.term,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Ink kind="label" style={styles.label}>
+                    {label}
+                  </Ink>
+                  <Icon name="close" size={16} color={colors.muted} />
+                </Pressable>
+              </Animated.View>
             );
           })}
-        </ListGroup>
+        </View>
       ) : (
-        <SettingsDescription>
-          {t(hashtags ? "noMutedHashtags" : "noMutedWords")}
-        </SettingsDescription>
+        <Empty
+          icon={hashtags ? "hashtag" : "bellOff"}
+          title={t(hashtags ? "noMutedHashtags" : "noMutedWords")}
+        />
       )}
       {entries.length > limit && (
         <ShowMore onPress={() => setLimit(limit + pageSize)} />
@@ -295,7 +344,9 @@ function MutedAccounts({
 
   return (
     <>
-      <SettingsDescription>{t("mutedAccountsHelp")}</SettingsDescription>
+      {values.length > 0 && (
+        <SettingsDescription>{t("mutedAccountsHelp")}</SettingsDescription>
+      )}
       {values.length > 0 && (
         <Search
           value={search}
@@ -355,16 +406,16 @@ function MutedAccounts({
               );
             })}
         </ListGroup>
+      ) : !values.length ? (
+        <Empty
+          icon="person"
+          title={t("noMutedAccounts")}
+          detail={t("mutedAccountsHelp")}
+        />
+      ) : loading ? (
+        <LoadingStatus label={t("loadingAccounts")} />
       ) : (
-        <SettingsDescription>
-          {t(
-            values.length === 0
-              ? "noMutedAccounts"
-              : loading
-                ? "loadingAccounts"
-                : "noMatchingAccounts",
-          )}
-        </SettingsDescription>
+        <Empty compact icon="search" title={t("noMatchingAccounts")} />
       )}
       {matches.length > limit && (
         <ShowMore onPress={() => setLimit(limit + pageSize)} />
@@ -443,7 +494,9 @@ function HiddenPosts({
 
   return (
     <>
-      <SettingsDescription>{t("hiddenPostsHelp")}</SettingsDescription>
+      {visible.length > 0 && (
+        <SettingsDescription>{t("hiddenPostsHelp")}</SettingsDescription>
+      )}
       {visible.length ? (
         <ListGroup>
           {visible.map((id) => {
@@ -464,7 +517,11 @@ function HiddenPosts({
           })}
         </ListGroup>
       ) : (
-        <SettingsDescription>{t("noHiddenPosts")}</SettingsDescription>
+        <Empty
+          icon="eyeOff"
+          title={t("noHiddenPosts")}
+          detail={t("hiddenPostsHelp")}
+        />
       )}
       {values.length > limit && (
         <ShowMore onPress={() => setLimit(limit + pageSize)} />
@@ -540,7 +597,36 @@ function HiddenPostRow({
   );
 }
 
-const styles = StyleSheet.create(({ space }) => ({
-  entry: { flexDirection: "row", alignItems: "center", gap: space.sm },
-  input: { flex: 1 },
+const fade = FadeIn.duration(125);
+const move = LinearTransition.duration(160);
+const styles = StyleSheet.create(({ space, colors, radius }) => ({
+  terms: { flexDirection: "row", flexWrap: "wrap", gap: space.sm },
+  item: { maxWidth: "100%" },
+  term: {
+    flexDirection: "row",
+    minHeight: 48,
+    paddingHorizontal: space.lg,
+    alignItems: "center",
+    paddingVertical: space.sm,
+    gap: space.sm,
+    backgroundColor: colors.grouped,
+    borderRadius: radius.group,
+  },
+  label: { flexShrink: 1 },
+  add: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  plus: {
+    width: 34,
+    height: 34,
+    borderRadius: radius.round,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.outgoing,
+  },
+  pressed: { opacity: 0.72 },
+  disabled: { opacity: 0.4 },
 }));

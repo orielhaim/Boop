@@ -69,7 +69,6 @@ export function SendMenu<T extends IMessage>({
         {...props}
         sendButtonProps={{
           ...props.sendButtonProps,
-          accessibilityLabel: t("send"),
           hitSlop: 6,
           onLongPress: () => setOpen(true),
           accessibilityActions: [

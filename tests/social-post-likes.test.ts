@@ -18,9 +18,12 @@ function receipt(
     event_id:
       state === "queued" || state === "cancelled" ? null : "c".repeat(64),
     cancelled: state === "cancelled" || state === "possibly_published",
+    created_at: 100,
+    private_post_id: null,
     local_cache_pending: false,
     relays: [
       {
+        sender_copy: false,
         url: "wss://test.invalid",
         state: state === "queued" ? "pending" : state,
         uncertain: state === "possibly_published",

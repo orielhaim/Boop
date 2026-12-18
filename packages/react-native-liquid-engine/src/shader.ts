@@ -31,6 +31,7 @@ uniform float4 extras;
 uniform float4 tint;
 uniform float4 fallback;
 uniform int refractContent;
+uniform float coatingProgress;
 uniform float3 lightA;
 uniform float3 lightB;
 uniform int usesShapeMaterials;
@@ -171,20 +172,22 @@ half4 main(float2 p) {
                              fieldDistance(p + dy) - fieldDistance(p - dy));
     normal = gradient / max(length(gradient), 0.0001);
   }
-  if (translucent) {
+  float lit = diffuse(normal, p, lightA) + diffuse(normal, p, lightB);
+  float reflection = m.lighting.x * rim * (m.lighting.w + 0.38 * lit);
+  float glint = m.lighting.y * pow(min(lit, 1.0), 8.0) * slope * 0.48;
+  float inside = m.finish.x * slope * (1.0 - min(lit, 1.0)) * 0.42;
+  half4 coating = half4(0.0);
+  if (translucent || coatingProgress > 0.0) {
     float height = clamp(0.5 + 0.5 * sd.z / max(sd.w, 0.001), 0.0, 1.0);
     float sheen = (1.0 - height) * (1.0 - height);
-    float lit = diffuse(normal, p, lightA) + diffuse(normal, p, lightB);
-    float glint = m.lighting.y * pow(min(lit, 1.0), 8.0) * slope * 0.48;
-    float reflection = m.lighting.x * rim * (m.lighting.w + 0.38 * lit);
-    float inside = m.finish.x * slope * (1.0 - min(lit, 1.0)) * 0.42;
     float coat = mix(0.26, 0.94, m.tint.a);
     float3 base = mix(fallback.rgb, m.tint.rgb, min(m.tint.a * 2.0, 1.0));
     base *= 1.0 - inside - 0.04 * height;
     float highlight = clamp(0.075 * sheen + reflection + glint, 0.0, 0.72);
     float alpha = coverage * m.extras.w;
-    return half4(mix(clamp(base, 0.0, 1.0) * coat, float3(1.0), highlight) * alpha,
-                 mix(coat, 1.0, highlight) * alpha);
+    coating = half4(mix(clamp(base, 0.0, 1.0) * coat, float3(1.0), highlight) * alpha,
+                    mix(coat, 1.0, highlight) * alpha);
+    if (translucent || coatingProgress >= 1.0) return coating;
   }
 
   // Magnification follows the center, so it stays continuous where the rim normal flips.
@@ -220,14 +223,12 @@ half4 main(float2 p) {
   rgb *= m.colorControls.z;
   rgb = mix(rgb, half3(m.tint.rgb), m.tint.a);
 
-  float lit = diffuse(normal, p, lightA) + diffuse(normal, p, lightB);
-  float reflection = m.lighting.x * rim * (m.lighting.w + 0.38 * lit);
-  float glint = m.lighting.y * pow(min(lit, 1.0), 8.0) * slope * 0.48;
   float grain = m.finish.z == 0.0 ? 0.0 :
     (fract(sin(dot(floor(p / extras.y), float2(12.9898, 78.233))) * 43758.5453) - 0.5) * m.finish.z;
-  rgb *= 1.0 - m.finish.x * slope * (1.0 - min(lit, 1.0)) * 0.42;
+  rgb *= 1.0 - inside;
   rgb += half3(reflection + glint + grain);
   float alpha = coverage * m.extras.w;
-  return half4(clamp(rgb, 0.0, 1.0) * alpha, alpha);
+  half4 optical = half4(clamp(rgb, 0.0, 1.0) * alpha, alpha);
+  return mix(optical, coating, coatingProgress);
 }
 `;

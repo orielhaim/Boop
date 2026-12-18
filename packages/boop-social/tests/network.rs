@@ -1,4 +1,6 @@
 mod common;
+#[path = "network/private_replies.rs"]
+mod private_replies;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -31,14 +33,16 @@ struct TestSigner(Keys);
 
 #[async_trait::async_trait]
 impl HostSigner for TestSigner {
-    async fn transform_private_list(
+    async fn transform_cipher(
         &self,
-        request: boop_social::PrivateListCipher,
+        request: boop_social::CipherRequest,
     ) -> Result<String, HostError> {
         use nostr::nips::nip44;
         self.authorize(request.account, request.generation).await?;
         let key = self.0.secret_key();
-        let owner = self.0.public_key();
+        let owner = nostr::prelude::PublicKey::from_hex(&request.peer)
+            .map_err(|_| HostError::Unauthorized)?;
+        assert!(request.nip44);
         if request.encrypt {
             nip44::encrypt(key, &owner, request.payload, nip44::Version::V2)
         } else {
@@ -3371,6 +3375,21 @@ async fn editor_publishes_a_restored_poll_and_article_using_draft_revisions(
     assert!(
         drafts
             .iter()
+            .all(|item| item.get("content").is_none() && item["published_event"].is_string())
+    );
+    assert!(
+        drafts
+            .iter()
+            .any(|item| item["kind"] == "article" && item["preview"] == "A day outside")
+    );
+    assert!(
+        drafts
+            .iter()
+            .any(|item| item["kind"] == "poll" && item["preview"] == "Which route?")
+    );
+    assert!(
+        drafts
+            .iter()
             .all(|draft| ids.contains(&draft["id"].as_str().unwrap().to_owned()))
     );
     let outbox: Vec<Value> =
@@ -5436,7 +5455,134 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
 
 #[rstest]
 #[tokio::test]
-async fn previous_thread_page_keeps_unrelated_pending_replies_out_of_its_context(
+async fn thread_shows_a_long_local_reply_once_across_a_lost_ack_without_accepting_other_replies(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::{ContentTarget, DraftContent, PostComposition};
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let author = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let root = note(&author, now - 12, "Root");
+    let target = ContentTarget::Event {
+        id: root.id.to_hex(),
+    };
+    let mut relay = TestRelay::run(History::Eose, vec![], true).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(root.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    let thread = session
+        .clone()
+        .open_thread(target.clone(), 20, SocialCancellation::new())
+        .await
+        .unwrap();
+    let other = EventBuilder::new(Kind::TextNote, "Unrelated live reply")
+        .tag(Tag::event(root.id))
+        .finalize(&author)
+        .unwrap();
+    session
+        .clone()
+        .ingest_event(other.as_json(), SocialCancellation::new())
+        .await
+        .unwrap();
+    wait_window(&thread, |s| s.info.pending.count == 1).await;
+    let text = "שלום from a long conversation ".repeat(320);
+    let reply = DraftContent::Reply {
+        parent: target.clone(),
+        post: PostComposition {
+            text: text.clone(),
+            hashtags: vec![],
+            mentioned_authors: vec![],
+            sensitive: false,
+            attachments: vec![],
+        },
+    };
+    session
+        .clone()
+        .publish_post("optimistic".into(), reply, SocialCancellation::new())
+        .await
+        .unwrap();
+    let pre = wait_window(&thread, |s| {
+        s.info.thread.as_ref().unwrap().outgoing_replies.len() == 1
+    })
+    .await;
+    let row = &pre.info.thread.as_ref().unwrap().outgoing_replies[0];
+    assert_eq!(row.text, text);
+    assert_eq!(row.post_id, root.id.to_hex());
+    assert_eq!(pre.info.pending.count, 1);
+    assert_eq!(pre.posts.len(), 1);
+    assert_eq!(pre.posts[0].engagement.known_replies, 1);
+    let sending = await_publication(&session, "optimistic", Duration::from_secs(6), |r| {
+        r.event_id.is_some() || r.state == PublicationState::Rejected
+    })
+    .await;
+    assert_ne!(sending.state, PublicationState::Rejected);
+    let sent = relay.next_published().await;
+    let lost = await_publication(&session, "optimistic", Duration::from_secs(6), |r| {
+        r.relays.iter().any(|dest| dest.uncertain)
+    })
+    .await;
+    assert!(
+        lost.relays
+            .iter()
+            .any(|dest| dest.uncertain && dest.next_attempt_at.is_some())
+    );
+    assert_eq!(row.id, sent.id.to_hex());
+    assert!(
+        session
+            .clone()
+            .cached_event_json(row.id.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let reopened = session
+        .clone()
+        .open_thread(target, 20, SocialCancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .snapshot()
+            .unwrap()
+            .info
+            .thread
+            .unwrap()
+            .outgoing_replies[0]
+            .id,
+        row.id
+    );
+    reopened.close_window();
+    let done = await_publication(&session, "optimistic", Duration::from_secs(24), |r| {
+        r.state == PublicationState::Acknowledged
+    })
+    .await;
+    assert_eq!(done.event_id.as_deref(), Some(row.id.as_str()));
+    let retry = relay.next_published().await;
+    assert_eq!(retry.as_json(), sent.as_json());
+    let confirmed = wait_window(&thread, |s| s.posts.iter().any(|p| p.id == row.id)).await;
+    assert_eq!(confirmed.posts.len(), 2);
+    assert_eq!(confirmed.info.pending.count, 1);
+    let context = confirmed.info.thread.unwrap();
+    assert!(context.outgoing_replies.is_empty());
+    assert_eq!(context.replies.len(), 1);
+    assert_eq!(context.replies[0].post_id, row.id);
+    thread.close_window();
+    engine.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn older_thread_page_keeps_unrelated_pending_replies_out_of_its_context(
     #[future(awt)] account: TestAccount,
 ) {
     let TestAccount {
@@ -5454,8 +5600,8 @@ async fn previous_thread_page_keeps_unrelated_pending_replies_out_of_its_context
     };
     let older = reply(now - 2 * 86400, "historical predecessor");
     let pending = reply(now - 90000, "available before older page");
-    let presented = reply(now - 5, "presented reply");
-    let forward = reply(now - 4, "next cached reply");
+    let presented = reply(now - 4, "presented reply");
+    let forward = reply(now - 5, "next cached reply");
     let relay = TestRelay::run(History::Eose, vec![older.clone(), pending.clone()], false).await;
     session
         .clone()
@@ -5492,11 +5638,13 @@ async fn previous_thread_page_keeps_unrelated_pending_replies_out_of_its_context
         .await
         .unwrap();
     let showing = wait_window(&window, |snapshot| snapshot.info.pending.count == 1).await;
-    window
-        .clone()
-        .load_previous(showing.revision)
-        .await
-        .unwrap();
+    window.clone().load_next(showing.revision).await.unwrap();
+    let cached = wait_window(&window, |snapshot| {
+        snapshot.info.thread.as_ref().unwrap().replies.len() == 2
+    })
+    .await;
+    assert_eq!(cached.info.pending.count, 1);
+    window.clone().load_next(cached.revision).await.unwrap();
     let paged = wait_window(&window, |snapshot| {
         snapshot
             .posts
@@ -5505,7 +5653,11 @@ async fn previous_thread_page_keeps_unrelated_pending_replies_out_of_its_context
     })
     .await;
     assert_eq!(paged.info.pending.count, 1);
-    let ids = [older.id.to_hex(), presented.id.to_hex()];
+    let ids = [
+        presented.id.to_hex(),
+        forward.id.to_hex(),
+        older.id.to_hex(),
+    ];
     assert_eq!(
         paged
             .info
@@ -5850,6 +6002,8 @@ async fn related_history_advances_beyond_a_saturated_reply_page(
 #[derive(Clone)]
 enum History {
     Eose,
+    RejectFor(nostr::prelude::PublicKey),
+    AuthInbox(nostr::prelude::PublicKey),
     Disconnect,
     CloseBeforeEose,
     CloseAfterEose,
@@ -5886,6 +6040,7 @@ impl TestRelay {
         let (request_sender, requests) = mpsc::channel(256);
         let (live_request_sender, live_requests) = mpsc::channel(128);
         let (close_sender, closes) = mpsc::channel(256);
+        let expected_url = nostr::prelude::RelayUrl::parse(&url).unwrap();
         let stored = Arc::new(stored);
         let attempts = Arc::new(AtomicUsize::new(0));
         let stop = tokio_util::sync::CancellationToken::new();
@@ -5909,6 +6064,7 @@ impl TestRelay {
                 let live_request_sender = live_request_sender.clone();
                 let close_sender = close_sender.clone();
                 let history = history.clone();
+                let expected_url = expected_url.clone();
                 let stopping = stopping.clone();
                 connections.spawn(async move {
                     stopping
@@ -5919,6 +6075,9 @@ impl TestRelay {
                             let Ok(mut socket) = accept_async(stream).await else {
                                 return;
                             };
+                            let mut authenticated=false;
+                            let mut requested_auth=false;
+                            if matches!(&history,History::AuthInbox(_)) && socket.send(Message::text(RelayMessage::auth("thread-challenge").as_json())).await.is_err(){return;}
                             let mut gap_subscription = None;
                             loop {
                                 let frame = if let History::LiveGap(gap) = &history
@@ -5946,18 +6105,30 @@ impl TestRelay {
                                 let message = ClientMessage::from_json(text.as_str()).unwrap();
                                 let reply = match message {
                                     ClientMessage::Event(event) => {
+                                        assert!(!authenticated,"a public write used an authenticated inbox");
                                         sender.send((*event).clone()).await.unwrap();
                                         if lose_first_ack
                                             && attempts.fetch_add(1, Ordering::Relaxed) == 0
                                         {
                                             return;
                                         }
-                                        RelayMessage::ok(event.id, true, "")
+                                        let rejected=matches!(&history, History::RejectFor(key) if event.tags.public_keys().any(|recipient|recipient==*key));
+                                        RelayMessage::ok(event.id, !rejected, if rejected {"blocked: test recipient"} else {""})
                                     }
                                     ClientMessage::Req {
                                         subscription_id,
                                         filters,
                                     } => {
+                                        if matches!(&history,History::AuthInbox(_)) {
+                                            let private=filters.iter().all(|filter|filter.kinds.as_ref().is_some_and(|kinds|kinds.contains(&Kind::GiftWrap)));
+                                            assert!(!authenticated ||private,"public request on an inbox socket");
+                                            if private&&!authenticated {
+                                                requested_auth=true;
+                                                let closed=RelayMessage::closed((*subscription_id).clone(),"auth-required: sign to read your envelopes");
+                                                if socket.send(Message::text(closed.as_json())).await.is_err(){return;}
+                                                continue;
+                                            }
+                                        }
                                         for filter in filters {
                                             if filter.limit == Some(0) {
                                                 let _ = live_request_sender
@@ -6012,6 +6183,8 @@ impl TestRelay {
                                         }
                                         match &history {
                                             History::Eose
+                                            | History::RejectFor(_)
+                                            | History::AuthInbox(_)
                                             | History::IgnoresSearch
                                             | History::SlowHandshake
                                             | History::LiveGap(_) => {
@@ -6091,8 +6264,14 @@ impl TestRelay {
                                         }
                                         continue;
                                     }
-                                    ClientMessage::Auth(_) => {
-                                        panic!("public traffic authenticated")
+                                    ClientMessage::Auth(event) => {
+                                        let History::AuthInbox(owner)=&history else{panic!("public traffic authenticated")};
+                                        assert!(requested_auth && !authenticated);
+                                        assert_eq!(event.pubkey,*owner);
+                                        event.verify().unwrap();
+                                        assert!(nostr::nips::nip42::is_valid_auth_event(&event,&expected_url,"thread-challenge"));
+                                        authenticated=true;
+                                        RelayMessage::ok(event.id,true,"")
                                     }
                                     ClientMessage::Close(subscription_id) => {
                                         let _ = close_sender.try_send(subscription_id.to_string());
@@ -7346,7 +7525,16 @@ async fn lost_ack_retries_the_original_signed_event_after_account_reopen(
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(drafts[0]["content"]["Post"]["post"]["text"], "durable note");
+    assert_eq!(drafts[0]["preview"], "durable note");
+    assert_eq!(drafts[0]["published_event"], first.id.to_hex());
+    assert!(drafts[0].get("content").is_none());
+    let restored = reopened
+        .clone()
+        .read_draft(draft.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.content, common::text_post("durable note"));
     let saved = reopened
         .clone()
         .update_draft(draft.id, draft.revision, common::text_post("durable note"))
@@ -7729,7 +7917,7 @@ async fn thread_window_pages_past_equal_time_siblings_and_legacy_depth(
         .await
         .unwrap();
 
-    let late = make_reply(&root, time - 1, "earlier sibling");
+    let late = make_reply(&root, time + 1, "newer sibling");
     session
         .clone()
         .ingest_event(late.as_json(), SocialCancellation::new())
@@ -7797,17 +7985,13 @@ async fn thread_window_pages_past_equal_time_siblings_and_legacy_depth(
     assert_eq!(context.focus_id, Some(deep_focus.id.to_hex()));
     assert_eq!(context.root_id, Some(root.id.to_hex()));
     assert_eq!(context.ancestors.first(), Some(&root.id.to_hex()));
+    assert!(context.replies.is_empty());
     assert_eq!(
-        context
-            .replies
-            .iter()
-            .find(|reply| reply.post_id == deep_focus.id.to_hex())
-            .unwrap()
-            .depth,
-        25
+        context.ancestors.last(),
+        Some(&deep[deep.len() - 2].id.to_hex())
     );
 
-    let hidden = deep[4].id.to_hex();
+    let hidden = deep[deep.len() - 2].id.to_hex();
     session
         .clone()
         .set_moderation_settings(boop_social::ModerationSettings {
@@ -7823,7 +8007,15 @@ async fn thread_window_pages_past_equal_time_siblings_and_legacy_depth(
             .any(|post| post.id == hidden && post.content.is_none())
     })
     .await;
-    assert!(replies(&moderated).contains(&hidden));
+    assert!(
+        moderated
+            .info
+            .thread
+            .as_ref()
+            .unwrap()
+            .ancestors
+            .contains(&hidden)
+    );
     deep_window.close_window();
     assert!(matches!(deep_window.snapshot(), Err(SocialError::Closed)));
     engine.shutdown().await.unwrap();

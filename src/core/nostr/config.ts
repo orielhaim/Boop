@@ -1,10 +1,12 @@
 import { z } from "zod";
 import { relayUrl, secureRelays } from "./relays";
 
-export const initialAccountRelays = {
-  general: ["wss://nos.lol/", "wss://relay.primal.net/"],
-  inbox: ["wss://nos.lol/", "wss://relay.primal.net/"],
-  discovery: ["wss://purplepag.es/"],
+const defaultRelays: readonly string[] = ["wss://boopy.orielhaim.com/"];
+export const initialAccountRelays: RelayConfiguration = {
+  general: defaultRelays,
+  write: defaultRelays,
+  inbox: defaultRelays,
+  discovery: defaultRelays,
 };
 
 export const discoveryPreference = "relay.discovery";
@@ -65,7 +67,7 @@ export type RelayConfiguration = {
   discovery: readonly string[];
 };
 
-export function readDiscovery(value: string | null): string[] {
+export function readDiscovery(value: string | null): readonly string[] {
   if (value === null) return initialAccountRelays.discovery;
   try {
     return relayUrl.array().parse(JSON.parse(value));

@@ -4,26 +4,55 @@ export type TabFrame = {
   sign: 1 | -1;
 };
 
+export type TabIntent = {
+  name: string;
+  confirmed: boolean;
+};
+
+// A measured page can slide on the UI thread while the router checks tabPress.
+// Transfer focus as it settles, so a React commit can't interrupt fast motion.
+// Cold pages and reduced motion require an immediate navigation commit.
+export function tabToFocus(
+  intent: TabIntent | undefined,
+  frame: TabFrame,
+  progress: number,
+  canSlide: boolean,
+) {
+  "worklet";
+  if (!intent?.confirmed) return;
+  if (canSlide && (frame.to !== intent.name || progress < 0.8)) return;
+  return intent.name;
+}
+
 export type TabTravel =
   | { kind: "unchanged" }
   | { kind: "settle"; frame: TabFrame }
   | { kind: "slide"; frame: TabFrame; start: number };
 
-export function tabActionMotion(
-  { from, to, sign }: TabFrame,
+export function tabActionVisibility(
+  { from, to }: TabFrame,
   progress: number,
   routes: readonly string[],
 ) {
   "worklet";
   const incoming = to !== undefined && routes.includes(to);
-  if (from === undefined) return { opacity: incoming ? 1 : 0, x: 0 };
-  const outgoing = routes.includes(from);
-  if (incoming === outgoing) return { opacity: incoming ? 1 : 0, x: 0 };
+  if (from === undefined || incoming === routes.includes(from))
+    return incoming ? 1 : 0;
   const value = Math.max(0, Math.min(1, progress));
-  return {
-    opacity: incoming ? value : 1 - value,
-    x: sign * (incoming ? 1 - value : -value) * 100,
-  };
+  return incoming ? value : 1 - value;
+}
+
+// A registered tab is not necessarily in the router's mounted route list.
+// Preloading an existing tab can wipe its params, including People → Calls.
+export function nextPrimaryTab(state: {
+  routeNames: readonly string[];
+  routes: readonly { name: string }[];
+}) {
+  return (["chats", "people"] as const).find(
+    (name) =>
+      state.routeNames.includes(name) &&
+      !state.routes.some((route) => route.name === name),
+  );
 }
 
 export function resolveTabPressTarget(

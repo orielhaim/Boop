@@ -19,7 +19,7 @@ import { relayUrl, secureRelays } from "./relays";
 
 type AccountList = "general" | "inbox";
 type Preferences = {
-  discovery: string[];
+  discovery: readonly string[];
   incomingCalls: boolean;
   relays?: FeatureRelay[];
 };
@@ -176,13 +176,21 @@ export function createAccountRelays({
     };
   }
 
-  function migrate(current: MarmotRelayLists, discovery: string[]) {
-    const { general, write, inbox } = routes(current);
+  function assignments({
+    general,
+    write,
+    inbox,
+    discovery,
+  }: RelayConfiguration) {
+    // Discovery can share an endpoint with the chat fallback. Only an
+    // account declaration can restrict that endpoint to a narrower role.
     const chatDefaults = general.some((url) => write.includes(url))
       ? []
       : initialAccountRelays.general.filter(
           (url) =>
-            ![...general, ...write, ...inbox, ...discovery].includes(url),
+            !general.includes(url) &&
+            !write.includes(url) &&
+            !inbox.includes(url),
         );
     return secureRelays([
       ...general,
@@ -245,7 +253,9 @@ export function createAccountRelays({
     const lists = await source.read(owner);
     check(active);
     const preferences = store.getState();
-    const relays = preferences.relays ?? migrate(lists, preferences.discovery);
+    const relays =
+      preferences.relays ??
+      assignments({ ...routes(lists), discovery: preferences.discovery });
     const eligible = await admit(relays, active);
     if (preferences.relays === undefined) save({ relays });
     startupRecovery.reset();
@@ -376,7 +386,7 @@ export function createAccountRelays({
           const before = store.getState().relays ?? [];
           let relays: FeatureRelay[];
           if (edit.list === "restoreFeatureRelays") {
-            relays = migrate(current, initialAccountRelays.discovery);
+            relays = assignments(initialAccountRelays);
           } else if (edit.list === "removeFeatureRelay") {
             relays = before.filter(({ url }) => url !== normalize(edit.url));
           } else {

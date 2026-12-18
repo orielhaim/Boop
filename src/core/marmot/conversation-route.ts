@@ -13,6 +13,25 @@ export function profileMorphParam(params: object | undefined) {
     : undefined;
 }
 
+// BlankStack retains a closing route for paint. Back belongs to the presented
+// layer, and can only cross the particular chat/profile pair that owns it.
+export function profileBackTarget(
+  routes: readonly Route[],
+  focusedIndex: number,
+  profileKey: string,
+  sourceMorph?: string,
+) {
+  const top = routes.at(-1);
+  if (top?.key !== profileKey) return;
+  if (focusedIndex === routes.length - 1) return top;
+  if (
+    focusedIndex === routes.length - 2 &&
+    sourceMorph &&
+    profileMorphParam(top.params) === sourceMorph
+  )
+    return routes[focusedIndex];
+}
+
 export function profileElementId(profile: string, part: "avatar" | "name") {
   "worklet";
   // The bounds accessor reserves ":" for groups, which allow one active member.

@@ -257,6 +257,7 @@ function RelayWizard({
 
   return (
     <Screen
+      keyboardAware
       navigationHeader={
         <ScreenHeader
           onBack={goBack}

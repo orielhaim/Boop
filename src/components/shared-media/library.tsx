@@ -30,6 +30,11 @@ import { scheduleOnRN } from "react-native-worklets";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
+import {
+  GlassSegmentedControl,
+  GlassSegmentedControlItem,
+} from "@/components/glassyui/glass-segmented-control";
+import { ListGroup, PreferenceToggle } from "@/components/ui/list-group";
 import { GlassTray, GlassTrayScreen } from "@/components/glassyui/glass-tray";
 import {
   emptyDateRange,
@@ -38,7 +43,6 @@ import {
 import { MonthCalendar } from "@/components/kinetik/month-calendar";
 import { usePresentedName } from "@/components/people/use-person";
 import { ForwardMessage } from "@/components/messages/marmot-message-tools";
-import { QuietState } from "@/components/ui/messenger-ui";
 import { GooeySearchTabs } from "@/components/ui/gooey-search-tabs";
 import {
   Shimmer,
@@ -69,10 +73,13 @@ import {
 import { directionFor, resolveLanguage } from "@/i18n";
 import { useLocal } from "@/services/local-context";
 import { radius, space, useTheme } from "@/theme";
+import { EmptyMedia } from "./empty-media";
+import { ScreenHeader } from "@/components/navigation/screen-header";
 import { SharedMediaItem, SharedMediaViewer } from "./items";
 import { useLibrary } from "./use-library";
 import { maxMediaSelection, useLibraryActions } from "./library-actions";
 
+const gridSizes = [2, 3, 5] as const;
 const categories = [
   ["visual", "media"],
   ["files", "file"],
@@ -169,7 +176,7 @@ export function SharedMediaLibrary({
   const rtl = directionFor(locale) === "rtl";
   const { colors, reduceMotion } = useTheme();
   const { bottom } = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
+  const { width, fontScale } = useWindowDimensions();
   const { downloads, identity, marmotSession } = useLocal();
   const navigation = useNavigation();
   const [category, setCategory] = useState<MediaCategory>("visual");
@@ -182,10 +189,8 @@ export function SharedMediaLibrary({
   const [dateRange, setDateRange] = useState<DateRange>(emptyDateRange);
   const [tray, setTray] = useState<"filters" | "calendar">();
   const [density, setDensity] = useState(1);
-  const columns =
-    category === "visual"
-      ? [2, 3, 5][density] + (width >= 700 ? 2 : width >= 560 ? 1 : 0)
-      : 1;
+  const extraColumns = width >= 700 ? 2 : width >= 560 ? 1 : 0;
+  const columns = category === "visual" ? gridSizes[density] + extraColumns : 1;
   const group =
     scope.kind === "account" ? undefined : (scope.group ?? undefined);
   const hasHistoryScope = scope.kind === "account" || group !== undefined;
@@ -323,41 +328,62 @@ export function SharedMediaLibrary({
     [rows, selected],
   );
   const restrictedVisual = category === "visual" && visualFilter !== "all";
-  const hasFilters =
-    restrictedVisual ||
-    senderFilter !== "anySender" ||
-    downloadedOnly ||
-    Boolean(conversation || dateRange.start);
-  const hasSearch = Boolean(term) || hasFilters;
   const senderName = usePresentedName(sender ?? "");
   const senderPresets: readonly SenderPreset[] =
     scope.kind === "group"
       ? ["anySender", "sent"]
       : ["anySender", "sent", "received"];
-  const appliedFilters = [
-    restrictedVisual && t(`messages:sharedMedia.${visualFilter}`),
-    downloadedOnly && t("messages:sharedMedia.downloaded"),
-    senderFilter !== "anySender" &&
-      (typeof senderFilter === "object"
-        ? senderName
-        : t(`messages:sharedMedia.${senderFilter}`)),
-    conversation &&
-      (locationNames.get(conversation) ??
-        t("messages:sharedMedia.conversation")),
-    dateRange.start &&
-      [dateRange.start, dateRange.end]
+  const appliedFilters: { key: string; label: string; clear: () => void }[] =
+    [];
+  if (restrictedVisual)
+    appliedFilters.push({
+      key: "type",
+      label: t(`messages:sharedMedia.${visualFilter}`),
+      clear: () => setVisualFilter("all"),
+    });
+  if (downloadedOnly)
+    appliedFilters.push({
+      key: "downloaded",
+      label: t("messages:sharedMedia.downloaded"),
+      clear: () => setDownloadedOnly(false),
+    });
+  if (senderFilter !== "anySender")
+    appliedFilters.push({
+      key: "sender",
+      label:
+        typeof senderFilter === "object"
+          ? senderName
+          : t(`messages:sharedMedia.${senderFilter}`),
+      clear: () => setSenderFilter("anySender"),
+    });
+  if (conversation)
+    appliedFilters.push({
+      key: "conversation",
+      label:
+        locationNames.get(conversation) ??
+        t("messages:sharedMedia.conversation"),
+      clear: () => setConversation(undefined),
+    });
+  if (dateRange.start)
+    appliedFilters.push({
+      key: "date",
+      label: [dateRange.start, dateRange.end]
         .filter((day) => day !== null)
         .map((day) => day.toLocaleDateString(locale))
         .join(" – "),
-  ].filter(Boolean);
+      clear: () => setDateRange(emptyDateRange),
+    });
+  const hasFilters = appliedFilters.length > 0;
+  const hasSearch = !!term || hasFilters;
 
+  const search = useCallback(
+    (value: string) => setTerm(value.trim().toLocaleLowerCase(locale)),
+    [locale],
+  );
   useEffect(() => {
-    const timeout = setTimeout(
-      () => setTerm(text.trim().toLocaleLowerCase(locale)),
-      220,
-    );
+    const timeout = setTimeout(() => search(text), 220);
     return () => clearTimeout(timeout);
-  }, [locale, text]);
+  }, [search, text]);
   if (
     viewer &&
     (!interactive || !historyRows.some((row) => mediaKey(row) === viewer))
@@ -441,7 +467,7 @@ export function SharedMediaLibrary({
   }, []);
   const changeDensity = useCallback(
     (step: number, focalX?: number, focalY?: number) => {
-      const next = Math.max(0, Math.min(2, density + step));
+      const next = Math.max(0, Math.min(gridSizes.length - 1, density + step));
       if (next === density) return;
       const current = historyRows.filter((row) => visible.has(mediaKey(row)));
       const column =
@@ -564,6 +590,47 @@ export function SharedMediaLibrary({
     setDownloadedOnly(false);
   }
 
+  const standalone = !header;
+  const actionsInHeader = standalone && width >= 240 + 66 * fontScale;
+  const showToolLabels = !actionsInHeader && !hasFilters;
+  const tools = (
+    <View style={[styles.actions, showToolLabels && styles.wide]}>
+      {(["filters", "calendar"] as const).map((icon) => {
+        const label = t(`messages:sharedMedia.${icon}`);
+        const highlighted = icon === "filters" ? hasFilters : !!dateRange.start;
+        const open = () => setTray(icon);
+        return showToolLabels ? (
+          <Pressable
+            key={icon}
+            accessibilityRole="button"
+            accessibilityLabel={label}
+            onPress={() => {
+              tapFeedback();
+              open();
+            }}
+            style={({ pressed }) => [
+              styles.tool,
+              pressed && styles.chipPressed,
+            ]}
+          >
+            <Icon name={icon} size={18} />
+            <Ink kind="control" style={styles.toolText}>
+              {label}
+            </Ink>
+          </Pressable>
+        ) : (
+          <IconButton
+            key={icon}
+            icon={icon}
+            label={label}
+            tone={highlighted ? "accent" : "plain"}
+            onPress={open}
+            iconSize={18}
+          />
+        );
+      })}
+    </View>
+  );
   const categoryBar = (
     <View
       style={styles.controls}
@@ -574,81 +641,78 @@ export function SharedMediaLibrary({
       {tabs}
       <View style={styles.categorySearch}>
         <GooeySearchTabs
+          tabs={categories.map(([value, icon]) => ({
+            value,
+            icon,
+            label: t(`messages:sharedMedia.${value}`),
+            compactLabel:
+              value === "visual"
+                ? t("messages:sharedMedia.title")
+                : value === "voice"
+                  ? t("messages:sharedMedia.voiceShort")
+                  : undefined,
+          }))}
+          active={interactive && !tray && !viewer && !batch.length}
           activeTab={category}
-          onTabChange={(value) => {
-            const next = categories.find(([key]) => key === value)?.[0];
-            if (!next || next === category) return;
+          onTabChange={(next) => {
             setSelected(new Set());
             setCategory(next);
           }}
           value={text}
-          onChange={(value) => setText(value.slice(0, 128))}
-          onSearch={(value) => setTerm(value.trim().toLocaleLowerCase(locale))}
+          onChange={setText}
+          onSearch={search}
           placeholder={t("messages:sharedMedia.search")}
-        >
-          <GooeySearchTabs.Trigger>
-            <Icon name="search" size={19} color={colors.text} />
-          </GooeySearchTabs.Trigger>
-          <GooeySearchTabs.Tabs>
-            {categories.map(([value, icon]) => (
-              <GooeySearchTabs.Tab
-                key={value}
-                value={value}
-                accessibilityLabel={t(`messages:sharedMedia.${value}`)}
+        />
+      </View>
+      {(!actionsInHeader || hasFilters) && (
+        <View style={styles.libraryTools}>
+          {hasFilters && (
+            <>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={styles.applied}
+                contentContainerStyle={styles.appliedLabels}
               >
-                <GooeySearchTabs.TabIcon>
-                  <Icon
-                    name={icon}
-                    size={15}
-                    color={category === value ? colors.accent : colors.muted}
-                  />
-                </GooeySearchTabs.TabIcon>
-                <GooeySearchTabs.TabLabel>
-                  {t(`messages:sharedMedia.${value}`)}
-                </GooeySearchTabs.TabLabel>
-              </GooeySearchTabs.Tab>
-            ))}
-          </GooeySearchTabs.Tabs>
-        </GooeySearchTabs>
-      </View>
-      <View style={styles.libraryTools}>
-        {hasFilters && (
-          <>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={styles.applied}
-              contentContainerStyle={styles.appliedLabels}
-            >
-              {appliedFilters.map((label, index) => (
-                <Ink key={index} kind="caption" muted numberOfLines={1}>
-                  {label}
-                </Ink>
-              ))}
-            </ScrollView>
-            <IconButton
-              icon="close"
-              label={t("messages:sharedMedia.reset")}
-              onPress={reset}
-              iconSize={16}
-            />
-          </>
-        )}
-        <IconButton
-          icon="filters"
-          label={t("messages:sharedMedia.filters")}
-          tone={hasFilters ? "accent" : "plain"}
-          onPress={() => setTray("filters")}
-          iconSize={18}
-        />
-        <IconButton
-          icon="calendar"
-          label={t("messages:sharedMedia.calendar")}
-          tone={dateRange.start ? "accent" : "plain"}
-          onPress={() => setTray("calendar")}
-          iconSize={18}
-        />
-      </View>
+                {appliedFilters.map(({ key, label, clear }) => (
+                  <Pressable
+                    key={key}
+                    accessibilityRole="button"
+                    accessibilityLabel={t("messages:sharedMedia.clearFilter", {
+                      label,
+                    })}
+                    onPress={() => {
+                      tapFeedback();
+                      clear();
+                    }}
+                    style={({ pressed }) => [
+                      styles.filterHit,
+                      pressed && styles.chipPressed,
+                    ]}
+                  >
+                    <View style={styles.filterTag}>
+                      <Ink
+                        kind="caption"
+                        style={styles.tagLabel}
+                        numberOfLines={1}
+                      >
+                        {label}
+                      </Ink>
+                      <Icon name="close" size={15} />
+                    </View>
+                  </Pressable>
+                ))}
+              </ScrollView>
+              {appliedFilters.length > 1 && (
+                <Action size="sm" variant="ghost" onPress={reset}>
+                  {t("messages:sharedMedia.reset")}
+                </Action>
+              )}
+            </>
+          )}
+          {!actionsInHeader && tools}
+        </View>
+      )}
     </View>
   );
   function recordScroll(y: number) {
@@ -686,6 +750,12 @@ export function SharedMediaLibrary({
 
   return (
     <View style={[styles.root, { direction: rtl ? "rtl" : "ltr" }]}>
+      {standalone && (
+        <ScreenHeader
+          title={t("messages:sharedMedia.title")}
+          action={actionsInHeader ? tools : undefined}
+        />
+      )}
       <GestureDetector gesture={pinch}>
         <Animated.FlatList<ListRow>
           itemLayoutAnimation={reduceMotion ? undefined : gridReflow}
@@ -707,7 +777,11 @@ export function SharedMediaLibrary({
           stickyHeaderIndices={stickyControls ? [header ? 1 : 0] : undefined}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
+          ListFooterComponentStyle={
+            standalone && !historyRows.length ? styles.fill : undefined
+          }
           contentContainerStyle={{
+            flexGrow: 1,
             paddingBottom: bottom + (batch.length ? 82 : space.xl),
           }}
           maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
@@ -809,12 +883,11 @@ export function SharedMediaLibrary({
               </Empty>
             ) : !hasHistoryScope ? (
               scope.kind === "direct" && scope.group === null ? (
-                <View style={styles.empty}>
-                  <QuietState
-                    icon="media"
-                    title={t("messages:sharedMedia.empty")}
-                  />
-                </View>
+                <EmptyMedia
+                  compact
+                  category="visual"
+                  title={t("messages:sharedMedia.empty")}
+                />
               ) : undefined
             ) : !interactive && !waiting ? undefined : state.phase ===
               "loading" ? (
@@ -850,24 +923,18 @@ export function SharedMediaLibrary({
                 </Action>
               </View>
             ) : !historyRows.length ? (
-              <View style={styles.empty}>
-                <QuietState
-                  icon={
-                    categories.find(([value]) => value === category)?.[1] ??
-                    "media"
-                  }
-                  title={t(
-                    hasSearch
-                      ? "messages:sharedMedia.noMatches"
-                      : "messages:sharedMedia.empty",
-                  )}
-                  detail={t(
-                    hasSearch
-                      ? "messages:sharedMedia.noMatchesHint"
-                      : "messages:sharedMedia.emptyHint",
-                  )}
-                />
-              </View>
+              !hasSearch ? (
+                <EmptyMedia category={category} compact={!standalone} />
+              ) : (
+                <View style={styles.empty}>
+                  <Empty
+                    compact
+                    icon="search"
+                    title={t("messages:sharedMedia.noMatches")}
+                    detail={t("messages:sharedMedia.noMatchesHint")}
+                  />
+                </View>
+              )
             ) : undefined
           }
         />
@@ -978,38 +1045,79 @@ export function SharedMediaLibrary({
             contentContainerStyle={styles.filterBody}
           >
             {category === "visual" && (
-              <View style={styles.filterChips}>
-                {(["all", "photos", "videos"] as const).map((value) => (
+              <View style={styles.filterGroup}>
+                <Ink kind="label" muted>
+                  {t("messages:sharedMedia.mediaType")}
+                </Ink>
+                <View style={styles.filterChips} accessibilityRole="radiogroup">
+                  {(["all", "photos", "videos"] as const).map((value) => (
+                    <FilterChip
+                      key={value}
+                      label={t(`messages:sharedMedia.${value}`)}
+                      selected={visualFilter === value}
+                      onPress={() => setVisualFilter(value)}
+                    />
+                  ))}
+                </View>
+              </View>
+            )}
+            <View style={styles.filterGroup}>
+              <Ink kind="label" muted>
+                {t("messages:sharedMedia.sender")}
+              </Ink>
+              <View style={styles.filterChips} accessibilityRole="radiogroup">
+                {senderPresets.map((value) => (
                   <FilterChip
                     key={value}
                     label={t(`messages:sharedMedia.${value}`)}
-                    selected={visualFilter === value}
-                    onPress={() => setVisualFilter(value)}
+                    selected={senderFilter === value}
+                    onPress={() => setSenderFilter(value)}
                   />
                 ))}
               </View>
-            )}
-            <View style={styles.filterChips}>
-              {senderPresets.map((value) => (
-                <FilterChip
-                  key={value}
-                  label={t(`messages:sharedMedia.${value}`)}
-                  selected={senderFilter === value}
-                  onPress={() => setSenderFilter(value)}
-                />
-              ))}
-              <FilterChip
-                label={t("messages:sharedMedia.downloaded")}
-                selected={downloadedOnly}
-                onPress={() => setDownloadedOnly((value) => !value)}
-              />
             </View>
-            {category === "visual" && (
-              <Row
-                title={t("messages:sharedMedia.grid", { count: columns })}
-                leading={<Icon name="media" />}
-                onPress={() => changeDensity(density === 2 ? -2 : 1)}
+            <ListGroup>
+              <PreferenceToggle
+                title={t("messages:sharedMedia.downloadedOnly")}
+                icon="download"
+                value={downloadedOnly}
+                onChange={setDownloadedOnly}
               />
+            </ListGroup>
+            {category === "visual" && (
+              <View style={styles.filterGroup}>
+                <Ink kind="label" muted>
+                  {t("messages:sharedMedia.gridSize")}
+                </Ink>
+                <GlassSegmentedControl
+                  accessibilityLabel={t("messages:sharedMedia.gridSize")}
+                  value={String(density)}
+                  onValueChange={(value) =>
+                    changeDensity(Number(value) - density)
+                  }
+                >
+                  {gridSizes.map((base, index) => {
+                    const count = base + extraColumns;
+                    return (
+                      <GlassSegmentedControlItem
+                        accessibilityLabel={t("messages:sharedMedia.grid", {
+                          count,
+                        })}
+                        key={base}
+                        value={String(index)}
+                        style={styles.gridChoice}
+                      >
+                        <View style={styles.miniGrid} accessible={false}>
+                          {Array.from({ length: count }, (_, i) => (
+                            <View key={i} style={styles.miniColumn} />
+                          ))}
+                        </View>
+                        <Ink kind="control">{count}</Ink>
+                      </GlassSegmentedControlItem>
+                    );
+                  })}
+                </GlassSegmentedControl>
+              </View>
             )}
             {knownSenders.length > 0 && (
               <Ink kind="section">{t("messages:sharedMedia.sender")}</Ink>
@@ -1072,7 +1180,7 @@ export function SharedMediaLibrary({
           name="calendar"
           title={t("messages:sharedMedia.calendar")}
         >
-          <View style={styles.filterBody}>
+          <ScrollView contentContainerStyle={styles.filterBody}>
             <MonthCalendar
               mode="range"
               range={dateRange}
@@ -1090,7 +1198,7 @@ export function SharedMediaLibrary({
               }}
               onRangeChange={setDateRange}
             />
-          </View>
+          </ScrollView>
         </GlassTrayScreen>
         <GlassTrayScreen
           name="forward"
@@ -1201,13 +1309,18 @@ function FilterChip({
 }) {
   return (
     <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ selected }}
+      accessibilityRole="radio"
+      accessibilityState={{ checked: selected }}
       onPress={() => {
+        if (selected) return;
         tapFeedback();
         onPress();
       }}
-      style={[styles.chip, selected && styles.chipSelected]}
+      style={({ pressed }) => [
+        styles.chip,
+        selected && styles.chipSelected,
+        pressed && styles.chipPressed,
+      ]}
     >
       <Ink kind="control" style={selected && styles.activeInk}>
         {label}
@@ -1242,7 +1355,20 @@ const styles = StyleSheet.create(({ colors }) => ({
     borderBottomColor: colors.line,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  categorySearch: { paddingHorizontal: space.md, paddingTop: space.xs },
+  categorySearch: { paddingHorizontal: space.lg, paddingVertical: space.sm },
+  fill: { flexGrow: 1, justifyContent: "center", paddingHorizontal: space.lg },
+  actions: { flexDirection: "row", alignItems: "center", gap: space.xs },
+  wide: { flex: 1 },
+  tool: {
+    flex: 1,
+    flexDirection: "row",
+    minHeight: 48,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: space.sm,
+    paddingVertical: space.xs,
+  },
+  toolText: { flexShrink: 1, color: colors.accent, textAlign: "center" },
   libraryTools: {
     flexDirection: "row",
     justifyContent: "flex-end",
@@ -1251,20 +1377,40 @@ const styles = StyleSheet.create(({ colors }) => ({
     gap: space.xs,
   },
   chip: {
-    minHeight: 42,
+    flexGrow: 1,
+    justifyContent: "center",
+    backgroundColor: colors.recessed,
+    minHeight: 48,
     flexDirection: "row",
     alignItems: "center",
     gap: space.sm,
     paddingHorizontal: space.md,
     borderRadius: radius.round,
   },
-  chipSelected: { backgroundColor: colors.selected },
-  activeInk: { color: colors.accent },
+  chipSelected: { backgroundColor: colors.outgoing },
+  chipPressed: { opacity: 0.72 },
+  activeInk: { color: colors.outgoingInk },
+  gridChoice: { minHeight: 48, paddingHorizontal: space.xs },
+  miniGrid: { flexDirection: "row", gap: 2, height: 16, width: 28 },
+  miniColumn: { flex: 1, backgroundColor: colors.accent, borderRadius: 2 },
   search: { flex: 1 },
   applied: { flex: 1, minWidth: 0 },
+  filterHit: { minHeight: 48, justifyContent: "center" },
+  filterTag: {
+    flexDirection: "row",
+    gap: space.sm,
+    alignItems: "center",
+    paddingHorizontal: space.md,
+    minHeight: 34,
+    paddingVertical: space.xs,
+    maxWidth: 230,
+    backgroundColor: colors.selected,
+    borderRadius: radius.round,
+  },
+  tagLabel: { flexShrink: 1 },
   appliedLabels: {
     alignItems: "center",
-    gap: space.sm,
+    gap: space.xs,
   },
   month: {
     paddingHorizontal: space.lg,
@@ -1282,7 +1428,8 @@ const styles = StyleSheet.create(({ colors }) => ({
   empty: { paddingHorizontal: space.lg, paddingTop: space.xxl },
   skeleton: { paddingTop: space.md },
   skeletonRow: { marginHorizontal: space.lg, marginBottom: space.sm },
-  filterTray: { maxHeight: 400 },
+  filterTray: { maxHeight: 480 },
+  filterGroup: { gap: space.sm, paddingVertical: space.xs },
   filterBody: {
     gap: space.sm,
     paddingHorizontal: space.lg,

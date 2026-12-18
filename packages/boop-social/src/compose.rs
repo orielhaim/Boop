@@ -44,6 +44,10 @@ pub enum DraftContent {
         post: PostComposition,
         parent: ContentTarget,
     },
+    PrivateReply {
+        text: String,
+        target: crate::PrivateReplyTarget,
+    },
     Quote {
         post: PostComposition,
         target: ContentTarget,
@@ -107,6 +111,11 @@ pub enum ProfileLookup {
     RefreshWithFollowers,
 }
 
+enum PreparedAction {
+    Public(nostr::prelude::UnsignedEvent, Option<BTreeSet<String>>),
+    Private(crate::private_replies::Prepared),
+}
+
 enum Action {
     Compose(DraftContent),
     Repost(ContentTarget),
@@ -125,7 +134,77 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), SocialError> {
     .map_err(private_error)
 }
 
-fn read_draft(db: &Connection, id: &str) -> Result<Option<LocalDraft>, SocialError> {
+#[derive(Debug, Serialize)]
+pub(crate) struct EditorDraft {
+    id: String,
+    #[serde(serialize_with = "crate::browsing::decimal")]
+    revision: u64,
+    updated_at: i64,
+    kind: &'static str,
+    preview: String,
+    attachments: usize,
+    published_event: Option<String>,
+}
+
+fn editor_draft_index(db: &Connection) -> Result<Vec<EditorDraft>, SocialError> {
+    // Load only one full draft at a time. Don't bridge entire articles, poll
+    // choices, attachment URLs or reply targets just to paint the drafts list.
+    let mut statement = db
+        .prepare_cached(
+            "SELECT d.id,d.revision,d.updated_at,d.content,coalesce(p.private_post_id,p.event_id)
+         FROM social_drafts d LEFT JOIN publications p
+           ON p.token='draft:'||d.id||':'||d.revision
+           AND EXISTS(SELECT 1 FROM publication_relays r
+                      WHERE r.token=p.token AND r.copy!=2 AND r.state='acknowledged')
+         ORDER BY p.event_id IS NOT NULL, d.updated_at DESC, d.id",
+        )
+        .map_err(private_error)?;
+    let mut rows = statement.query([]).map_err(private_error)?;
+    let mut drafts = Vec::new();
+    while let Some(row) = rows.next().map_err(private_error)? {
+        let id: String = row.get(0).map_err(private_error)?;
+        validate_draft_id(&id)?;
+        let content: DraftContent = serde_json::from_str(
+            row.get_ref(3)
+                .map_err(private_error)?
+                .as_str()
+                .map_err(|_| SocialError::PrivateStorage)?,
+        )
+        .map_err(|_| SocialError::PrivateStorage)?;
+        let (kind, text, attachments) = match content {
+            DraftContent::Post { post } => ("post", post.text, post.attachments.len()),
+            DraftContent::Reply { post, .. } => ("reply", post.text, post.attachments.len()),
+            DraftContent::PrivateReply { .. } => ("private_reply", String::new(), 0),
+            DraftContent::Quote { post, .. } => ("quote", post.text, post.attachments.len()),
+            DraftContent::Article { article } => (
+                "article",
+                if article.title.trim().is_empty() {
+                    article.text
+                } else {
+                    article.title
+                },
+                0,
+            ),
+            DraftContent::Poll { poll } => ("poll", poll.question, 0),
+        };
+        drafts.push(EditorDraft {
+            id,
+            revision: row
+                .get::<_, i64>(1)
+                .map_err(private_error)?
+                .try_into()
+                .map_err(|_| SocialError::PrivateStorage)?,
+            updated_at: row.get(2).map_err(private_error)?,
+            kind,
+            preview: text.trim().chars().take(192).collect(),
+            attachments,
+            published_event: row.get(4).map_err(private_error)?,
+        });
+    }
+    Ok(drafts)
+}
+
+fn validate_draft_id(id: &str) -> Result<(), SocialError> {
     if id.len() != 32
         || !id
             .bytes()
@@ -133,6 +212,11 @@ fn read_draft(db: &Connection, id: &str) -> Result<Option<LocalDraft>, SocialErr
     {
         return Err(SocialError::InvalidConfiguration);
     }
+    Ok(())
+}
+
+fn read_draft(db: &Connection, id: &str) -> Result<Option<LocalDraft>, SocialError> {
+    validate_draft_id(id)?;
     let row = db
         .query_row(
             "SELECT revision,updated_at,content FROM social_drafts WHERE id=?1",
@@ -160,8 +244,11 @@ fn read_draft(db: &Connection, id: &str) -> Result<Option<LocalDraft>, SocialErr
     .transpose()
 }
 
-fn text_and_tags(post: &PostComposition) -> Result<(String, Vec<Tag>), SocialError> {
-    if post.text.len() > crate::config::MAX_NOTE_BYTES
+fn text_and_tags(
+    post: &PostComposition,
+    byte_limit: usize,
+) -> Result<(String, Vec<Tag>), SocialError> {
+    if post.text.len() > byte_limit
         || post.text.contains('\0')
         || content::contains_secret_identifier(&post.text)
         || post.hashtags.len() > 32
@@ -181,17 +268,26 @@ fn text_and_tags(post: &PostComposition) -> Result<(String, Vec<Tag>), SocialErr
         tags.push(Tag::parse(["content-warning"]).map_err(|_| SocialError::InvalidEvent)?);
     }
     let text = crate::media::compose_attachments(post.text.clone(), &post.attachments, &mut tags)?;
-    if text.len() > crate::config::MAX_NOTE_BYTES {
+    if text.len() > byte_limit {
         return Err(SocialError::InvalidEvent);
     }
     Ok((text, tags))
 }
 
 impl DraftContent {
+    // Replies are limited by the serialized wire event, never a character count.
+    fn body_budget(&self) -> usize {
+        if matches!(self, Self::Reply { .. } | Self::PrivateReply { .. }) {
+            crate::config::MAX_EVENT_BYTES
+        } else {
+            crate::config::MAX_NOTE_BYTES
+        }
+    }
+
     fn encode(&self) -> Result<String, SocialError> {
         match self {
             Self::Post { post } => {
-                text_and_tags(post)?;
+                text_and_tags(post, self.body_budget())?;
             }
             Self::Reply { post, parent }
             | Self::Quote {
@@ -199,8 +295,9 @@ impl DraftContent {
                 target: parent,
             } => {
                 Target::parse(parent)?;
-                text_and_tags(post)?;
+                text_and_tags(post, self.body_budget())?;
             }
+            Self::PrivateReply { text, target } => target.check(text)?,
             Self::Poll { poll } => poll.check_draft()?,
             Self::Article { article } => {
                 if article.identifier.len() > 180
@@ -239,29 +336,37 @@ fn reply_builder(
     text: String,
 ) -> Result<EventBuilder, SocialError> {
     let parent = read_target(read, &Target::parse(&parent)?)?;
-    let ancestry = reply_references(&parent);
+    build_reply(read, &parent, text)
+}
+
+pub(crate) fn build_reply(
+    read: &ReadView<'_>,
+    parent: &Event,
+    text: String,
+) -> Result<EventBuilder, SocialError> {
+    let ancestry = reply_references(parent);
     if ancestry
         .root
         .as_ref()
         .is_some_and(|root| matches!(root.target, Target::External(_)))
-        && let Some(root @ CommentTarget::External { .. }) = nip22::extract_root(&parent)
+        && let Some(root @ CommentTarget::External { .. }) = nip22::extract_root(parent)
     {
-        return Ok(CommentBuilder::new(text, &parent)
+        return Ok(CommentBuilder::new(text, parent)
             .root(root)
             .into_event_builder());
     }
     let root = match ancestry.root.or(ancestry.parent) {
-        Some(reference) if !reference.target.matches(&parent) => {
+        Some(reference) if !reference.target.matches(parent) => {
             read_target(read, &reference.target)?
         }
         _ => parent.clone(),
     };
     if parent.kind == Kind::TextNote && root.kind == Kind::TextNote {
-        return Ok(TextNoteReplyBuilder::new(text, &parent)
+        return Ok(TextNoteReplyBuilder::new(text, parent)
             .root(&root)
             .into_event_builder());
     }
-    Ok(CommentBuilder::new(text, &parent)
+    Ok(CommentBuilder::new(text, parent)
         .root(&root)
         .into_event_builder())
 }
@@ -292,11 +397,13 @@ fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, S
         DraftContent::Post { post }
         | DraftContent::Reply { post, .. }
         | DraftContent::Quote { post, .. } => post,
-        DraftContent::Poll { .. } | DraftContent::Article { .. } => {
+        DraftContent::PrivateReply { .. }
+        | DraftContent::Poll { .. }
+        | DraftContent::Article { .. } => {
             return Err(SocialError::InvalidEvent);
         }
     };
-    let (text, tags) = text_and_tags(post)?;
+    let (text, tags) = text_and_tags(post, content.body_budget())?;
     let builder = match content {
         DraftContent::Post { .. } => {
             if text.trim().is_empty() {
@@ -327,7 +434,9 @@ fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, S
                 .tag(quote)
                 .tag(Tag::public_key(event.pubkey))
         }
-        DraftContent::Poll { .. } | DraftContent::Article { .. } => {
+        DraftContent::PrivateReply { .. }
+        | DraftContent::Poll { .. }
+        | DraftContent::Article { .. } => {
             return Err(SocialError::InvalidEvent);
         }
     };
@@ -399,6 +508,18 @@ pub(crate) fn interaction_view<'a>(
 }
 
 impl SocialSession {
+    pub(crate) async fn editor_drafts(self: Arc<Self>) -> Result<Vec<EditorDraft>, SocialError> {
+        self.run(
+            SocialCancellation::new(),
+            move |session, operation, _| async move {
+                session
+                    .with_store(&operation, |store| editor_draft_index(&store.private))
+                    .await
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn set_like(
         self: Arc<Self>,
         token: String,
@@ -544,9 +665,17 @@ impl SocialSession {
                 }
                 session.ensure_blocks(&operation).await?;
                 let account = session.account_signer()?.account;
-                let (unsigned, destinations) = session
+                let prepared = session
                     .with_store(&operation, |store| {
                         let action = action(&store.private)?;
+                        if let Action::Compose(DraftContent::PrivateReply { text, target }) = action
+                        {
+                            let read = interaction_view(store, account, &operation)?;
+                            return crate::private_replies::prepare(
+                                &read, target, text, &operation,
+                            )
+                            .map(PreparedAction::Private);
+                        }
                         let (unsigned, destinations) =
                             if let Action::Compose(DraftContent::Poll { poll }) = action {
                                 interaction_view(store, account, &operation)?;
@@ -573,9 +702,15 @@ impl SocialSession {
                                 )
                             };
                         crate::protocol::validate_unsigned(&unsigned)?;
-                        Ok((unsigned, destinations))
+                        Ok(PreparedAction::Public(unsigned, destinations))
                     })
                     .await?;
+                let (unsigned, destinations) = match prepared {
+                    PreparedAction::Private(reply) => {
+                        return reply.publish(&session, &operation, &token, &request).await;
+                    }
+                    PreparedAction::Public(event, relays) => (event, relays),
+                };
                 if let Some(destinations) = destinations {
                     session
                         .enqueue_to(&operation, &token, &request, &unsigned, destinations)
@@ -825,33 +960,6 @@ impl SocialSession {
         }).await
     }
 
-    pub(crate) async fn editor_drafts(self: Arc<Self>) -> Result<Vec<LocalDraft>, SocialError> {
-        self.run(
-            SocialCancellation::new(),
-            move |session, operation, _| async move {
-                session
-                    .with_store(&operation, |store| {
-                        let mut query = store
-                            .private
-                            .prepare_cached(
-                                "SELECT id FROM social_drafts ORDER BY updated_at DESC, id",
-                            )
-                            .map_err(private_error)?;
-                        let ids = query
-                            .query_map([], |row| row.get::<_, String>(0))
-                            .map_err(private_error)?;
-                        ids.map(|id| {
-                            read_draft(&store.private, &id.map_err(private_error)?)?
-                                .ok_or(SocialError::PrivateStorage)
-                        })
-                        .collect()
-                    })
-                    .await
-            },
-        )
-        .await
-    }
-
     pub async fn update_draft(
         self: Arc<Self>,
         id: String,
@@ -868,6 +976,19 @@ impl SocialSession {
                             read_draft(&store.private, &id)?.ok_or(SocialError::DraftNotFound)?;
                         if previous.revision != expected_revision {
                             return Err(SocialError::DraftConflict);
+                        }
+                        if let DraftContent::PrivateReply { target, .. } = &previous.content {
+                            let same_target = match &content {
+                                DraftContent::PrivateReply { target: next, .. } => target == next,
+                                DraftContent::Reply {
+                                    parent: ContentTarget::Event { id },
+                                    ..
+                                } => target.parent_id.is_none() && *id == target.post_id,
+                                _ => false,
+                            };
+                            if !same_target {
+                                return Err(SocialError::DraftConflict);
+                            }
                         }
                         if previous.content == content {
                             return Ok(previous);

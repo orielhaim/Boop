@@ -8,7 +8,9 @@ type Reader = {
 const visibleLimit = 32;
 const refreshInterval = 5 * 60_000;
 
-function present(profile: MarmotPublicProfile) {
+type VerifiedProfile = Pick<MarmotPublicProfile, "key"> &
+  Partial<MarmotPublicProfile>;
+function present(profile: VerifiedProfile) {
   return {
     ...profile,
     handle: profile.name,
@@ -40,7 +42,7 @@ export function createProfileDirectory(
   let reading = false;
   let refreshing = false;
 
-  function receive(row: MarmotPublicProfile) {
+  function receive(row: VerifiedProfile) {
     const value = present(row);
     if (JSON.stringify(profiles.get(row.key)) === JSON.stringify(value)) return;
     profiles.delete(row.key);
@@ -124,7 +126,7 @@ export function createProfileDirectory(
       }
       schedule();
     },
-    presentSearch(rows: MarmotPublicProfile[]) {
+    presentVerified(rows: readonly VerifiedProfile[]) {
       if (!valid(generation)) return;
       for (const row of rows)
         if (!blocked(row.key) && !profiles.has(row.key)) receive(row);

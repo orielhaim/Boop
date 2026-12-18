@@ -119,7 +119,7 @@ def summarize(processor):
                 workload.end_ts - workload.start_ts AS interval_ns
               FROM sched JOIN thread USING (utid) JOIN process USING (upid)
               CROSS JOIN workload
-              WHERE process.name = 'com.orielhaim.boop' AND sched.dur > 0
+              WHERE process.upid IN (SELECT upid FROM boop_frames) AND sched.dur > 0
                 AND sched.ts < workload.end_ts AND sched.ts + sched.dur > workload.start_ts
             )
             SELECT thread, round(sum(ns) / 1e6, 2) AS ms,
@@ -132,7 +132,7 @@ def summarize(processor):
             FROM slice JOIN thread_track ON slice.track_id = thread_track.id
             JOIN thread USING (utid) JOIN process USING (upid)
             CROSS JOIN workload
-            WHERE process.name = 'com.orielhaim.boop' AND slice.dur > 0
+            WHERE process.upid IN (SELECT upid FROM boop_frames) AND slice.dur > 0
               AND slice.ts >= workload.start_ts AND slice.ts + slice.dur <= workload.end_ts
             GROUP BY thread.name, slice.name ORDER BY wall_ms DESC LIMIT 60
         """),
@@ -186,6 +186,8 @@ def main():
         return
     from perfetto.trace_processor import TraceProcessor
 
+    workload = json.loads((args.directory / "workload.json").read_text(encoding="utf-8-sig"))
+    process_id = int(workload["processId"])
     with TraceProcessor(trace=str(trace)) as processor:
         # FrameTimeline timestamps are in the trace clock (Android BOOTTIME).
         clock = next(iter(processor.query(f"""
@@ -199,7 +201,7 @@ def main():
         processor.query(f"""
             CREATE PERFETTO TABLE boop_frames AS
             SELECT frame.* FROM actual_frame_timeline_slice AS frame JOIN process USING (upid)
-            WHERE process.name = 'com.orielhaim.boop'
+            WHERE process.pid = {process_id}
               AND frame.layer_name GLOB '*MainActivity*'
               AND frame.ts >= {start_ts} AND frame.dur > 0
         """)

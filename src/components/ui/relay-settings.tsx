@@ -9,12 +9,15 @@ import {
   type TextInputProps,
 } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
-import { GlassInput } from "@/components/glassyui/glass-input";
+import Animated, { FadeIn, ZoomIn } from "react-native-reanimated";
+import Svg, { Path } from "react-native-svg";
+import { BoopLogo } from "@/components/ui/boop-logo";
 import {
-  GlassSheet,
-  GlassSheetContent,
-  GlassSheetTitle,
-} from "@/components/glassyui/glass-sheet";
+  summarizeConnections,
+  type RelayStatus as Status,
+} from "@/core/nostr/relay-status";
+import { GlassInput } from "@/components/glassyui/glass-input";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import {
   useSocialRelayConnections,
@@ -56,7 +59,7 @@ const statusLabels = {
   disabled: "connections:notInUse",
   blocked: "common:unavailable",
   mixed: "connections:mixedStatus",
-} as const;
+} as const satisfies Record<Status, string>;
 
 const editErrors = {
   InboxLimit: "connections:maxInbox",
@@ -70,7 +73,6 @@ const editErrors = {
 export const relayPermissions = ["read", "write", "discovery"] as const;
 const declarations = ["general", "inbox"] as const;
 type Declaration = (typeof declarations)[number];
-type Status = keyof typeof statusLabels;
 type Commit = (edit: RelayEdit) => Promise<boolean>;
 
 const normalize = (url: string) => relayUrl.safeParse(url).data ?? url;
@@ -208,11 +210,9 @@ export function useRelayManagement({ live = false } = {}) {
   }
 
   function summary(relay: FeatureRelay): Status {
-    const states = relay.purposes
-      .map((purpose) => status(relay, purpose))
-      .filter((state) => state !== "disabled");
-    const first = states[0] ?? "disabled";
-    return states.every((state) => state === first) ? first : "mixed";
+    return summarizeConnections(
+      relay.purposes.map((purpose) => status(relay, purpose)),
+    );
   }
 
   function canReconnect(relay: FeatureRelay) {
@@ -272,6 +272,115 @@ export function useRelayManagement({ live = false } = {}) {
 
 export type RelayManagement = ReturnType<typeof useRelayManagement>;
 
+const purposeIcons = {
+  chats: "chat",
+  calls: "phone",
+  social: "social",
+} as const;
+const appear = ZoomIn.duration(215);
+const reveal = FadeIn.duration(160);
+
+function ConnectionMap({
+  relays,
+  status,
+  rtl,
+}: {
+  relays: readonly FeatureRelay[];
+  status: RelayManagement["status"];
+  rtl: boolean;
+}) {
+  const { t } = useTranslation(namespaces);
+  const { colors, reduceMotion } = useTheme();
+  const { enabled } = useFeatureConfiguration();
+  const branches = relayPurposes.map((purpose, index) => {
+    const state = summarizeConnections(
+      relays.map((relay) => status(relay, purpose)),
+    );
+    const ready = state === "connected";
+    const key =
+      state === "disabled" && !enabled[purpose]
+        ? "common:off"
+        : state === "unknown"
+          ? "common:unknown"
+          : statusLabels[state];
+    const x = rtl ? 250 - 100 * index : 50 + 100 * index;
+    const color = ready
+      ? colors.positive
+      : state === "blocked" || state === "offline"
+        ? colors.danger
+        : state === "mixed" || state === "connecting"
+          ? colors.accent
+          : colors.muted;
+    return { purpose, state, color, ready, x, label: t(key) };
+  });
+  return (
+    <View style={styles.network}>
+      <View
+        style={styles.routes}
+        importantForAccessibility="no-hide-descendants"
+        accessibilityElementsHidden
+      >
+        <Svg
+          width="100%"
+          height="100%"
+          viewBox="0 0 300 82"
+          preserveAspectRatio="none"
+        >
+          {branches.map(({ purpose, ready, x, color }) => (
+            <Path
+              key={purpose}
+              d={`M150 22 C150 61 ${x} 32 ${x} 82`}
+              fill="none"
+              stroke={color}
+              strokeOpacity={ready ? 0.7 : 0.35}
+              strokeWidth={ready ? 1.8 : 1.2}
+              strokeLinecap="round"
+              strokeDasharray={ready ? undefined : "3 5"}
+            />
+          ))}
+        </Svg>
+        <View style={styles.hub}>
+          <BoopLogo size={48} />
+        </View>
+      </View>
+      <View style={styles.services}>
+        {branches.map(({ purpose, state, color, label }) => (
+          <View
+            key={purpose}
+            style={styles.branch}
+            accessible
+            accessibilityLabel={`${t(`connections:${purpose}`)}, ${label}`}
+          >
+            <Animated.View
+              key={state}
+              entering={reduceMotion ? undefined : appear}
+              style={[styles.node, { borderColor: color + "38" }]}
+            >
+              <Icon
+                name={purposeIcons[purpose]}
+                color={color}
+                weight="duotone"
+                size={23}
+              />
+            </Animated.View>
+            <Ink kind="control" style={styles.center}>
+              {t(`connections:${purpose}`)}
+            </Ink>
+            <Animated.View
+              key={label}
+              entering={reduceMotion ? undefined : reveal}
+            >
+              <Ink kind="caption" style={[styles.center, { color }]}>
+                {label}
+              </Ink>
+            </Animated.View>
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
 export function RelayStatus({ status }: { status: Status }) {
   const { t } = useTranslation(namespaces);
   const { colors } = useTheme();
@@ -325,6 +434,7 @@ export function RelaySettings() {
 
   return (
     <>
+      <ConnectionMap relays={saved} status={management.status} rtl={rtl} />
       <ListGroup title={t("connections:relays")}>
         {saved.map((relay) => {
           const host = new URL(relay.url);
@@ -424,11 +534,14 @@ export function RelaySettings() {
       <ListGroup>
         <ListRow
           title={t("connections:advanced")}
+          icon="filters"
           detail={t("connections:advancedSummary")}
           onPress={() => router.push("/settings/connections/relays/published")}
         />
         <ListRow
           title={t("connections:restoreDefaults")}
+          icon="rewind"
+          showChevron={false}
           disabled={busy}
           onPress={() =>
             void confirm(
@@ -451,87 +564,83 @@ export function RelaySettings() {
         <SettingsDescription>{t("connections:copyFailed")}</SettingsDescription>
       )}
       <GlassSheet
+        title={selected ? isolateText(selected.url) : undefined}
         open={!!selected}
         onOpenChange={(open) => {
           if (!open) setMenu(undefined);
         }}
       >
-        <GlassSheetContent>
-          {selected && (
-            <>
-              <GlassSheetTitle>{isolateText(selected.url)}</GlassSheetTitle>
-              {menu?.removing ? (
-                <>
-                  <Ink>{t("connections:removeConfirm")}</Ink>
-                  <Action
-                    variant="prominent"
-                    disabled={busy}
-                    onPress={() =>
-                      void commit({
-                        list: "removeFeatureRelay",
-                        url: selected.url,
-                      }).then((removed) => {
-                        if (removed) setMenu(undefined);
-                      })
-                    }
-                  >
-                    {t("connections:remove")}
-                  </Action>
-                  <Action
-                    variant="soft"
-                    onPress={() =>
-                      setMenu({ url: selected.url, removing: false })
-                    }
-                  >
-                    {t("common:cancel")}
-                  </Action>
-                  {error && <SettingsDescription>{error}</SettingsDescription>}
-                </>
-              ) : (
-                <>
-                  <ListRow
-                    icon="refresh"
-                    title={t("connections:reconnectRelay")}
-                    disabled={busy || !canReconnect(selected)}
-                    showChevron={false}
-                    onPress={() => {
-                      setMenu(undefined);
-                      void reconnect(selected);
-                    }}
-                  />
-                  <ListRow
-                    icon="copy"
-                    title={t("connections:copyAddress")}
-                    showChevron={false}
-                    onPress={() => {
-                      setMenu(undefined);
-                      void setStringAsync(selected.url).then(
-                        (copied) => {
-                          if (copied)
-                            AccessibilityInfo.announceForAccessibility(
-                              t("connections:addressCopied"),
-                            );
-                          else setCopyFailed(true);
-                        },
-                        () => setCopyFailed(true),
-                      );
-                    }}
-                  />
-                  <ListRow
-                    leading={
-                      <Icon name="trash" size={20} color={colors.danger} />
-                    }
-                    title={t("connections:remove")}
-                    showChevron={false}
-                    onPress={() =>
-                      setMenu({ url: selected.url, removing: true })
-                    }
-                  />
-                </>
-              )}
-            </>
-          )}
-        </GlassSheetContent>
+        {selected && (
+          <>
+            {menu?.removing ? (
+              <>
+                <Ink>{t("connections:removeConfirm")}</Ink>
+                <Action
+                  variant="prominent"
+                  disabled={busy}
+                  onPress={() =>
+                    void commit({
+                      list: "removeFeatureRelay",
+                      url: selected.url,
+                    }).then((removed) => {
+                      if (removed) setMenu(undefined);
+                    })
+                  }
+                >
+                  {t("connections:remove")}
+                </Action>
+                <Action
+                  variant="soft"
+                  onPress={() =>
+                    setMenu({ url: selected.url, removing: false })
+                  }
+                >
+                  {t("common:cancel")}
+                </Action>
+                {error && <SettingsDescription>{error}</SettingsDescription>}
+              </>
+            ) : (
+              <>
+                <ListRow
+                  icon="refresh"
+                  title={t("connections:reconnectRelay")}
+                  disabled={busy || !canReconnect(selected)}
+                  showChevron={false}
+                  onPress={() => {
+                    setMenu(undefined);
+                    void reconnect(selected);
+                  }}
+                />
+                <ListRow
+                  icon="copy"
+                  title={t("connections:copyAddress")}
+                  showChevron={false}
+                  onPress={() => {
+                    setMenu(undefined);
+                    void setStringAsync(selected.url).then(
+                      (copied) => {
+                        if (copied)
+                          AccessibilityInfo.announceForAccessibility(
+                            t("connections:addressCopied"),
+                          );
+                        else setCopyFailed(true);
+                      },
+                      () => setCopyFailed(true),
+                    );
+                  }}
+                />
+                <ListRow
+                  leading={
+                    <Icon name="trash" size={20} color={colors.danger} />
+                  }
+                  title={t("connections:remove")}
+                  showChevron={false}
+                  onPress={() => setMenu({ url: selected.url, removing: true })}
+                />
+              </>
+            )}
+          </>
+        )}
       </GlassSheet>
     </>
   );
@@ -562,13 +671,7 @@ export function RelayConfigurationFields({
           return (
             <PreferenceToggle
               key={purpose}
-              icon={
-                purpose === "chats"
-                  ? "chat"
-                  : purpose === "calls"
-                    ? "phone"
-                    : "social"
-              }
+              icon={purposeIcons[purpose]}
               title={t(`connections:${purpose}`)}
               detail={status}
               value={assigned}
@@ -649,6 +752,7 @@ export function PublishedRelaySettings() {
     useRelayManagement();
   return (
     <Screen
+      keyboardAware
       navigationHeader={
         <ScreenHeader title={t("connections:publishedRelays")} />
       }
@@ -894,7 +998,34 @@ function PublishedRelays({
   );
 }
 
-const styles = StyleSheet.create(({ space, colors }) => ({
+const styles = StyleSheet.create(({ space, colors, radius, glass }) => ({
+  network: {
+    width: "100%",
+    alignSelf: "center",
+    maxWidth: 440,
+    paddingTop: space.xs,
+  },
+  routes: { height: 82, alignItems: "center" },
+  hub: {
+    position: "absolute",
+    top: 0,
+    boxShadow: glass.shadow,
+    borderRadius: radius.control,
+    backgroundColor: colors.grouped,
+  },
+  services: { flexDirection: "row" },
+  branch: { flex: 1, alignItems: "center", gap: 2 },
+  center: { textAlign: "center" },
+  node: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.grouped,
+    borderRadius: radius.round,
+    borderWidth: 1,
+    marginBottom: space.xs,
+  },
   relayRow: {
     flexDirection: "row",
     alignItems: "center",

@@ -81,11 +81,11 @@ cargo test --locked --manifest-path extensions/torrents/rust/Cargo.toml --lib --
 
 The native suite covers cancellable verified reads, Media3 seeking, and Android transfer jobs. Use legal fixture media and a controlled seeder. Codec support depends on the device.
 
-### Shared media
+### Media
 
-Profiles, the chat shortcut, and Chats → Shared media use the same library. Person profiles use MDK's read-only direct conversation lookup. The Media tab appears for an eligible direct conversation even when its attachment history is empty.
+Profiles, the chat shortcut, and Chats → Media use the same library. Person profiles use MDK's read-only direct conversation lookup. The Media tab appears for an eligible direct conversation even when its attachment history is empty.
 
-The library combines categories and search in the source-owned Reacticx Gooey Search Tabs component, using Boop's installed Skia, theme, icons, and motion preferences.
+The library combines categories and search in Boop's adaptation of Reacticx Gooey Search Tabs. The tabs divide the measured space equally and adapt to font scale. Check the first and last selections in both directions, closing search with a query, changing categories, and removing filters individually. Calendar stays in the toolbar.
 
 Ordinary conversation browsing uses `attachmentHistoryPage`. Account browsing and sender/date queries use `accountAttachmentHistoryPage`. Each library owns an in-memory baseline and one continuation per active query. Additions refresh the loaded prefix in bounded batches. Destructive changes retire the old rows and handles before the next page appears. A filtered page can be empty while its continuation is valid.
 

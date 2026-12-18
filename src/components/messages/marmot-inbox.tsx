@@ -25,9 +25,15 @@ import { useTranslation } from "react-i18next";
 import { Platform, Pressable, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useBlankStackStore } from "react-native-screen-transitions";
-import { Action, Icon, IconButton, Ink, Screen } from "@/components/ui/kit";
+import {
+  Empty,
+  Action,
+  Icon,
+  IconButton,
+  Ink,
+  Screen,
+} from "@/components/ui/kit";
 import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
-import { QuietState } from "@/components/ui/messenger-ui";
 import { RelayConfigurationNotice } from "@/components/ui/relay-configuration-notice";
 import { useTabFabVisibility } from "@/components/navigation/tab-fab-visibility";
 import { useIdentitySheet } from "@/components/people/identity-sheet";
@@ -51,7 +57,7 @@ import { useChatAppearance } from "./appearance";
 import { useChatClock, useMuteDuration } from "./chat-mute";
 import { EmptyInbox } from "./empty-inbox";
 import { useMarmotChatLists } from "./marmot-chat-lists";
-import { useMarmotWindow } from "./marmot-window";
+import { useAccountMarmotWindow } from "./marmot-window";
 import { usePreparedGroupAvatar } from "./use-prepared-group-avatar";
 import { useMentionMembers } from "./use-mention-members";
 
@@ -181,7 +187,10 @@ export function MarmotInbox({
       }),
     [archived, term, marmotChats],
   );
-  const results = useMarmotWindow(openSearch, !invitations && Boolean(term));
+  const results = useAccountMarmotWindow(
+    openSearch,
+    !invitations && Boolean(term),
+  );
   const { snapshot, window, error, retry } = invitations
     ? pending
     : term
@@ -355,7 +364,12 @@ export function MarmotInbox({
     },
     [],
   );
-  const canPrepare = focused && !invitations;
+  const exposed = useBlankStackStore(
+    (stack) => stack.routes.at(-1)?.name === "(tabs)",
+  );
+  // Wait for the outgoing chat to finish painting. Starting a second Chat
+  // tree during the pop competes with the next row press.
+  const canPrepare = focused && exposed && !invitations;
   const warmCandidate = useSyncExternalStore(conversations.subscribe, () => {
     if (Platform.OS === "web" || !canPrepare || term || archived) return;
     return snapshot?.rows.find(
@@ -475,7 +489,8 @@ export function MarmotInbox({
             emptyInbox
           ) : (
             <View style={styles.empty}>
-              <QuietState
+              <Empty
+                compact
                 icon="chat"
                 title={
                   searching

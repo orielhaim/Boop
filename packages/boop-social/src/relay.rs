@@ -148,6 +148,9 @@ impl WebSocketTransport for CheckedTransport {
                     Ok::<_, Error>(socket)
                 } => result?,
             };
+            if let Some(challenge) = &channel.challenge {
+                challenge.send_replace(None);
+            }
             let incoming = Incoming(channel.clone(), self.frame_bytes.clone());
             let (sink, stream) = CheckedSocket {
                 socket,
@@ -218,7 +221,8 @@ impl Sink<Message> for CheckedSocket {
         self.check()?;
         if let Message::Text(text) = &frame {
             match ClientMessage::from_json(text) {
-                Ok(ClientMessage::Event(event)) => {
+                Ok(ClientMessage::Auth(_)) if self.channel.challenge.is_none() => return Ok(()),
+                Ok(ClientMessage::Event(event) | ClientMessage::Auth(event)) => {
                     if event.as_json().len() > crate::protocol::event_byte_limit(event.kind)
                         || text.len() > MAX_RELAY_MESSAGE_BYTES
                     {
@@ -239,7 +243,6 @@ impl Sink<Message> for CheckedSocket {
                     self.pending_event = Some(operation);
                     return Ok(());
                 }
-                Ok(ClientMessage::Auth(_)) => return Ok(()),
                 _ if text.len() > MAX_EVENT_BYTES * 2 => {
                     return Err(Error::transport(SocialError::InvalidEvent));
                 }
@@ -401,6 +404,8 @@ struct RelayChannel {
     revoked: CancellationToken,
     frames: broadcast::Sender<Frame>,
     sends: Mutex<BTreeMap<EventId, PendingSend>>,
+    // Only the isolated inbox pool accepts NIP-42 challenges.
+    challenge: Option<tokio::sync::watch::Sender<Option<String>>>,
 }
 
 #[derive(Debug)]
@@ -413,6 +418,13 @@ struct Incoming(Arc<RelayChannel>, Arc<Semaphore>);
 
 impl Incoming {
     fn observe(&self, raw: &str) {
+        if let Some(current) = &self.0.challenge
+            && raw.len() <= 4096
+            && let Ok(RelayMessage::Auth { challenge }) = RelayMessage::from_json(raw.as_bytes())
+        {
+            current.send_replace(Some(challenge.into_owned()));
+            return;
+        }
         if self.0.frames.receiver_count() == 0 {
             return;
         }
@@ -772,6 +784,7 @@ pub(crate) struct Network {
     pub(crate) policy: CancellationToken,
     access: RelayAccess,
     pub(crate) live_subscriptions: crate::window_sync::LiveSubscriptions,
+    pub(crate) private_inbox: Mutex<std::sync::Weak<tokio_util::sync::DropGuard>>,
     client: Client,
     streams: Arc<Mutex<BTreeMap<String, Arc<RelayChannel>>>>,
     leases: AsyncMutex<BTreeMap<String, (Arc<Peer>, tokio::time::Instant)>>,
@@ -781,6 +794,7 @@ pub(crate) struct Network {
     interactive_live: Semaphore,
     window_live: Semaphore,
     notification_live: Semaphore,
+    inbox_only: bool,
 }
 
 impl Network {
@@ -808,6 +822,7 @@ impl Network {
             policy,
             access,
             live_subscriptions: Default::default(),
+            private_inbox: Default::default(),
             client,
             streams,
             leases: AsyncMutex::default(),
@@ -817,7 +832,21 @@ impl Network {
             interactive_live: Semaphore::new(1),
             window_live: Semaphore::new(WINDOW_LIVE_LIMIT),
             notification_live: Semaphore::new(2),
+            inbox_only: false,
         }
+    }
+
+    // Never attach a reading identity to feed queries or anonymously
+    // published envelopes. The two pools share only the host policy and DNS.
+    pub(crate) fn for_inbox(session: &crate::SocialSession, stop: CancellationToken) -> Self {
+        let mut network = Self::with_access(
+            stop,
+            session.dns.clone(),
+            session.options.allow_loopback_relay,
+            session.relay_access.clone(),
+        );
+        network.inbox_only = true;
+        network
     }
 
     pub(crate) async fn slot(
@@ -934,6 +963,10 @@ impl Network {
                 }
                 self.client
                     .add_relay(url)
+                    // The outbox retries a lost acknowledgement after five
+                    // seconds. Let the socket recover before that dispatch.
+                    // Keep the SDK's adaptive backoff and jitter on failures.
+                    .retry_interval(Duration::from_secs(4))
                     .await
                     .map_err(|_| SocialError::Relay)?;
                 let relay = self
@@ -943,6 +976,7 @@ impl Network {
                     .map_err(|_| SocialError::Relay)?
                     .ok_or(SocialError::Relay)?;
                 let channel = Arc::new(RelayChannel {
+                    challenge: self.inbox_only.then(|| tokio::sync::watch::channel(None).0),
                     revoked,
                     frames: broadcast::channel(256).0,
                     sends: Mutex::default(),
@@ -1057,6 +1091,52 @@ impl Peer {
             .await
     }
 
+    pub(crate) async fn authenticate_inbox(
+        &self,
+        session: &crate::SocialSession,
+        op: &Operation,
+    ) -> Result<(), SocialError> {
+        let challenge = self
+            .channel
+            .challenge
+            .as_ref()
+            .ok_or(SocialError::Unauthorized)?;
+        let mut challenges = challenge.subscribe();
+        let nonce = op
+            .wait(async {
+                let available = challenges
+                    .wait_for(Option::is_some)
+                    .await
+                    .map_err(|_| SocialError::Relay)?;
+                available.clone().ok_or(SocialError::Relay)
+            })
+            .await?;
+        let signer = session.account_signer()?;
+        let event = {
+            let _lease = op.wait(async { Ok(session.signing.lock().await) }).await?;
+            if self.channel.revoked.is_cancelled() {
+                return Err(SocialError::Cancelled);
+            }
+            op.wait(signer.sign_inbox_auth(self.relay.url().clone(), &nonce))
+                .await?
+        };
+        let outcome = self
+            .send(&event, op, async {
+                if self.channel.revoked.is_cancelled()
+                    || challenge.borrow().as_ref() != Some(&nonce)
+                {
+                    return Err(SocialError::Cancelled);
+                }
+                signer.authorize().await
+            })
+            .await;
+        if matches!(outcome, SendOutcome::Accepted) {
+            Ok(())
+        } else {
+            Err(SocialError::Relay)
+        }
+    }
+
     pub(crate) async fn send(
         &self,
         event: &Event,
@@ -1094,7 +1174,11 @@ impl Peer {
         let _ = operation
             .wait(async {
                 self.relay
-                    .send_msg(ClientMessage::event(event.clone()))
+                    .send_msg(if event.kind == nostr::prelude::Kind::Authentication {
+                        ClientMessage::auth(event.clone())
+                    } else {
+                        ClientMessage::event(event.clone())
+                    })
                     .await
                     .map_err(|_| SocialError::Relay)?;
                 loop {
@@ -1283,6 +1367,7 @@ mod tests {
         let mut received = frames.subscribe();
         let incoming = Incoming(
             Arc::new(RelayChannel {
+                challenge: None,
                 revoked: CancellationToken::new(),
                 frames,
                 sends: Mutex::default(),
@@ -1330,6 +1415,7 @@ mod tests {
         let frames = broadcast::channel(4).0;
         let mut received = frames.subscribe();
         let channel = Arc::new(RelayChannel {
+            challenge: None,
             revoked: CancellationToken::new(),
             frames,
             sends: Mutex::default(),
@@ -1406,6 +1492,7 @@ mod tests {
                 .unwrap();
             let cancellation = crate::SocialCancellation::new();
             let channel = Arc::new(RelayChannel {
+                challenge: None,
                 revoked: CancellationToken::new(),
                 frames: broadcast::channel(4).0,
                 sends: Mutex::new(BTreeMap::from([(

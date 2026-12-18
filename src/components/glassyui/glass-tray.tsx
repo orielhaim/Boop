@@ -27,13 +27,18 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
+  useSyncExternalStore,
   type ReactElement,
   type ReactNode,
 } from "react";
 import {
   BackHandler,
+  Keyboard,
   Pressable,
   Text,
   View,
@@ -47,6 +52,7 @@ import {
   usePanGesture,
 } from "react-native-gesture-handler";
 import Animated, {
+  Easing,
   LinearTransition,
   cancelAnimation,
   useAnimatedStyle,
@@ -56,8 +62,10 @@ import Animated, {
 } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
 import { StyleSheet } from "react-native-unistyles";
 import { Icon } from "@/components/ui/icon";
+import { DialogAccessContext } from "@/components/ui/dialog-context";
 import { directionFor, resolveLanguage } from "@/i18n";
 import { motion } from "@/theme/tokens";
 import { useGlassTheme } from "./glass-provider";
@@ -94,6 +102,7 @@ type GlassTrayProps = ViewProps & {
   open: boolean;
   presentation?: "inline" | "sheet";
   onOpenChange: (open: boolean) => void;
+  onDismiss?: () => void;
   initialScreen: string;
   showHeader?: boolean;
   backLabel?: string;
@@ -115,7 +124,29 @@ const resize = LinearTransition.springify()
   .stiffness(370)
   .overshootClamping(true);
 
-export function GlassTray({
+export function GlassTray({ onDismiss, ...props }: GlassTrayProps) {
+  const { preferences } = useGlassTheme();
+  const access = useContext(DialogAccessContext);
+  const [present, hide] = useLayerPresence(
+    props.open,
+    preferences.reduceMotion,
+  );
+  const wasPresent = useRef(present);
+  const dismissed = useEffectEvent(() => {
+    if (access.read()) onDismiss?.();
+  });
+  useEffect(() => {
+    const finished = wasPresent.current && !present;
+    wasPresent.current = present;
+    if (finished) dismissed();
+  }, [present]);
+  if (!present) return null;
+  return <TrayLayer {...props} hide={hide} />;
+}
+
+const reveal = Easing.bezier(0.24, 0.82, 0.24, 1);
+
+function TrayLayer({
   children,
   initialScreen,
   showHeader = true,
@@ -125,15 +156,18 @@ export function GlassTray({
   backLabel,
   closeLabel,
   onCoverageChange,
+  hide,
   style,
   ...rest
-}: GlassTrayProps) {
+}: GlassTrayProps & { hide: () => void }) {
+  const access = useContext(DialogAccessContext);
+  const allowed = useSyncExternalStore(access.subscribe, access.read);
   const { preferences, colors } = useGlassTheme();
   const { i18n, t } = useTranslation("common");
   const rtl = directionFor(resolveLanguage(i18n.resolvedLanguage)) === "rtl";
   const { height, width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const [present, hide] = useLayerPresence(open, preferences.reduceMotion);
+  const { height: keyboardHeight } = useReanimatedKeyboardAnimation();
   const [opening, setOpening] = useState({ open, initialScreen });
   const [history, setHistory] = useState<History>({
     stack: [initialScreen],
@@ -147,7 +181,7 @@ export function GlassTray({
     setOpening({ ...opening, open });
   }
 
-  const show = useSharedValue(0);
+  const show = useSharedValue(preferences.reduceMotion ? 1 : 0);
   const slide = useSharedValue(1);
   const drag = useSharedValue(0);
   const extent = useSharedValue(200);
@@ -157,7 +191,11 @@ export function GlassTray({
   const previous = screens.find((page) => page.props.name === history.previous);
   const reduce = preferences.reduceMotion;
   const sheet = presentation === "sheet";
-  const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+  const close = useCallback(() => {
+    if (!open || !access.read()) return;
+    if (sheet) Keyboard.dismiss();
+    onOpenChange(false);
+  }, [access, onOpenChange, open, sheet]);
   const push = useCallback((name: string) => {
     setHistory((current) => {
       if (current.stack.at(-1) === name) return current;
@@ -187,16 +225,15 @@ export function GlassTray({
   }, [close, history.stack.length, pop]);
 
   useEffect(() => {
-    if (!open || sheet) return;
+    if (!allowed || !open || sheet) return;
     const listener = BackHandler.addEventListener("hardwareBackPress", () => {
       back();
       return true;
     });
     return () => listener.remove();
-  }, [back, open, sheet]);
+  }, [allowed, back, open, sheet]);
 
   useEffect(() => {
-    if (!present) return;
     if (reduce) {
       show.set(open ? 1 : 0);
       drag.set(0);
@@ -204,12 +241,16 @@ export function GlassTray({
     }
     if (open) drag.set(0);
     show.set(
-      withTiming(open ? 1 : 0, { duration: open ? 230 : 175 }, (finished) => {
-        if (finished && !open) scheduleOnRN(hide);
-      }),
+      withTiming(
+        open ? 1 : 0,
+        { duration: open ? 265 : 185, easing: reveal },
+        (finished) => {
+          if (finished && !open) scheduleOnRN(hide);
+        },
+      ),
     );
     return () => cancelAnimation(show);
-  }, [drag, hide, open, present, reduce, show]);
+  }, [drag, hide, open, reduce, show]);
 
   const finishPage = useCallback((revision: number) => {
     setHistory((current) =>
@@ -218,12 +259,12 @@ export function GlassTray({
         : current,
     );
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!history.previous || reduce) return;
     const revision = history.revision;
     slide.set(0);
     slide.set(
-      withTiming(1, { duration: 190 }, (finished) => {
+      withTiming(1, { duration: 205, easing: reveal }, (finished) => {
         if (finished) scheduleOnRN(finishPage, revision);
       }),
     );
@@ -246,6 +287,7 @@ export function GlassTray({
       ) {
         scheduleOnRN(close);
       }
+      // A controlled tray may decline a dismissal while work is pending.
       drag.set(reduce ? 0 : withSpring(0, motion.travel));
     },
   });
@@ -253,7 +295,13 @@ export function GlassTray({
   const landscape = width > height && width >= 660;
   const direction = history.direction * (rtl ? -1 : 1);
   const transitioning = Boolean(previous) && !reduce;
-  const scrim = useAnimatedStyle(() => ({ opacity: show.get() }));
+  const scrim = useAnimatedStyle(() => ({
+    opacity:
+      show.get() * (1 - Math.min(0.7, drag.get() / Math.max(1, extent.get()))),
+  }));
+  const frame = useAnimatedStyle(() => ({
+    bottom: sheet ? Math.max(0, -keyboardHeight.get() - insets.bottom) : 0,
+  }));
   const panel = useAnimatedStyle(() => ({
     transform: [
       {
@@ -291,7 +339,7 @@ export function GlassTray({
     [history.stack.length, pop, push, screen],
   );
 
-  if (!present || !active) return null;
+  if (!allowed || !active) return null;
   const content = (
     <TrayNavigationContext.Provider value={navigation}>
       <View
@@ -314,11 +362,13 @@ export function GlassTray({
           style={StyleSheet.absoluteFill}
           onPress={close}
         />
-        <View
+        <Animated.View
           pointerEvents="box-none"
           style={[
             styles.frame,
+            frame,
             {
+              paddingTop: insets.top + 12,
               paddingLeft: sheet && !landscape ? 0 : insets.left + 8,
               paddingRight: sheet && !landscape ? 0 : insets.right + 8,
               paddingBottom: sheet ? 0 : Math.max(insets.bottom, 8),
@@ -346,7 +396,7 @@ export function GlassTray({
                       },
                 );
             }}
-            layout={reduce ? undefined : resize}
+            layout={reduce || (sheet && !transitioning) ? undefined : resize}
             style={[
               styles.panel,
               panel,
@@ -374,41 +424,54 @@ export function GlassTray({
               ]}
             >
               <GestureDetector gesture={gesture}>
-                <View collapsable={false} style={styles.handleTouch}>
-                  <View style={styles.handle} />
+                <View collapsable={false}>
+                  <View style={styles.handleTouch}>
+                    <View style={styles.handle} />
+                  </View>
+                  {showHeader && (
+                    <View
+                      style={[
+                        styles.header,
+                        { direction: rtl ? "rtl" : "ltr" },
+                      ]}
+                    >
+                      {navigation.canGoBack && (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={backLabel ?? t("back")}
+                          hitSlop={2}
+                          onPress={pop}
+                          style={({ pressed }) => [
+                            styles.button,
+                            pressed && styles.pressed,
+                          ]}
+                        >
+                          <Icon name="back" size={22} />
+                        </Pressable>
+                      )}
+                      <Text
+                        accessibilityRole="header"
+                        style={styles.title}
+                        numberOfLines={2}
+                      >
+                        {active.props.title}
+                      </Text>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={closeLabel ?? t("closeSheet")}
+                        hitSlop={2}
+                        onPress={close}
+                        style={({ pressed }) => [
+                          styles.button,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Icon name="close" size={20} />
+                      </Pressable>
+                    </View>
+                  )}
                 </View>
               </GestureDetector>
-              {showHeader && (
-                <View
-                  style={[styles.header, { direction: rtl ? "rtl" : "ltr" }]}
-                >
-                  {navigation.canGoBack && (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={backLabel ?? t("back")}
-                      onPress={pop}
-                      style={styles.button}
-                    >
-                      <Icon name="back" size={22} />
-                    </Pressable>
-                  )}
-                  <Text
-                    accessibilityRole="header"
-                    style={styles.title}
-                    numberOfLines={2}
-                  >
-                    {active.props.title}
-                  </Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={closeLabel ?? t("closeSheet")}
-                    onPress={close}
-                    style={styles.button}
-                  >
-                    <Icon name="close" size={20} />
-                  </Pressable>
-                </View>
-              )}
               <View
                 style={[
                   styles.body,
@@ -438,12 +501,12 @@ export function GlassTray({
               </View>
             </GlassSurface>
           </Animated.View>
-        </View>
+        </Animated.View>
       </View>
     </TrayNavigationContext.Provider>
   );
   return sheet ? (
-    <ModalLayerHost onRequestClose={back} present={present}>
+    <ModalLayerHost onRequestClose={back}>
       <GestureHandlerRootView style={styles.modalRoot}>
         {content}
       </GestureHandlerRootView>
@@ -462,16 +525,17 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
   },
   sideFrame: { alignItems: "flex-end" },
-  panel: { width: "100%", maxWidth: 500 },
+  panel: { width: "100%", maxWidth: 500, flexShrink: 1, maxHeight: "100%" },
   dockedPanel: { maxWidth: 660 },
   sidePanel: { maxWidth: 400 },
   surface: {
+    flexShrink: 1,
     borderRadius: theme.radius.card + 4,
     overflow: "hidden",
     paddingBottom: theme.space.sm,
   },
   dockedSurface: { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 },
-  handleTouch: { alignItems: "center", justifyContent: "center", height: 26 },
+  handleTouch: { alignItems: "center", justifyContent: "center", height: 30 },
   handle: {
     width: 32,
     height: 4,
@@ -497,6 +561,7 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.recessed,
   },
   body: { flexShrink: 1, overflow: "hidden" },
+  pressed: { opacity: 0.65 },
   page: { flexShrink: 1 },
   previous: { ...StyleSheet.absoluteFillObject },
 }));

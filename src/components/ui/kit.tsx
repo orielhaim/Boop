@@ -1,5 +1,6 @@
 import { useAvatar } from "@/core/avatars/use-avatar";
 import type { ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 import {
   Pressable,
   ScrollView,
@@ -9,6 +10,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
+import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
 import Animated, {
   ReduceMotion,
   useAnimatedStyle,
@@ -31,6 +33,7 @@ import { ScreenInsets } from "@/components/ui/screen-insets";
 import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { space, spring, type, useTheme } from "@/theme";
 import { Icon, type IconName } from "./icon";
+import { Emblem } from "./emblem";
 import { tapFeedback } from "./tap-feedback";
 
 export { Icon } from "./icon";
@@ -113,6 +116,8 @@ export function IconButton({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={label}
+        accessibilityState={{ disabled: !!disabled }}
+        hitSlop={2}
         disabled={disabled}
         onPressIn={() => animate(0.93)}
         onPressOut={() => animate(1)}
@@ -163,6 +168,7 @@ export function Screen({
   onScroll,
   compact = false,
   navigationHeader,
+  keyboardAware = false,
 }: {
   children: ReactNode;
   scroll?: boolean;
@@ -170,6 +176,7 @@ export function Screen({
   topInset?: boolean;
   compact?: boolean;
   navigationHeader?: ReactNode;
+  keyboardAware?: boolean;
   onScroll?: React.ComponentProps<typeof Animated.ScrollView>["onScroll"];
 }) {
   const dockClearance = useTabBarClearance();
@@ -203,6 +210,15 @@ export function Screen({
         >
           {children}
         </Animated.ScrollView>
+      ) : scroll && keyboardAware ? (
+        <KeyboardAwareScrollView
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          bottomOffset={space.xl}
+          contentContainerStyle={scrollContentStyle}
+        >
+          {children}
+        </KeyboardAwareScrollView>
       ) : scroll ? (
         <ScrollView
           keyboardShouldPersistTaps="handled"
@@ -252,10 +268,29 @@ export function Avatar({
 }
 
 export function Search(props: GlassInputProps) {
+  const { t } = useTranslation("common");
+  const { colors } = useTheme();
   return (
     <GlassInput
       returnKeyType="search"
-      clearButtonMode="while-editing"
+      leading={<Icon name="search" color={colors.muted} size={19} />}
+      endAction={
+        props.value && props.onChangeText && props.editable !== false ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("clearField")}
+            onPress={() => props.onChangeText?.("")}
+            style={({ pressed }) => [
+              styles.clear,
+              pressed && { backgroundColor: colors.pressed },
+            ]}
+          >
+            <Icon name="close" color={colors.muted} size={17} />
+          </Pressable>
+        ) : null
+      }
+      accessibilityLabel={props.placeholder}
+      autoCapitalize="none"
       autoCorrect={false}
       {...props}
     />
@@ -266,27 +301,36 @@ export function Empty({
   icon,
   title,
   detail,
+  compact = false,
   children,
 }: {
   icon: IconName;
   title: string;
-  detail: string;
+  detail?: string;
+  compact?: boolean;
   children?: ReactNode;
 }) {
-  const { colors } = useTheme();
   return (
-    <Card style={styles.empty}>
-      <View style={[styles.iconButton, { backgroundColor: colors.selected }]}>
-        <Icon name={icon} />
-      </View>
-      <Ink kind="heading" style={styles.center}>
+    <View style={styles.empty}>
+      <Emblem icon={icon} compact={compact} />
+      <Ink
+        kind={compact ? "section" : "heading"}
+        accessibilityRole="header"
+        style={styles.center}
+      >
         {title}
       </Ink>
-      <Ink muted style={styles.center}>
-        {detail}
-      </Ink>
+      {detail ? (
+        <Ink
+          kind={compact ? "description" : "body"}
+          muted
+          style={styles.center}
+        >
+          {detail}
+        </Ink>
+      ) : null}
       {children ? <View style={styles.emptyActions}>{children}</View> : null}
-    </Card>
+    </View>
   );
 }
 
@@ -417,15 +461,36 @@ const styles = StyleSheet.create(({ colors, radius, space }) => ({
     paddingTop: space.sm,
     gap: space.md,
   },
-  section: { marginTop: space.sm },
+  clear: {
+    width: 44,
+    height: 44,
+    justifyContent: "center",
+    alignItems: "center",
+    borderRadius: radius.round,
+  },
+  section: {
+    marginTop: space.sm,
+    paddingHorizontal: space.md,
+    color: colors.muted,
+  },
   card: {
     borderRadius: radius.card,
     backgroundColor: colors.raised,
     overflow: "hidden",
   },
-  empty: { padding: space.xl, alignItems: "center", gap: space.md },
-  emptyActions: { alignItems: "center", maxWidth: "100%" },
-  center: { textAlign: "center" },
+  empty: {
+    paddingVertical: space.xl,
+    paddingHorizontal: space.lg,
+    alignItems: "center",
+    gap: space.sm,
+  },
+  emptyActions: {
+    alignItems: "center",
+    maxWidth: "100%",
+    marginTop: space.sm,
+    gap: space.sm,
+  },
+  center: { textAlign: "center", maxWidth: 340 },
   iconButton: {
     width: 46,
     height: 46,
@@ -443,14 +508,14 @@ const styles = StyleSheet.create(({ colors, radius, space }) => ({
   },
   rowCopy: { flex: 1, gap: 2 },
   rowLeading: {
-    minWidth: 44,
-    minHeight: 44,
+    minWidth: 48,
+    minHeight: 48,
     alignItems: "center",
     justifyContent: "center",
   },
   rowAction: {
     flex: 1,
-    minHeight: 44,
+    minHeight: 48,
     flexDirection: "row",
     alignItems: "center",
     gap: space.md,

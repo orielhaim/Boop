@@ -1,13 +1,20 @@
-import { Children, type ComponentProps, type ReactNode } from "react";
+import {
+  Children,
+  useEffect,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { Pressable, View } from "react-native";
+import Animated, {
+  interpolateColor,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from "react-native-reanimated";
 import { StyleSheet } from "react-native-unistyles";
 import { Icon, Ink, Section, tapFeedback } from "@/components/ui/kit";
-import {
-  Switch,
-  SwitchVisual,
-  useSwitchInteraction,
-} from "@/components/ui/switch";
-import { useTheme } from "@/theme";
+import { SwitchVisual, useSwitchInteraction } from "@/components/ui/switch";
+import { spring, useTheme } from "@/theme";
 
 type Dividers = "none" | "inset" | "full";
 
@@ -54,6 +61,45 @@ export function SettingsDescription({ children }: { children: ReactNode }) {
     >
       {children}
     </Ink>
+  );
+}
+
+export function ChoiceMark({
+  checked,
+  checkbox,
+}: {
+  checked: boolean;
+  checkbox: boolean;
+}) {
+  const { colors, reduceMotion } = useTheme();
+  const progress = useSharedValue(Number(checked));
+  useEffect(() => {
+    progress.set(
+      reduceMotion ? Number(checked) : withSpring(Number(checked), spring),
+    );
+  }, [checked, progress, reduceMotion]);
+  const ring = useAnimatedStyle(() => ({
+    borderColor: interpolateColor(
+      progress.get(),
+      [0, 1],
+      [colors.muted + "80", colors.outgoing],
+    ),
+    backgroundColor: interpolateColor(
+      progress.get(),
+      [0, 1],
+      [colors.outgoing + "00", colors.outgoing],
+    ),
+  }));
+  const mark = useAnimatedStyle(() => ({
+    opacity: progress.get(),
+    transform: [{ scale: 0.65 + progress.get() * 0.35 }],
+  }));
+  return (
+    <Animated.View style={[styles.choice, checkbox && styles.checkbox, ring]}>
+      <Animated.View style={mark}>
+        <Icon name="check" size={15} weight="bold" color={colors.outgoingInk} />
+      </Animated.View>
+    </Animated.View>
   );
 }
 
@@ -134,12 +180,21 @@ export function ListRow({
           {value}
         </Ink>
       )}
-      {selected ? (
-        <Icon name="check" size={18} />
+      {selected !== undefined && !trailing ? (
+        <ChoiceMark
+          checked={selected}
+          checkbox={selectionRole === "checkbox"}
+        />
       ) : (
         (trailing ??
         (onPress && showChevron && selected === undefined ? (
-          <Icon name="next" size={17} color={colors.muted} />
+          <Icon
+            name={
+              expanded === undefined ? "next" : expanded ? "collapse" : "expand"
+            }
+            size={16}
+            color={colors.muted}
+          />
         ) : null))
       )}
     </>
@@ -163,15 +218,24 @@ export function ListRow({
       }}
       style={({ pressed }) => [
         styles.row,
+        !!detail && styles.detailed,
         disabled && styles.disabled,
-        selected && { backgroundColor: colors.selected },
+        selected && styles.selected,
         pressed && !disabled && { backgroundColor: colors.pressed },
       ]}
     >
       {content}
     </Pressable>
   ) : (
-    <View style={styles.row}>{content}</View>
+    <View
+      style={[
+        styles.row,
+        !!detail && styles.detailed,
+        disabled && styles.disabled,
+      ]}
+    >
+      {content}
+    </View>
   );
 }
 
@@ -182,7 +246,6 @@ export function PreferenceToggle({
   onChange,
   disabled,
   icon,
-  onTitlePress,
   rtl,
 }: {
   title: string;
@@ -191,7 +254,6 @@ export function PreferenceToggle({
   onChange: (value: boolean) => void;
   disabled?: boolean;
   icon?: ComponentProps<typeof Icon>["name"];
-  onTitlePress?: () => void;
   rtl?: boolean;
 }) {
   const interaction = useSwitchInteraction({
@@ -199,30 +261,19 @@ export function PreferenceToggle({
     onCheckedChange: onChange,
     disabled,
   });
-  const trailing = onTitlePress ? (
-    <Switch
-      accessibilityLabel={title}
-      checked={value}
-      onCheckedChange={onChange}
-      disabled={disabled}
-      rtl={rtl}
-    />
-  ) : (
-    <SwitchVisual interaction={interaction} rtl={rtl} />
-  );
   return (
     <ListRow
       title={title}
       detail={detail}
+      detailLines={0}
       icon={icon}
-      onTitlePress={onTitlePress}
-      onPress={onTitlePress ? undefined : interaction.toggle}
+      onPress={interaction.toggle}
       accessibilityRole="switch"
       accessibilityChecked={value}
       disabled={disabled}
       onPressIn={interaction.onPressIn}
       onPressOut={interaction.onPressOut}
-      trailing={trailing}
+      trailing={<SwitchVisual interaction={interaction} rtl={rtl} />}
     />
   );
 }
@@ -231,6 +282,7 @@ const styles = StyleSheet.create((theme) => ({
   group: { gap: theme.space.sm },
   card: {
     backgroundColor: theme.colors.grouped,
+    borderCurve: "continuous",
     borderRadius: theme.radius.group,
     overflow: "hidden",
   },
@@ -241,24 +293,36 @@ const styles = StyleSheet.create((theme) => ({
   insetDivider: { marginHorizontal: theme.space.lg },
   fullDivider: { marginHorizontal: 0 },
   row: {
-    minHeight: 68,
+    minHeight: 56,
     flexDirection: "row",
     alignItems: "center",
     gap: theme.space.md,
     paddingHorizontal: theme.space.lg,
     paddingVertical: theme.space.sm,
   },
-  disabled: { opacity: 0.5 },
-  icon: {
-    backgroundColor: theme.colors.selected,
-    width: 38,
-    height: 38,
-    borderRadius: theme.radius.control,
+  detailed: { minHeight: 68, paddingVertical: theme.space.md },
+  selected: { backgroundColor: theme.colors.accent + "0D" },
+  choice: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1.5,
     alignItems: "center",
     justifyContent: "center",
   },
-  label: { flex: 1, gap: theme.space.xs },
+  checkbox: { borderRadius: 7, borderCurve: "continuous" },
+  disabled: { opacity: 0.5 },
+  icon: {
+    backgroundColor: theme.colors.selected,
+    width: 34,
+    height: 34,
+    borderRadius: theme.space.md,
+    borderCurve: "continuous",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  label: { flex: 1, gap: 2 },
   titleTrigger: { minHeight: 44, justifyContent: "center" },
   value: { flexShrink: 1, maxWidth: "48%" },
-  description: { marginHorizontal: theme.space.sm },
+  description: { marginHorizontal: theme.space.md, marginTop: -theme.space.xs },
 }));

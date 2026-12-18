@@ -44,6 +44,7 @@ export default function TorrentSettings() {
             />
           ) : (
             <PreferenceToggle
+              icon="plugins"
               title={t("pluginEnableTorrents")}
               value={enabled}
               disabled={!initialized || busy}
@@ -82,6 +83,7 @@ export default function TorrentSettings() {
         <>
           <ListGroup>
             <SettingsMenuRow
+              icon="connection"
               title={t("torrentResolutionPolicy")}
               value={plugin.policy}
               options={resolutionPolicies.map((value) => ({

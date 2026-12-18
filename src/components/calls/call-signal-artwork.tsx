@@ -1,15 +1,49 @@
+import { useEffect } from "react";
 import { View } from "react-native";
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+} from "react-native-reanimated";
 import { StyleSheet } from "react-native-unistyles";
 import { Icon } from "@/components/ui/kit";
-import { useTheme } from "@/theme";
+import { spring, useTheme } from "@/theme";
 
 const wave = [
   4, 12, 20, 34, 22, 44, 27, 16, 8, 13, 20, 27, 23, 16, 8, 13, 24, 15, 30, 39,
   22, 14, 8, 4,
 ];
 
-export function CallSignalArtwork() {
-  const { colors } = useTheme();
+export function CallSignalArtwork({ feedback = true }: { feedback?: boolean }) {
+  const { colors, reduceMotion } = useTheme();
+  const energy = useSharedValue(feedback ? 1 : 0.35);
+  const tilt = useSharedValue(0);
+  useEffect(() => {
+    energy.set(
+      reduceMotion
+        ? feedback
+          ? 1
+          : 0.35
+        : withSpring(feedback ? 1 : 0.35, spring),
+    );
+    tilt.set(
+      !reduceMotion && feedback
+        ? withSequence(
+            withTiming(-9, { duration: 80 }),
+            withTiming(7, { duration: 95 }),
+            withSpring(0, spring),
+          )
+        : 0,
+    );
+  }, [feedback, reduceMotion, tilt, energy]);
+  const signal = useAnimatedStyle(() => ({
+    transform: [{ scaleY: energy.get() }],
+  }));
+  const receiver = useAnimatedStyle(() => ({
+    transform: [{ rotate: `${tilt.get()}deg` }],
+  }));
 
   return (
     <View style={styles.scene}>
@@ -19,19 +53,19 @@ export function CallSignalArtwork() {
       </View>
       <View style={[styles.ring, styles.innerRing]} />
       <View style={styles.axis} />
-      <View style={styles.waveform}>
+      <Animated.View style={[styles.waveform, signal]}>
         {wave.map((height, index) => (
           <View
             key={index}
             style={[styles.bar, { height }, height >= 20 && styles.strongBar]}
           />
         ))}
-      </View>
-      <View style={styles.receiver}>
+      </Animated.View>
+      <Animated.View style={[styles.receiver, receiver]}>
         <View style={styles.receiverFace}>
           <Icon name="phone" size={32} weight="duotone" color={colors.accent} />
         </View>
-      </View>
+      </Animated.View>
     </View>
   );
 }

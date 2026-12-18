@@ -23,7 +23,9 @@ If you enable Torrents, resolving a magnet can disclose your IP address and torr
 
 ## Optional Social feature
 
-Posts, replies, reactions, follows, public lists, public reports, and public media uploads are associated with your Nostr identity and sent to independent relays or media hosts. Operators and other clients can retain copies. Private list entries, including private bookmarks, can sync to Nostr as encrypted data. Drafts, local mutes, and inferred recommendation interests stay in protected account storage. Boop does not use private conversations, contacts, or call records to infer Social interests.
+Posts, public replies, reactions, follows, public lists, public reports, and public media uploads are associated with your Nostr identity and sent to independent relays or media hosts. Operators and other clients can retain copies. Private list entries, including private bookmarks, can sync to Nostr as encrypted data. Drafts, local mutes, and inferred recommendation interests stay in protected account storage. Boop does not use private conversations, contacts, or call records to infer Social interests.
+
+If you choose Private when replying to a post, Boop encrypts the reply and thread references for the two participants. Your configured Social relays receive separate encrypted copies for the recipient and for your devices. Relays can see the destination public key on each copy, connection addresses, timing and size. They can retain the ciphertext. When an inbox relay requires authentication, Boop proves control of your public key on a separate connection to receive encrypted replies. Private replies stay in the original thread and are excluded from public counts, notifications and recommendations.
 
 When you share a public post in a chat, Boop sends its Nostr reference through the encrypted conversation. Automatic chat previews use the existing local public cache. Opening a reference can request the post from public relays, and choosing to load its media can contact public media hosts. Those requests contain no conversation identifier or membership.
 

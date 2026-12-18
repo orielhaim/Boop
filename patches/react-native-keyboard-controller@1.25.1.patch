@@ -1,0 +1,104 @@
+diff --git a/src/components/KeyboardChatScrollView/useChatKeyboard/index.ts b/src/components/KeyboardChatScrollView/useChatKeyboard/index.ts
+index 314eb35..f4a0d2f 100644
+--- a/src/components/KeyboardChatScrollView/useChatKeyboard/index.ts
++++ b/src/components/KeyboardChatScrollView/useChatKeyboard/index.ts
+@@ -26,7 +26,7 @@ import type Reanimated from "react-native-reanimated";
+  *
+  * @param scrollViewRef - Animated ref to the scroll view.
+  * @param options - Configuration for inverted and keyboardLiftBehavior.
+- * @returns Shared values for padding and contentOffsetY (always `undefined`).
++ * @returns Padding and the synchronous content offset for animated insets.
+  * @example
+  * ```tsx
+  * const { padding } = useChatKeyboard(ref, { inverted: false, keyboardLiftBehavior: "always" });
+@@ -46,6 +46,7 @@ function useChatKeyboard(
+   } = options;
+ 
+   const padding = useSharedValue(0);
++  const animatedOffset = useSharedValue(options.initialContentOffsetY ?? 0);
+   const currentHeight = useSharedValue(0);
+   const offsetBeforeScroll = useSharedValue(0);
+   const targetKeyboardHeight = useSharedValue(0);
+@@ -271,11 +272,10 @@ function useChatKeyboard(
+ 
+           safeScrollTo(scrollViewRef, 0, target, false);
+         } else {
+-          const effective = getEffectiveHeight(
+-            e.height,
+-            targetKeyboardHeight.value,
+-            offset,
+-          );
++          // The composer clears a fixed safe area, not a fraction of the keyboard.
++          const effective = keyboardLiftBehavior === "always"
++            ? Math.max(0, e.height - offset)
++            : getEffectiveHeight(e.height, targetKeyboardHeight.value, offset);
+ 
+           const minimumPaddingAbsorbed =
+             getMinimumPaddingAbsorbed(
+@@ -337,7 +337,11 @@ function useChatKeyboard(
+             actualTotalPadding,
+           );
+ 
+-          safeScrollTo(scrollViewRef, 0, target, false);
++          if (keyboardLiftBehavior === "always") {
++            animatedOffset.set(target);
++          } else {
++            safeScrollTo(scrollViewRef, 0, target, false);
++          }
+ 
+           // Track actual (clamped) displacement during open for symmetric close
+           if (!closing.value) {
+@@ -376,7 +380,8 @@ function useChatKeyboard(
+   return {
+     padding,
+     currentHeight,
+-    contentOffsetY: undefined,
++    // Fabric can commit the offset and inset in the same frame.
++    contentOffsetY: !inverted && keyboardLiftBehavior === "always" ? animatedOffset : undefined,
+     scroll,
+     layout,
+     size,
+diff --git a/src/components/KeyboardChatScrollView/useExtraContentPadding/index.ts b/src/components/KeyboardChatScrollView/useExtraContentPadding/index.ts
+index 78fe7cf..f467a44 100644
+--- a/src/components/KeyboardChatScrollView/useExtraContentPadding/index.ts
++++ b/src/components/KeyboardChatScrollView/useExtraContentPadding/index.ts
+@@ -65,6 +65,8 @@ function useExtraContentPadding(options: UseExtraContentPaddingOptions): void {
+   // used to calculate `base` (see explanation there)
+   const lastCommanded = useSharedValue<number | null>(null);
+   const lastObservedScroll = useSharedValue(0);
++  const panelAnchor = useSharedValue<{ origin: number; growing: boolean } | null>(null);
++  const syncPanel = OS === "android" && !inverted && keyboardLiftBehavior === "always" && IS_FABRIC;
+ 
+   const scrollToTarget = useCallback(
+     (target: number) => {
+@@ -93,7 +95,7 @@ function useExtraContentPadding(options: UseExtraContentPaddingOptions): void {
+   useAnimatedReaction(
+     () => extraContentPadding.value,
+     (current, previous) => {
+-      if (freeze.value || previous === null) {
++      if (previous === null || (freeze.value && !syncPanel)) {
+         return;
+       }
+ 
+@@ -112,6 +114,21 @@ function useExtraContentPadding(options: UseExtraContentPaddingOptions): void {
+         blankSpace.value,
+         keyboardPadding.value + current,
+       );
++      // A native scroll event may lag several frames behind the panel. Anchor
++      // each sweep at its starting offset rather than accumulating stale deltas.
++      if (syncPanel && contentOffsetY) {
++        const growing = rawDelta > 0;
++        const anchor = panelAnchor.get();
++        const origin =
++          previous === 0 || !anchor || anchor.growing !== growing
++            ? scroll.value - previousTotal
++            : anchor.origin;
++        panelAnchor.set(current === 0 ? null : { origin, growing });
++        const end = size.value.height - layout.value.height + currentTotal;
++        contentOffsetY.set(Math.max(0, Math.min(origin + currentTotal, end)));
++        return;
++      }
++
+       // Native scroll offsets are pixel-rounded. Feeding their fractions back
+       // into each animation step accumulates drift depending on frame timing.
+       // Round absolute totals before subtracting so the total movement stays

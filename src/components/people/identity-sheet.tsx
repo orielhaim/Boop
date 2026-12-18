@@ -1,23 +1,29 @@
+import { useIsFocused } from "expo-router";
 import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useState,
   type ReactNode,
 } from "react";
-import {
-  GlassSheet,
-  GlassSheetContent,
-} from "@/components/glassyui/glass-sheet";
-import { PeerActions } from "@/components/ui/peer-actions";
-import { useChatsEnabled, useLocal } from "@/services/local-context";
+import { useTranslation } from "react-i18next";
+import { Keyboard, ScrollView } from "react-native";
+import { GlassTray, GlassTrayScreen } from "@/components/glassyui/glass-tray";
+import { useFeatureConfiguration, useLocal } from "@/services/local-context";
+import { namespaces } from "@/i18n";
+import { AddressScanner } from "./address-scanner";
 import { AddressSheetContent } from "./address-sheet";
+import { ContactEditor, RecipientPicker } from "./recipient-picker";
 
-type SheetContent = "address" | "qr" | "newConversation";
+type SheetContent =
+  "scan" | "qr" | "newConversation" | "newCall" | "addContact";
+type Sheet = { open: boolean; content: SheetContent };
 
 const IdentitySheetContext = createContext<
   ((content: SheetContent) => void) | null
 >(null);
+const SheetState = createContext<(Sheet & { close: () => void }) | null>(null);
 
 export function useIdentitySheet() {
   const show = useContext(IdentitySheetContext);
@@ -32,51 +38,72 @@ export function IdentitySheetProvider({
   obscured: boolean;
   children: ReactNode;
 }) {
-  const { identity, features } = useLocal();
-  const chatsEnabled = useChatsEnabled();
-  const [sheet, setSheet] = useState<{
-    open: boolean;
-    content: SheetContent;
-  }>({ open: false, content: "qr" });
-
+  const { enabled } = useFeatureConfiguration();
+  const [sheet, setSheet] = useState<Sheet>({ open: false, content: "qr" });
   const available =
-    !obscured && (chatsEnabled || sheet.content !== "newConversation");
+    !obscured &&
+    (sheet.content !== "newConversation" || enabled.chats) &&
+    (sheet.content !== "newCall" || enabled.calls);
   if (!available && sheet.open) setSheet({ ...sheet, open: false });
 
   const show = useCallback(
-    (content: SheetContent) => {
-      if (
-        content === "newConversation" &&
-        !features.getSnapshot().enabled.chats
-      )
-        return;
-      setSheet({ open: true, content });
-    },
-    [features],
-  );
-  const close = useCallback(
-    () => setSheet((previous) => ({ ...previous, open: false })),
+    (content: SheetContent) => setSheet({ open: true, content }),
     [],
   );
+  const close = useCallback(() => {
+    Keyboard.dismiss();
+    setSheet((previous) =>
+      previous.open ? { ...previous, open: false } : previous,
+    );
+  }, []);
 
   return (
     <IdentitySheetContext.Provider value={show}>
-      {children}
-      {available && (
-        <GlassSheet open={sheet.open} onOpenChange={close}>
-          <GlassSheetContent>
-            {sheet.content === "newConversation" ? (
-              <PeerActions onClose={close} onShowQr={() => show("qr")} />
-            ) : (
-              <AddressSheetContent
-                address={identity.npub}
-                showQr={sheet.content === "qr"}
-                onShowQr={() => show("qr")}
-              />
-            )}
-          </GlassSheetContent>
-        </GlassSheet>
-      )}
+      <SheetState.Provider value={available ? { ...sheet, close } : null}>
+        {children}
+      </SheetState.Provider>
     </IdentitySheetContext.Provider>
+  );
+}
+
+// Mount under the messenger navigator so an incoming call can take over the window.
+export function IdentitySheetHost() {
+  const { t } = useTranslation(namespaces);
+  const { identity } = useLocal();
+  const focused = useIsFocused();
+  const sheet = useContext(SheetState);
+  useEffect(() => {
+    if (!focused && sheet?.open) sheet.close();
+  }, [focused, sheet]);
+  if (!sheet || !focused) return null;
+  const { content, open, close } = sheet;
+  return (
+    <GlassTray
+      open={open}
+      initialScreen={content}
+      onOpenChange={close}
+      presentation="sheet"
+    >
+      <GlassTrayScreen name="newConversation" title={t("messages:newChat")}>
+        <RecipientPicker mode="chat" active={open} close={close} />
+      </GlassTrayScreen>
+      <GlassTrayScreen name="newCall" title={t("calls:newCall")}>
+        <RecipientPicker mode="call" active={open} close={close} />
+      </GlassTrayScreen>
+      <GlassTrayScreen name="addContact" title={t("navigation:addContact")}>
+        <ContactEditor close={close} />
+      </GlassTrayScreen>
+      <GlassTrayScreen name="scan" title={t("navigation:scan")}>
+        <AddressScanner open={open} close={close} />
+      </GlassTrayScreen>
+      <GlassTrayScreen name="scanCall" title={t("calls:scanToCall")}>
+        <AddressScanner open={open} forCall close={close} />
+      </GlassTrayScreen>
+      <GlassTrayScreen name="qr" title={t("settings:yourAddress")}>
+        <ScrollView keyboardShouldPersistTaps="handled">
+          <AddressSheetContent address={identity.npub} showQr />
+        </ScrollView>
+      </GlassTrayScreen>
+    </GlassTray>
   );
 }

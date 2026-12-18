@@ -1,9 +1,8 @@
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { useMemo, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import { GlassInput } from "@/components/glassyui/glass-input";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
-import { Action, Empty, Screen } from "@/components/ui/kit";
+import { Action, Empty, Screen, Search } from "@/components/ui/kit";
 import { useBlockAction } from "@/components/ui/privacy-actions";
 import { parsePublicKey, toNpub } from "@/core/identity/keys";
 import { useContactDirectory } from "@/db/contacts";
@@ -57,9 +56,10 @@ export default function BlockedUsers() {
   );
   return (
     <Screen
+      keyboardAware
       navigationHeader={<ScreenHeader title={t("security:blockedUsers")} />}
     >
-      <GlassInput
+      <Search
         value={filter}
         onChangeText={setFilter}
         placeholder={t("security:searchBlocked")}

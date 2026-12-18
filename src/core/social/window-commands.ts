@@ -48,7 +48,11 @@ export function createWindowCommands<Command extends { kind: string }, Result>(
           return previous.completion.promise;
         }
         discardPaging();
-      } else if (command.kind === "jump" || command.kind === "reveal") {
+      } else if (
+        command.kind === "jump" ||
+        command.kind === "reveal" ||
+        command.kind === "order_replies"
+      ) {
         discardPaging();
       }
       const completion = Promise.withResolvers<Result | undefined>();

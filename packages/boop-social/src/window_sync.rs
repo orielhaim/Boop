@@ -54,6 +54,7 @@ struct NetworkDemand {
 pub(crate) enum LivePurpose {
     Window,
     Notifications,
+    Private,
 }
 
 struct HistorySync<'a> {
@@ -249,6 +250,7 @@ pub(crate) async fn run(
     drop(window_handle);
     let mut network_changes = session.network_changes();
     let mut state = SyncState::default();
+    let mut inbox = None;
     loop {
         if stop.is_cancelled() {
             break;
@@ -260,6 +262,13 @@ pub(crate) async fn run(
             break;
         };
         let (activity, visible, activity_token) = window_handle.network_demand();
+        if matches!(activity, WindowActivity::Visible | WindowActivity::Focused)
+            && !plan.thread_live.is_empty()
+        {
+            inbox.get_or_insert_with(|| crate::private_events::subscribe(&session, &network));
+        } else {
+            inbox = None;
+        }
         let page = window_handle.page_admission(request);
         drop(window_handle);
         if state.demand.as_ref() != Some(&(activity, visible.clone())) {
@@ -1978,14 +1987,23 @@ pub(crate) async fn follow(
         let mut connected = false;
         let result = async {
             let _permit = match purpose {
-                LivePurpose::Window => network.window_live_slot(&operation).await?,
-                LivePurpose::Notifications => network.notification_live_slot(&operation).await?,
+                LivePurpose::Window => Some(network.window_live_slot(&operation).await?),
+                LivePurpose::Notifications => {
+                    Some(network.notification_live_slot(&operation).await?)
+                }
+                LivePurpose::Private => None, // Bounded by the account inbox supervisor.
             };
             let setup = operation.limited_to(Duration::from_secs(4));
             let peer = network.peer(&url, &setup).await?;
             peer.connect(&setup).await?;
             connected = true;
-            sync::live_filters(&session, &peer, &url, &filters, &mut since, &operation).await
+            let inbox = matches!(purpose, LivePurpose::Private).then(|| {
+                crate::private_events::Inbox::new(session.clone(), peer.clone(), url.clone(), &stop)
+            });
+            sync::live_filters(
+                &session, &peer, &url, &filters, &mut since, &operation, inbox,
+            )
+            .await
         }
         .await;
         if matches!(result, Err(SocialError::Cancelled | SocialError::Retired)) {

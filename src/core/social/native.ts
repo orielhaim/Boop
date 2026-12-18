@@ -31,7 +31,6 @@ export type {
   SocialConnectionDirection,
   SocialConnections,
   SocialContentReference,
-  SocialCachedReference,
   SocialDiscoveryResult,
   SocialDocument,
   SocialFeedSource,
@@ -59,8 +58,12 @@ export type SocialRelayConfig = Readonly<{
 }>;
 
 export type SocialCommand =
+  | { kind: "order_replies"; target: import("./wire").ReplyOrder }
   | { kind: "next" | "previous" | "refresh" | "jump" }
-  | { kind: "anchor" | "reveal"; target: string };
+  | {
+      kind: "anchor" | "reveal" | "private_older" | "private_newer";
+      target: string;
+    };
 
 type Bridge = {
   socialRequestNotificationPermission(generation: string): Promise<boolean>;

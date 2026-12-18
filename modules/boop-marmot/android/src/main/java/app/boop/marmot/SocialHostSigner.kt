@@ -1,5 +1,6 @@
 package app.boop.marmot
 
+import app.boop.social.ffi.CipherRequest
 import app.boop.social.ffi.HostException
 import app.boop.social.ffi.HostIdentityRequest
 import app.boop.social.ffi.HostIdentityState
@@ -8,7 +9,6 @@ import app.boop.social.ffi.HostMuteList
 import app.boop.social.ffi.HostNotification
 import app.boop.social.ffi.HostSigner
 import app.boop.social.ffi.IdentityKind
-import app.boop.social.ffi.PrivateListCipher
 import app.boop.social.ffi.SignEventRequest
 import app.boop.social.ffi.SigningPurpose
 import app.boop.social.ffi.SessionPolicy
@@ -25,7 +25,7 @@ internal class SocialHostSigner(
   private val eligible: suspend (String) -> Boolean,
   private val signWithMdk: suspend (String, String) -> String,
   private val writeIdentity: (suspend (HostIdentityRequest, () -> Unit) -> Unit)?,
-  private val cipherWithMdk: suspend (String, String, Boolean) -> String,
+  private val cipherWithMdk: suspend (CipherRequest) -> String,
   private val readBlockList: suspend (String) -> HostModerationSnapshot,
   private val waitForBlockListChange: suspend (String, ULong) -> HostModerationSnapshot,
   private val readAuthoritativeIdentity: suspend (String, IdentityKind) -> String?,
@@ -76,6 +76,9 @@ internal class SocialHostSigner(
     }
     val kind = event.optInt("kind", -1)
     val permitted = when (request.purpose) {
+      SigningPurpose.PRIVATE_INBOX_AUTH -> kind == 22242 && permitsInboxAuth(event)
+      SigningPurpose.PRIVATE_SEAL -> kind == 13 && event.optJSONArray("tags")?.length() == 0 &&
+        event.optString("content").let { it.length in 132..32768 && it.startsWith("A") }
       SigningPurpose.PUBLIC_EVENT -> kind in setOf(1, 6, 7, 16, 20, 21, 22, 1018, 1068, 1111, 30023, 34235, 34236)
       SigningPurpose.PUBLIC_IDENTITY_STATE -> writeIdentity == null && kind in setOf(0, 3, 10002)
       SigningPurpose.PUBLIC_MEDIA_UPLOAD -> kind == 24242 && permitsPublicMediaUpload(event)
@@ -106,10 +109,11 @@ internal class SocialHostSigner(
     return signature
   }
 
-  override suspend fun transformPrivateList(request: PrivateListCipher): String {
+  override suspend fun transformCipher(request: CipherRequest): String {
     val check = authorization(request.account, request.generation)
+    if (!request.nip44 && (request.encrypt || request.peer != account)) throw HostException.Unauthorized()
     val transformed = try {
-      cipherWithMdk(account, request.payload, request.encrypt)
+      cipherWithMdk(request)
     } catch (_: CancellationException) {
       throw HostException.Cancelled()
     } catch (error: HostException) {
@@ -160,6 +164,17 @@ internal class SocialHostSigner(
     }
     authorize(request.account, request.generation)
     check()
+  }
+
+  private fun permitsInboxAuth(event: JSONObject): Boolean {
+    val tags = event.optJSONArray("tags") ?: return false
+    val challenge = tags.optJSONArray(0) ?: return false
+    val relay = tags.optJSONArray(1) ?: return false
+    val now = System.currentTimeMillis() / 1000
+    return event.opt("content") == "" && event.optLong("created_at", -1) in (now - 60)..(now + 60) &&
+      tags.length() == 2 && challenge.length() == 2 && challenge.opt(0) == "challenge" &&
+      ((challenge.opt(1) as? String)?.length ?: 0) in 1..1024 && relay.length() == 2 && relay.opt(0) == "relay" &&
+      relay.optString(1).startsWith("wss://")
   }
 
   private fun permitsLikeWithdrawal(event: JSONObject): Boolean {

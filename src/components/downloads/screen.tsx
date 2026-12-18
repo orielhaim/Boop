@@ -29,7 +29,9 @@ import {
   Screen,
   tapFeedback,
 } from "@/components/ui/kit";
-import { GlassInput } from "@/components/glassyui/glass-input";
+import { LinkSheet } from "@/components/ui/link-sheet";
+import { IllustratedEmptyState } from "@/components/ui/illustrated-empty-state";
+import { FileStackArtwork } from "@/components/ui/file-stack-artwork";
 import { blossomDownload } from "@/core/downloads/blossom";
 import {
   canReorder,
@@ -486,8 +488,6 @@ export function DownloadsScreen() {
     .sort((a, b) => b.changedAt - a.changedAt);
   const [historyLimit, setHistoryLimit] = useState(40);
   const [adding, setAdding] = useState(false);
-  const [link, setLink] = useState("");
-  const [invalid, setInvalid] = useState(false);
   const offline = isConnected === false;
   const scrollRef = useAnimatedRef<Animated.ScrollView>();
   const release = useCallback(
@@ -520,18 +520,13 @@ export function DownloadsScreen() {
     }
   }
 
-  function addBlossomLink() {
-    const source = blossomDownload(link.trim());
-    if (!source) {
-      setInvalid(true);
-      return;
-    }
+  function addBlossomLink(value: string) {
+    const source = blossomDownload(value);
+    if (!source) return t("invalidLink");
     try {
       downloads.enqueue(source);
-      setLink("");
-      setAdding(false);
     } catch {
-      void dialog.show({ title: t("actionFailed"), tone: "error" });
+      return t("actionFailed");
     }
   }
 
@@ -542,15 +537,13 @@ export function DownloadsScreen() {
         <ScreenHeader
           title={t("title")}
           action={
-            <IconButton
-              icon={adding ? "hangup" : "add"}
-              label={adding ? t("cancel", { ns: "common" }) : t("addLink")}
-              onPress={() => {
-                setAdding(!adding);
-                setLink("");
-                setInvalid(false);
-              }}
-            />
+            rows.length > 0 && (
+              <IconButton
+                icon="add"
+                label={t("addLink")}
+                onPress={() => setAdding(true)}
+              />
+            )
           }
         />
       }
@@ -564,48 +557,21 @@ export function DownloadsScreen() {
           rows.length === 0 && styles.emptyContent,
         ]}
       >
-        {adding && (
-          <View style={styles.composer}>
-            <GlassInput
-              accessibilityLabel={t("addLink")}
-              placeholder={t("addLink")}
-              autoCapitalize="none"
-              autoCorrect={false}
-              keyboardType="url"
-              value={link}
-              onChangeText={(value) => {
-                setLink(value);
-                setInvalid(false);
-              }}
-              onSubmitEditing={addBlossomLink}
-              maxLength={2048}
-              style={{ writingDirection: "ltr" }}
-            />
-            {invalid && (
-              <Ink
-                accessibilityLiveRegion="polite"
-                style={{ color: colors.danger }}
-              >
-                {t("invalidLink")}
-              </Ink>
-            )}
-            <Action onPress={addBlossomLink} disabled={!link.trim()}>
-              {t("startDownload")}
-            </Action>
-          </View>
-        )}
         {rows.length === 0 ? (
-          <View style={styles.empty}>
-            <View
-              style={[styles.emptyIcon, { backgroundColor: colors.selected }]}
+          <IllustratedEmptyState
+            artwork={<FileStackArtwork icon="download" />}
+            title={t("empty")}
+            detail={t("emptyDetail")}
+          >
+            <Action
+              variant="prominent"
+              style={styles.start}
+              onPress={() => setAdding(true)}
             >
-              <Icon name="download" size={30} />
-            </View>
-            <Ink kind="heading">{t("empty")}</Ink>
-            <Ink muted style={styles.center}>
-              {t("emptyDetail")}
-            </Ink>
-          </View>
+              <Icon name="add" size={19} color={colors.outgoingInk} />
+              {t("addLink")}
+            </Action>
+          </IllustratedEmptyState>
         ) : (
           <>
             {active.length + queue.length + paused.length > 0 && (
@@ -731,13 +697,23 @@ export function DownloadsScreen() {
           </>
         )}
       </Animated.ScrollView>
+      <LinkSheet
+        open={adding}
+        close={() => setAdding(false)}
+        title={t("addLink")}
+        label={t("linkLabel")}
+        action={t("startDownload")}
+        placeholder="https://…"
+        icon="download"
+        onSubmit={addBlossomLink}
+      />
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
   viewport: { flex: 1 },
-  composer: { gap: space.sm },
+  start: { alignSelf: "center" },
   content: {
     paddingHorizontal: space.lg,
     paddingTop: space.md,
@@ -787,20 +763,4 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   numbers: { fontVariant: ["tabular-nums"] },
-  empty: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: space.sm,
-    paddingBottom: space.xxl,
-  },
-  emptyIcon: {
-    width: 66,
-    height: 66,
-    borderRadius: 23,
-    alignItems: "center",
-    justifyContent: "center",
-    marginBottom: space.sm,
-  },
-  center: { textAlign: "center" },
 });

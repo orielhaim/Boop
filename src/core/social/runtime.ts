@@ -27,6 +27,7 @@ type Bridge = {
 };
 
 type State =
+  | { session: null; status: "paused"; presentation: SocialSessionHandle }
   | { session: null; status: "inactive" | "starting" | "failed" }
   | { session: SocialSessionHandle; status: "active" };
 
@@ -34,12 +35,14 @@ export function createSocialRuntime({
   account,
   enabled,
   authorized,
+  canRetainPresentation,
   relays,
   bridge,
 }: {
   account: string;
   enabled: () => boolean;
   authorized: () => boolean;
+  canRetainPresentation: () => boolean;
   relays: () => SocialRelayConfig[];
   bridge: Bridge;
 }) {
@@ -67,9 +70,20 @@ export function createSocialRuntime({
     const request = ++revision;
     const requestedEnabled = !stopped && enabled();
     const requestedAuthorization = requestedEnabled && authorized();
-    if (!requestedAuthorization)
-      store.setState({ session: null, status: "inactive" });
-    else if (!handle) store.setState({ session: null, status: "starting" });
+    if (!requestedAuthorization) {
+      const previous = store.getState();
+      const owner =
+        previous.status === "paused" ? previous.presentation : previous.session;
+      // Native work is always revoked. Only a temporary, unlocked absence
+      // (for example the system picker) can keep this exact screen mounted.
+      store.setState(
+        requestedEnabled && owner && owner === handle && canRetainPresentation()
+          ? { session: null, status: "paused", presentation: owner }
+          : { session: null, status: "inactive" },
+        true,
+      );
+    } else if (!handle)
+      store.setState({ session: null, status: "starting" }, true);
 
     work = work
       .then(async () => {
@@ -103,11 +117,11 @@ export function createSocialRuntime({
           relayRevision = fingerprint;
         }
         if (request === revision && !stopped && authorized())
-          store.setState({ session: current, status: "active" });
+          store.setState({ session: current, status: "active" }, true);
       })
       .catch(() => {
         if (request === revision && !stopped && authorized())
-          store.setState({ session: null, status: "failed" });
+          store.setState({ session: null, status: "failed" }, true);
       });
     return work;
   }

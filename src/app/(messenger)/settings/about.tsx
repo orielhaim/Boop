@@ -1,14 +1,69 @@
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import Constants from "expo-constants";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { View } from "react-native";
+import { Platform, Pressable, View } from "react-native";
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from "react-native-reanimated";
+import { StyleSheet } from "react-native-unistyles";
+import { OpeningMark } from "@/components/opening/brand";
+import { ProfileBannerArtwork } from "@/components/people/profile-banner-artwork";
+import { BoopLinkRow } from "@/components/ui/boop-link-row";
+import { motion, useTheme } from "@/theme";
 import { useDialog } from "@/components/ui/dialog";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
-import { BoopLogo } from "@/components/ui/boop-logo";
-import { Action, Ink, Screen, Section } from "@/components/ui/kit";
+import { Card, Ink, Screen, tapFeedback } from "@/components/ui/kit";
 import { namespaces } from "@/i18n";
 import { useChatsEnabled, useLocal } from "@/services/local-context";
+
+function BrandCard() {
+  const { t } = useTranslation(namespaces);
+  const { reduceMotion } = useTheme();
+  const arrival = useSharedValue(reduceMotion ? 1 : 0);
+  useEffect(() => {
+    arrival.set(reduceMotion ? 1 : withSpring(1, motion.settle));
+  }, [arrival, reduceMotion]);
+  const lift = useAnimatedStyle(() => ({
+    transform: [
+      { translateY: 16 * (1 - arrival.get()) },
+      { rotate: `${(arrival.get() - 1) * 12}deg` },
+      { scale: 0.74 + arrival.get() * 0.26 },
+    ],
+  }));
+  return (
+    <Card>
+      <View style={styles.sky}>
+        <ProfileBannerArtwork identityKey="Boop" />
+        <Pressable
+          accessible={!reduceMotion}
+          accessibilityRole="button"
+          accessibilityLabel={t("settings:replayLogo")}
+          disabled={reduceMotion}
+          onPressIn={() => arrival.set(withSpring(0.45, motion.press))}
+          onPressOut={() =>
+            arrival.set(withSpring(1, { ...motion.settle, damping: 12 }))
+          }
+          onPress={tapFeedback}
+        >
+          <Animated.View style={lift}>
+            <OpeningMark />
+          </Animated.View>
+        </Pressable>
+      </View>
+      <View style={styles.heading}>
+        <Ink kind="profileName" accessibilityRole="header">
+          Boop
+        </Ink>
+        <Ink kind="label" muted style={styles.center}>
+          {t("messenger:openingTagline")}
+        </Ink>
+      </View>
+    </Card>
+  );
+}
 
 export default function About() {
   const { t } = useTranslation(namespaces);
@@ -18,12 +73,14 @@ export default function About() {
   const [notice, setNotice] = useState("");
   const [checking, setChecking] = useState(false);
   const config = Constants.expoConfig;
+  const build =
+    Platform.OS === "android"
+      ? config?.android?.versionCode
+      : config?.ios?.buildNumber;
   return (
     <Screen navigationHeader={<ScreenHeader title={t("settings:about")} />}>
-      <View style={{ alignItems: "center" }}>
-        <BoopLogo size={56} />
-      </View>
-      <ListGroup title="Boop">
+      <BrandCard />
+      <ListGroup>
         <ListRow
           title={t("settings:version")}
           value={config?.version ?? t("common:unknown")}
@@ -31,17 +88,21 @@ export default function About() {
         />
         <ListRow
           title={t("settings:build")}
-          value={String(
-            config?.ios?.buildNumber ?? config?.android?.versionCode ?? 1,
-          )}
+          value={String(build ?? t("common:unknown"))}
           icon="settings"
         />
       </ListGroup>
 
+      <ListGroup>
+        <BoopLinkRow page="website" />
+        <BoopLinkRow page="privacy" />
+        <BoopLinkRow page="social" />
+      </ListGroup>
       {__DEV__ ? (
-        <>
-          <Section>{t("settings:development")}</Section>
-          <Action
+        <ListGroup title={t("settings:development")}>
+          <ListRow
+            title={t("settings:chatCapabilities")}
+            icon="chat"
             disabled={!chatsEnabled}
             onPress={async () => {
               const kit = await import("@kesha-antonov/react-native-chat");
@@ -55,10 +116,12 @@ export default function About() {
                 }),
               );
             }}
-          >
-            {t("settings:chatCapabilities")}
-          </Action>
-          <Action
+          />
+          <ListRow
+            icon="phone"
+            title={t(
+              checking ? "settings:checkingCalls" : "settings:checkCalls",
+            )}
             disabled={checking}
             onPress={async () => {
               setChecking(true);
@@ -110,12 +173,21 @@ export default function About() {
                 setChecking(false);
               }
             }}
-          >
-            {checking ? t("settings:checkingCalls") : t("settings:checkCalls")}
-          </Action>
-        </>
+          />
+        </ListGroup>
       ) : null}
       {notice ? <Ink accessibilityLiveRegion="polite">{notice}</Ink> : null}
     </Screen>
   );
 }
+
+const styles = StyleSheet.create(({ space }) => ({
+  sky: {
+    minHeight: 164,
+    justifyContent: "center",
+    alignItems: "center",
+    overflow: "hidden",
+  },
+  heading: { padding: space.lg, alignItems: "center", gap: space.xs },
+  center: { textAlign: "center" },
+}));

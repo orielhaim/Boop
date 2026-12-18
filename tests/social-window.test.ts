@@ -7,6 +7,7 @@ import {
 import {
   applySocialUpdate,
   threadDisplayOrder,
+  threadRows,
 } from "@/core/social/projection";
 import { browseResults, snapshotSchema } from "@/core/social/wire";
 
@@ -95,13 +96,14 @@ describe("Social window updates", () => {
     };
     const parsed = snapshotSchema.parse({
       ...initial,
-      posts: [{ ...post("4", "A quote"), quote }],
+      posts: [
+        { ...post("4", "A quote"), quote },
+        { ...post("5", "A reply"), reply_to: quote },
+      ],
     });
     expect(parsed.posts[0]?.quote?.preview?.excerpt).toBe("The quoted post");
-    expect(
-      browseResults.reference.parse({ ...quote, preview_attachment: null })
-        .preview?.id,
-    ).toBe(original.id);
+    expect(parsed.posts[1]?.reply_to).toEqual(parsed.posts[0]?.quote);
+    expect(browseResults.reference.parse(quote).preview?.id).toBe(original.id);
   });
 
   test("shows known ancestors, the selected post, and replies in conversation order", () => {
@@ -115,11 +117,14 @@ describe("Social window updates", () => {
     const rows = threadDisplayOrder(
       [first, nested, last, parent, focus, root],
       {
+        order: "newest",
         focus: { kind: "event", id: focus.id },
         focus_id: focus.id,
         root: { kind: "event", id: root.id },
         root_id: root.id,
         ancestors: [root.id, missing.id, parent.id],
+        outgoing_replies: [],
+        private_replies: [],
         replies: [
           {
             post_id: first.id,
@@ -153,6 +158,153 @@ describe("Social window updates", () => {
       "Later reply",
     ]);
     expect(rows[2]).toBe(focus);
+  });
+
+  test("links only the verified parent path and stops the line at the selected reply", () => {
+    const root = post("1", "Root");
+    const ref = (post: SocialPost) => ({ kind: "event" as const, id: post.id });
+    const parent = {
+      ...post("2", "Parent"),
+      reply_to: { target: ref(root), preview: null },
+    };
+    const focus = {
+      ...post("3", "Selected"),
+      reply_to: { target: ref(parent), preview: null },
+    };
+    const nested = {
+      ...post("4", "Child"),
+      reply_to: { target: ref(focus), preview: null },
+    };
+    const context: NonNullable<SocialSnapshot["info"]["thread"]> = {
+      order: "newest",
+      focus: ref(focus),
+      focus_id: focus.id,
+      root: ref(root),
+      root_id: root.id,
+      ancestors: [root.id, parent.id],
+      outgoing_replies: [],
+      private_replies: [],
+      replies: [
+        { post_id: nested.id, parent: ref(focus), depth: 1, detached: false },
+      ],
+      limited: false,
+      incomplete: false,
+    };
+    const links = (posts: SocialPost[]) =>
+      threadRows(posts, context).map((row) =>
+        row.kind === "post" ? row.link : undefined,
+      );
+    expect(links([nested, focus, root, parent])).toEqual([
+      "start",
+      "middle",
+      "end",
+      undefined,
+    ]);
+    expect(links([root, focus, nested])).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(
+      links([
+        root,
+        { ...parent, visibility: "withdrawn", reply_to: null },
+        focus,
+        nested,
+      ]),
+    ).toEqual([undefined, undefined, undefined, undefined]);
+  });
+
+  test("merges private and sending rows by parent without exposing them in public ranking", () => {
+    const root = post("1", "Root");
+    const focus = post("2", "Focus");
+    const popular = { ...post("3", "Popular"), created_at: 2 };
+    const newest = { ...post("4", "Newest"), created_at: 9 };
+    const pending = post("5", "Pending");
+    const target = { kind: "event", id: focus.id } as const;
+    const first = {
+      id: "6".repeat(64),
+      author: root.author.public_key,
+      author_name: "Alice",
+      peer: root.author.public_key,
+      peer_name: "Alice",
+      text: "First private reply",
+      target: { post_id: focus.id, parent_id: null },
+      created_at: 4,
+      parent_excerpt: null,
+      older: false,
+      newer: false,
+      delivery: null,
+    };
+    const nested = {
+      ...first,
+      id: "7".repeat(64),
+      target: { post_id: focus.id, parent_id: first.id },
+      created_at: 12,
+      text: "Nested private reply",
+    };
+    const context: NonNullable<SocialSnapshot["info"]["thread"]> = {
+      focus: target,
+      focus_id: focus.id,
+      root: { kind: "event", id: root.id },
+      root_id: root.id,
+      ancestors: [root.id],
+      order: "newest",
+      limited: false,
+      incomplete: false,
+      private_replies: [nested, first],
+      outgoing_replies: [
+        {
+          id: pending.id,
+          post_id: focus.id,
+          created_at: 10,
+          text: "Pending",
+          failed: false,
+        },
+      ],
+      replies: [popular, newest].map((p) => ({
+        post_id: p.id,
+        depth: 1,
+        detached: false,
+        parent: target,
+      })),
+    };
+    const posts = [root, focus, popular, newest];
+    const order = (mode: typeof context.order, confirmed = false) =>
+      threadRows(confirmed ? [...posts, pending] : posts, {
+        ...context,
+        order: mode,
+      }).map((row) => (row.kind === "post" ? row.post.id : row.reply.id));
+    expect(order("newest")).toEqual([
+      root.id,
+      focus.id,
+      pending.id,
+      newest.id,
+      first.id,
+      nested.id,
+      popular.id,
+    ]);
+    expect(order("popular")).toEqual([
+      root.id,
+      focus.id,
+      pending.id,
+      popular.id,
+      newest.id,
+      first.id,
+      nested.id,
+    ]);
+    expect(order("private")).toEqual([root.id, focus.id, first.id, nested.id]);
+    expect(
+      order("newest", true).filter((id) => id === pending.id),
+    ).toHaveLength(1);
+    expect(
+      threadRows(posts, {
+        ...context,
+        order: "private",
+        private_replies: [nested],
+      }).at(-1),
+    ).toMatchObject({ kind: "private", reply: nested });
+    expect(focus.engagement.known_replies).toBe(0);
   });
 
   test("decodes a Discover suggestion with no known social connection", () => {

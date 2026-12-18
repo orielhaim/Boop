@@ -7,12 +7,13 @@ function validText(value: string, max: number) {
   );
 }
 
-export function pollDraft(question: string, options: string, hours: string) {
+export function pollDraft(
+  question: string,
+  options: readonly string[],
+  hours: string,
+) {
   const title = question.trim();
-  const labels = options
-    .split("\n")
-    .map((label) => label.trim())
-    .filter(Boolean);
+  const labels = options.map((label) => label.trim()).filter(Boolean);
   const duration = Number(hours);
   const error =
     hours && (!/^\d{1,3}$/.test(hours) || duration < 1 || duration > 720)

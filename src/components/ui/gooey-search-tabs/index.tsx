@@ -1,711 +1,337 @@
-import React, {
-  memo,
+import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ComponentRef,
 } from "react";
+import { useTranslation } from "react-i18next";
 import {
+  BackHandler,
   Pressable,
-  ScrollView,
-  Text,
   TextInput,
   View,
-  type LayoutChangeEvent,
   useWindowDimensions,
 } from "react-native";
-import { StyleSheet } from "react-native-unistyles";
 import Animated, {
   Extrapolation,
-  ReduceMotion,
   interpolate,
   useAnimatedStyle,
   useDerivedValue,
   useSharedValue,
   withSpring,
 } from "react-native-reanimated";
-import { useTranslation } from "react-i18next";
 import { Canvas, Fill, Shader, Skia, type Uniforms } from "react-native-skia";
-import { Icon, tapFeedback } from "@/components/ui/kit";
-import { directionFor, namespaces, resolveLanguage } from "@/i18n";
-import { space, useTheme } from "@/theme";
-import { GooeyContext, TabContext, useGooey, useTab } from "./context";
+import { StyleSheet } from "react-native-unistyles";
+import { Icon, Ink, tapFeedback, type IconName } from "@/components/ui/kit";
+import { directionFor, resolveLanguage } from "@/i18n";
+import { motion, useTheme } from "@/theme";
+import { useTabPosition } from "@/components/ui/use-tab-position";
 import { GOOEY_SHADER } from "./conf";
-import {
-  DEFAULT_INTENSITY,
-  DEFAULT_SPRING,
-  GAP,
-  H_PADDING,
-  HEIGHT,
-  ICON_SIZE,
-} from "./const";
-import { parseColor } from "./utils";
-import type {
-  IGooeySearchTabs,
-  IGooeyTab,
-  IGooeyTabIcon,
-  IGooeyTabLabel,
-  IGooeyTabs,
-  IGooeyTrigger,
-  ITabLayout,
-} from "./types";
+import { searchGap, searchSize, tabGeometry, trackInset } from "./layout";
 
-const EFFECT = Skia.RuntimeEffect.Make(GOOEY_SHADER);
+const effect = Skia.RuntimeEffect.Make(GOOEY_SHADER);
+const pad = 8;
 
-const CLOSE_W = HEIGHT;
-const PAD_V = 8;
+type Tab<Value extends string> = {
+  value: Value;
+  label: string;
+  compactLabel?: string;
+  icon: IconName;
+};
 
-const hasChildType = (children: React.ReactNode, type: unknown): boolean =>
-  React.Children.toArray(children).some(
-    (c) => React.isValidElement(c) && c.type === type,
+type Props<Value extends string> = {
+  tabs: readonly Tab<Value>[];
+  activeTab: Value;
+  onTabChange: (value: Value) => void;
+  value: string;
+  onChange: (text: string) => void;
+  onSearch: (text: string) => void;
+  placeholder: string;
+  active: boolean;
+};
+
+export function GooeySearchTabs<Value extends string>({
+  tabs,
+  activeTab,
+  onTabChange,
+  value,
+  onChange,
+  onSearch,
+  placeholder,
+  active,
+}: Props<Value>) {
+  const { t, i18n } = useTranslation("common");
+  const rtl = directionFor(resolveLanguage(i18n.resolvedLanguage)) === "rtl";
+  const { colors, reduceMotion } = useTheme();
+  const { fontScale } = useWindowDimensions();
+  const [width, setWidth] = useState(0);
+  const { track, slot, mode, fullLabels } = tabGeometry(
+    width,
+    tabs.length,
+    fontScale,
   );
+  const selected = Math.max(
+    0,
+    tabs.findIndex((item) => item.value === activeTab),
+  );
+  const selection = useTabPosition(selected);
+  const [expanded, setExpanded] = useState(Boolean(value));
+  const progress = useSharedValue(Number(expanded));
+  const input = useRef<ComponentRef<typeof TextInput>>(null);
 
-/* -------------------------------------------------------------------------- */
-/*                                    Root                                    */
-/* -------------------------------------------------------------------------- */
-
-const GooeyRoot: React.FC<IGooeySearchTabs> &
-  React.FunctionComponent<IGooeySearchTabs> = memo<IGooeySearchTabs>(
-  ({
-    children,
-    value: controlledValue,
-    defaultValue = "",
-    onChange,
-    onSearch,
-    activeTab: controlledActiveTab,
-    defaultActiveTab,
-    onTabChange,
-    defaultExpanded = false,
-    onExpandedChange,
-    placeholder: requestedPlaceholder,
-    intensity = DEFAULT_INTENSITY,
-    springConfig = DEFAULT_SPRING,
-    colorScheme,
-    style,
-    textStyle,
-  }: IGooeySearchTabs): React.JSX.Element => {
-    const { width: screenWidth } = useWindowDimensions();
-    const { colors, reduceMotion } = useTheme();
-    const { i18n, t } = useTranslation(namespaces);
-    const rtl = directionFor(resolveLanguage(i18n.resolvedLanguage)) === "rtl";
-    const placeholder =
-      requestedPlaceholder ?? t("messages:sharedMedia.search");
-    const scheme = useMemo(
-      () => ({
-        bg: colors.background,
-        fg: colors.text,
-        muted: colors.muted,
-        indicator: colors.selected,
-        ...colorScheme,
-      }),
-      [
-        colorScheme,
-        colors.background,
-        colors.muted,
-        colors.selected,
-        colors.text,
-      ],
+  useLayoutEffect(() => {
+    progress.set(
+      reduceMotion
+        ? Number(expanded)
+        : withSpring(Number(expanded), motion.travel),
     );
-    const colorRGB = useMemo(() => parseColor(scheme.bg), [scheme.bg]);
-    const kGoo = 2 + Math.max(0, Math.min(1, intensity)) * 30;
-    const total = Math.min(screenWidth - space.md * 2, 600);
-    const tabsW = Math.max(0, total - HEIGHT - GAP);
-    const compact = total < 360;
+  }, [expanded, progress, reduceMotion]);
 
-    const progress = useSharedValue(defaultExpanded ? 1 : 0);
-    const [expanded, setExpanded] = useState(defaultExpanded);
-    const [internalValue, setInternalValue] = useState(defaultValue);
-    const [order, setOrder] = useState<string[]>([]);
-    const [internalActive, setInternalActive] = useState(
-      defaultActiveTab ?? "",
-    );
-    const [layouts, setLayouts] = useState<Record<string, ITabLayout>>({});
+  const close = useCallback(() => {
+    input.current?.blur();
+    setExpanded(false);
+    onChange("");
+    onSearch("");
+  }, [onChange, onSearch]);
+  useEffect(() => {
+    if (!active) {
+      // Profile pages stay mounted. A hidden page must release the IME
+      // without losing the current search or the selected category.
+      input.current?.blur();
+      return;
+    }
+    if (!expanded) return;
+    const back = BackHandler.addEventListener("hardwareBackPress", () => {
+      close();
+      return true;
+    });
+    return () => back.remove();
+  }, [active, close, expanded]);
 
-    const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const color = useMemo(
+    () => Array.from(Skia.Color(colors.grouped).slice(0, 3)),
+    [colors.grouped],
+  );
+  const uniforms = useDerivedValue<Uniforms>(() => {
+    const p = progress.get();
+    const left = searchSize + (track - searchSize) * p;
+    const right = track - (track - searchSize) * p;
+    return {
+      u_search: [rtl ? width - left : 0, pad, left, searchSize],
+      u_right: [rtl ? 0 : width - right, pad, right, searchSize],
+      u_radius: searchSize / 2,
+      u_k: 10 + 76 * p * (1 - p),
+      u_color: color,
+    };
+  });
+  const tabsMotion = useAnimatedStyle(() => ({
+    opacity: interpolate(progress.get(), [0, 0.4], [1, 0], Extrapolation.CLAMP),
+  }));
+  const indicator = useAnimatedStyle(() => ({
+    transform: [{ translateX: (rtl ? -1 : 1) * selection.get() * slot }],
+  }));
+  const field = useAnimatedStyle(() => ({
+    opacity: interpolate(
+      progress.get(),
+      [0.35, 0.9],
+      [0, 1],
+      Extrapolation.CLAMP,
+    ),
+    transform: [{ translateX: (rtl ? 10 : -10) * (1 - progress.get()) }],
+  }));
+  const dismiss = useAnimatedStyle(() => ({
+    opacity: interpolate(
+      progress.get(),
+      [0.55, 1],
+      [0, 1],
+      Extrapolation.CLAMP,
+    ),
+    transform: [{ scale: 0.6 + progress.get() * 0.4 }],
+  }));
 
-    const value = controlledValue ?? internalValue;
-    const activeTab = controlledActiveTab ?? internalActive ?? order[0] ?? "";
-
-    const registerTab = useCallback((v: string) => {
-      setOrder((prev) => (prev.includes(v) ? prev : [...prev, v]));
-    }, []);
-
-    const unregisterTab = useCallback((v: string) => {
-      setOrder((prev) => prev.filter((x) => x !== v));
-      setLayouts((prev) => {
-        if (!(v in prev)) return prev;
-        const next = { ...prev };
-        delete next[v];
-        return next;
-      });
-    }, []);
-
-    const reportLayout = useCallback((v: string, layout: ITabLayout) => {
-      setLayouts((prev) =>
-        prev[v]?.x === layout.x && prev[v]?.width === layout.width
-          ? prev
-          : { ...prev, [v]: layout },
-      );
-    }, []);
-
-    const animate = useCallback(
-      (value: number) => {
-        progress.value = withSpring(value, {
-          ...springConfig,
-          reduceMotion: reduceMotion
-            ? ReduceMotion.Always
-            : ReduceMotion.System,
-        });
-      },
-      [progress, reduceMotion, springConfig],
-    );
-
-    useEffect(() => {
-      if (!internalActive && order.length > 0) setInternalActive(order[0]);
-    }, [order, internalActive]);
-
-    const expand = useCallback(() => {
-      setExpanded(true);
-      onExpandedChange?.(true);
-      animate(1);
-      requestAnimationFrame(() => inputRef.current?.focus());
-    }, [animate, onExpandedChange]);
-
-    const collapse = useCallback(() => {
-      setExpanded(false);
-      onExpandedChange?.(false);
-      animate(0);
-      if (controlledValue === undefined) setInternalValue("");
-      inputRef.current?.blur();
-    }, [animate, controlledValue, onExpandedChange]);
-
-    const toggle = useCallback(
-      () => (expanded ? collapse() : expand()),
-      [expanded, expand, collapse],
-    );
-
-    const setValue = useCallback(
-      (v: string) => {
-        if (controlledValue === undefined) setInternalValue(v);
-        onChange?.(v);
-      },
-      [controlledValue, onChange],
-    );
-
-    const selectTab = useCallback(
-      (v: string) => {
-        if (controlledActiveTab === undefined) setInternalActive(v);
-        onTabChange?.(v);
-      },
-      [controlledActiveTab, onTabChange],
-    );
-
-    const contextValue = useMemo(
-      () => ({
-        progress,
-        expanded,
-        expand,
-        collapse,
-        toggle,
-        value,
-        setValue,
-        activeTab,
-        selectTab,
-        registerTab,
-        unregisterTab,
-        reportLayout,
-        layouts,
-        tabsWidth: tabsW,
-        colorScheme: scheme,
-        springConfig,
-        rtl,
-        compact,
-        searchLabel: placeholder,
-      }),
-      [
-        progress,
-        expanded,
-        expand,
-        collapse,
-        toggle,
-        value,
-        setValue,
-        activeTab,
-        selectTab,
-        registerTab,
-        unregisterTab,
-        reportLayout,
-        layouts,
-        tabsW,
-        scheme,
-        springConfig,
-        rtl,
-        compact,
-        placeholder,
-      ],
-    );
-
-    const uniforms = useDerivedValue<Uniforms>(() => {
-      const p = progress.value;
-      const sW = HEIGHT + (tabsW - HEIGHT) * p;
-      const rW = tabsW + (CLOSE_W - tabsW) * p;
-      return {
-        u_resolution: [total, HEIGHT + PAD_V * 2],
-        u_search: [rtl ? total - sW : 0, PAD_V, sW, HEIGHT],
-        u_right: [rtl ? 0 : total - rW, PAD_V, rW, HEIGHT],
-        u_radius: HEIGHT / 2,
-        u_k: kGoo,
-        u_color: colorRGB,
-      };
-    }, [progress, total, tabsW, kGoo, colorRGB, rtl]);
-
-    const inputStyle = useAnimatedStyle(() => ({
-      opacity: interpolate(
-        progress.value,
-        [0.35, 0.9],
-        [0, 1],
-        Extrapolation.CLAMP,
-      ),
-      transform: [
-        {
-          translateX: interpolate(
-            progress.value,
-            [0, 1],
-            [-10, 0],
-            Extrapolation.CLAMP,
-          ),
-        },
-      ],
-    }));
-
-    const closeStyle = useAnimatedStyle(() => ({
-      opacity: interpolate(
-        progress.value,
-        [0.55, 1],
-        [0, 1],
-        Extrapolation.CLAMP,
-      ),
-      transform: [
-        {
-          scale: interpolate(
-            progress.value,
-            [0.5, 1],
-            [0.6, 1],
-            Extrapolation.CLAMP,
-          ),
-        },
-      ],
-    }));
-
-    const showDefaultTrigger = !hasChildType(children, GooeyTrigger);
-
-    return (
-      <GooeyContext.Provider value={contextValue}>
-        <View
-          style={[
-            styles.root,
-            style,
-            { width: total, height: HEIGHT, direction: rtl ? "rtl" : "ltr" },
-          ]}
-        >
-          {EFFECT && tabsW > 0 ? (
-            <Canvas
-              pointerEvents="none"
-              style={[styles.canvas, { height: HEIGHT + PAD_V * 2 }]}
-            >
-              <Fill>
-                <Shader source={EFFECT} uniforms={uniforms} />
-              </Fill>
-            </Canvas>
-          ) : null}
-
-          {showDefaultTrigger ? <GooeyTrigger /> : null}
-
-          {children}
-
-          <Animated.View
-            style={[styles.inputWrap, inputStyle]}
-            pointerEvents={expanded ? "auto" : "none"}
-            accessibilityElementsHidden={!expanded}
-            importantForAccessibility={
-              expanded ? "auto" : "no-hide-descendants"
-            }
-          >
-            <TextInput
-              ref={inputRef}
-              style={[styles.input, { color: scheme.fg }, textStyle]}
-              placeholder={placeholder}
-              placeholderTextColor={scheme.muted}
-              accessibilityLabel={placeholder}
-              value={value}
-              editable={expanded}
-              onChangeText={setValue}
-              onSubmitEditing={() => onSearch?.(value)}
-              autoCorrect={false}
-              returnKeyType="search"
-            />
-          </Animated.View>
-
-          <Animated.View
-            style={[styles.closeButton, closeStyle]}
-            pointerEvents={expanded ? "auto" : "none"}
-            accessibilityElementsHidden={!expanded}
-            importantForAccessibility={
-              expanded ? "auto" : "no-hide-descendants"
-            }
-          >
-            <Pressable
-              style={styles.iconInner}
-              accessibilityRole="button"
-              accessibilityLabel={t("common:close")}
-              onPress={() => {
-                tapFeedback();
-                collapse();
-              }}
-              hitSlop={8}
-            >
-              <Icon name="close" size={ICON_SIZE} color={scheme.fg} />
-            </Pressable>
-          </Animated.View>
-        </View>
-      </GooeyContext.Provider>
-    );
-  },
-);
-
-GooeyRoot.displayName = "GooeySearchTabs";
-
-/* -------------------------------------------------------------------------- */
-/*                                  Trigger                                   */
-/* -------------------------------------------------------------------------- */
-
-const GooeyTrigger = memo<IGooeyTrigger>(
-  ({ children, style }: IGooeyTrigger): React.JSX.Element => {
-    const { expanded, expand, colorScheme, searchLabel } = useGooey();
-    return (
+  return (
+    <View
+      style={[styles.root, { direction: rtl ? "rtl" : "ltr" }]}
+      onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}
+    >
+      {effect && width > 0 && (
+        <Canvas pointerEvents="none" style={styles.canvas}>
+          <Fill>
+            <Shader source={effect} uniforms={uniforms} />
+          </Fill>
+        </Canvas>
+      )}
       <Pressable
-        style={[styles.trigger, style]}
+        style={({ pressed }) => [styles.trigger, pressed && styles.pressed]}
         accessibilityRole="button"
-        accessibilityLabel={searchLabel}
+        accessibilityLabel={placeholder}
         accessibilityState={{ expanded }}
         accessibilityElementsHidden={expanded}
         importantForAccessibility={expanded ? "no-hide-descendants" : "auto"}
-        onPress={
-          expanded
-            ? undefined
-            : () => {
-                tapFeedback();
-                expand();
-              }
-        }
-        hitSlop={8}
+        onPress={() => {
+          tapFeedback();
+          if (expanded) input.current?.focus();
+          else setExpanded(true);
+        }}
       >
-        {children ?? (
-          <Icon name="search" size={ICON_SIZE} color={colorScheme.fg} />
-        )}
+        <Icon name="search" size={20} color={colors.text} />
       </Pressable>
-    );
-  },
-);
-
-GooeyTrigger.displayName = "GooeySearchTabs.Trigger";
-
-/* -------------------------------------------------------------------------- */
-/*                                   Tabs                                     */
-/* -------------------------------------------------------------------------- */
-
-const GooeyTabs = memo<IGooeyTabs>(
-  ({ children, style }: IGooeyTabs): React.JSX.Element => {
-    const {
-      progress,
-      expanded,
-      activeTab,
-      layouts,
-      tabsWidth,
-      colorScheme,
-      springConfig,
-    } = useGooey();
-    const { reduceMotion } = useTheme();
-
-    const idxX = useSharedValue(0);
-    const idxW = useSharedValue(0);
-    const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
-
-    useEffect(() => {
-      const l = layouts[activeTab];
-      if (!l) return;
-      const immediate = idxW.value === 0;
-      idxX.value = immediate ? l.x : withSpring(l.x, springConfig);
-      idxW.value = immediate ? l.width : withSpring(l.width, springConfig);
-      scroll.current?.scrollTo({
-        x: Math.max(0, l.x + l.width / 2 - tabsWidth / 2),
-        animated: !reduceMotion,
-      });
-    }, [activeTab, layouts, reduceMotion, springConfig, tabsWidth, idxX, idxW]);
-
-    const rowStyle = useAnimatedStyle(() => ({
-      opacity: interpolate(
-        progress.value,
-        [0, 0.45],
-        [1, 0],
-        Extrapolation.CLAMP,
-      ),
-    }));
-
-    const indicatorStyle = useAnimatedStyle(() => ({
-      transform: [{ translateX: idxX.value }],
-      width: idxW.value,
-    }));
-
-    return (
       <Animated.View
-        style={[styles.tabsRow, { width: tabsWidth }, rowStyle, style]}
+        style={[styles.tabs, tabsMotion]}
         pointerEvents={expanded ? "none" : "auto"}
+        accessibilityRole="tablist"
+        accessibilityElementsHidden={expanded}
+        importantForAccessibility={expanded ? "no-hide-descendants" : "auto"}
       >
-        <ScrollView
-          ref={scroll}
-          horizontal
-          scrollEnabled={!expanded}
-          showsHorizontalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-          style={styles.tabsViewport}
-          contentContainerStyle={[styles.tabsContent, { minWidth: tabsWidth }]}
-        >
-          <View style={styles.tabsContentInner}>
-            <Animated.View
-              style={[
-                styles.indicator,
-                { backgroundColor: colorScheme.indicator },
-                indicatorStyle,
-              ]}
-            />
-            {children}
-          </View>
-        </ScrollView>
+        <Animated.View
+          pointerEvents="none"
+          style={[styles.indicator, { width: slot }, indicator]}
+        />
+        {tabs.map((tab, index) => {
+          const checked = index === selected;
+          return (
+            <Pressable
+              key={tab.value}
+              accessibilityRole="tab"
+              accessibilityLabel={tab.label}
+              accessibilityState={{ selected: checked }}
+              style={({ pressed }) => [styles.tab, pressed && styles.pressed]}
+              onPress={() => {
+                if (checked) return;
+                tapFeedback();
+                onTabChange(tab.value);
+              }}
+            >
+              {mode !== "text" && (
+                <Icon
+                  name={tab.icon}
+                  size={mode === "icon" ? 21 : 16}
+                  color={checked ? colors.accent : colors.muted}
+                />
+              )}
+              {mode !== "icon" && (
+                <Ink
+                  kind="caption"
+                  numberOfLines={1}
+                  muted={!checked}
+                  style={styles.label}
+                >
+                  {fullLabels ? tab.label : (tab.compactLabel ?? tab.label)}
+                </Ink>
+              )}
+            </Pressable>
+          );
+        })}
       </Animated.View>
-    );
-  },
-);
-
-GooeyTabs.displayName = "GooeySearchTabs.Tabs";
-
-/* -------------------------------------------------------------------------- */
-/*                                    Tab                                     */
-/* -------------------------------------------------------------------------- */
-
-const GooeyTab = memo<IGooeyTab>(
-  ({
-    value,
-    accessibilityLabel,
-    children,
-    tabPaddingHorizontal = 3,
-    onPress,
-    style,
-  }: IGooeyTab): React.JSX.Element => {
-    const {
-      activeTab,
-      compact,
-      selectTab,
-      registerTab,
-      unregisterTab,
-      reportLayout,
-    } = useGooey();
-
-    useEffect(() => {
-      registerTab(value);
-      return () => unregisterTab(value);
-    }, [value, registerTab, unregisterTab]);
-
-    const active = value === activeTab;
-    const tabCtx = useMemo(() => ({ value, active }), [value, active]);
-
-    return (
-      <TabContext.Provider value={tabCtx}>
+      <Animated.View
+        style={[styles.input, field]}
+        pointerEvents={expanded ? "auto" : "none"}
+      >
+        {expanded && (
+          <TextInput
+            ref={input}
+            autoFocus={active}
+            autoCapitalize="none"
+            autoCorrect={false}
+            maxLength={128}
+            returnKeyType="search"
+            placeholder={placeholder}
+            accessibilityLabel={placeholder}
+            placeholderTextColor={colors.muted}
+            value={value}
+            onChangeText={onChange}
+            onSubmitEditing={({ nativeEvent }) => onSearch(nativeEvent.text)}
+            style={[styles.text, { textAlign: rtl ? "right" : "left" }]}
+          />
+        )}
+      </Animated.View>
+      <Animated.View
+        style={[styles.dismiss, dismiss]}
+        pointerEvents={expanded ? "auto" : "none"}
+        accessibilityElementsHidden={!expanded}
+        importantForAccessibility={expanded ? "auto" : "no-hide-descendants"}
+      >
         <Pressable
-          accessibilityRole="tab"
-          accessibilityLabel={accessibilityLabel ?? value}
-          accessibilityState={{ selected: active }}
-          style={[
-            styles.tab,
-            {
-              minWidth: compact ? 48 : 76,
-              paddingHorizontal: compact ? 2 : tabPaddingHorizontal,
-            },
-            style,
-          ]}
+          accessibilityLabel={t("close")}
+          accessibilityRole="button"
+          style={({ pressed }) => [styles.close, pressed && styles.pressed]}
           onPress={() => {
-            if (!active) tapFeedback();
-            selectTab(value);
-            onPress?.(value);
+            tapFeedback();
+            close();
           }}
-          onLayout={(e: LayoutChangeEvent) =>
-            reportLayout(value, {
-              x: e.nativeEvent.layout.x,
-              width: e.nativeEvent.layout.width,
-            })
-          }
         >
-          {children}
+          <Icon name="close" size={19} color={colors.text} />
         </Pressable>
-      </TabContext.Provider>
-    );
-  },
-);
+      </Animated.View>
+    </View>
+  );
+}
 
-GooeyTab.displayName = "GooeySearchTabs.Tab";
-
-/* -------------------------------------------------------------------------- */
-/*                                 TabIcon                                    */
-/* -------------------------------------------------------------------------- */
-
-const GooeyTabIcon = memo<IGooeyTabIcon>(
-  ({ children, style }: IGooeyTabIcon): React.JSX.Element => {
-    const { active } = useTab();
-    return (
-      <View
-        accessible={false}
-        style={[styles.tabIcon, { opacity: active ? 1 : 0.6 }, style]}
-      >
-        {children}
-      </View>
-    );
-  },
-);
-
-GooeyTabIcon.displayName = "GooeySearchTabs.TabIcon";
-
-/* -------------------------------------------------------------------------- */
-/*                                 TabLabel                                   */
-/* -------------------------------------------------------------------------- */
-
-const GooeyTabLabel = memo<IGooeyTabLabel>(
-  ({ children, style }: IGooeyTabLabel): React.JSX.Element | null => {
-    const { active } = useTab();
-    const { colorScheme, compact } = useGooey();
-    if (compact) return null;
-    return (
-      <Text
-        style={[
-          styles.tabLabel,
-          { color: active ? colorScheme.fg : colorScheme.muted },
-          style,
-        ]}
-        numberOfLines={1}
-        ellipsizeMode="tail"
-      >
-        {children}
-      </Text>
-    );
-  },
-);
-
-GooeyTabLabel.displayName = "GooeySearchTabs.TabLabel";
-
-/* -------------------------------------------------------------------------- */
-/*                            Compound wiring                                 */
-/* -------------------------------------------------------------------------- */
-
-const GooeySearchTabs = Object.assign(GooeyRoot, {
-  Trigger: GooeyTrigger,
-  Tabs: GooeyTabs,
-  Tab: GooeyTab,
-  TabIcon: GooeyTabIcon,
-  TabLabel: GooeyTabLabel,
-});
-
-export { GooeySearchTabs };
-export default GooeySearchTabs;
-export type { IGooeySearchTabs } from "./types";
-
-const styles = StyleSheet.create((theme) => ({
-  root: {
-    alignSelf: "center",
-    justifyContent: "center",
-  },
+const styles = StyleSheet.create(({ colors, type, radius, space }) => ({
+  root: { alignSelf: "stretch", height: searchSize },
   canvas: {
     position: "absolute",
     start: 0,
     end: 0,
-    top: -PAD_V,
+    top: -pad,
+    height: searchSize + 2 * pad,
   },
   trigger: {
     position: "absolute",
     start: 0,
     top: 0,
-    width: HEIGHT,
-    height: HEIGHT,
+    width: searchSize,
+    height: searchSize,
     alignItems: "center",
     justifyContent: "center",
   },
-  iconInner: {
-    width: HEIGHT,
-    height: HEIGHT,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  inputWrap: {
+  tabs: {
     position: "absolute",
-    start: HEIGHT,
-    end: HEIGHT,
+    start: searchSize + searchGap + trackInset,
+    end: trackInset,
     top: 0,
-    height: HEIGHT,
-    justifyContent: "center",
-    paddingEnd: H_PADDING,
-  },
-  input: {
-    fontSize: 15,
-    paddingVertical: 0,
-  },
-  tabsRow: {
-    position: "absolute",
-    end: 0,
-    top: 0,
-    height: HEIGHT,
-    alignItems: "center",
-  },
-  tabsViewport: { flex: 1, height: HEIGHT },
-  tabsContent: { flexGrow: 1 },
-  tabsContentInner: {
+    height: searchSize,
     flexDirection: "row",
-    alignItems: "center",
-    gap: theme.space.xs,
-    minHeight: HEIGHT,
-    position: "relative",
-  },
-  indicator: {
-    position: "absolute",
-    top: (HEIGHT - 32) / 2,
-    left: 0,
-    height: 32,
-    borderRadius: 16,
   },
   tab: {
-    flexGrow: 1,
-    flexShrink: 0,
-    height: HEIGHT,
+    flex: 1,
+    minWidth: 0,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: space.xs,
     flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 4,
   },
-  tabIcon: {
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  tabLabel: {
-    flexShrink: 1,
-    fontSize: 12,
-    fontWeight: "500",
-    textAlign: "center",
-  },
-  closeButton: {
+  label: { fontWeight: "500", flexShrink: 1 },
+  indicator: {
     position: "absolute",
-    end: 0,
+    start: 0,
+    top: trackInset,
+    bottom: trackInset,
+    backgroundColor: colors.selected,
+    borderRadius: radius.round,
+  },
+  pressed: { opacity: 0.6 },
+  input: {
+    position: "absolute",
+    start: searchSize,
+    end: searchSize + searchGap + space.md,
     top: 0,
-    width: CLOSE_W,
-    height: HEIGHT,
+    bottom: 0,
+    justifyContent: "center",
+  },
+  text: {
+    ...type.body,
+    paddingVertical: 0,
+    color: colors.text,
+    height: searchSize,
+  },
+  dismiss: { position: "absolute", end: 0, top: 0 },
+  close: {
+    width: searchSize,
+    height: searchSize,
     alignItems: "center",
     justifyContent: "center",
   },

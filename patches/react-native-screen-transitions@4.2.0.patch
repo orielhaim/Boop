@@ -2229,3 +2229,529 @@ index 390258a..6f1faed 100644
      pairKey?: ScreenPairKey;
      linkId: string;
      group?: string;
+diff --git a/lib/commonjs/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.js b/lib/commonjs/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.js
+index 2327a1e..5787cde 100644
+--- a/lib/commonjs/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.js
++++ b/lib/commonjs/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.js
+@@ -5,6 +5,7 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.useScreenHistory = useScreenHistory;
+ var _react = require("react");
++var _blankStack = require("../../../../state/blank-stack.provider");
+ var _reactNativeReanimated = require("react-native-reanimated");
+ var _reactNativeWorklets = require("react-native-worklets");
+ var _useStableCallback = _interopRequireDefault(require("../../../../../../hooks/use-stable-callback"));
+@@ -35,7 +36,7 @@ function shouldTrackInHistory(descriptor) {
+  * Keeps navigator route registration and screen history in sync.
+  */
+ function useScreenHistory(current, previous, animations) {
+-  const navigatorKey = current.navigation.getState()?.key ?? "";
++  const navigatorKey = (0, _blankStack.useBlankStackStore)(stack => stack.navigatorKey);
+   const routeKey = current.route.key;
+   (0, _react.useEffect)(() => {
+     (0, _navigatorRouteRegistry.registerMountedRoute)(navigatorKey, routeKey);
+diff --git a/lib/commonjs/providers/builder/builder.provider.js b/lib/commonjs/providers/builder/builder.provider.js
+index 5d1da3c..be7ddc2 100644
+--- a/lib/commonjs/providers/builder/builder.provider.js
++++ b/lib/commonjs/providers/builder/builder.provider.js
+@@ -5,6 +5,7 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.useOptionalBuilderStore = exports.useBuilderStore = exports.getBuilderStore = exports.BuilderStoreProvider = exports.BuilderProvider = void 0;
+ var _react = require("react");
++var _blankStack = require("../../navigators/blank-stack/state/blank-stack.provider");
+ var _createProvider = _interopRequireDefault(require("../../utils/create-provider"));
+ var _deriveDescriptorDerivations = require("./helpers/derive-descriptor-derivations");
+ var _useScreenTopology = require("./hooks/use-screen-topology");
+@@ -28,6 +29,7 @@ const {
+   const nextDescriptor = inputDescriptors.next;
+   const closingNextDescriptor = inputDescriptors.closingNext;
+   const options = currentDescriptor.options;
++  const firstRouteKey = (0, _blankStack.useBlankStackStore)(stack => stack.routeKeys[0]);
+   const descriptors = (0, _react.useMemo)(() => {
+     return {
+       previous: previousDescriptor,
+@@ -38,11 +40,12 @@ const {
+   }, [previousDescriptor, currentDescriptor, nextDescriptor, closingNextDescriptor]);
+   const derivations = (0, _react.useMemo)(() => {
+     return (0, _deriveDescriptorDerivations.deriveDescriptorDerivations)({
++    firstRouteKey,
+       previous: previousDescriptor,
+       current: currentDescriptor,
+       next: nextDescriptor
+     });
+-  }, [previousDescriptor, currentDescriptor, nextDescriptor]);
++  }, [firstRouteKey, previousDescriptor, currentDescriptor, nextDescriptor]);
+   (0, _useScreenTopology.useScreenTopology)(routeKey);
+   const value = (0, _react.useMemo)(() => ({
+     descriptors,
+diff --git a/lib/commonjs/providers/builder/helpers/derive-descriptor-derivations.js b/lib/commonjs/providers/builder/helpers/derive-descriptor-derivations.js
+index 818e4fa..662ecd3 100644
+--- a/lib/commonjs/providers/builder/helpers/derive-descriptor-derivations.js
++++ b/lib/commonjs/providers/builder/helpers/derive-descriptor-derivations.js
+@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", {
+ exports.deriveDescriptorDerivations = deriveDescriptorDerivations;
+ var _linkPairs = require("../../../stores/bounds/helpers/link-pairs.helpers");
+ function deriveDescriptorDerivations({
++  firstRouteKey,
+   previous,
+   current,
+   next
+@@ -15,9 +16,7 @@ function deriveDescriptorDerivations({
+   const nextScreenKey = next?.route.key;
+   const sourcePairKey = nextScreenKey ? (0, _linkPairs.createScreenPairKey)(currentScreenKey, nextScreenKey) : undefined;
+   const destinationPairKey = previousScreenKey ? (0, _linkPairs.createScreenPairKey)(previousScreenKey, currentScreenKey) : undefined;
+-  const navigationState = current.navigation.getState();
+-  const routes = navigationState?.routes ?? [];
+-  const isFirstKey = routes.findIndex(route => route.key === current.route.key) === 0;
++  const isFirstKey = currentScreenKey === firstRouteKey;
+   const isTopMostScreen = !next;
+   const hasConfiguredInterpolator = !!current.options.screenStyleInterpolator || !!next?.options?.screenStyleInterpolator;
+   return {
+diff --git a/lib/commonjs/providers/orchestrator/hooks/use-register-gesture-ownership.js b/lib/commonjs/providers/orchestrator/hooks/use-register-gesture-ownership.js
+index 5c01643..8af8eda 100644
+--- a/lib/commonjs/providers/orchestrator/hooks/use-register-gesture-ownership.js
++++ b/lib/commonjs/providers/orchestrator/hooks/use-register-gesture-ownership.js
+@@ -11,15 +11,11 @@ var _builder = require("../../builder");
+ var _gestureOwnershipCoordinator = require("../../motion/gestures/ownership/gesture-ownership-coordinator");
+ var _shadowingClaims = require("../../motion/gestures/ownership/shadowing-claims");
+ var _policy = require("../../motion/gestures/shared/policy");
+-const getDescriptorIsFirstKey = descriptor => {
+-  const routes = descriptor.navigation.getState()?.routes ?? [];
+-  return routes.findIndex(route => route.key === descriptor.route.key) === 0;
+-};
+-const getDescriptorClaimedDirections = descriptor => {
++const getDescriptorClaimedDirections = (descriptor, isFirstKey) => {
+   if (!descriptor) return _ownership.NO_CLAIMS;
+   return (0, _policy.resolveScreenGestureConfig)({
+     options: descriptor.options,
+-    isFirstKey: getDescriptorIsFirstKey(descriptor)
++    isFirstKey
+   }).participation.claimedDirections;
+ };
+ const useRegisterGestureOwnership = ({
+@@ -29,7 +25,8 @@ const useRegisterGestureOwnership = ({
+ }) => {
+   const previous = (0, _builder.useBuilderStore)(store => store.descriptors.previous);
+   const isClosing = (0, _blankStack.useOptionalBlankStackStore)(store => store?.scenesByKey[source.routeKey]?.activity === "closing");
+-  const previousClaimedDirections = (0, _react.useMemo)(() => getDescriptorClaimedDirections(previous), [previous]);
++  const previousIsFirst = (0, _blankStack.useOptionalBlankStackStore)(store => store?.routeKeys[0] === previous?.route.key);
++  const previousClaimedDirections = (0, _react.useMemo)(() => getDescriptorClaimedDirections(previous, previousIsFirst), [previous, previousIsFirst]);
+   const effectiveClaimedDirections = (0, _react.useMemo)(() => (0, _shadowingClaims.resolveShadowingClaimDirections)({
+     isCurrentScreenClosing: isClosing,
+     currentClaimedDirections: claimedDirections,
+diff --git a/lib/module/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.js b/lib/module/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.js
+index 71546fa..7043477 100644
+--- a/lib/module/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.js
++++ b/lib/module/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.js
+@@ -1,6 +1,7 @@
+ "use strict";
+ 
+ import { useEffect } from "react";
++import { useBlankStackStore } from "../../../../state/blank-stack.provider";
+ import { useAnimatedReaction } from "react-native-reanimated";
+ import { scheduleOnRN } from "react-native-worklets";
+ import useStableCallback from "../../../../../../hooks/use-stable-callback";
+@@ -30,7 +31,7 @@ function shouldTrackInHistory(descriptor) {
+  * Keeps navigator route registration and screen history in sync.
+  */
+ export function useScreenHistory(current, previous, animations) {
+-  const navigatorKey = current.navigation.getState()?.key ?? "";
++  const navigatorKey = useBlankStackStore(stack => stack.navigatorKey);
+   const routeKey = current.route.key;
+   useEffect(() => {
+     registerMountedRoute(navigatorKey, routeKey);
+diff --git a/lib/module/providers/builder/builder.provider.js b/lib/module/providers/builder/builder.provider.js
+index e2c7940..117a1dc 100644
+--- a/lib/module/providers/builder/builder.provider.js
++++ b/lib/module/providers/builder/builder.provider.js
+@@ -1,6 +1,7 @@
+ "use strict";
+ 
+ import { useMemo } from "react";
++import { useBlankStackStore } from "../../navigators/blank-stack/state/blank-stack.provider";
+ import createProvider from "../../utils/create-provider";
+ import { deriveDescriptorDerivations } from "./helpers/derive-descriptor-derivations";
+ import { useScreenTopology } from "./hooks/use-screen-topology";
+@@ -23,6 +24,7 @@ const {
+   const nextDescriptor = inputDescriptors.next;
+   const closingNextDescriptor = inputDescriptors.closingNext;
+   const options = currentDescriptor.options;
++  const firstRouteKey = useBlankStackStore(stack => stack.routeKeys[0]);
+   const descriptors = useMemo(() => {
+     return {
+       previous: previousDescriptor,
+@@ -33,11 +35,12 @@ const {
+   }, [previousDescriptor, currentDescriptor, nextDescriptor, closingNextDescriptor]);
+   const derivations = useMemo(() => {
+     return deriveDescriptorDerivations({
++    firstRouteKey,
+       previous: previousDescriptor,
+       current: currentDescriptor,
+       next: nextDescriptor
+     });
+-  }, [previousDescriptor, currentDescriptor, nextDescriptor]);
++  }, [firstRouteKey, previousDescriptor, currentDescriptor, nextDescriptor]);
+   useScreenTopology(routeKey);
+   const value = useMemo(() => ({
+     descriptors,
+diff --git a/lib/module/providers/builder/helpers/derive-descriptor-derivations.js b/lib/module/providers/builder/helpers/derive-descriptor-derivations.js
+index 973e0a2..0fbbed2 100644
+--- a/lib/module/providers/builder/helpers/derive-descriptor-derivations.js
++++ b/lib/module/providers/builder/helpers/derive-descriptor-derivations.js
+@@ -2,6 +2,7 @@
+ 
+ import { createScreenPairKey } from "../../../stores/bounds/helpers/link-pairs.helpers";
+ export function deriveDescriptorDerivations({
++  firstRouteKey,
+   previous,
+   current,
+   next
+@@ -11,9 +12,7 @@ export function deriveDescriptorDerivations({
+   const nextScreenKey = next?.route.key;
+   const sourcePairKey = nextScreenKey ? createScreenPairKey(currentScreenKey, nextScreenKey) : undefined;
+   const destinationPairKey = previousScreenKey ? createScreenPairKey(previousScreenKey, currentScreenKey) : undefined;
+-  const navigationState = current.navigation.getState();
+-  const routes = navigationState?.routes ?? [];
+-  const isFirstKey = routes.findIndex(route => route.key === current.route.key) === 0;
++  const isFirstKey = currentScreenKey === firstRouteKey;
+   const isTopMostScreen = !next;
+   const hasConfiguredInterpolator = !!current.options.screenStyleInterpolator || !!next?.options?.screenStyleInterpolator;
+   return {
+diff --git a/lib/module/providers/orchestrator/hooks/use-register-gesture-ownership.js b/lib/module/providers/orchestrator/hooks/use-register-gesture-ownership.js
+index d1129dd..f936dcb 100644
+--- a/lib/module/providers/orchestrator/hooks/use-register-gesture-ownership.js
++++ b/lib/module/providers/orchestrator/hooks/use-register-gesture-ownership.js
+@@ -7,15 +7,11 @@ import { useBuilderStore } from "../../builder";
+ import { gestureOwnershipCoordinator } from "../../motion/gestures/ownership/gesture-ownership-coordinator";
+ import { resolveShadowingClaimDirections } from "../../motion/gestures/ownership/shadowing-claims";
+ import { resolveScreenGestureConfig } from "../../motion/gestures/shared/policy";
+-const getDescriptorIsFirstKey = descriptor => {
+-  const routes = descriptor.navigation.getState()?.routes ?? [];
+-  return routes.findIndex(route => route.key === descriptor.route.key) === 0;
+-};
+-const getDescriptorClaimedDirections = descriptor => {
++const getDescriptorClaimedDirections = (descriptor, isFirstKey) => {
+   if (!descriptor) return NO_CLAIMS;
+   return resolveScreenGestureConfig({
+     options: descriptor.options,
+-    isFirstKey: getDescriptorIsFirstKey(descriptor)
++    isFirstKey
+   }).participation.claimedDirections;
+ };
+ export const useRegisterGestureOwnership = ({
+@@ -25,7 +21,8 @@ export const useRegisterGestureOwnership = ({
+ }) => {
+   const previous = useBuilderStore(store => store.descriptors.previous);
+   const isClosing = useOptionalBlankStackStore(store => store?.scenesByKey[source.routeKey]?.activity === "closing");
+-  const previousClaimedDirections = useMemo(() => getDescriptorClaimedDirections(previous), [previous]);
++  const previousIsFirst = useOptionalBlankStackStore(store => store?.routeKeys[0] === previous?.route.key);
++  const previousClaimedDirections = useMemo(() => getDescriptorClaimedDirections(previous, previousIsFirst), [previous, previousIsFirst]);
+   const effectiveClaimedDirections = useMemo(() => resolveShadowingClaimDirections({
+     isCurrentScreenClosing: isClosing,
+     currentClaimedDirections: claimedDirections,
+diff --git a/lib/typescript/providers/builder/helpers/derive-descriptor-derivations.d.ts b/lib/typescript/providers/builder/helpers/derive-descriptor-derivations.d.ts
+index 70c242d..d0ae232 100644
+--- a/lib/typescript/providers/builder/helpers/derive-descriptor-derivations.d.ts
++++ b/lib/typescript/providers/builder/helpers/derive-descriptor-derivations.d.ts
+@@ -11,10 +11,11 @@ export interface DescriptorDerivations {
+     hasConfiguredInterpolator: boolean;
+ }
+ interface Params {
++    firstRouteKey: string | undefined;
+     previous?: BaseStackDescriptor;
+     current: BaseStackDescriptor;
+     next?: BaseStackDescriptor;
+ }
+-export declare function deriveDescriptorDerivations({ previous, current, next, }: Params): DescriptorDerivations;
++export declare function deriveDescriptorDerivations({ firstRouteKey, previous, current, next, }: Params): DescriptorDerivations;
+ export {};
+ //# sourceMappingURL=derive-descriptor-derivations.d.ts.map
+\ No newline at end of file
+diff --git a/src/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.ts b/src/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.ts
+index 6072eae..30d90af 100644
+--- a/src/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.ts
++++ b/src/navigators/blank-stack/components/lifecycle/hooks/history/use-screen-history.ts
+@@ -1,4 +1,5 @@
+ import { useEffect } from "react";
++import { useBlankStackStore } from "../../../../state/blank-stack.provider";
+ import { useAnimatedReaction } from "react-native-reanimated";
+ import { scheduleOnRN } from "react-native-worklets";
+ import useStableCallback from "../../../../../../hooks/use-stable-callback";
+@@ -39,7 +40,7 @@ export function useScreenHistory(
+ 	previous: BaseDescriptor | undefined,
+ 	animations: MotionAnimationValues,
+ ) {
+-	const navigatorKey = current.navigation.getState()?.key ?? "";
++	const navigatorKey = useBlankStackStore((stack) => stack.navigatorKey);
+ 	const routeKey = current.route.key;
+ 
+ 	useEffect(() => {
+diff --git a/src/providers/builder/builder.provider.tsx b/src/providers/builder/builder.provider.tsx
+index 585ed54..ba6a306 100644
+--- a/src/providers/builder/builder.provider.tsx
++++ b/src/providers/builder/builder.provider.tsx
+@@ -1,4 +1,5 @@
+ import type { ReactNode } from "react";
++import { useBlankStackStore } from "../../navigators/blank-stack/state/blank-stack.provider";
+ import { useMemo } from "react";
+ import type { BaseStackDescriptor } from "../../types/stack.types";
+ import createProvider from "../../utils/create-provider";
+@@ -48,6 +49,7 @@ const {
+ 		const nextDescriptor = inputDescriptors.next;
+ 		const closingNextDescriptor = inputDescriptors.closingNext;
+ 		const options = currentDescriptor.options;
++		const firstRouteKey = useBlankStackStore((stack) => stack.routeKeys[0]);
+ 
+ 		const descriptors = useMemo(() => {
+ 			return {
+@@ -65,11 +67,12 @@ const {
+ 
+ 		const derivations = useMemo(() => {
+ 			return deriveDescriptorDerivations({
++				firstRouteKey,
+ 				previous: previousDescriptor,
+ 				current: currentDescriptor,
+ 				next: nextDescriptor,
+ 			});
+-		}, [previousDescriptor, currentDescriptor, nextDescriptor]);
++		}, [firstRouteKey, previousDescriptor, currentDescriptor, nextDescriptor]);
+ 
+ 		useScreenTopology(routeKey);
+ 
+diff --git a/src/providers/builder/helpers/derive-descriptor-derivations.ts b/src/providers/builder/helpers/derive-descriptor-derivations.ts
+index 3384ba0..27b81b8 100644
+--- a/src/providers/builder/helpers/derive-descriptor-derivations.ts
++++ b/src/providers/builder/helpers/derive-descriptor-derivations.ts
+@@ -14,12 +14,14 @@ export interface DescriptorDerivations {
+ }
+ 
+ interface Params {
++	firstRouteKey: string | undefined;
+ 	previous?: BaseStackDescriptor;
+ 	current: BaseStackDescriptor;
+ 	next?: BaseStackDescriptor;
+ }
+ 
+ export function deriveDescriptorDerivations({
++	firstRouteKey,
+ 	previous,
+ 	current,
+ 	next,
+@@ -34,10 +36,7 @@ export function deriveDescriptorDerivations({
+ 		? createScreenPairKey(previousScreenKey, currentScreenKey)
+ 		: undefined;
+ 
+-	const navigationState = current.navigation.getState();
+-	const routes = navigationState?.routes ?? [];
+-	const isFirstKey =
+-		routes.findIndex((route) => route.key === current.route.key) === 0;
++	const isFirstKey = currentScreenKey === firstRouteKey;
+ 	const isTopMostScreen = !next;
+ 	const hasConfiguredInterpolator =
+ 		!!current.options.screenStyleInterpolator ||
+diff --git a/src/providers/orchestrator/hooks/use-register-gesture-ownership.ts b/src/providers/orchestrator/hooks/use-register-gesture-ownership.ts
+index d8866d9..b494658 100644
+--- a/src/providers/orchestrator/hooks/use-register-gesture-ownership.ts
++++ b/src/providers/orchestrator/hooks/use-register-gesture-ownership.ts
+@@ -14,19 +14,15 @@ import type {
+ 	ScreenGestureSource,
+ } from "../../motion/gestures/types";
+ 
+-const getDescriptorIsFirstKey = (descriptor: BaseDescriptor): boolean => {
+-	const routes = descriptor.navigation.getState()?.routes ?? [];
+-	return routes.findIndex((route) => route.key === descriptor.route.key) === 0;
+-};
+-
+ const getDescriptorClaimedDirections = (
+ 	descriptor: BaseDescriptor | undefined,
++	isFirstKey: boolean,
+ ): ClaimedDirections => {
+ 	if (!descriptor) return NO_CLAIMS;
+ 
+ 	return resolveScreenGestureConfig({
+ 		options: descriptor.options,
+-		isFirstKey: getDescriptorIsFirstKey(descriptor),
++		isFirstKey,
+ 	}).participation.claimedDirections;
+ };
+ 
+@@ -43,9 +39,12 @@ export const useRegisterGestureOwnership = ({
+ 	const isClosing = useOptionalBlankStackStore(
+ 		(store) => store?.scenesByKey[source.routeKey]?.activity === "closing",
+ 	);
++	const previousIsFirst = useOptionalBlankStackStore(
++		(store) => store?.routeKeys[0] === previous?.route.key,
++	);
+ 	const previousClaimedDirections = useMemo(
+-		() => getDescriptorClaimedDirections(previous),
+-		[previous],
++		() => getDescriptorClaimedDirections(previous, previousIsFirst),
++		[previous, previousIsFirst],
+ 	);
+ 	const effectiveClaimedDirections = useMemo(
+ 		() =>
+diff --git a/lib/commonjs/navigators/blank-stack/state/helpers/build-blank-stack-state.js b/lib/commonjs/navigators/blank-stack/state/helpers/build-blank-stack-state.js
+index 25707af..7d7b610 100644
+--- a/lib/commonjs/navigators/blank-stack/state/helpers/build-blank-stack-state.js
++++ b/lib/commonjs/navigators/blank-stack/state/helpers/build-blank-stack-state.js
+@@ -51,10 +51,11 @@ const getSceneActivityWindow = ({
+ }) => {
+   const nonClosingIndices = getNonClosingSceneIndices(routes, closingRouteKeys);
+   const topNonClosingIndex = nonClosingIndices[nonClosingIndices.length - 1] ?? -1;
+-  const hasClosingRouteAboveActive = topNonClosingIndex !== -1 && topNonClosingIndex < routes.length - 1;
+-  const activeIndex = hasClosingRouteAboveActive ? -1 : topNonClosingIndex;
+-  const inertIndex = hasClosingRouteAboveActive ? topNonClosingIndex : nonClosingIndices[nonClosingIndices.length - 2] ?? -1;
+   const focusedRouteKey = props.state.routes[props.state.index]?.key;
++  // A committed pop retains the departing scene for paint only. Its destination owns input.
++  const awaitingPop = topNonClosingIndex !== -1 && topNonClosingIndex < routes.length - 1 && routes[topNonClosingIndex]?.key !== focusedRouteKey;
++  const activeIndex = awaitingPop ? -1 : topNonClosingIndex;
++  const inertIndex = awaitingPop ? topNonClosingIndex : nonClosingIndices[nonClosingIndices.length - 2] ?? -1;
+   if (focusedRouteKey && !routes.some(route => route.key === focusedRouteKey)) {
+     throw new Error(`Focused route "${focusedRouteKey}" is missing from routes`);
+   }
+diff --git a/lib/module/navigators/blank-stack/state/helpers/build-blank-stack-state.js b/lib/module/navigators/blank-stack/state/helpers/build-blank-stack-state.js
+index 7fe2e0f..b771a18 100644
+--- a/lib/module/navigators/blank-stack/state/helpers/build-blank-stack-state.js
++++ b/lib/module/navigators/blank-stack/state/helpers/build-blank-stack-state.js
+@@ -47,10 +47,11 @@ const getSceneActivityWindow = ({
+ }) => {
+   const nonClosingIndices = getNonClosingSceneIndices(routes, closingRouteKeys);
+   const topNonClosingIndex = nonClosingIndices[nonClosingIndices.length - 1] ?? -1;
+-  const hasClosingRouteAboveActive = topNonClosingIndex !== -1 && topNonClosingIndex < routes.length - 1;
+-  const activeIndex = hasClosingRouteAboveActive ? -1 : topNonClosingIndex;
+-  const inertIndex = hasClosingRouteAboveActive ? topNonClosingIndex : nonClosingIndices[nonClosingIndices.length - 2] ?? -1;
+   const focusedRouteKey = props.state.routes[props.state.index]?.key;
++  // A committed pop retains the departing scene for paint only. Its destination owns input.
++  const awaitingPop = topNonClosingIndex !== -1 && topNonClosingIndex < routes.length - 1 && routes[topNonClosingIndex]?.key !== focusedRouteKey;
++  const activeIndex = awaitingPop ? -1 : topNonClosingIndex;
++  const inertIndex = awaitingPop ? topNonClosingIndex : nonClosingIndices[nonClosingIndices.length - 2] ?? -1;
+   if (focusedRouteKey && !routes.some(route => route.key === focusedRouteKey)) {
+     throw new Error(`Focused route "${focusedRouteKey}" is missing from routes`);
+   }
+diff --git a/src/navigators/blank-stack/state/helpers/build-blank-stack-state.ts b/src/navigators/blank-stack/state/helpers/build-blank-stack-state.ts
+index d802ed3..0d91755 100644
+--- a/src/navigators/blank-stack/state/helpers/build-blank-stack-state.ts
++++ b/src/navigators/blank-stack/state/helpers/build-blank-stack-state.ts
+@@ -104,15 +104,17 @@ const getSceneActivityWindow = ({
+ 	const topNonClosingIndex =
+ 		nonClosingIndices[nonClosingIndices.length - 1] ?? -1;
+ 
+-	const hasClosingRouteAboveActive =
+-		topNonClosingIndex !== -1 && topNonClosingIndex < routes.length - 1;
++	const focusedRouteKey = props.state.routes[props.state.index]?.key;
++	// A committed pop retains the departing scene for paint only. Its destination owns input.
++	const awaitingPop =
++		topNonClosingIndex !== -1 && topNonClosingIndex < routes.length - 1 &&
++		routes[topNonClosingIndex]?.key !== focusedRouteKey;
+ 
+-	const activeIndex = hasClosingRouteAboveActive ? -1 : topNonClosingIndex;
+-	const inertIndex = hasClosingRouteAboveActive
++	const activeIndex = awaitingPop ? -1 : topNonClosingIndex;
++	const inertIndex = awaitingPop
+ 		? topNonClosingIndex
+ 		: (nonClosingIndices[nonClosingIndices.length - 2] ?? -1);
+ 
+-	const focusedRouteKey = props.state.routes[props.state.index]?.key;
+ 	if (
+ 		focusedRouteKey &&
+ 		!routes.some((route) => route.key === focusedRouteKey)
+diff --git a/lib/commonjs/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.js b/lib/commonjs/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.js
+index d0bbc48..570c9aa 100644
+--- a/lib/commonjs/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.js
++++ b/lib/commonjs/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.js
+@@ -5,6 +5,7 @@ Object.defineProperty(exports, "__esModule", {
+ });
+ exports.useOpenTransitionIntent = useOpenTransitionIntent;
+ var _react = require("react");
++var _stack = require("../../../state/blank-stack.provider");
+ var _reactNativeReanimated = require("react-native-reanimated");
+ var _reactNativeWorklets = require("react-native-worklets");
+ var _constants = require("../../../../../constants");
+@@ -46,6 +47,21 @@ function useOpenTransitionIntent(current, animations, system, onComplete) {
+   const {
+     closing
+   } = animations;
++  const activity = (0, _stack.useBlankStackStore)((store) => store.scenesByKey[current.route.key]?.activity);
++  const wasClosing = (0, _react.useRef)(false);
++  (0, _react.useLayoutEffect)(() => {
++    // A popped route can be promoted from preload before its exit completes.
++    // Its lifecycle never unmounted, so reverse the existing motion in place.
++    const reopening = wasClosing.current && activity === "active";
++    wasClosing.current = activity === "closing";
++    if (!reopening) return;
++    (0, _reactNativeWorklets.scheduleOnUI)(() => {
++      "worklet";
++      if (closing.get() || system.pendingLifecycleRequestKind.get() === _useTransitionValues.LifecycleTransitionRequestKind.Close) {
++        requestLifecycleTransition(_useTransitionValues.LifecycleTransitionRequestKind.Open, _constants.AnimationProgress.Visible);
++      }
++    });
++  }, [activity, closing, requestLifecycleTransition, system]);
+   (0, _reactNativeReanimated.useAnimatedReaction)(() => {
+     "worklet";
+ 
+diff --git a/lib/module/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.js b/lib/module/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.js
+index 764f299..82038ff 100644
+--- a/lib/module/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.js
++++ b/lib/module/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.js
+@@ -1,6 +1,7 @@
+ "use strict";
+ 
+ import { useLayoutEffect, useRef } from "react";
++import { useBlankStackStore } from "../../../state/blank-stack.provider";
+ import { useAnimatedReaction } from "react-native-reanimated";
+ import { scheduleOnRN, scheduleOnUI } from "react-native-worklets";
+ import { AnimationProgress } from "../../../../../constants";
+@@ -41,6 +42,21 @@ export function useOpenTransitionIntent(current, animations, system, onComplete)
+   const {
+     closing
+   } = animations;
++  const activity = useBlankStackStore((store) => store.scenesByKey[current.route.key]?.activity);
++  const wasClosing = useRef(false);
++  useLayoutEffect(() => {
++    // A popped route can be promoted from preload before its exit completes.
++    // Its lifecycle never unmounted, so reverse the existing motion in place.
++    const reopening = wasClosing.current && activity === "active";
++    wasClosing.current = activity === "closing";
++    if (!reopening) return;
++    scheduleOnUI(() => {
++      "worklet";
++      if (closing.get() || system.pendingLifecycleRequestKind.get() === LifecycleTransitionRequestKind.Close) {
++        requestLifecycleTransition(LifecycleTransitionRequestKind.Open, AnimationProgress.Visible);
++      }
++    });
++  }, [activity, closing, requestLifecycleTransition, system]);
+   useAnimatedReaction(() => {
+     "worklet";
+ 
+diff --git a/src/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.ts b/src/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.ts
+index a9874a5..fc05eb6 100644
+--- a/src/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.ts
++++ b/src/navigators/blank-stack/components/lifecycle/hooks/use-open-transition-intent.ts
+@@ -1,4 +1,5 @@
+ import { useLayoutEffect, useRef } from "react";
++import { useBlankStackStore } from "../../../state/blank-stack.provider";
+ import { useAnimatedReaction } from "react-native-reanimated";
+ import { scheduleOnRN, scheduleOnUI } from "react-native-worklets";
+ import { AnimationProgress } from "../../../../../constants";
+@@ -54,6 +55,21 @@ export function useOpenTransitionIntent(
+ 	});
+ 	const { animationProgress } = system;
+ 	const { closing } = animations;
++	const activity = useBlankStackStore((store) => store.scenesByKey[current.route.key]?.activity);
++	const wasClosing = useRef(false);
++	useLayoutEffect(() => {
++		// A popped route can be promoted from preload before its exit completes.
++		// Its lifecycle never unmounted, so reverse the existing motion in place.
++		const reopening = wasClosing.current && activity === "active";
++		wasClosing.current = activity === "closing";
++		if (!reopening) return;
++		scheduleOnUI(() => {
++			"worklet";
++			if (closing.get() || system.pendingLifecycleRequestKind.get() === LifecycleTransitionRequestKind.Close) {
++				requestLifecycleTransition(LifecycleTransitionRequestKind.Open, AnimationProgress.Visible);
++			}
++		});
++	}, [activity, closing, requestLifecycleTransition, system]);
+ 
+ 	useAnimatedReaction(
+ 		() => {

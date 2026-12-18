@@ -101,18 +101,14 @@ test("Expo Router discovers the feature tabs and the separate launch route", () 
   expect(root?.children.map((route) => route.route).sort()).toEqual([
     "(messenger)",
     "call/[key]",
-    "dial-address",
-    "scan",
   ]);
   const messenger = root?.children.find(
     (route) => route.route === "(messenger)",
   );
   expect(messenger?.children.map((route) => route.route).sort()).toEqual([
     "(tabs)",
-    "add-contact",
     "audio-player",
     "chat/[key]",
-    "connect",
     "downloads",
     "incoming-file",
     "person/[key]",
@@ -166,11 +162,8 @@ test("Expo Router discovers the feature tabs and the separate launch route", () 
     "plugins",
     "plugins/torrents",
     "privacy",
-    "privacy/app-lock",
     "privacy/blocked",
-    "privacy/incoming-calls",
     "privacy/permissions",
-    "privacy/profile-photos",
     "social/content-types",
     "social/engagement",
     "social/hidden-posts",

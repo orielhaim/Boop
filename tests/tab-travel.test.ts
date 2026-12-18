@@ -1,25 +1,62 @@
 import { expect, test } from "bun:test";
 import {
   nextTabTravel,
-  tabActionMotion,
+  tabToFocus,
+  tabActionVisibility,
+  nextPrimaryTab,
   resolveTabPressTarget,
 } from "../src/components/navigation/tab-travel";
 
-test("a shared tab action stays still and follows a page only when one tab owns it", () => {
+test("warm tab navigation hands off once the incoming page is visible", () => {
+  const intent = { name: "people", confirmed: true };
+  const frame = { from: "chats", to: "people", sign: 1 } as const;
+  expect(tabToFocus(undefined, frame, 1, true)).toBeUndefined();
+  expect(
+    tabToFocus({ ...intent, confirmed: false }, frame, 1, true),
+  ).toBeUndefined();
+  expect(tabToFocus(intent, frame, 0.5, true)).toBeUndefined();
+  expect(tabToFocus(intent, frame, 0.8, true)).toBe("people");
+  expect(tabToFocus(intent, frame, 0, false)).toBe("people");
+  const reversal = { name: "chats", confirmed: true };
+  expect(tabToFocus(reversal, frame, 1, true)).toBeUndefined();
+  expect(
+    tabToFocus(reversal, { from: "people", to: "chats", sign: -1 }, 1, true),
+  ).toBe("chats");
+});
+
+test("the plus stays anchored at the dock and only changes visibility when ownership changes", () => {
   const routes = ["people", "social"];
   expect(
-    tabActionMotion({ from: "people", to: "social", sign: 1 }, 0.25, routes),
-  ).toEqual({ opacity: 1, x: 0 });
+    tabActionVisibility(
+      { from: "people", to: "social", sign: 1 },
+      0.25,
+      routes,
+    ),
+  ).toBe(1);
+  const leaving = { from: "people", to: "chats", sign: -1 } as const;
+  const entering = { from: "chats", to: "people", sign: 1 } as const;
+  for (const at of [0, 0.1, 0.35, 0.5, 0.85, 1]) {
+    expect(tabActionVisibility(leaving, at, routes)).toBeCloseTo(
+      tabActionVisibility(entering, 1 - at, routes),
+    );
+  }
+  expect(tabActionVisibility(entering, -0.01, routes)).toBe(0);
+  expect(tabActionVisibility(leaving, 1.01, routes)).toBe(0);
+  expect(tabActionVisibility({ to: "chats", sign: 1 }, 1, routes)).toBe(0);
+});
+
+test("idle tab preparation only requests unmounted registered pages", () => {
+  const routeNames = ["index", "chats", "people", "social", "calls"];
+  const chats = { name: "chats" };
+  const people = { name: "people", params: { section: "calls" } };
+  expect(nextPrimaryTab({ routeNames, routes: [chats] })).toBe("people");
+  expect(nextPrimaryTab({ routeNames, routes: [people] })).toBe("chats");
   expect(
-    tabActionMotion({ from: "social", to: "chats", sign: -1 }, 0.25, routes),
-  ).toEqual({ opacity: 0.75, x: 25 });
+    nextPrimaryTab({ routeNames, routes: [chats, people] }),
+  ).toBeUndefined();
   expect(
-    tabActionMotion({ from: "chats", to: "people", sign: 1 }, 0.75, routes),
-  ).toEqual({ opacity: 0.75, x: 25 });
-  expect(tabActionMotion({ to: "chats", sign: 1 }, 1, routes)).toEqual({
-    opacity: 0,
-    x: 0,
-  });
+    nextPrimaryTab({ routeNames: ["people", "social"], routes: [people] }),
+  ).toBeUndefined();
 });
 
 test("a newly enabled Calls tab can be pressed before its route is instantiated", () => {
@@ -109,4 +146,38 @@ test("a removed Calls tab or reduced motion settles directly to the selected scr
       true,
     ),
   ).toEqual(expected);
+});
+
+test("Social dock coating follows the page in both directions, including reversals", () => {
+  for (const order of [
+    ["chats", "people", "social"],
+    ["social", "people", "chats"],
+  ]) {
+    const incoming = nextTabTravel(
+      { to: "chats", sign: 1 },
+      1,
+      "social",
+      order,
+      false,
+    );
+    if (incoming.kind !== "slide") throw new Error("Expected a slide");
+    for (const position of [0, 0.125, 0.5, 0.875, 1]) {
+      expect(tabActionVisibility(incoming.frame, position, ["social"])).toBe(
+        position,
+      );
+      const reversed = nextTabTravel(
+        incoming.frame,
+        position,
+        "chats",
+        order,
+        false,
+      );
+      if (reversed.kind !== "slide") throw new Error("Expected a reversal");
+      expect(
+        tabActionVisibility(reversed.frame, reversed.start, ["social"]),
+      ).toBe(position);
+    }
+  }
+  expect(tabActionVisibility({ to: "social", sign: 1 }, 1, ["social"])).toBe(1);
+  expect(tabActionVisibility({ to: "people", sign: 1 }, 1, ["social"])).toBe(0);
 });

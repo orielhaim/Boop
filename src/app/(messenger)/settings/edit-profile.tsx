@@ -1,5 +1,5 @@
-import { Image } from "expo-image";
-import { router } from "expo-router";
+import { ProfileBannerArtwork } from "@/components/people/profile-banner-artwork";
+import { router, usePreventRemove } from "expo-router";
 import { useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
@@ -9,6 +9,7 @@ import { AvatarCropScreen, useAvatarPicker } from "@/components/avatars/picker";
 import { GlassAvatar } from "@/components/glassyui/glass-avatar";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import { ScreenHeader } from "@/components/navigation/screen-header";
+import { useDialog } from "@/components/ui/dialog";
 import { CompactAction } from "@/components/ui/messenger-ui";
 import { Action, Ink, Screen } from "@/components/ui/kit";
 import { LoadingStatus } from "@/components/ui/loading-status";
@@ -51,6 +52,28 @@ export default function EditProfile() {
     if (value !== undefined && value !== current[field]) changes[field] = value;
   }
   const dirty = Object.keys(changes).length > 0;
+  const dialog = useDialog();
+  usePreventRemove(
+    dirty || !!picker.image || !!bannerPicker.image,
+    ({ repeat }) => {
+      if (picker.image) return picker.clear();
+      if (bannerPicker.image) return bannerPicker.clear();
+      void dialog.show({
+        title: t("settings:discardProfile"),
+        actions: [
+          { label: t("common:cancel"), tone: "cancel" },
+          {
+            label: t("settings:discardFields"),
+            tone: "danger",
+            onSelect: () => {
+              setEdits({});
+              repeat();
+            },
+          },
+        ],
+      });
+    },
+  );
 
   function save() {
     if (
@@ -106,6 +129,7 @@ export default function EditProfile() {
   ] as const;
   return (
     <Screen
+      keyboardAware
       compact
       navigationHeader={
         <ScreenHeader
@@ -127,13 +151,14 @@ export default function EditProfile() {
     >
       <View>
         <View style={[styles.banner, { backgroundColor: colors.selected }]}>
-          {draft?.banner?.kind !== "remove" && (bannerPreview || banner) && (
-            <Image
-              source={bannerPreview || banner}
-              contentFit="cover"
-              style={StyleSheet.absoluteFill}
-            />
-          )}
+          <ProfileBannerArtwork
+            identityKey={identity.publicKey}
+            source={
+              draft?.banner?.kind === "remove"
+                ? undefined
+                : (bannerPreview ?? banner)
+            }
+          />
           <View style={styles.bannerTools}>
             <CompactAction
               icon="edit"
@@ -181,7 +206,21 @@ export default function EditProfile() {
           <GlassInput
             key={field}
             compact
-            style={field === "about" ? styles.bio : undefined}
+            style={
+              field === "about"
+                ? styles.bio
+                : field === "website" || field === "nip05"
+                  ? styles.address
+                  : undefined
+            }
+            keyboardType={
+              field === "website"
+                ? "url"
+                : field === "nip05"
+                  ? "email-address"
+                  : "default"
+            }
+            returnKeyType={field === "about" ? "default" : "done"}
             label={title}
             value={edits[field] ?? current[field]}
             maxLength={limit}
@@ -240,5 +279,6 @@ const styles = StyleSheet.create({
     gap: space.xs,
   },
   fields: { gap: space.md },
+  address: { writingDirection: "ltr", textAlign: "left" },
   bio: { minHeight: 65, textAlignVertical: "top" },
 });

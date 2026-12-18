@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { messageContent, quoteText } from "../src/core/marmot/message-content";
+import {
+  messageContent,
+  plainMessageText,
+  quoteText,
+} from "../src/core/marmot/message-content";
 import {
   acceptedAttachments,
   delivery,
@@ -50,6 +54,27 @@ const wireMessage = {
   recipientConfirmed: false,
   historyImport: "backup",
 };
+
+test("inline timestamps are limited to unmodified text without previews", () => {
+  const plain = messageContent.parse({
+    truncated: false,
+    blocks: [{ kind: "paragraph", children: [text("שלום")] }],
+  });
+  expect(plainMessageText("שלום", plain)).toBeTrue();
+  expect(plainMessageText("🦉")).toBeTrue();
+  expect(plainMessageText("translated", plain)).toBeFalse();
+  expect(plainMessageText("שלום", { ...plain, truncated: true })).toBeFalse();
+  expect(plainMessageText("Hi", messageContent.parse(content))).toBeFalse();
+  for (const body of [
+    "",
+    "see HTTPS://example.org",
+    "nostr:note1abc",
+    "blossom:abcd",
+    "magnet:?xt=urn:test",
+  ]) {
+    expect(plainMessageText(body)).toBeFalse();
+  }
+});
 
 test("prepared reply text uses only native mention and formatting nodes", () => {
   const doc = messageContent.parse(content);

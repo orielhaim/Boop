@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  profileBackTarget,
   conversationWindowActive,
   marmotChatScene,
   profileElementId,
@@ -21,6 +22,33 @@ const edit = {
   params: { ...details.params, view: "edit" },
 };
 const player = { key: "player", name: "audio-player" };
+
+test("a second Back during a profile close goes to its source chat only once", () => {
+  const tabs = { key: "tabs", name: "(tabs)" };
+  for (const profile of [
+    { ...details, params: { ...details.params, profileMorph: "group:ab" } },
+    {
+      key: "profile",
+      name: "person/[key]",
+      params: { key: "peer", profileMorph: "person:peer" },
+    },
+  ]) {
+    const routes = [tabs, chat, profile];
+    const morph = profile.params.profileMorph;
+    expect(profileBackTarget(routes, 2, profile.key, morph)).toBe(profile);
+    expect(profileBackTarget(routes, 1, profile.key, morph)).toBe(chat);
+    expect(profileBackTarget(routes, 0, profile.key, morph)).toBeUndefined();
+    expect(
+      profileBackTarget(routes, 1, profile.key, "person:other"),
+    ).toBeUndefined();
+    expect(
+      profileBackTarget([...routes, player], 3, profile.key, morph),
+    ).toBeUndefined();
+    expect(
+      profileBackTarget([tabs, chat], 1, profile.key, morph),
+    ).toBeUndefined();
+  }
+});
 
 test("profile bounds are independent ungrouped elements", () => {
   expect(profileElementId("group:ab", "avatar")).toBe(

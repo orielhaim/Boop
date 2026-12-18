@@ -13,13 +13,7 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  Keyboard,
-  Platform,
-  Pressable,
-  useWindowDimensions,
-  View,
-} from "react-native";
+import { Keyboard, Platform, useWindowDimensions, View } from "react-native";
 import {
   useAnimatedScrollHandler,
   useComposedEventHandler,
@@ -33,7 +27,14 @@ import {
   GlassSegmentedControlItem,
 } from "@/components/glassyui/glass-segmented-control";
 import { useMinimizeOnScroll } from "@/components/navigation/dock-motion";
-import { Avatar, Icon, Ink, Screen, tapFeedback } from "@/components/ui/kit";
+import { ActionMenu } from "@/components/ui/action-menu";
+import {
+  Icon,
+  IconButton,
+  Ink,
+  Screen,
+  tapFeedback,
+} from "@/components/ui/kit";
 import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
 import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
 import { CompactAction, CompactHeader } from "@/components/ui/messenger-ui";
@@ -45,13 +46,20 @@ import {
   type SocialRevision,
   type SocialTarget,
 } from "@/core/social/native";
-import { threadDisplayOrder } from "@/core/social/projection";
+import type {
+  PrivateReply,
+  ReplyOrder,
+  OutgoingReply,
+} from "@/core/social/wire";
+import { PrivateThreadReply, type PagePrivateReplies } from "./private-reply";
+import { threadRows, type ThreadLink } from "@/core/social/projection";
 import { space, useTheme } from "@/theme";
-import { SocialDiscoveryHeader } from "./browse-screens";
+import { useDiscoveryShelf } from "./discovery";
 import { useSocialPersonalizationDwell } from "./use-personalization-dwell";
 import { SocialEmptyState } from "./empty-state";
 import { useSocialNavigation } from "./navigation";
-import { targetForPost } from "./interactions";
+import { ThreadReplyBar, useReplyParent } from "./reply";
+import { OutgoingThreadReply } from "./post";
 import {
   SocialListPost,
   SocialListPostScope,
@@ -85,7 +93,6 @@ export default function SocialHome() {
   const [selected, select] =
     useState<(typeof feeds)[number]["kind"]>("discover");
   const [warm, setWarm] = useState(false);
-  const [discoveryRefreshKey, setDiscoveryRefreshKey] = useState(0);
   const pathname = usePathname();
   const routeFocused = useIsFocused();
   const focused = routeFocused && pathname === "/social";
@@ -111,10 +118,7 @@ export default function SocialHome() {
     [selected],
   );
   const discover = useCallback(() => change("discover"), [change]);
-  const refreshDiscoverSuggestions = useCallback(
-    () => setDiscoveryRefreshKey((value) => value + 1),
-    [],
-  );
+  const shelf = useDiscoveryShelf(focused && selected === "discover");
 
   return (
     <Screen tab scroll={false}>
@@ -126,21 +130,21 @@ export default function SocialHome() {
       >
         <View style={styles.header}>
           <CompactHeader title={t("title")} wrapActions>
-            <CompactAction
+            <IconButton
               icon="search"
-              iconOnly
+              tone="plain"
               label={t("search")}
               onPress={nav.search}
             />
-            <CompactAction
+            <IconButton
               icon="bell"
-              iconOnly
+              tone="plain"
               label={t("notifications")}
               onPress={nav.notifications}
             />
-            <CompactAction
+            <IconButton
               icon="bookmark"
-              iconOnly
+              tone="plain"
               label={t("bookmarks")}
               onPress={() =>
                 nav.openFeed(
@@ -149,18 +153,29 @@ export default function SocialHome() {
                 )
               }
             />
-            <CompactAction
-              icon="archive"
-              iconOnly
-              label={t("library")}
-              onPress={nav.library}
-            />
-            <CompactAction
-              icon="person"
-              iconOnly
-              label={t("myProfile")}
-              onPress={() => nav.onProfile(identity.publicKey)}
-            />
+            <ActionMenu
+              label={t("composer.socialActions")}
+              actions={[
+                { id: "profile", title: t("myProfile"), icon: "person" },
+                { id: "library", title: t("library"), icon: "archive" },
+                { id: "drafts", title: t("composer.drafts"), icon: "edit" },
+                {
+                  id: "publications",
+                  title: t("composer.publications"),
+                  icon: "history",
+                },
+              ]}
+              onSelect={(id) => {
+                if (id === "profile") nav.onProfile(identity.publicKey);
+                if (id === "library") nav.library();
+                if (id === "drafts") router.push("/social-compose/drafts");
+                if (id === "publications") nav.publications();
+              }}
+            >
+              <View style={styles.more}>
+                <Icon name="more" size={25} />
+              </View>
+            </ActionMenu>
           </CompactHeader>
           <View style={styles.feedTabs}>
             <GlassSegmentedControl
@@ -197,19 +212,11 @@ export default function SocialHome() {
                   keepWarm={feed.kind === "discover" || warm || visible}
                   tab
                   onDiscoverRefresh={
-                    feed.kind === "discover"
-                      ? refreshDiscoverSuggestions
-                      : undefined
+                    feed.kind === "discover" ? shelf.refresh : undefined
                   }
+                  hasPeople={shelf.hasPeople}
                   onDiscover={feed.kind === "following" ? discover : undefined}
-                  header={
-                    feed.kind === "discover" && (warm || visible) ? (
-                      <SocialDiscoveryHeader
-                        refreshKey={discoveryRefreshKey}
-                        active={active}
-                      />
-                    ) : undefined
-                  }
+                  header={feed.kind === "discover" ? shelf.header : undefined}
                 />
               </View>
             );
@@ -228,28 +235,42 @@ type FeedProps = {
   onAnimatedScroll?: ReturnType<typeof useAnimatedScrollHandler>;
   onDiscover?: () => void;
   onDiscoverRefresh?: () => void;
+  hasPeople?: boolean;
 } & (
-  | { feed: SocialFeedSource; thread?: never; reply?: never }
-  | { thread: SocialTarget; reply?: string; feed?: never }
+  | { feed: SocialFeedSource; thread?: never }
+  | { thread: SocialTarget; feed?: never }
 );
 
 type FeedRow =
+  | { kind: "outgoing"; reply: OutgoingReply; depth: number }
   | { kind: "header"; content: ReactNode }
+  | {
+      kind: "private";
+      reply: PrivateReply;
+      onPage: PagePrivateReplies;
+      depth: number;
+    }
   | {
       kind: "post";
       post: SocialPost;
       depth: number;
       focused: boolean;
+      link?: ThreadLink;
       showReplyReference: boolean;
-      startsReplies: boolean;
     };
 const noPosts: SocialPost[] = [];
 const noRows: FeedRow[] = [];
 const rowKey = (item: FeedRow) =>
-  item.kind === "header" ? "header" : item.post.id;
-const rowType = (item: FeedRow) =>
   item.kind === "header"
-    ? "header"
+    ? item.kind
+    : item.kind === "private"
+      ? "private-" + item.reply.id
+      : item.kind === "outgoing"
+        ? item.reply.id
+        : item.post.id;
+const rowType = (item: FeedRow) =>
+  item.kind !== "post"
+    ? item.kind
     : item.focused
       ? "detail"
       : postItemType(item.post);
@@ -260,12 +281,12 @@ const sameRow = (previous: FeedRow, item: FeedRow) =>
     previous.post === item.post &&
     previous.depth === item.depth &&
     previous.focused === item.focused &&
-    previous.showReplyReference === item.showReplyReference &&
-    previous.startsReplies === item.startsReplies);
+    previous.link === item.link &&
+    previous.showReplyReference === item.showReplyReference);
 const anchorConfig = {
   data: true,
   size: true,
-  shouldRestorePosition: (item: FeedRow) => item.kind === "post",
+  shouldRestorePosition: (item: FeedRow) => item.kind !== "header",
 };
 type ScrollRequest = { target: string; revision: SocialRevision };
 const pendingButtonDelay = 10_000;
@@ -273,73 +294,78 @@ const pendingButtonDelay = 10_000;
 function renderFeedRow({ item }: LegendListRenderItemProps<FeedRow>) {
   if (item.kind === "header") return <View>{item.content}</View>;
   return (
-    <View>
-      {item.startsReplies ? <RepliesHeading /> : null}
-      <View
-        style={
-          item.depth
-            ? [styles.replyBranch, { marginStart: item.depth * 12 }]
-            : undefined
-        }
-      >
+    <View
+      style={
+        item.depth
+          ? [styles.replyBranch, { marginStart: item.depth * 12 }]
+          : undefined
+      }
+    >
+      {item.kind === "outgoing" ? (
+        <OutgoingThreadReply reply={item.reply} />
+      ) : item.kind === "private" ? (
+        <PrivateThreadReply reply={item.reply} onPage={item.onPage} />
+      ) : (
         <SocialListPost
           post={item.post}
           itemKey={item.post.id}
           focused={item.focused}
+          link={item.link}
           showReplyReference={item.showReplyReference}
         />
-      </View>
+      )}
     </View>
   );
 }
 
-function RepliesHeading() {
-  const { t } = useTranslation("social");
-  return (
-    <Ink
-      kind="section"
-      accessibilityRole="header"
-      style={styles.repliesHeading}
-    >
-      {t("post.replies")}
-    </Ink>
-  );
-}
-
-function ThreadReplyBar({
-  post,
-  account,
-  active,
+function ReplyOrderMenu({
+  order,
+  onSelect,
 }: {
-  post: SocialPost;
-  account: string;
-  active: boolean;
+  order: ReplyOrder;
+  onSelect(order: ReplyOrder): void;
 }) {
   const { t } = useTranslation("social");
-  const { initialProfile } = useLocal();
-  const { compose } = useSocialNavigation();
+  const labels = {
+    newest: t("post.newest"),
+    popular: t("post.mostPopular"),
+    private: t("composer.private"),
+  };
   return (
-    <View style={styles.replyBar}>
-      <Pressable
-        accessibilityRole="button"
-        disabled={!active}
-        onPress={() => compose("reply", targetForPost(post))}
-        style={({ pressed }) => [
-          styles.replyButton,
-          pressed && styles.replyPressed,
-        ]}
+    <View style={styles.replyMenu}>
+      <ActionMenu
+        label={t("post.sortReplies")}
+        value={labels[order]}
+        actions={(
+          [
+            { id: "newest", icon: "time" },
+            { id: "popular", icon: "heart" },
+            { id: "private", icon: "timedLock" },
+          ] as const
+        ).map(({ id, icon }) => ({
+          id,
+          title: labels[id],
+          icon,
+          state: order === id ? "on" : "off",
+        }))}
+        onSelect={(value) => {
+          if (
+            order !== value &&
+            (value === "newest" || value === "popular" || value === "private")
+          ) {
+            tapFeedback();
+            onSelect(value);
+          }
+        }}
       >
-        <Avatar
-          name={initialProfile.name || account}
-          publicKey={account}
-          autoLoad={false}
-          size="sm"
-        />
-        <Ink muted style={styles.replyLabel}>
-          {t("media.writeReply")}
-        </Ink>
-        <Icon name="reply" size={20} />
-      </Pressable>
+        <View style={styles.replyOrder}>
+          {order === "private" ? (
+            <Icon name="timedLock" size={15} weight="fill" />
+          ) : null}
+          <Ink kind="label">{labels[order]}</Ink>
+          <Icon name="expand" size={15} weight="bold" />
+        </View>
+      </ActionMenu>
     </View>
   );
 }
@@ -347,7 +373,6 @@ function ThreadReplyBar({
 export function SocialFeed({
   feed,
   thread,
-  reply,
   active,
   keepWarm,
   tab,
@@ -355,10 +380,12 @@ export function SocialFeed({
   onAnimatedScroll,
   onDiscover,
   onDiscoverRefresh,
+  hasPeople,
 }: FeedProps) {
   const source = useMemo(() => (feed ? { feed } : { thread }), [feed, thread]);
   const {
     snapshot,
+    presentation,
     settledSync,
     command,
     reportVisible,
@@ -366,6 +393,7 @@ export function SocialFeed({
     retry,
     status,
   } = useSocialWindow(source, { active, keepWarm });
+  useReplyParent(snapshot, active && Boolean(presentation));
   const { session } = useSocialSession();
   const relays = useSocialRelays();
   const hasReadRelay = relays.some(
@@ -429,7 +457,13 @@ export function SocialFeed({
   const onFirstVisibleItemChanged = useCallback(
     ({ item }: { item: FeedRow }) => {
       firstVisiblePost.current =
-        item.kind === "post" ? item.post.id : undefined;
+        item.kind === "post"
+          ? item.post.id
+          : item.kind === "outgoing"
+            ? item.reply.post_id
+            : item.kind === "private"
+              ? item.reply.target.post_id
+              : undefined;
     },
     [],
   );
@@ -437,24 +471,14 @@ export function SocialFeed({
   const [commandFailed, setCommandFailed] = useState(false);
   const [scrollRequest, setScrollRequest] = useState<ScrollRequest>();
   const handledScroll = useRef<ScrollRequest>(undefined);
-  const initializedThread = useRef<string | null>(null);
-  const interruptedThread = useRef<string | null>(null);
-  const initialScroll = useRef<{ key: string }>(undefined);
-  const revealedReply = useRef<string | undefined>(undefined);
   const info = snapshot?.info;
   const context = info?.thread;
   const focusId = context?.focus_id;
-  const threadScrollKey = focusId
-    ? `${snapshot?.revision.generation}:${focusId}`
-    : null;
-  const hasAncestors = Boolean(context?.ancestors.length);
   const posts = snapshot?.posts ?? noPosts;
   const selectedPost = focusId
     ? posts.find(({ id }) => id === focusId)
     : undefined;
-  const reportedDiscovery = useRef<
-    { generation: string; names: boolean } | undefined
-  >(undefined);
+  const reportedDiscovery = useRef<string>(undefined);
   const hasNames =
     feed?.kind === "discover" &&
     posts.some(
@@ -462,59 +486,53 @@ export function SocialFeed({
     );
 
   useEffect(() => {
-    if (feed?.kind !== "discover" || !session || !posts.length) return;
-    const reported = reportedDiscovery.current;
     if (
-      reported?.generation === session.generation &&
-      (reported.names || !hasNames)
+      !active ||
+      !hasNames ||
+      !session ||
+      reportedDiscovery.current === session.generation
     )
       return;
-    reportedDiscovery.current = {
-      generation: session.generation,
-      names: hasNames,
-    };
-    onDiscoverRefresh?.();
-  }, [feed?.kind, hasNames, onDiscoverRefresh, posts.length, session]);
+    reportedDiscovery.current = session.generation;
+    if (!hasPeople) onDiscoverRefresh?.();
+  }, [active, hasNames, hasPeople, onDiscoverRefresh, session]);
 
   useSocialPersonalizationDwell(
     feed?.kind === "hashtag" ? { kind: "topic", topic: feed.hashtag } : null,
     active,
   );
+  const pagePrivate = useCallback<PagePrivateReplies>(
+    (target, older) => {
+      setCommandFailed(false);
+      void command({
+        kind: older ? "private_older" : "private_newer",
+        target,
+      }).catch(() => setCommandFailed(true));
+    },
+    [command],
+  );
+  const orderReplies = useCallback(
+    (target: ReplyOrder) => {
+      setCommandFailed(false);
+      void command({ kind: "order_replies", target }).catch(() =>
+        setCommandFailed(true),
+      );
+    },
+    [command],
+  );
   const postRows = useMemo(() => {
-    const ordered = context ? threadDisplayOrder(posts, context) : posts;
-    const replies = new Map(
-      context?.replies.map((item) => [item.post_id, item]),
-    );
-    const identifiers = context
-      ? new Set(
-          posts.flatMap(({ id, coordinate }) =>
-            coordinate ? [id, coordinate] : [id],
-          ),
-        )
-      : undefined;
-    const firstReply = ordered.find(({ id }) => replies.has(id))?.id;
-    return ordered.map((post): FeedRow => {
-      const reply = replies.get(post.id);
-      const parent = post.reply_to;
-      const parentShown =
-        parent &&
-        parent.kind !== "external" &&
-        identifiers?.has(
-          parent.kind === "event" ? parent.id : parent.coordinate,
-        );
-      return {
+    if (!context)
+      return posts.map((post): FeedRow => ({
         kind: "post",
         post,
-        depth:
-          reply && !reply.detached
-            ? Math.min(Math.max(reply.depth - 1, 0), 3)
-            : 0,
-        focused: focusId === post.id,
-        showReplyReference: !parentShown || Boolean(reply?.detached),
-        startsReplies: post.id === firstReply && post.id !== focusId,
-      };
-    });
-  }, [context, focusId, posts]);
+        depth: 0,
+        focused: false,
+        showReplyReference: true,
+      }));
+    return threadRows(posts, context).map((item): FeedRow =>
+      item.kind === "private" ? { ...item, onPage: pagePrivate } : item,
+    );
+  }, [context, posts, pagePrivate]);
 
   const execute = useCallback(
     async (value: SocialCommand, reportFailure = true) => {
@@ -539,106 +557,43 @@ export function SocialFeed({
     [command],
   );
 
-  useEffect(() => {
+  // Ordinary navigation starts at the original post. Only explicit navigation
+  // commands (such as jumping to new replies) should move an existing list.
+  useLayoutEffect(() => {
+    const request = scrollRequest;
+    const scroller = list.current;
     if (
       !active ||
-      !reply ||
-      !focusId ||
-      focusId === reply ||
-      revealedReply.current === reply
+      !snapshot ||
+      !scroller ||
+      !request ||
+      request === handledScroll.current ||
+      request.revision.generation !== snapshot.revision.generation ||
+      BigInt(snapshot.revision.sequence) < BigInt(request.revision.sequence) ||
+      !posts.some(({ id }) => id === request.target)
     )
       return;
-    let watching = true;
-    revealedReply.current = reply;
-    void execute({ kind: "reveal", target: reply }).then((result) => {
-      if (watching && !result?.target)
-        nav.onTarget({ kind: "event", id: reply });
-    });
-    return () => {
-      watching = false;
-    };
-  }, [active, focusId, execute, nav, reply]);
-
-  useLayoutEffect(() => {
-    if (!active || !snapshot || !list.current) return;
-    const firstFocus =
-      !reply &&
-      threadScrollKey &&
-      hasAncestors &&
-      initializedThread.current !== threadScrollKey &&
-      interruptedThread.current !== threadScrollKey &&
-      initialScroll.current?.key !== threadScrollKey;
-    const request =
-      scrollRequest?.revision.generation === snapshot.revision.generation
-        ? scrollRequest
-        : undefined;
-    if (request && handledScroll.current === request) return;
-    const target = request?.target ?? (firstFocus ? focusId : undefined);
-    if (!target) return;
-    if (
-      request &&
-      BigInt(snapshot.revision.sequence) < BigInt(request.revision.sequence)
-    )
-      return;
-    if (!posts.some(({ id }) => id === target)) return;
-    const attempt =
-      firstFocus && !request ? { key: threadScrollKey } : undefined;
-    initialScroll.current = attempt;
     handledScroll.current = request;
-    const scroller = list.current;
-    const position = scroller.scrollToKey({
-      key: target,
-      animated: false,
-      viewPosition: 0,
-      viewOffset: 0,
-    });
-    if (request)
-      void position.then(() => {
+    void scroller
+      .scrollToKey({
+        key: request.target,
+        animated: false,
+        viewPosition: 0,
+        viewOffset: 0,
+      })
+      .then(() => {
         setScrollRequest((current) =>
           current === request ? undefined : current,
         );
       });
-    else if (attempt)
-      void position.then(() => {
-        if (initialScroll.current !== attempt) return;
-        initialScroll.current = undefined;
-        const anchor = scroller.anchorVisibleContent({
-          key: target,
-          hold: false,
-        });
-        if (!anchor || list.current !== scroller) return;
-        const { distanceFromEnd, scrollLength } = scroller.getState();
-        if (
-          Math.abs(anchor.offset) <= 1 ||
-          (distanceFromEnd <= 1 &&
-            anchor.offset < 0 &&
-            -anchor.offset < scrollLength)
-        )
-          initializedThread.current = attempt.key;
-      });
-  }, [
-    active,
-    hasAncestors,
-    focusId,
-    posts,
-    reply,
-    scrollRequest,
-    snapshot,
-    threadScrollKey,
-  ]);
-
+  }, [active, posts, scrollRequest, snapshot]);
   useLayoutEffect(() => {
     if (!active) return;
     const scroller = list.current;
     return () => {
-      initialScroll.current = undefined;
       scroller?.cancelScroll();
     };
-  }, [active, threadScrollKey]);
-  const interruptInitialScroll = useCallback(() => {
-    interruptedThread.current = threadScrollKey;
-    initialScroll.current = undefined;
-  }, [threadScrollKey]);
+  }, [active, focusId]);
 
   const refresh = useCallback(async () => {
     if (refreshing) return;
@@ -797,13 +752,17 @@ export function SocialFeed({
     feed?.kind === "hashtag" ||
     feed?.kind === "community",
   );
+  const order = context?.order;
   const postScope = useMemo(
     () => ({
-      active,
+      active: active && Boolean(session),
       allowHideRecommendation: hideRecommendation,
+      afterActions: order ? (
+        <ReplyOrderMenu order={order} onSelect={orderReplies} />
+      ) : undefined,
       onPostVisible: reportVisible,
       recordReading,
-      session,
+      session: presentation,
       onTarget: postTarget,
       onProfile: nav.onProfile,
       onHashtag: nav.onHashtag,
@@ -811,9 +770,12 @@ export function SocialFeed({
     }),
     [
       active,
+      order,
+      orderReplies,
       hideRecommendation,
       nav,
       postTarget,
+      presentation,
       recordReading,
       reportVisible,
       session,
@@ -825,7 +787,7 @@ export function SocialFeed({
   const profileFeed = feed?.kind === "profile";
   const profileSync =
     sync === "syncing" || sync === "suspended" ? settledSync : sync;
-  const sessionKey = session?.generation ?? "inactive";
+  const sessionKey = presentation?.generation ?? "inactive";
   const profileLoading =
     profileFeed &&
     (status === "starting" ||
@@ -866,6 +828,8 @@ export function SocialFeed({
     focusId &&
     context &&
     !context.replies.length &&
+    !context.outgoing_replies.length &&
+    !context.private_replies.length &&
     !context.limited &&
     !info?.pending.count &&
     !info?.pending.more &&
@@ -876,9 +840,8 @@ export function SocialFeed({
     sync === "offline" && (!homeFeed || posts.length > 0)
       ? t("offline")
       : undefined;
-  const missingAncestry = Boolean(context?.incomplete && focusId);
   const headerContent = useMemo(() => {
-    if (!header && !statusText && !missingAncestry) return undefined;
+    if (!header && !statusText) return undefined;
     return (
       <>
         {header}
@@ -887,14 +850,9 @@ export function SocialFeed({
             {statusText}
           </Ink>
         ) : null}
-        {missingAncestry ? (
-          <Ink kind="caption" muted style={styles.notice}>
-            {t("missingAncestry")}
-          </Ink>
-        ) : null}
       </>
     );
-  }, [header, missingAncestry, statusText, t]);
+  }, [header, statusText]);
   const stableHeader = profileFeed || feed?.kind === "discover";
   const rows = useMemo(
     (): FeedRow[] =>
@@ -923,15 +881,12 @@ export function SocialFeed({
           getItemType={rowType}
           drawDistance={drawDistance}
           estimatedItemSize={260}
-          showImmediately={Boolean(feed && !profileFeed)}
+          showImmediately={!profileFeed}
           renderItem={renderFeedRow}
           itemsAreEqual={sameRow}
           recycleItems
           maintainVisibleContentPosition={anchorConfig}
           onFirstVisibleItemChanged={onFirstVisibleItemChanged}
-          onScrollBeginDrag={
-            threadScrollKey ? interruptInitialScroll : undefined
-          }
           onScroll={onScroll}
           scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
@@ -1012,7 +967,25 @@ export function SocialFeed({
           }
           ListFooterComponent={
             <>
-              {noReplies ? <SocialEmptyState scene="replies" /> : null}
+              {noReplies ? (
+                <SocialEmptyState
+                  scene="replies"
+                  title={
+                    order === "private"
+                      ? t("emptyStates.replies.privateTitle")
+                      : undefined
+                  }
+                  detail={
+                    order === "private"
+                      ? t(
+                          selectedPost?.relationship.is_self
+                            ? "emptyStates.replies.privateOwn"
+                            : "emptyStates.replies.privateDetail",
+                        )
+                      : undefined
+                  }
+                />
+              ) : null}
               {commandFailed ? (
                 <Ink kind="caption" muted style={styles.notice}>
                   {t("commandUnavailable")}
@@ -1029,7 +1002,10 @@ export function SocialFeed({
         />
       </SocialListPostScope>
       {active && showPending && (!feed || pendingButtonReady) ? (
-        <View pointerEvents="box-none" style={styles.pending}>
+        <View
+          pointerEvents="box-none"
+          style={thread ? styles.threadUpdates : styles.pending}
+        >
           <CompactAction
             icon="collapse"
             prominent
@@ -1040,11 +1016,13 @@ export function SocialFeed({
           />
         </View>
       ) : null}
-      {session && selectedPost?.visibility === "visible" ? (
+      {presentation &&
+      selectedPost?.visibility === "visible" &&
+      !(context?.order === "private" && selectedPost.relationship.is_self) ? (
         <ThreadReplyBar
           post={selectedPost}
-          account={session.account}
-          active={active}
+          active={active && Boolean(session)}
+          privately={context?.order === "private"}
         />
       ) : null}
     </View>
@@ -1057,35 +1035,37 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     paddingBottom: space.sm,
     gap: space.sm,
   },
+  more: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   feedTabs: { flexDirection: "row", alignItems: "center", gap: space.sm },
   feedSegments: { flex: 1 },
   body: { flex: 1 },
   hidden: { opacity: 0 },
   list: { flexGrow: 1 },
-  repliesHeading: { paddingHorizontal: space.md, paddingTop: space.md },
+  replyMenu: {
+    alignItems: "flex-start",
+    marginHorizontal: -space.md,
+    paddingHorizontal: space.sm,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.line,
+  },
+  replyOrder: {
+    paddingHorizontal: space.sm,
+    minHeight: 46,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+  },
   replyBranch: {
     borderStartWidth: StyleSheet.hairlineWidth,
     borderStartColor: colors.line,
   },
-  replyBar: {
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-  },
-  replyButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    padding: space.sm,
-    paddingEnd: space.md,
-    gap: space.sm,
-    minHeight: 48,
-    borderRadius: 28,
-    backgroundColor: colors.selected,
-  },
-  replyPressed: { opacity: 0.7 },
-  replyLabel: { flex: 1 },
   notice: { paddingHorizontal: space.lg, paddingVertical: space.sm },
+  threadUpdates: { alignItems: "center", paddingVertical: space.xs },
   pending: {
     position: "absolute",
     top: space.sm,

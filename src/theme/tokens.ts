@@ -1,4 +1,5 @@
 import type { TextStyle } from "react-native";
+import type { ChatPalette } from "@/core/marmot/chat-preferences";
 
 export type ThemeName = "light" | "dark";
 
@@ -44,6 +45,7 @@ const lightColors = {
   onDanger: "#FFFFFF",
   outgoing: "#3556B9",
   outgoingInk: "#FFFFFF",
+  outgoingMeta: "#EFF3FF",
   positive: "#166A51",
   warning: "#865000",
 };
@@ -69,6 +71,7 @@ const darkColors: typeof lightColors = {
   onDanger: "#340C17",
   outgoing: "#3B56AD",
   outgoingInk: "#FFFFFF",
+  outgoingMeta: "#EFF3FF",
   positive: "#75D9AE",
   warning: "#F5C06C",
 };
@@ -165,10 +168,12 @@ export const mediaMaterial = {
 export type GlassTone =
   "neutral" | "blue" | "green" | "orange" | "red" | "purple";
 
-type ConversationMaterial = {
+export type ConversationMaterial = {
   canvas: [string, string, string];
   contours: string;
   headerTint: string;
+  accent: string;
+  selected: string;
   panel: string;
   rim: string;
   incoming: string;
@@ -177,18 +182,69 @@ type ConversationMaterial = {
 
 function buildTheme(name: ThemeName, colors: typeof lightColors) {
   const dark = name === "dark";
-  const conversation: ConversationMaterial = {
-    canvas: dark
-      ? [colors.background, "#17202C", "#17282B"]
-      : [colors.background, "#E6ECF4", "#E5EFEE"],
+  const material = (
+    canvas: ConversationMaterial["canvas"],
+    outgoing: ConversationMaterial["outgoing"],
+    accent: string,
+    selected: string,
+    headerTint: string,
+  ): ConversationMaterial => ({
+    canvas,
+    outgoing,
     contours: colors.muted,
-    headerTint: dark ? "rgba(17, 30, 50, 0.82)" : "rgba(251, 253, 255, 0.82)",
+    headerTint,
+    accent,
+    selected,
     panel: colors.raised,
     rim: colors.line,
     incoming: colors.grouped,
-    outgoing: dark
-      ? ["#4C4796", colors.outgoing]
-      : ["#444A9C", colors.outgoing],
+  });
+  const conversation: Record<ChatPalette, ConversationMaterial> = {
+    boop: material(
+      dark
+        ? [colors.background, "#17202C", "#17282B"]
+        : [colors.background, "#E6ECF4", "#E5EFEE"],
+      dark ? ["#4C4796", colors.outgoing] : ["#444A9C", colors.outgoing],
+      colors.accent,
+      colors.selected,
+      dark ? "rgba(17, 30, 50, 0.82)" : "rgba(251, 253, 255, 0.82)",
+    ),
+    tide: material(
+      dark
+        ? ["#0E191E", "#0F262C", "#142522"]
+        : ["#E6F1F7", "#E0F1EC", "#DBEBE9"],
+      ["#156369", "#166554"],
+      dark ? "#8EE1CE" : "#125D57",
+      dark ? "#213F40" : "#D0E8E4",
+      dark ? "rgba(17, 44, 46, 0.82)" : "rgba(245, 255, 251, 0.82)",
+    ),
+    iris: material(
+      dark
+        ? ["#161321", "#21203B", "#271C33"]
+        : ["#F1ECF8", "#E8E6F7", "#EEE2F1"],
+      ["#704291", "#51469F"],
+      dark ? "#D0BDFF" : "#64408D",
+      dark ? "#3A3157" : "#E6DDF7",
+      dark ? "rgba(39, 30, 61, 0.82)" : "rgba(252, 249, 255, 0.82)",
+    ),
+    rose: material(
+      dark
+        ? ["#20161C", "#2B1A28", "#291D1B"]
+        : ["#F8ECEC", "#F6E4E9", "#F4EBE0"],
+      ["#A23561", "#9C4050"],
+      dark ? "#FFB1C7" : "#912F52",
+      dark ? "#4C2D40" : "#F4DDE6",
+      dark ? "rgba(56, 27, 40, 0.82)" : "rgba(255, 247, 249, 0.82)",
+    ),
+    slate: material(
+      dark
+        ? ["#111417", "#1A1E23", "#1C2229"]
+        : ["#F1F2F3", "#E4E8EB", "#E4E8F0"],
+      ["#495972", "#394860"],
+      dark ? "#C1CFDE" : "#334964",
+      dark ? "#303B48" : "#DBE3ED",
+      dark ? "rgba(29, 38, 49, 0.82)" : "rgba(248, 250, 254, 0.82)",
+    ),
   };
   return {
     name,
@@ -202,13 +258,13 @@ function buildTheme(name: ThemeName, colors: typeof lightColors) {
       dock: dark
         ? {
             tint: "rgba(29, 29, 34, 0.32)",
-            socialTint: "rgba(29, 29, 34, 0.58)",
+            socialTint: "rgba(29, 29, 34, 0.98)",
             rim: "rgba(255, 255, 255, 0.20)",
             opaque: "#26262B",
           }
         : {
             tint: "rgba(255, 255, 255, 0.26)",
-            socialTint: "rgba(255, 255, 255, 0.54)",
+            socialTint: "rgba(255, 255, 255, 0.94)",
             rim: "rgba(255, 255, 255, 0.72)",
             opaque: "#F5F5F7",
           },

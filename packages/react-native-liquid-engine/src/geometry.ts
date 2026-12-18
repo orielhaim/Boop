@@ -30,6 +30,8 @@ export interface GlassLight {
 export interface GlassScene {
   shapes: readonly GlassShape[];
   mergeSmoothness?: number;
+  /** Mix optical glass into a coating. At one Android releases the backdrop. */
+  coatingProgress?: number;
   light?: GlassLight;
   lights?: readonly GlassLight[];
   material?: GlassMaterial;

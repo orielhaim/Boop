@@ -10,11 +10,7 @@ import {
 } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
-import {
-  GlassSheet,
-  GlassSheetContent,
-  GlassSheetTitle,
-} from "@/components/glassyui/glass-sheet";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { Action, Avatar, Icon, Ink } from "@/components/ui/kit";
 import type { SocialPost } from "@/core/social/native";
 import { toNpub } from "@/core/identity/keys";
@@ -160,81 +156,83 @@ export function ShareToChat({
   }
 
   return (
-    <GlassSheet open={open} onOpenChange={onOpenChange}>
-      <GlassSheetContent onDismiss={onDismiss}>
-        <GlassSheetTitle>{t("media.sharePost")}</GlassSheetTitle>
-        <TextInput
-          accessibilityLabel={t("media.searchChats")}
-          onChangeText={setQuery}
-          placeholder={t("media.searchChats")}
-          style={styles.search}
-          value={query}
-        />
-        <ScrollView keyboardShouldPersistTaps="handled">
-          {rows.map((row) => (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityState={{ selected: selected.has(row.id) }}
-              disabled={sending || locked}
-              key={row.id}
-              onPress={() => toggle(row.id)}
-              style={styles.row}
-            >
-              <Avatar
-                name={chatLabel(row, t("media.unknownChat"))}
-                publicKey={row.peer ?? undefined}
-                size="md"
-                autoLoad={false}
-              />
-              <Ink style={styles.title} numberOfLines={1}>
-                {chatLabel(row, t("media.unknownChat"))}
+    <GlassSheet
+      title={t("media.sharePost")}
+      onDismiss={onDismiss}
+      open={open}
+      onOpenChange={onOpenChange}
+    >
+      <TextInput
+        accessibilityLabel={t("media.searchChats")}
+        onChangeText={setQuery}
+        placeholder={t("media.searchChats")}
+        style={styles.search}
+        value={query}
+      />
+      <ScrollView keyboardShouldPersistTaps="handled">
+        {rows.map((row) => (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: selected.has(row.id) }}
+            disabled={sending || locked}
+            key={row.id}
+            onPress={() => toggle(row.id)}
+            style={styles.row}
+          >
+            <Avatar
+              name={chatLabel(row, t("media.unknownChat"))}
+              publicKey={row.peer ?? undefined}
+              size="md"
+              autoLoad={false}
+            />
+            <Ink style={styles.title} numberOfLines={1}>
+              {chatLabel(row, t("media.unknownChat"))}
+            </Ink>
+            {failed.has(row.id) ? (
+              <Ink kind="caption" style={styles.failure}>
+                {t("media.shareFailed")}
               </Ink>
-              {failed.has(row.id) ? (
-                <Ink kind="caption" style={styles.failure}>
-                  {t("media.shareFailed")}
-                </Ink>
-              ) : selected.has(row.id) ? (
-                <Icon name="check" size={18} />
-              ) : null}
-            </Pressable>
-          ))}
-          {snapshot?.hasMoreAfter ? (
-            <Pressable
-              accessibilityRole="button"
-              disabled={sending}
-              onPress={() => void inbox.window?.page("forward").catch(() => {})}
-              style={styles.loadMore}
-            >
-              <Ink>{t("media.loadMoreChats")}</Ink>
-            </Pressable>
-          ) : null}
-          {snapshot && rows.length === 0 ? (
-            <View style={styles.empty}>
-              <Ink muted>{t("media.noChats")}</Ink>
-            </View>
-          ) : null}
-        </ScrollView>
-        <Action
-          disabled={selected.size === 0 || sending || locked || !chatsEnabled}
-          onPress={() => void sendSelected()}
-        >
-          {sending ? (
-            <ActivityIndicator />
-          ) : (
-            t("media.sendToChats", { count: selected.size })
-          )}
-        </Action>
-        <Action
-          size="sm"
-          variant="soft"
-          onPress={() => {
-            onOpenChange(false);
-            void Share.share({ message: postReference(post) }).catch(() => {});
-          }}
-        >
-          {t("media.shareOutside")}
-        </Action>
-      </GlassSheetContent>
+            ) : selected.has(row.id) ? (
+              <Icon name="check" size={18} />
+            ) : null}
+          </Pressable>
+        ))}
+        {snapshot?.hasMoreAfter ? (
+          <Pressable
+            accessibilityRole="button"
+            disabled={sending}
+            onPress={() => void inbox.window?.page("forward").catch(() => {})}
+            style={styles.loadMore}
+          >
+            <Ink>{t("media.loadMoreChats")}</Ink>
+          </Pressable>
+        ) : null}
+        {snapshot && rows.length === 0 ? (
+          <View style={styles.empty}>
+            <Ink muted>{t("media.noChats")}</Ink>
+          </View>
+        ) : null}
+      </ScrollView>
+      <Action
+        disabled={selected.size === 0 || sending || locked || !chatsEnabled}
+        onPress={() => void sendSelected()}
+      >
+        {sending ? (
+          <ActivityIndicator />
+        ) : (
+          t("media.sendToChats", { count: selected.size })
+        )}
+      </Action>
+      <Action
+        size="sm"
+        variant="soft"
+        onPress={() => {
+          onOpenChange(false);
+          void Share.share({ message: postReference(post) }).catch(() => {});
+        }}
+      >
+        {t("media.shareOutside")}
+      </Action>
     </GlassSheet>
   );
 }

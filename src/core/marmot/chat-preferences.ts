@@ -10,6 +10,8 @@ const hiddenPrefix = "chat.hidden.";
 const noMessages: readonly string[] = [];
 const groupCreationKey = (group: string) => `chat.created.${group}`;
 export const chatPresentationSaveDelayMs = 220;
+export const chatPalettes = ["boop", "tide", "iris", "rose", "slate"] as const;
+export type ChatPalette = (typeof chatPalettes)[number];
 
 export const chatPresentationControls = {
   textSize: { min: 12, max: 28, step: 1, initial: 16 },
@@ -24,6 +26,8 @@ const presentationValue = (control: keyof typeof chatPresentationControls) => {
 const chatPresentation = z.object({
   textSize: presentationValue("textSize"),
   rounding: presentationValue("rounding"),
+  palette: z.enum(chatPalettes).catch("boop"),
+  contours: z.boolean().catch(true),
 });
 
 export type ChatPresentation = z.infer<typeof chatPresentation>;
@@ -58,7 +62,12 @@ export function createChatPreferences<Result>(
     for (const listener of presentationListeners) listener();
   }
   function samePresentation(a: ChatPresentation, b: ChatPresentation) {
-    return a.textSize === b.textSize && a.rounding === b.rounding;
+    return (
+      a.textSize === b.textSize &&
+      a.rounding === b.rounding &&
+      a.palette === b.palette &&
+      a.contours === b.contours
+    );
   }
   function clearPresentationTimer() {
     clearTimeout(presentationTimer);
@@ -149,11 +158,19 @@ export function createChatPreferences<Result>(
   }
   return {
     presentation: () => presentation,
-    setPresentation(control: keyof ChatPresentation, value: number) {
+    setPresentation(
+      ...[control, value]:
+        | [keyof typeof chatPresentationControls, number]
+        | ["palette", ChatPalette]
+        | ["contours", boolean]
+    ) {
       if (retired) return false;
-      const { min, max, step } = chatPresentationControls[control];
-      const clamped = Math.max(min, Math.min(max, value));
-      const snapped = min + Math.round((clamped - min) / step) * step;
+      let snapped: ChatPresentation[keyof ChatPresentation] = value;
+      if (control === "textSize" || control === "rounding") {
+        const { min, max, step } = chatPresentationControls[control];
+        const clamped = Math.max(min, Math.min(max, value));
+        snapped = min + Math.round((clamped - min) / step) * step;
+      }
       const next = chatPresentation.parse({
         ...presentation,
         [control]: snapped,

@@ -71,8 +71,10 @@ export default function VideoPlayerRoute() {
   );
 
   useEffect(() => {
-    if (presentation !== "full" && navigation.isFocused() && router.canGoBack())
-      router.back();
+    if (presentation !== "full" && navigation.isFocused()) {
+      if (router.canGoBack()) router.back();
+      else router.replace("/");
+    }
   }, [navigation, presentation]);
 
   if (current?.presentation !== "full" || !current.player) {

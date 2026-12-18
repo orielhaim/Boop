@@ -2,14 +2,15 @@ import { useCameraPermissions, useMicrophonePermissions } from "expo-camera";
 import { useFocusEffect } from "expo-router";
 import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AppState, Linking, Platform } from "react-native";
+import { AppState, Linking, Platform, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import {
   SettingsDescription,
   ListGroup,
   ListRow,
 } from "@/components/ui/list-group";
-import { Action } from "@/components/ui/kit";
+import { Action, Icon, Ink } from "@/components/ui/kit";
+import { useTheme } from "@/theme";
 import {
   allowBluetoothOutput,
   hasBluetoothOutputPermission,
@@ -55,6 +56,25 @@ export function PermissionSettings() {
         ? t("common:unavailable")
         : t(`security:${status}`);
   const [, , getCameraPermission] = useCameraPermissions({ get: false });
+  const { colors } = useTheme();
+  const statusMark = (status?: Status) => {
+    const permitted = status === "granted";
+    const color = permitted ? colors.positive : colors.muted;
+    return (
+      <View style={[styles.status, { backgroundColor: color + "14" }]}>
+        <Icon
+          name={
+            permitted ? "checkCircle" : status === "denied" ? "close" : "info"
+          }
+          color={color}
+          size={16}
+        />
+        <Ink kind="caption" style={{ color, flexShrink: 1 }}>
+          {label(status)}
+        </Ink>
+      </View>
+    );
+  };
   const [, , getMicPermission] = useMicrophonePermissions({ get: false });
   const [camera, setCamera] = useState<Status>();
   const [microphone, setMicrophone] = useState<Status>();
@@ -95,21 +115,22 @@ export function PermissionSettings() {
       <ListGroup>
         <ListRow
           title={t("common:camera")}
-          icon="camera"
-          value={label(camera)}
+          icon="photo"
+          trailing={statusMark(camera)}
         />
         <ListRow
           title={t("common:microphone")}
           icon="microphone"
-          value={label(microphone)}
+          trailing={statusMark(microphone)}
         />
         {showsBluetooth && (
           <ListRow
             title={t("security:nearby")}
-            icon="audio"
-            value={bluetooth === "denied" ? undefined : label(bluetooth)}
+            icon="bluetooth"
             trailing={
-              bluetooth === "denied" && (
+              bluetooth !== "denied" ? (
+                statusMark(bluetooth)
+              ) : (
                 <Action
                   size="sm"
                   variant="soft"
@@ -137,7 +158,7 @@ export function PermissionSettings() {
         )}
       </ListGroup>
       <Action
-        variant="soft"
+        variant="prominent"
         style={styles.settings}
         onPress={async () => {
           try {
@@ -148,6 +169,7 @@ export function PermissionSettings() {
           }
         }}
       >
+        <Icon name="settings" size={18} color={colors.outgoingInk} />
         {t("common:openDeviceSettings")}
       </Action>
       {notice && <SettingsDescription>{notice}</SettingsDescription>}
@@ -155,6 +177,15 @@ export function PermissionSettings() {
   );
 }
 
-const styles = StyleSheet.create({
-  settings: { alignSelf: "flex-start" },
-});
+const styles = StyleSheet.create(({ space, radius }) => ({
+  settings: { alignSelf: "stretch" },
+  status: {
+    maxWidth: "48%",
+    borderRadius: radius.round,
+    alignItems: "center",
+    flexDirection: "row",
+    gap: space.xs,
+    paddingHorizontal: space.sm,
+    paddingVertical: space.xs,
+  },
+}));

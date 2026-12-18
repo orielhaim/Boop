@@ -8,7 +8,8 @@ import {
   ListRow,
   PreferenceToggle,
 } from "@/components/ui/list-group";
-import { Action, Screen, Search } from "@/components/ui/kit";
+import { Screen } from "@/components/ui/kit";
+import { LinkSheet } from "@/components/ui/link-sheet";
 import { BlossomError, blossomServer } from "@/core/media/blossom";
 import {
   maxMediaServers,
@@ -26,7 +27,7 @@ export default function MediaServers() {
   const { mediaSdk, blossomLists } = useLocal();
   useSyncExternalStore(mediaSdk.subscribe, mediaSdk.revision);
   const config = mediaSdk.snapshot();
-  const [url, setUrl] = useState("");
+  const [adding, setAdding] = useState(false);
   const [expanded, setExpanded] = useState<string>();
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -74,7 +75,7 @@ export default function MediaServers() {
     save({ ...latest, servers });
   }
 
-  function add() {
+  function add(url: string) {
     const origin = blossomServer(url);
     const latest = mediaSdk.snapshot();
     if (
@@ -82,8 +83,7 @@ export default function MediaServers() {
       latest.servers.some((item) => item.origin === origin) ||
       latest.servers.length >= maxMediaServers
     ) {
-      setNotice(t("settings:mediaInvalid"));
-      return;
+      return t("settings:mediaInvalid");
     }
     if (
       save({
@@ -95,8 +95,9 @@ export default function MediaServers() {
       })
     ) {
       setExpanded(origin);
-      setUrl("");
+      return;
     }
+    return t("settings:mediaInvalid");
   }
 
   async function check(origin: string) {
@@ -227,6 +228,7 @@ ${origins.join("\n")}`,
           <ListGroup key={server.origin}>
             <ListRow
               title={server.origin}
+              icon="storage"
               detail={
                 (server.enabled
                   ? server.roles.map(roleLabel).join(" · ")
@@ -317,17 +319,25 @@ ${origins.join("\n")}`,
           </ListGroup>
         );
       })}
-      <Search
-        accessibilityLabel={t("settings:mediaAddress")}
-        value={url}
-        onChangeText={setUrl}
-        keyboardType="url"
-        autoCapitalize="none"
+      <ListGroup>
+        <ListRow
+          icon="add"
+          title={t("settings:mediaAdd")}
+          showChevron={false}
+          disabled={busy || config.servers.length >= maxMediaServers}
+          onPress={() => setAdding(true)}
+        />
+      </ListGroup>
+      <LinkSheet
+        open={adding}
+        close={() => setAdding(false)}
+        title={t("settings:mediaAdd")}
+        label={t("settings:mediaAddress")}
+        action={t("settings:mediaAdd")}
+        icon="storage"
         placeholder="https://"
+        onSubmit={add}
       />
-      <Action onPress={add} disabled={!url.trim()}>
-        {t("settings:mediaAdd")}
-      </Action>
       <ListGroup>
         <PreferenceToggle
           title={t("settings:mediaMirror")}
@@ -338,11 +348,13 @@ ${origins.join("\n")}`,
           }}
         />
         <ListRow
+          icon="search"
           title={t("settings:mediaFindPublished")}
           disabled={busy}
           onPress={() => void loadPublished()}
         />
         <ListRow
+          icon="share"
           title={t("settings:mediaPublish")}
           disabled={busy}
           onPress={() =>
@@ -350,6 +362,7 @@ ${origins.join("\n")}`,
           }
         />
         <ListRow
+          icon="rewind"
           title={t("settings:mediaRestore")}
           onPress={() =>
             void dialog.show({

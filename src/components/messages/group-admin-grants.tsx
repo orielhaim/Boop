@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { usePersonIdentity } from "@/components/people/use-person";
-import { ListGroup, ListRow } from "@/components/ui/list-group";
+import { PersonAvatar } from "@/components/people/person-avatar";
 import { toNpub } from "@/core/identity/keys";
-import { namespaces } from "@/i18n";
 import { isolateText } from "@/i18n/format";
+import { ListGroup, ListRow } from "@/components/ui/list-group";
+import { namespaces } from "@/i18n";
 
 function AdminChoice({
   member,
@@ -17,12 +18,19 @@ function AdminChoice({
   disabled: boolean;
   toggle: () => void;
 }) {
-  const { name } = usePersonIdentity(member);
+  const { name, contact, profile } = usePersonIdentity(member);
   return (
     <ListRow
       title={name}
+      leading={
+        <PersonAvatar
+          name={name}
+          hasName={!!(contact?.name || profile?.name)}
+          publicKey={member}
+        />
+      }
       detail={isolateText(toNpub(member))}
-      detailLines={4}
+      detailLines={0}
       selected={checked}
       selectionRole="checkbox"
       disabled={disabled}

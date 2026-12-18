@@ -1,6 +1,6 @@
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { reloadAppAsync } from "expo";
-import { CameraView, useCameraPermissions } from "expo-camera";
+import { useCameraPermissions } from "expo-camera";
 import { randomUUID } from "expo-crypto";
 import { getDocumentAsync } from "expo-document-picker";
 import { File, Paths } from "expo-file-system";
@@ -8,12 +8,27 @@ import * as Authentication from "expo-local-authentication";
 import { useFocusEffect, useLocalSearchParams } from "expo-router";
 import { protectSecrets } from "@/core/security/native-auth";
 import { shareAsync } from "expo-sharing";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useRef, useState, type ComponentRef } from "react";
 import { useTranslation } from "react-i18next";
-import { ActivityIndicator, AppState, View } from "react-native";
+import {
+  ActivityIndicator,
+  AppState,
+  Keyboard,
+  Linking,
+  View,
+} from "react-native";
+import { StyleSheet } from "react-native-unistyles";
+import { PersonAvatar } from "@/components/people/person-avatar";
+import { QrViewfinder } from "@/components/ui/qr-viewfinder";
+import {
+  ListGroup,
+  ListRow,
+  SettingsDescription,
+} from "@/components/ui/list-group";
+import { useTheme } from "@/theme";
 import { useDialog } from "@/components/ui/dialog";
 import { GlassInput } from "@/components/glassyui/glass-input";
-import { Action, Ink, layout, Screen } from "@/components/ui/kit";
+import { Action, Card, Icon, Ink, Screen } from "@/components/ui/kit";
 import { marmotAccounts } from "@/core/marmot/native";
 import { backupKind, readIdentityBackup } from "@/core/identity/backup";
 import { marmotErrorCode } from "@/core/marmot/errors";
@@ -31,6 +46,31 @@ const secretInput = {
   importantForAutofill: "no",
   maxLength: 512,
 } as const;
+
+function IdentityCard({
+  label,
+  publicKey,
+}: {
+  label: string;
+  publicKey: string;
+}) {
+  return (
+    <Card style={styles.identity}>
+      <View
+        importantForAccessibility="no-hide-descendants"
+        accessibilityElementsHidden
+      >
+        <PersonAvatar publicKey={publicKey} name={label} hasName={false} />
+      </View>
+      <View style={styles.address}>
+        <Ink kind="label">{label}</Ink>
+        <Ink kind="caption" style={styles.key} selectable>
+          {toNpub(publicKey)}
+        </Ink>
+      </View>
+    </Card>
+  );
+}
 
 export default function IdentityKeys() {
   const { t } = useTranslation(namespaces);
@@ -51,7 +91,13 @@ export default function IdentityKeys() {
   } | null>(null);
   const importToken = useRef<string>(undefined);
   const [scan, setScan] = useState(false);
-  const [permission, requestPermission] = useCameraPermissions();
+  const [permission, requestPermission] = useCameraPermissions({ get: false });
+  const { colors } = useTheme();
+  const confirmField = useRef<ComponentRef<typeof GlassInput>>(null);
+  const longEnough = exporting && password.normalize("NFKC").length >= 16;
+  const matches = longEnough && password === confirmation;
+  const encrypted = !exporting && backupKind(input) === "encrypted";
+  const canCheck = !!input.trim() && (!encrypted || !!password);
   const focus = useRef(0);
   const working = useRef(false);
   useFocusEffect(
@@ -123,7 +169,7 @@ export default function IdentityKeys() {
   }
 
   function share() {
-    if (password.normalize("NFKC").length < 16 || password !== confirmation) {
+    if (!matches) {
       setStatus(t("security:passwordsMismatch"));
       return;
     }
@@ -201,6 +247,7 @@ export default function IdentityKeys() {
   }
 
   function check() {
+    if (!canCheck) return;
     void perform(async (live) => {
       const foreground = lock.foregroundGuard();
       await paint();
@@ -256,6 +303,7 @@ export default function IdentityKeys() {
 
   return (
     <Screen
+      keyboardAware
       compact
       navigationHeader={
         <ScreenHeader
@@ -267,74 +315,170 @@ export default function IdentityKeys() {
         />
       }
     >
-      <Ink kind="caption" muted>
-        {t("security:backupScope")}
-      </Ink>
-
-      <Ink kind="label">{t("security:currentIdentity")}</Ink>
-      <Ink kind="caption" selectable>
-        {identity.npub}
-      </Ink>
+      <IdentityCard
+        label={t("security:currentIdentity")}
+        publicKey={identity.publicKey}
+      />
+      {candidate && protectedWindow && (
+        <IdentityCard
+          label={t("security:importedIdentity")}
+          publicKey={candidate.publicKey}
+        />
+      )}
+      <SettingsDescription>
+        {t(candidate ? "security:replacementWarning" : "security:backupScope")}
+      </SettingsDescription>
       {protectedWindow &&
         (exporting ? (
           <>
-            <Ink muted>{t("security:passwordHint")}</Ink>
             <GlassInput
               compact
               {...secretInput}
               value={password}
-              onChangeText={setPassword}
+              onChangeText={(text) => {
+                setPassword(text);
+                setStatus("");
+              }}
               label={t("security:backupPassword")}
+              hint={t("security:passwordHint")}
+              leading={<Icon name="timedLock" size={20} />}
+              endAction={
+                longEnough ? (
+                  <View style={styles.checked}>
+                    <Icon name="checkCircle" color={colors.positive} />
+                  </View>
+                ) : undefined
+              }
               editable={!busy}
+              returnKeyType="next"
+              submitBehavior="submit"
+              onSubmitEditing={() => confirmField.current?.focus()}
             />
             <GlassInput
+              ref={confirmField}
               compact
               {...secretInput}
               value={confirmation}
-              onChangeText={setConfirmation}
+              onChangeText={(text) => {
+                setConfirmation(text);
+                setStatus("");
+              }}
               label={t("security:confirmPassword")}
+              invalid={
+                !!confirmation &&
+                confirmation.length >= password.length &&
+                confirmation !== password
+              }
+              leading={<Icon name="timedLock" size={20} />}
+              endAction={
+                matches ? (
+                  <View style={styles.checked}>
+                    <Icon name="checkCircle" color={colors.positive} />
+                  </View>
+                ) : undefined
+              }
               editable={!busy}
+              returnKeyType="done"
+              onSubmitEditing={() => {
+                if (matches) share();
+              }}
             />
-            <Action variant="prominent" disabled={busy} onPress={share}>
+            <View style={styles.requirement} accessibilityLiveRegion="polite">
+              <Icon
+                name={matches ? "checkCircle" : "info"}
+                size={17}
+                color={matches ? colors.positive : colors.muted}
+              />
+              <Ink muted kind="caption" style={styles.help}>
+                {t(
+                  matches
+                    ? "security:passwordsMatch"
+                    : "security:passwordsMismatch",
+                )}
+              </Ink>
+            </View>
+            <Action
+              style={styles.action}
+              variant="prominent"
+              disabled={busy || !matches}
+              onPress={share}
+            >
+              <Icon name="share" color={colors.outgoingInk} size={20} />
               {t("security:shareBackup")}
             </Action>
-            {rawKey ? (
-              <>
-                <Ink selectable>{rawKey}</Ink>
-                <Action variant="soft" onPress={() => setRawKey("")}>
-                  {t("security:hidePrivateKey")}
-                </Action>
-              </>
-            ) : (
-              <Action variant="soft" disabled={busy} onPress={reveal}>
-                {t("security:showPrivateKey")}
-              </Action>
+            {rawKey && (
+              <Card style={styles.secret}>
+                <Ink selectable style={styles.key}>
+                  {rawKey}
+                </Ink>
+              </Card>
             )}
+            <ListGroup>
+              <ListRow
+                icon="key"
+                title={t(
+                  rawKey
+                    ? "security:hidePrivateKey"
+                    : "security:showPrivateKey",
+                )}
+                onPress={rawKey ? () => setRawKey("") : reveal}
+                disabled={!rawKey && busy}
+                trailing={
+                  <Icon name={rawKey ? "collapse" : "fingerprint"} size={21} />
+                }
+              />
+            </ListGroup>
           </>
         ) : candidate ? (
           <>
-            <Ink kind="label">{t("security:importedIdentity")}</Ink>
-            <Ink kind="caption" selectable>
-              {toNpub(candidate.publicKey)}
-            </Ink>
-            <Ink muted>{t("security:replacementWarning")}</Ink>
-            <View style={layout.row}>
-              <Action
-                disabled={busy}
-                onPress={() => {
-                  void marmotAccounts
-                    .discardImport(candidate.token)
-                    .catch(() => undefined);
-                  importToken.current = undefined;
-                  setCandidate(null);
-                }}
-              >
-                {t("common:cancel")}
-              </Action>
-              <Action variant="prominent" disabled={busy} onPress={replace}>
-                {t("security:replaceIdentity")}
-              </Action>
-            </View>
+            <Action
+              style={styles.action}
+              variant="prominent"
+              disabled={busy}
+              onPress={replace}
+            >
+              {t("security:replaceIdentity")}
+            </Action>
+            <Action
+              style={styles.action}
+              variant="soft"
+              disabled={busy}
+              onPress={() => {
+                void marmotAccounts
+                  .discardImport(candidate.token)
+                  .catch(() => undefined);
+                importToken.current = undefined;
+                setCandidate(null);
+              }}
+            >
+              {t("common:cancel")}
+            </Action>
+          </>
+        ) : scan && permission?.granted ? (
+          <>
+            <QrViewfinder
+              onScan={(data) => {
+                if (working.current || !data.trim() || data.length > 512) {
+                  setStatus(t("security:backupFailed"));
+                  return false;
+                }
+                setScan(false);
+                setPassword("");
+                setStatus("");
+                setInput(data);
+                return true;
+              }}
+            />
+            <Action
+              variant="soft"
+              style={styles.action}
+              onPress={() => {
+                setStatus("");
+                setScan(false);
+              }}
+            >
+              {t("common:cancel")}
+            </Action>
           </>
         ) : (
           <>
@@ -343,70 +487,107 @@ export default function IdentityKeys() {
               {...secretInput}
               value={input}
               onChangeText={(value) => {
+                setStatus("");
                 setPassword("");
                 setInput(value);
               }}
+              leading={<Icon name="key" size={20} />}
               label={t("security:backupInput")}
               editable={!busy}
             />
-            {backupKind(input) === "encrypted" && (
+            {encrypted && (
               <GlassInput
                 compact
                 {...secretInput}
                 value={password}
                 onChangeText={setPassword}
+                leading={<Icon name="timedLock" size={20} />}
                 label={t("security:backupPassword")}
                 editable={!busy}
+                returnKeyType="done"
+                onSubmitEditing={check}
               />
             )}
-            <View style={layout.row}>
-              <Action disabled={busy} onPress={chooseFile}>
-                {t("security:backupFile")}
-              </Action>
-              <Action
+            <Action
+              style={styles.action}
+              variant="prominent"
+              disabled={busy || !canCheck}
+              onPress={check}
+            >
+              <Icon name="verified" color={colors.outgoingInk} size={20} />
+              {t("security:checkIdentity")}
+            </Action>
+            <ListGroup>
+              <ListRow
                 disabled={busy}
+                icon="file"
+                title={t("security:backupFile")}
+                onPress={chooseFile}
+              />
+              <ListRow
+                disabled={busy}
+                icon="faceId"
+                title={t("contacts:scanQr")}
                 onPress={() => {
+                  Keyboard.dismiss();
                   void perform(async (live) => {
                     const result = await requestPermission();
                     if (!live()) return;
                     setScan(result.granted);
-                    if (!result.granted) setStatus(t("contacts:cameraAccess"));
+                    if (!result.granted) setStatus(t("security:backupCamera"));
                   });
                 }}
-              >
-                {t("contacts:scanTitle")}
-              </Action>
-            </View>
-            {scan && permission?.granted && (
-              <CameraView
-                style={{ aspectRatio: 1 }}
-                barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
-                onBarcodeScanned={({ data }) => {
-                  if (
-                    data.length > 512 ||
-                    working.current ||
-                    !isCurrent() ||
-                    !lock.getState().active ||
-                    lock.getState().locked
-                  )
-                    return;
-                  setScan(false);
-                  setPassword("");
-                  setInput(data);
-                }}
               />
-            )}
-            <Action
-              variant="prominent"
-              disabled={busy || !input.trim()}
-              onPress={check}
-            >
-              {t("security:checkIdentity")}
-            </Action>
+              {permission && !permission.canAskAgain && !permission.granted && (
+                <ListRow
+                  icon="settings"
+                  title={t("common:openDeviceSettings")}
+                  onPress={() => {
+                    void Linking.openSettings().catch(() =>
+                      setStatus(t("contacts:requestCameraError")),
+                    );
+                  }}
+                />
+              )}
+            </ListGroup>
           </>
         ))}
-      {busy && <ActivityIndicator />}
-      {status ? <Ink accessibilityLiveRegion="polite">{status}</Ink> : null}
+      {busy && <ActivityIndicator color={colors.accent} />}
+      {status ? (
+        <Ink
+          kind="description"
+          style={styles.status}
+          accessibilityLiveRegion="polite"
+        >
+          {status}
+        </Ink>
+      ) : null}
     </Screen>
   );
 }
+
+const styles = StyleSheet.create(({ colors, space }) => ({
+  identity: {
+    padding: space.lg,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.md,
+  },
+  address: { flex: 1, gap: space.xs },
+  key: { writingDirection: "ltr", textAlign: "left" },
+  action: { alignSelf: "stretch" },
+  checked: { paddingHorizontal: space.sm },
+  requirement: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    paddingHorizontal: space.sm,
+  },
+  help: { flex: 1 },
+  secret: {
+    padding: space.lg,
+    borderColor: colors.danger,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  status: { textAlign: "center", paddingHorizontal: space.sm },
+}));

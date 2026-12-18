@@ -73,10 +73,27 @@ describe("design theme contrast", () => {
     });
 
     test(`${theme.name} outgoing message text meets contrast throughout its gradient`, () => {
-      for (const stop of theme.conversation.outgoing) {
-        expect(contrast(theme.colors.outgoingInk, stop)).toBeGreaterThanOrEqual(
-          4.5,
-        );
+      for (const material of Object.values(theme.conversation)) {
+        for (const surface of [
+          material.incoming,
+          material.panel,
+          material.selected,
+        ]) {
+          expect(contrast(material.accent, surface)).toBeGreaterThanOrEqual(
+            4.5,
+          );
+          expect(contrast(theme.colors.text, surface)).toBeGreaterThanOrEqual(
+            4.5,
+          );
+        }
+        for (const stop of material.outgoing) {
+          expect(
+            contrast(theme.colors.outgoingInk, stop),
+          ).toBeGreaterThanOrEqual(4.5);
+          expect(
+            contrast(theme.colors.outgoingMeta, stop),
+          ).toBeGreaterThanOrEqual(4.5);
+        }
       }
     });
   }

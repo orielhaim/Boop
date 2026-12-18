@@ -14,18 +14,18 @@ test("poll choices replace all prior votes and clearing the last one withdraws",
 });
 
 test("poll drafts enforce UTF-8, direction controls, unique choices and MDK's 30-day limit", () => {
-  expect(pollDraft("שאלה", "כן\nלא", "720").ready).toBe(true);
-  expect(pollDraft("A", "1\n1", "1").error).toBe("pollChoicesError");
-  expect(pollDraft("A", "1\n \n", "1").ready).toBe(false);
-  expect(pollDraft("A", "1\n2", "721").error).toBe("pollDurationError");
-  expect(pollDraft("A", "1\n2", "0").ready).toBe(false);
-  expect(pollDraft("😀".repeat(257), "1\n2", "").error).toBe(
+  expect(pollDraft("שאלה", ["כן", "לא"], "720").ready).toBe(true);
+  expect(pollDraft("A", ["1", "1"], "1").error).toBe("pollChoicesError");
+  expect(pollDraft("A", ["1", " ", ""], "1").ready).toBe(false);
+  expect(pollDraft("A", ["1", "2"], "721").error).toBe("pollDurationError");
+  expect(pollDraft("A", ["1", "2"], "0").ready).toBe(false);
+  expect(pollDraft("😀".repeat(257), ["1", "2"], "").error).toBe(
     "pollQuestionError",
   );
-  expect(pollDraft("A", "1\n" + "א".repeat(129), "").error).toBe(
+  expect(pollDraft("A", ["1", "א".repeat(129)], "").error).toBe(
     "pollLabelError",
   );
-  expect(pollDraft("A", "1\n\u202e2", "").ready).toBe(false);
+  expect(pollDraft("A", ["1", "\u202e2"], "").ready).toBe(false);
 });
 
 test("the native poll submission retains its original reply across a queue restore", () => {

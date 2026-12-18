@@ -550,18 +550,7 @@ function ProtectedApplication({ data }: { data: LocalServices }) {
                     name="call/[key]"
                     options={{ headerShown: false, presentation: "card" }}
                   />
-                  <Stack.Screen
-                    name="dial-address"
-                    options={{ headerShown: false, presentation: "modal" }}
-                  />
                 </Stack.Protected>
-                <Stack.Screen
-                  name="scan"
-                  options={{
-                    headerShown: false,
-                    presentation: "modal",
-                  }}
-                />
               </Stack>
               {!obscured && callsEnabled && <CallIndicator />}
             </ReservedRegionsProvider>

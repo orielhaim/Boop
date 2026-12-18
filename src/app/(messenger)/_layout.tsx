@@ -11,6 +11,7 @@ import {
   ChatSceneBackdrop,
 } from "@/components/navigation/profile-reopen";
 import { ProfilePhotoControls } from "@/components/people/profile-photo-controls";
+import { IdentitySheetHost } from "@/components/people/identity-sheet";
 import { Easing } from "react-native-reanimated";
 import { useTheme } from "@/theme";
 import {
@@ -19,6 +20,7 @@ import {
 } from "@/core/marmot/conversation-route";
 import { useChatsEnabled, useFeatureEnabled } from "@/services/local-context";
 import { VideoFrame, videoNavigationScene } from "@/components/video/host";
+import { SocialReplyProvider } from "@/components/social/reply";
 import { useSocialTermsAccepted } from "@/components/social/terms";
 
 const audioPlayerOptions: BlankStackNavigationOptions = {
@@ -54,98 +56,103 @@ export default function MessengerLayout() {
     <AudioFrame>
       <VideoFrame>
         <ChatNavigationProvider>
-          <BlankStack
-            UNSTABLE_router={
-              Platform.OS === "web" ? undefined : chatStackRouter
-            }
-            screenOptions={push}
-            screenLayout={videoNavigationScene}
-            sceneContainer={ChatSceneBackdrop}
-          >
-            <BlankStack.Screen name="(tabs)" />
-            <BlankStack.Screen name="settings" />
-            <BlankStack.Screen name="downloads" />
-            <BlankStack.Screen
-              name="video-player"
-              options={{ ...media, gestureEnabled: false }}
-            />
-            <BlankStack.Screen
-              name="audio-player"
-              options={
-                reduceMotion
-                  ? {
-                      ...audioPlayerOptions,
-                      transitionSpec: {
-                        open: { duration: 0 },
-                        close: { duration: 0 },
-                      },
-                    }
-                  : audioPlayerOptions
+          <SocialReplyProvider enabled={social && socialTermsAccepted}>
+            <BlankStack
+              UNSTABLE_router={
+                Platform.OS === "web" ? undefined : chatStackRouter
               }
-            />
-            <BlankStack.Screen
-              name="person/[key]"
-              options={({ route }) =>
-                profileMorphParam(route.params) ? profileMorph : detail
-              }
-            />
-            <BlankStack.Screen
-              name="profile-photo/[key]"
-              options={{
-                ...media,
-                overlayShown: true,
-                overlay: ProfilePhotoControls,
-              }}
-            />
-            <BlankStack.Screen name="add-contact" options={modal} />
-            <BlankStack.Protected guard={social}>
+              screenOptions={push}
+              screenLayout={videoNavigationScene}
+              sceneContainer={ChatSceneBackdrop}
+            >
+              {/* The inbox must already be painted when a chat or its profile closes. */}
               <BlankStack.Screen
-                name="social-browse/[view]"
-                options={{ ...push, inactiveBehavior: "keep" }}
+                name="(tabs)"
+                options={{ inactiveBehavior: "keep" }}
               />
-            </BlankStack.Protected>
-            <BlankStack.Protected guard={social && socialTermsAccepted}>
+              <BlankStack.Screen name="settings" />
+              <BlankStack.Screen name="downloads" />
               <BlankStack.Screen
-                name="social-compose"
-                options={{ ...modal, gestureEnabled: false }}
+                name="video-player"
+                options={{ ...media, gestureEnabled: false }}
               />
-              <BlankStack.Screen name="social-compose/drafts" />
-              <BlankStack.Screen name="social-compose/publications" />
-            </BlankStack.Protected>
-            <BlankStack.Protected guard={chats}>
-              <BlankStack.Screen name="connect" options={modal} />
               <BlankStack.Screen
-                name="chat/[key]"
-                dangerouslySingular={(_, params) =>
-                  typeof params?.key === "string"
-                    ? JSON.stringify([
-                        params.key,
-                        params.view,
-                        params.messageTarget,
-                      ])
-                    : undefined
+                name="audio-player"
+                options={
+                  reduceMotion
+                    ? {
+                        ...audioPlayerOptions,
+                        transitionSpec: {
+                          open: { duration: 0 },
+                          close: { duration: 0 },
+                        },
+                      }
+                    : audioPlayerOptions
                 }
-                options={({ route }) => {
-                  const params = route.params;
-                  if (params && "view" in params && params.view === "details")
-                    return profileMorphParam(params) ? profileMorph : detail;
-                  if (params && "view" in params && params.view === "edit")
-                    return { ...push, gestureEnabled: false };
-                  if (params && "key" in params && params.key === "new-group")
-                    return { ...push, gestureEnabled: false };
-                  // Hidden BlankStack scenes disconnect effects, including the live chat window.
-                  if (marmotChatScene(route)?.kind === "conversation")
-                    return chat;
-                  return push;
+              />
+              <BlankStack.Screen
+                name="person/[key]"
+                options={({ route }) =>
+                  profileMorphParam(route.params) ? profileMorph : detail
+                }
+              />
+              <BlankStack.Screen
+                name="profile-photo/[key]"
+                options={{
+                  ...media,
+                  overlayShown: true,
+                  overlay: ProfilePhotoControls,
                 }}
               />
-              <BlankStack.Screen name="requests" />
-              <BlankStack.Screen
-                name="shared-media"
-                options={{ ...push, inactiveBehavior: "keep" }}
-              />
-            </BlankStack.Protected>
-          </BlankStack>
+              <BlankStack.Protected guard={social}>
+                <BlankStack.Screen
+                  name="social-browse/[view]"
+                  options={{ ...push, inactiveBehavior: "keep" }}
+                />
+              </BlankStack.Protected>
+              <BlankStack.Protected guard={social && socialTermsAccepted}>
+                <BlankStack.Screen
+                  name="social-compose"
+                  options={{ ...modal, gestureEnabled: false }}
+                />
+                <BlankStack.Screen name="social-compose/drafts" />
+                <BlankStack.Screen name="social-compose/publications" />
+              </BlankStack.Protected>
+              <BlankStack.Protected guard={chats}>
+                <BlankStack.Screen
+                  name="chat/[key]"
+                  dangerouslySingular={(_, params) =>
+                    typeof params?.key === "string"
+                      ? JSON.stringify([
+                          params.key,
+                          params.view,
+                          params.messageTarget,
+                        ])
+                      : undefined
+                  }
+                  options={({ route }) => {
+                    const params = route.params;
+                    if (params && "view" in params && params.view === "details")
+                      return profileMorphParam(params) ? profileMorph : detail;
+                    if (params && "view" in params && params.view === "edit")
+                      return { ...push, gestureEnabled: false };
+                    if (params && "key" in params && params.key === "new-group")
+                      return { ...push, gestureEnabled: false };
+                    // Hidden BlankStack scenes disconnect effects, including the live chat window.
+                    if (marmotChatScene(route)?.kind === "conversation")
+                      return chat;
+                    return push;
+                  }}
+                />
+                <BlankStack.Screen name="requests" />
+                <BlankStack.Screen
+                  name="shared-media"
+                  options={{ ...push, inactiveBehavior: "keep" }}
+                />
+              </BlankStack.Protected>
+            </BlankStack>
+            <IdentitySheetHost />
+          </SocialReplyProvider>
         </ChatNavigationProvider>
       </VideoFrame>
     </AudioFrame>

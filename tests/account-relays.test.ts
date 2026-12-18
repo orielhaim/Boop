@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import { createAccountRelays } from "../src/core/nostr/account-relays";
-import { readFeatureRelays, type FeatureRelay } from "../src/core/nostr/config";
+import {
+  initialAccountRelays,
+  readDiscovery,
+  readFeatureRelays,
+  relayPurposes,
+  relayRoutes,
+  type FeatureRelay,
+} from "../src/core/nostr/config";
 import { socialRelayConfiguration } from "../src/core/social/runtime";
 import type { MarmotRelayLists } from "../src/core/marmot/native";
 
@@ -9,7 +16,7 @@ const next = "wss://new.example.com/";
 const other = "wss://another.example.com/";
 const indexer = "wss://discovery.example.com/";
 
-function fixture(saved?: string) {
+function fixture(saved?: string, discovery: readonly string[] = [indexer]) {
   let lists: MarmotRelayLists = {
     general: [old],
     write: [old],
@@ -57,7 +64,7 @@ function fixture(saved?: string) {
       },
     },
     initial: {
-      discovery: [indexer],
+      discovery,
       incomingCalls: true,
       relays: readFeatureRelays(saved ?? null),
     },
@@ -107,6 +114,75 @@ function fixture(saved?: string) {
     released: () => releases,
   };
 }
+
+test("one default relay serves setup, chats, calls, Social and discovery", async () => {
+  const url = "wss://boopy.orielhaim.com/";
+  const defaults = {
+    general: [url],
+    write: [url],
+    inbox: [url],
+    discovery: [url],
+  };
+  expect(initialAccountRelays).toEqual(defaults);
+  expect(readDiscovery("invalid")).toEqual([url]);
+  expect(relayRoutes(initialAccountRelays)).toEqual([url]);
+
+  const { relays, configurations, replaceObserved } = fixture(
+    undefined,
+    readDiscovery(null),
+  );
+  replaceObserved({
+    general: [url],
+    write: [url],
+    inbox: [url],
+    bootstrap: [url],
+    allowed: [url],
+    retiredHosts: [],
+  });
+  await relays.refresh();
+  for (const purpose of relayPurposes)
+    expect(relays.configuration(purpose)).toEqual(defaults);
+  expect(configurations.at(-1)?.identity).toEqual(defaults);
+  expect(socialRelayConfiguration(relays.snapshot().eligible)).toEqual([
+    { url, read: true, write: true, discovery: true },
+  ]);
+});
+
+test("discovery does not displace the default read and write routes before a list is published", async () => {
+  const { relays, replaceObserved } = fixture(undefined, readDiscovery(null));
+  replaceObserved({
+    general: [],
+    write: [],
+    inbox: [],
+    bootstrap: [],
+    allowed: [],
+    retiredHosts: [],
+  });
+  await relays.refresh();
+  for (const purpose of relayPurposes)
+    expect(relays.configuration(purpose)).toEqual({
+      ...initialAccountRelays,
+      inbox: [],
+    });
+});
+
+test("restoring recommended assignments replaces local choices and leaves published lists alone", async () => {
+  const { relays, publications, persisted } = fixture();
+  await relays.refresh();
+  expect(relays.configuration("chats").general).toEqual([old]);
+  await relays.edit({ list: "restoreFeatureRelays" });
+  const reopened = fixture(persisted());
+  await reopened.relays.refresh();
+  for (const account of [relays, reopened.relays]) {
+    expect(account.snapshot().lists?.inbox).toEqual([old]);
+    for (const purpose of relayPurposes)
+      expect(account.configuration(purpose)).toEqual({
+        ...initialAccountRelays,
+        inbox: [],
+      });
+  }
+  expect(publications).toEqual([]);
+});
 
 test("a failed startup read recovers while the app remains foregrounded", async () => {
   const { relays, failNextRead } = fixture();

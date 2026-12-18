@@ -1,9 +1,5 @@
-import { Platform, processColor } from "react-native";
-import {
-  useDerivedValue,
-  withTiming,
-  type SharedValue,
-} from "react-native-reanimated";
+import { processColor } from "react-native";
+import { useDerivedValue, type SharedValue } from "react-native-reanimated";
 import {
   GlassContentLens as EngineContentLens,
   GlassRenderer as EngineRenderer,
@@ -66,23 +62,19 @@ type GlassRendererProps = Pick<
   "scene" | "shapeCount" | "style" | "testID" | "enabled"
 > & {
   preset: "dock" | "lens";
-  overSocial?: boolean;
 };
 
 export function GlassRenderer({
   preset,
-  overSocial = false,
   enabled = true,
   ...props
 }: GlassRendererProps) {
   const { colors, preferences } = useGlassTheme();
   const lens = preset === "lens";
   const dark = preferences.theme === "dark";
-  const tint = overSocial ? colors.dock.socialTint : colors.dock.tint;
+  const tint = colors.dock.tint;
   const [r, g, b, alpha] = glassTint(tint);
-  const tintOpacity = useDerivedValue(() =>
-    preferences.reduceMotion ? alpha : withTiming(alpha, { duration: 140 }),
-  );
+  const socialAlpha = glassTint(colors.dock.socialTint)[3];
   const material = lens
     ? {
         ...glassMaterials.lens,
@@ -108,11 +100,13 @@ export function GlassRenderer({
   const scene = useDerivedValue(() => {
     const frame = inputScene.get();
     const pulse = Math.min((frame.mergeSmoothness ?? 0) / 31, 1);
+    const opacity =
+      alpha + (socialAlpha - alpha) * (frame.coatingProgress ?? 0);
     return {
       ...frame,
       material: {
         ...material,
-        tint: lens ? material.tint : ([r, g, b, tintOpacity.get()] as const),
+        tint: lens ? material.tint : ([r, g, b, opacity] as const),
         thickness: material.thickness + pulse * 2,
       },
     };
@@ -122,7 +116,6 @@ export function GlassRenderer({
       {...props}
       scene={scene}
       enabled={enabled && !preferences.reduceTransparency}
-      mode={overSocial && Platform.OS === "android" ? "translucent" : "optical"}
       backdropBlurRadius={lens ? undefined : 8}
       colorScheme={preferences.theme}
       systemStyle={lens ? "clear" : "regular"}

@@ -6,11 +6,7 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import Animated, { useAnimatedRef } from "react-native-reanimated";
 import Sortable from "react-native-sortables";
 import { useStore } from "zustand";
-import {
-  GlassSheet,
-  GlassSheetContent,
-  GlassSheetTitle,
-} from "@/components/glassyui/glass-sheet";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Action, Icon, Ink } from "@/components/ui/kit";
 import { playerPlayback } from "@/core/audio/controller";
@@ -40,93 +36,93 @@ export const QueueSheet = memo(function QueueSheet({
   const scroll = useAnimatedRef<Animated.ScrollView>();
   const haptics = useAppPreferences((state) => state.haptics);
   return (
-    <GlassSheet open={open} onOpenChange={onOpenChange}>
-      <GlassSheetContent closeLabel={t("closeQueue")}>
-        <GlassSheetTitle>{t("queue")}</GlassSheetTitle>
-        <GestureHandlerRootView style={styles.gestures}>
-          <Animated.ScrollView
-            ref={scroll}
-            style={styles.scroll}
-            contentContainerStyle={styles.content}
-          >
-            {current && (
-              <>
-                <Ink muted kind="caption">
-                  {t("nowPlaying")}
-                </Ink>
-                <QueueRow track={current} current />
-              </>
-            )}
-            <View style={styles.section}>
+    <GlassSheet
+      title={t("queue")}
+      closeLabel={t("closeQueue")}
+      open={open}
+      onOpenChange={onOpenChange}
+    >
+      <GestureHandlerRootView style={styles.gestures}>
+        <Animated.ScrollView
+          ref={scroll}
+          style={styles.scroll}
+          contentContainerStyle={styles.content}
+        >
+          {current && (
+            <>
               <Ink muted kind="caption">
-                {t("upNext")}
+                {t("nowPlaying")}
               </Ink>
-              {upcoming.length > 0 && (
-                <Action size="sm" variant="ghost" onPress={audio.clear}>
-                  {t("clear")}
-                </Action>
-              )}
-            </View>
-            {upcoming.length === 0 ? (
-              <Ink muted>{t("emptyQueue")}</Ink>
-            ) : (
-              <Sortable.Flex
-                flexDirection="column"
-                customHandle
-                scrollableRef={scroll}
-                dragActivationDelay={160}
-                hapticsEnabled={haptics}
-                activeItemScale={reduceMotion ? 1 : 1.025}
-                gap={space.xs}
-                onDragEnd={({ fromIndex, toIndex }) => {
-                  const track = upcoming[fromIndex];
-                  if (track) audio.reorder(trackId(track), toIndex);
-                }}
-              >
-                {upcoming.map((track, index) => (
-                  <QueueRow
-                    key={trackId(track)}
-                    track={track}
-                    handle={
-                      <Sortable.Handle>
-                        <View
-                          style={styles.button}
-                          accessible
-                          accessibilityRole="adjustable"
-                          accessibilityLabel={t("reorder", {
-                            title: track.title,
-                          })}
-                          accessibilityValue={{
-                            min: 1,
-                            max: upcoming.length,
-                            now: index + 1,
-                          }}
-                          accessibilityActions={[
-                            { name: "decrement", label: t("earlier") },
-                            { name: "increment", label: t("later") },
-                          ]}
-                          onAccessibilityAction={({ nativeEvent }) =>
-                            audio.reorder(
-                              trackId(track),
-                              index +
-                                (nativeEvent.actionName === "increment"
-                                  ? 1
-                                  : -1),
-                            )
-                          }
-                        >
-                          <Icon name="reorder" color={colors.muted} size={20} />
-                        </View>
-                      </Sortable.Handle>
-                    }
-                  />
-                ))}
-              </Sortable.Flex>
+              <QueueRow track={current} current />
+            </>
+          )}
+          <View style={styles.section}>
+            <Ink muted kind="caption">
+              {t("upNext")}
+            </Ink>
+            {upcoming.length > 0 && (
+              <Action size="sm" variant="ghost" onPress={audio.clear}>
+                {t("clear")}
+              </Action>
             )}
-          </Animated.ScrollView>
-        </GestureHandlerRootView>
-        <PickAudioForQueue />
-      </GlassSheetContent>
+          </View>
+          {upcoming.length === 0 ? (
+            <Ink muted>{t("emptyQueue")}</Ink>
+          ) : (
+            <Sortable.Flex
+              flexDirection="column"
+              customHandle
+              scrollableRef={scroll}
+              dragActivationDelay={160}
+              hapticsEnabled={haptics}
+              activeItemScale={reduceMotion ? 1 : 1.025}
+              gap={space.xs}
+              onDragEnd={({ fromIndex, toIndex }) => {
+                const track = upcoming[fromIndex];
+                if (track) audio.reorder(trackId(track), toIndex);
+              }}
+            >
+              {upcoming.map((track, index) => (
+                <QueueRow
+                  key={trackId(track)}
+                  track={track}
+                  handle={
+                    <Sortable.Handle>
+                      <View
+                        style={styles.button}
+                        accessible
+                        accessibilityRole="adjustable"
+                        accessibilityLabel={t("reorder", {
+                          title: track.title,
+                        })}
+                        accessibilityValue={{
+                          min: 1,
+                          max: upcoming.length,
+                          now: index + 1,
+                        }}
+                        accessibilityActions={[
+                          { name: "decrement", label: t("earlier") },
+                          { name: "increment", label: t("later") },
+                        ]}
+                        onAccessibilityAction={({ nativeEvent }) =>
+                          audio.reorder(
+                            trackId(track),
+                            index +
+                              (nativeEvent.actionName === "increment" ? 1 : -1),
+                          )
+                        }
+                      >
+                        <Icon name="reorder" color={colors.muted} size={20} />
+                      </View>
+                    </Sortable.Handle>
+                  }
+                />
+              ))}
+            </Sortable.Flex>
+          )}
+        </Animated.ScrollView>
+      </GestureHandlerRootView>
+      <PickAudioForQueue />
     </GlassSheet>
   );
 });

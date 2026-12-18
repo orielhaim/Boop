@@ -521,7 +521,7 @@ impl GraphCache {
             .following
             .iter()
             .copied()
-            .partition(|key| moderation.discovery_allowed(*key));
+            .partition(|key| moderation.author_allowed(*key));
         let blocked: Vec<_> = hidden.iter().map(|key| key.to_hex()).collect();
         // A muted contact is still a real follow. It must not delegate its
         // influence to recommendations or become a relay discovery input.
@@ -560,7 +560,7 @@ impl GraphCache {
                 continue;
             }
             let key = PublicKey::from_hex(key).map_err(|_| SocialError::PublicStorage)?;
-            if !moderation.discovery_allowed(key) {
+            if !moderation.author_allowed(key) {
                 continue;
             }
             let Some(node) = self.discover.neighborhood.get_mut(&key) else {

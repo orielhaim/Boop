@@ -53,7 +53,7 @@ export function useDockGestures({
       setMinimized(motion, 0, reduceMotion);
       if (index >= 0)
         animateDockSelection(motion, index, reduceMotion, velocity);
-      motion.pageIntent.set(name);
+      motion.pageIntent.set({ name, confirmed: false });
       scheduleOnRN(onSelect, name);
     },
     [motion, onSelect, primary, reduceMotion, socialEnabled],

@@ -69,6 +69,20 @@ export const messageContent = z.object({
 export type Content = z.output<typeof messageContent>;
 export type ContentNode = Content["blocks"][number];
 
+// Chat Kit can lay out the timestamp inside an ordinary line. Only bypass
+// Boop's renderer if this is the exact visible text and no preview can attach.
+export function plainMessageText(text: string, content?: Content | null) {
+  if (!text || /(?:nostr|https?|blossom|magnet):/iu.test(text)) return false;
+  if (!content) return true;
+  if (content.truncated || content.blocks.length !== 1) return false;
+  const block = content.blocks[0];
+  const node =
+    block.kind === "paragraph" && block.children.length === 1
+      ? block.children[0]
+      : block;
+  return node.kind === "text" && node.text === text;
+}
+
 export function hasMention(content: Content) {
   function has(node: ContentNode): boolean {
     return (

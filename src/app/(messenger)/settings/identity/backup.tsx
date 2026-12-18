@@ -181,6 +181,7 @@ export default function MarmotBackups() {
 
   return (
     <Screen
+      keyboardAware
       navigationHeader={<ScreenHeader title={t("messages:marmot.backups")} />}
     >
       <SettingsDescription>

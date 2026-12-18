@@ -102,12 +102,7 @@ function ViewerContent({
     rtl ? attachments.length - 1 - index : index;
   const reply = () => {
     onClose();
-    navigation.compose(
-      "reply",
-      post.coordinate
-        ? { kind: "address", coordinate: post.coordinate }
-        : { kind: "event", id: post.id },
-    );
+    navigation.reply(post);
   };
   const postUri = () => "nostr:" + neventEncode({ id: post.id });
   const share = () =>

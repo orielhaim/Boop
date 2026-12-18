@@ -1,22 +1,19 @@
 import { ScreenHeader } from "@/components/navigation/screen-header";
-import * as Clipboard from "expo-clipboard";
+import { AddressSheetContent } from "@/components/people/address-sheet";
+import { usePerson } from "@/components/people/use-person";
+import { PersonAvatar } from "@/components/people/person-avatar";
+import { ProfileBannerArtwork } from "@/components/people/profile-banner-artwork";
 import { router } from "expo-router";
-import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useIdentitySheet } from "@/components/people/identity-sheet";
 import { useDialog } from "@/components/ui/dialog";
-import {
-  SettingsDescription,
-  ListGroup,
-  ListRow,
-} from "@/components/ui/list-group";
-import { Action, Icon, Ink, Screen } from "@/components/ui/kit";
+import { ListGroup, ListRow } from "@/components/ui/list-group";
+import { Card, Ink, Screen } from "@/components/ui/kit";
 import { toNpub } from "@/core/identity/keys";
 import { namespaces } from "@/i18n";
 import { useChatsEnabled, useLocal } from "@/services/local-context";
-import { space } from "@/theme";
 
 export default function Identity() {
   const { t } = useTranslation(namespaces);
@@ -24,7 +21,7 @@ export default function Identity() {
   const chats = useChatsEnabled();
   const showSheet = useIdentitySheet();
   const dialog = useDialog();
-  const [notice, setNotice] = useState("");
+  const { name, photo, profile } = usePerson(identity.publicKey, false);
 
   function switchAccount(key: string) {
     void dialog.show({
@@ -40,28 +37,46 @@ export default function Identity() {
     });
   }
 
-  async function copy() {
-    try {
-      if (await Clipboard.setStringAsync(identity.npub)) {
-        setNotice(t("settings:addressCopied"));
-        return;
-      }
-    } catch {
-      // Show the same error for an unavailable clipboard.
-    }
-    setNotice(t("settings:copyAddressError"));
-  }
-
   return (
     <Screen
       compact
       navigationHeader={<ScreenHeader title={t("settings:identity")} />}
     >
+      <Card>
+        <View style={styles.cover}>
+          <ProfileBannerArtwork identityKey={identity.publicKey} />
+        </View>
+        <View style={styles.profile}>
+          <View style={styles.avatar}>
+            <PersonAvatar
+              publicKey={identity.publicKey}
+              name={name}
+              photo={photo}
+              hasName={!!profile?.name}
+              size="lg"
+            />
+          </View>
+          <View style={styles.heading}>
+            <Ink kind="heading" numberOfLines={2}>
+              {name}
+            </Ink>
+            <Ink kind="caption" muted>
+              {t("settings:publicAddress")}
+            </Ink>
+          </View>
+        </View>
+        <AddressSheetContent
+          address={identity.npub}
+          showQr={false}
+          onShowQr={() => showSheet("qr")}
+        />
+      </Card>
       {chats && (
         <ListGroup>
           <ListRow
+            icon="lock"
             title={t("messages:marmot.backups")}
-            onPress={() => router.push("./identity/backup")}
+            onPress={() => router.push("/settings/identity/backup")}
           />
         </ListGroup>
       )}
@@ -81,22 +96,6 @@ export default function Identity() {
           })}
         </ListGroup>
       )}
-      <ListGroup title={t("settings:publicAddress")}>
-        <Ink selectable style={styles.key}>
-          {identity.npub}
-        </Ink>
-      </ListGroup>
-      <View style={styles.actions}>
-        <Action variant="soft" onPress={() => void copy()}>
-          <Icon name="copy" size={18} />
-          {t("settings:copyAddress")}
-        </Action>
-        <Action variant="soft" onPress={() => showSheet("qr")}>
-          <Icon name="qr" size={18} />
-          {t("settings:qr")}
-        </Action>
-      </View>
-      {notice && <SettingsDescription>{notice}</SettingsDescription>}
       <ListGroup>
         <ListRow
           icon="download"
@@ -118,7 +117,19 @@ export default function Identity() {
   );
 }
 
-const styles = StyleSheet.create({
-  key: { padding: space.lg, writingDirection: "ltr", textAlign: "left" },
-  actions: { flexDirection: "row", flexWrap: "wrap", gap: space.sm },
-});
+const styles = StyleSheet.create(({ space, radius, colors }) => ({
+  cover: { height: 78 },
+  profile: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: space.md,
+    gap: space.md,
+    marginTop: -space.xl,
+  },
+  avatar: {
+    borderRadius: radius.round,
+    backgroundColor: colors.raised,
+    padding: space.xs,
+  },
+  heading: { flex: 1, paddingTop: space.xl + space.xs },
+}));

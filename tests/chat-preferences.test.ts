@@ -74,7 +74,12 @@ test("appearance updates are live immediately and persist once after idle", asyn
   preferences.setPresentation("textSize", 22);
   preferences.setPresentation("rounding", 20);
 
-  expect(preferences.presentation()).toEqual({ textSize: 22, rounding: 20 });
+  expect(preferences.presentation()).toEqual({
+    textSize: 22,
+    rounding: 20,
+    palette: "boop",
+    contours: true,
+  });
   expect(changes).toHaveLength(3);
   expect(preference(db, "chat.presentation")).toBeNull();
   expect(writeCount(sqlite)).toBe(0);
@@ -82,13 +87,42 @@ test("appearance updates are live immediately and persist once after idle", asyn
   await Bun.sleep(chatPresentationSaveDelayMs + 40);
 
   expect(preference(db, "chat.presentation")).toBe(
-    JSON.stringify({ textSize: 22, rounding: 20 }),
+    JSON.stringify({
+      textSize: 22,
+      rounding: 20,
+      palette: "boop",
+      contours: true,
+    }),
   );
   expect(writeCount(sqlite)).toBe(1);
   preferences.setPresentation("textSize", 22);
   expect(preferences.flushPresentation()).toBe(true);
   expect(writeCount(sqlite)).toBe(1);
   unsubscribe();
+});
+
+test("palette and pattern changes coalesce with sliders and survive reopening an account", () => {
+  using sqlite = new Database(":memory:");
+  const db = setup(sqlite);
+  const preferences = createChatPreferences(db);
+  preferences.setPresentation("palette", "iris");
+  preferences.setPresentation("contours", false);
+  preferences.setPresentation("rounding", 12);
+  expect(writeCount(sqlite)).toBe(0);
+  preferences.retire();
+  expect(writeCount(sqlite)).toBe(1);
+  const reopened = createChatPreferences(db);
+  expect(reopened.presentation()).toEqual({
+    textSize: 16,
+    rounding: 12,
+    palette: "iris",
+    contours: false,
+  });
+  reopened.setPresentation("palette", "slate");
+  reopened.setPresentation("palette", "iris");
+  reopened.flushPresentation();
+  expect(writeCount(sqlite)).toBe(1);
+  reopened.retire();
 });
 
 test("reverting before flush cancels the write and slider values snap to steps", () => {
@@ -103,10 +137,20 @@ test("reverting before flush cancels the write and slider values snap to steps",
   expect(writeCount(sqlite)).toBe(0);
 
   preferences.setPresentation("rounding", 19);
-  expect(preferences.presentation()).toEqual({ textSize: 16, rounding: 20 });
+  expect(preferences.presentation()).toEqual({
+    textSize: 16,
+    rounding: 20,
+    palette: "boop",
+    contours: true,
+  });
   expect(preferences.flushPresentation()).toBe(true);
   expect(preference(db, "chat.presentation")).toBe(
-    JSON.stringify({ textSize: 16, rounding: 20 }),
+    JSON.stringify({
+      textSize: 16,
+      rounding: 20,
+      palette: "boop",
+      contours: true,
+    }),
   );
   expect(writeCount(sqlite)).toBe(1);
 });
@@ -124,7 +168,12 @@ test("flush failures stay observable and can be retried without stale state", ()
   const unsubscribe = preferences.subscribePresentation(() => notifications++);
 
   preferences.setPresentation("textSize", 24);
-  expect(preferences.presentation()).toEqual({ textSize: 24, rounding: 18 });
+  expect(preferences.presentation()).toEqual({
+    textSize: 24,
+    rounding: 18,
+    palette: "boop",
+    contours: true,
+  });
   expect(preferences.flushPresentation()).toBe(false);
   expect(preferences.presentationSaveFailed()).toBe(true);
   expect(writeCount(sqlite)).toBe(0);
@@ -133,7 +182,12 @@ test("flush failures stay observable and can be retried without stale state", ()
   expect(preferences.flushPresentation()).toBe(true);
   expect(preferences.presentationSaveFailed()).toBe(false);
   expect(preference(db, "chat.presentation")).toBe(
-    JSON.stringify({ textSize: 24, rounding: 18 }),
+    JSON.stringify({
+      textSize: 24,
+      rounding: 18,
+      palette: "boop",
+      contours: true,
+    }),
   );
   expect(writeCount(sqlite)).toBe(1);
   expect(notifications).toBeGreaterThanOrEqual(3);
@@ -154,7 +208,12 @@ test("idle-save failures are contained and leave the latest value retryable", as
   await Bun.sleep(chatPresentationSaveDelayMs + 40);
 
   expect(preferences.presentationSaveFailed()).toBe(true);
-  expect(preferences.presentation()).toEqual({ textSize: 16, rounding: 24 });
+  expect(preferences.presentation()).toEqual({
+    textSize: 16,
+    rounding: 24,
+    palette: "boop",
+    contours: true,
+  });
   expect(writeCount(sqlite)).toBe(0);
   sqlite.exec("DROP TRIGGER reject_presentation");
   expect(preferences.flushPresentation()).toBe(true);

@@ -41,6 +41,7 @@ export default function SocialSettings() {
           <ListGroup title={t("discover")}>
             <PreferenceToggle
               title={t("settings.personalizedFeed")}
+              icon="compass"
               detail={browse("personalizationDetail")}
               value={settings.personalization_enabled}
               disabled={busy}
@@ -56,6 +57,7 @@ export default function SocialSettings() {
             />
             <ListRow
               title={t("settings.engagement")}
+              icon="poll"
               value={t(`settings.level.${settings.discover_engagement}`)}
               onPress={() => router.push("/settings/social/engagement")}
             />
@@ -63,6 +65,7 @@ export default function SocialSettings() {
           <ListGroup title={t("settings.content")}>
             <PreferenceToggle
               title={t("moderation.filterSpam")}
+              icon="lock"
               value={moderation.filter_spam}
               disabled={busy}
               onChange={(enabled) =>
@@ -74,6 +77,7 @@ export default function SocialSettings() {
             />
             <SettingsMenuRow
               title={t("moderation.sensitiveMedia")}
+              icon="eyeOff"
               value={moderation.sensitive_media}
               options={[
                 { value: "Show", label: t("moderation.sensitive_show") },
@@ -90,6 +94,7 @@ export default function SocialSettings() {
             />
             <SettingsMenuRow
               title={t("moderation.socialDistance")}
+              icon="people"
               value={moderation.max_social_distance ?? 0}
               options={[
                 { value: 0, label: t("moderation.distance_all") },
@@ -109,6 +114,7 @@ export default function SocialSettings() {
             />
             <ListRow
               title={t("settings.contentTypes")}
+              icon="filters"
               onPress={() => router.push("/settings/social/content-types")}
             />
           </ListGroup>
@@ -120,6 +126,7 @@ export default function SocialSettings() {
             />
             <ListRow
               title={t("moderationLists.mutedWords")}
+              icon="quote"
               onPress={() => router.push("/settings/social/muted-words")}
             />
             <ListRow
@@ -129,6 +136,7 @@ export default function SocialSettings() {
             />
             <ListRow
               title={t("moderationLists.hiddenPosts")}
+              icon="eyeOff"
               onPress={() => router.push("/settings/social/hidden-posts")}
             />
             <ListRow

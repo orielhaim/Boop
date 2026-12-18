@@ -27,7 +27,10 @@ import {
 import { createStore, type StoreApi, useStore } from "zustand";
 import { ChatProfileBackButton } from "@/components/ui/back-button";
 import { tapFeedback } from "@/components/ui/kit";
-import { profileMorphParam } from "@/core/marmot/conversation-route";
+import {
+  profileBackTarget,
+  profileMorphParam,
+} from "@/core/marmot/conversation-route";
 import { useLocal } from "@/services/local-context";
 import { space } from "@/theme";
 
@@ -39,15 +42,30 @@ type ChatHeader = {
   profileLayout?: LayoutRectangle;
 };
 
+function useProfileBack(profileKey?: string) {
+  const { headers } = useChatNavigationContext();
+  const { isCurrent, lock } = useLocal();
+  const routes = useBlankStackStore((stack) => stack.routes);
+  const focusedIndex = useBlankStackStore((stack) => stack.focusedIndex);
+  const dismiss = useBlankStackStore((stack) => stack.requestDismiss);
+  return useCallback(() => {
+    if (!profileKey || !isCurrent() || lock.getState().locked) return false;
+    const source = routes.at(-2);
+    const target = profileBackTarget(
+      routes,
+      focusedIndex,
+      profileKey,
+      source && headers.getState().get(source.key)?.profile,
+    );
+    return Boolean(target && dismiss?.({ route: target, immediate: true }));
+  }, [dismiss, focusedIndex, headers, isCurrent, lock, profileKey, routes]);
+}
+
 export function useDismissProfile(morph?: string) {
   const route = useRoute();
-  const requestDismiss = useBlankStackStore((stack) => stack.requestDismiss);
+  const dismiss = useProfileBack(morph ? route.key : undefined);
   const top = useBlankStackStore(
     (stack) => stack.routes.at(-1)?.key === route.key,
-  );
-  const dismiss = useCallback(
-    () => Boolean(morph && requestDismiss?.({ route, immediate: true })),
-    [morph, requestDismiss, route],
   );
   useEffect(() => {
     if (!morph || !top) return;
@@ -170,12 +188,12 @@ export function ChatNavigationOverlay({ route, index, routes }: OverlayProps) {
   const header = useStore(headers, (state) => state.get(route.key));
   const top = routes.at(-1);
   const profile = adjacentProfile(routes, index, header?.profile);
+  const dismissProfile = useProfileBack(profile?.key);
   const animation = useScreenAnimation(profile?.key ?? route.key);
   const canReopen = useAnimatedStyle(() => ({
     pointerEvents:
       profile && animation.get()?.current.closing ? "box-none" : "none",
   }));
-  const dismiss = useBlankStackStore((stack) => stack.requestDismiss);
   const reopen = useBlankStackStore((stack) => stack.reopenClosingRoute);
   const { isCurrent, lock } = useLocal();
   const insets = useSafeAreaInsets();
@@ -188,10 +206,7 @@ export function ChatNavigationOverlay({ route, index, routes }: OverlayProps) {
         <ChatProfileBackButton
           offset={topOffset}
           lensTint={tint}
-          onPress={() => {
-            if (profile) dismiss?.({ route: profile, immediate: true });
-            else onBack();
-          }}
+          onPress={profile ? dismissProfile : onBack}
         />
       </GlassProvider>
       {profile && profileLayout && (

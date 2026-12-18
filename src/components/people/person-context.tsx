@@ -11,9 +11,8 @@ import { useTranslation } from "react-i18next";
 import { ActivityIndicator } from "react-native";
 import { conversationRoute } from "@/components/messages/marmot-inbox";
 import { useMarmotWindow } from "@/components/messages/marmot-window";
-import { Action } from "@/components/ui/kit";
+import { Empty, Action } from "@/components/ui/kit";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
-import { QuietState } from "@/components/ui/messenger-ui";
 import type { MarmotChatList } from "@/core/marmot/native";
 import { createSharedGroupLookup } from "@/core/marmot/shared-groups";
 import { namespaces } from "@/i18n";
@@ -149,7 +148,7 @@ export function PersonGroups({
   if (active && (failed || inbox.error || archive.error)) {
     return (
       <>
-        <QuietState icon="people" title={t("common:unavailable")} />
+        <Empty compact icon="people" title={t("common:unavailable")} />
         <Action
           onPress={() => {
             setFailed(false);
@@ -183,7 +182,7 @@ export function PersonGroups({
           ))}
         </ListGroup>
       ) : !hasMore ? (
-        <QuietState icon="people" title={t("messenger:noSharedGroups")} />
+        <Empty compact icon="people" title={t("messenger:noSharedGroups")} />
       ) : null}
       {hasMore && (
         <Action disabled={loadingMore} onPress={() => void loadMore()}>

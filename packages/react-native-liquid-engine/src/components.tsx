@@ -43,7 +43,7 @@ const moduleName = "LiquidGlassEngine";
 interface OpticsProps extends ViewProps {
   sourceId?: string;
   captureEnabled?: boolean;
-  translucent?: boolean;
+  coatingProgress?: number;
   refractContent?: boolean;
   backdropBlurRadius?: number;
   opaqueColor?: number;
@@ -267,6 +267,8 @@ export function GlassRenderer({
   const animatedProps = useAnimatedProps(() => {
     const frame = scene.get();
     return {
+      coatingProgress:
+        mode === "translucent" ? 1 : (frame.coatingProgress ?? 0),
       geometry: packScene(frame),
       optics: packSceneOptics(frame, material),
     };
@@ -284,7 +286,6 @@ export function GlassRenderer({
         {...fallback}
         sourceId={mode === "optical" ? source?.id : undefined}
         captureEnabled={active}
-        translucent={mode === "translucent"}
         backdropBlurRadius={mode === "optical" ? backdropBlurRadius : 0}
         opaqueColor={typeof color === "number" ? color : undefined}
         animatedProps={animatedProps}

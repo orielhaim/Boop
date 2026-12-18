@@ -62,7 +62,7 @@ export function useDirectorySearch(input: string, enabled: boolean) {
     ) => {
       if (signal.aborted) return;
       const allowed = rows.filter((row) => !privacy.isBlocked(row.key));
-      profiles.presentSearch(allowed.flatMap((row) => row.profile ?? []));
+      profiles.presentVerified(allowed.flatMap((row) => row.profile ?? []));
       receive(allowed.map((row) => row.key));
     };
     show("loading");

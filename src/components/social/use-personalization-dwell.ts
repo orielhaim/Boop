@@ -3,6 +3,7 @@ import { AppState } from "react-native";
 import { socialAction } from "@/core/social/mutations";
 import { useLocal } from "@/services/local-context";
 import { useSocialSession } from "./use-window";
+import { useIsReplying } from "./reply";
 
 type DwellTarget =
   | { kind: "post"; eventId: string }
@@ -16,6 +17,7 @@ export function useSocialPersonalizationDwell(
   eligible: boolean,
 ) {
   const { session } = useSocialSession();
+  const editing = useIsReplying();
   const { social } = useLocal();
   const recorded = useRef<string>(undefined);
   const targetKind = target?.kind;
@@ -28,7 +30,7 @@ export function useSocialPersonalizationDwell(
     : undefined;
 
   useLayoutEffect(() => {
-    if (!targetKind || !targetValue || !session || !eligible) return;
+    if (editing || !targetKind || !targetValue || !session || !eligible) return;
     const key = `${session.generation}:${targetKind}:${targetValue}`;
     if (recorded.current === key) return;
     const controller = new AbortController();
@@ -76,5 +78,5 @@ export function useSocialPersonalizationDwell(
       clearTimeout(timer);
       controller.abort();
     };
-  }, [eligible, session, social, targetKind, targetValue]);
+  }, [editing, eligible, session, social, targetKind, targetValue]);
 }

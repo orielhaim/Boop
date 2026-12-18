@@ -26,13 +26,10 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 import { useStore } from "zustand";
-import {
-  GlassSheet,
-  GlassSheetContent,
-  GlassSheetTitle,
-} from "@/components/glassyui/glass-sheet";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { GlassSurface } from "@/components/glassyui/glass-surface";
 import { Action, Avatar, Icon, Ink, tapFeedback } from "@/components/ui/kit";
+import { ListRow } from "@/components/ui/list-group";
 import { ScreenInsets } from "@/components/ui/screen-insets";
 import type { AudioRoute, CallView } from "@/core/calling/controller";
 import { systemRemoteVideo } from "@/core/calling/system-call-state";
@@ -70,6 +67,12 @@ const phases = {
   connected: null,
   ending: "calls:ending",
 } as const;
+const routeIcons = {
+  EARPIECE: "phone",
+  SPEAKER_PHONE: "speaker",
+  BLUETOOTH: "bluetooth",
+  WIRED_HEADSET: "audio",
+} satisfies Record<AudioRoute, IconName>;
 const routeLabels = {
   EARPIECE: "calls:earpiece",
   SPEAKER_PHONE: "calls:speaker",
@@ -105,7 +108,7 @@ export function CallScreen({
   const [showOutput, setShowOutput] = useState(false);
   const [outputError, setOutputError] = useState(false);
   const { height, width } = useWindowDimensions();
-  const { colors, reduceTransparency } = useTheme();
+  const { reduceTransparency } = useTheme();
   const portrait = Math.max(
     92,
     Math.min(
@@ -544,66 +547,45 @@ export function CallScreen({
         />
       )}
       {focused && connected && (
-        <GlassSheet open={showOutput} onOpenChange={setShowOutput}>
-          <GlassSheetContent>
-            <GlassSheetTitle>{t("calls:output")}</GlassSheetTitle>
-            {call.routing.available.map((route) => (
-              <Pressable
-                key={route}
-                accessibilityRole="radio"
-                accessibilityState={{
-                  checked: call.routing.selected === route,
-                }}
-                onPress={() => {
-                  tapFeedback();
-                  void selectRoute(route);
-                }}
-                style={styles.route}
-              >
-                <Text
-                  style={[
-                    styles.routeLabel,
-                    {
-                      color:
-                        call.routing.selected === route
-                          ? colors.accent
-                          : colors.text,
-                    },
-                  ]}
-                >
-                  {t(routeLabels[route])}
-                  {call.routing.selected === route ? " ✓" : ""}
-                </Text>
-              </Pressable>
-            ))}
-          </GlassSheetContent>
+        <GlassSheet
+          title={t("calls:output")}
+          open={showOutput}
+          onOpenChange={setShowOutput}
+        >
+          {call.routing.available.map((route) => (
+            <ListRow
+              key={route}
+              title={t(routeLabels[route])}
+              icon={routeIcons[route]}
+              selected={call.routing.selected === route}
+              onPress={() => void selectRoute(route)}
+            />
+          ))}
         </GlassSheet>
       )}
       {focused && connected && consent && (
         <GlassSheet
+          title={t("video:consent")}
           open
           onOpenChange={(open) => {
             if (!open) respond("deny");
           }}
         >
-          <GlassSheetContent>
-            <GlassSheetTitle>{t("video:consent")}</GlassSheetTitle>
-            <View style={styles.consent}>
-              <Ink>{t("video:wants", { name: isolateText(name) })}</Ink>
-              {video?.error === "preference" && (
-                <Ink kind="caption">{videoError}</Ink>
-              )}
-              <Action variant="prominent" onPress={() => respond("allow-once")}>
-                {t("video:once")}
+          <View style={styles.consent}>
+            <Ink>{t("video:wants", { name: isolateText(name) })}</Ink>
+            {video?.error === "preference" && (
+              <Ink kind="caption">{videoError}</Ink>
+            )}
+            <Action variant="prominent" onPress={() => respond("allow-once")}>
+              {t("video:once")}
+            </Action>
+            {consent.savedContact && (
+              <Action onPress={() => respond("allow-always")}>
+                {t("video:always")}
               </Action>
-              {consent.savedContact && (
-                <Action onPress={() => respond("allow-always")}>
-                  {t("video:always")}
-                </Action>
-              )}
-              <Action onPress={() => respond("deny")}>{t("video:deny")}</Action>
-            </View>
-          </GlassSheetContent>
+            )}
+            <Action onPress={() => respond("deny")}>{t("video:deny")}</Action>
+          </View>
         </GlassSheet>
       )}
     </View>
@@ -852,6 +834,4 @@ const styles = StyleSheet.create({
   },
   consent: { gap: 10, paddingVertical: 14 },
   pressed: { opacity: 0.7 },
-  route: { paddingVertical: space.md, minHeight: 44, justifyContent: "center" },
-  routeLabel: { fontSize: 16, fontWeight: "600" },
 });

@@ -382,6 +382,7 @@ pub(crate) struct AccountStore {
     pub(crate) notification_delivery: watch::Sender<bool>,
     pub(crate) personalization_revision: Arc<AtomicU64>,
     pub(crate) personalization_changes: watch::Sender<u64>,
+    pub(crate) thread_reply_changes: watch::Sender<u64>,
     pub(crate) discover_engagement: watch::Sender<crate::DiscoverEngagementStatus>,
 }
 
@@ -677,7 +678,7 @@ impl AccountStore {
         let version: u32 = private
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(private_error)?;
-        const SCHEMA_VERSION: u32 = 15;
+        const SCHEMA_VERSION: u32 = 16;
         if !matches!(version, 0 | 9..=SCHEMA_VERSION) {
             return Err(SocialError::UnsupportedSchema);
         }
@@ -713,7 +714,14 @@ impl AccountStore {
             if version < 14 {
                 crate::settings::migrate(&schema)?;
             }
-            crate::personalization::migrate_recent_affinity(&schema)?;
+            if version < 15 {
+                crate::personalization::migrate_recent_affinity(&schema)?;
+            }
+            if version != 0 {
+                crate::publication::migrate_copies(&schema)?;
+            }
+            crate::private_events::migrate(&schema)?;
+            crate::private_replies::migrate(&schema)?;
             schema
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(private_error)?;
@@ -796,6 +804,7 @@ impl AccountStore {
             notification_delivery,
             personalization_revision: Arc::default(),
             personalization_changes,
+            thread_reply_changes: watch::channel(0).0,
             discover_engagement,
         })
     }
@@ -1178,6 +1187,11 @@ impl AccountStore {
         Ok(())
     }
 
+    pub(crate) fn notify_thread_replies(&self) {
+        self.thread_reply_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
     pub(crate) fn notify_views(&self) {
         self.view_revision.fetch_add(1, Ordering::Release);
         self.changes
@@ -1347,8 +1361,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encrypted_checkpoints_keep_integer_seconds_and_decode_as_jiff_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = Keys::generate().public_key().to_hex();
+        let open =
+            || AccountStore::open(dir.path(), &account, Zeroizing::new(vec![37; 32]), 16).unwrap();
+        let db = open();
+        let at = jiff::Timestamp::from_second(2_200_000_001).unwrap();
+        db.private
+            .execute(
+                "INSERT INTO private_inbox(relay,through) VALUES('wss://test.invalid/',?1)",
+                [at.as_second()],
+            )
+            .unwrap();
+        drop(db);
+        let db = open();
+        let (storage, value): (String, jiff::Timestamp) = db
+            .private
+            .query_row(
+                "SELECT typeof(through),through FROM private_inbox",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(storage, "integer");
+        assert_eq!(value, at);
+        assert!(
+            db.private
+                .query_row("SELECT 9223372036854775807", [], |row| row
+                    .get::<_, jiff::Timestamp>(0))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn migrations_preserve_existing_encrypted_account_state() {
-        for version in [9, 10, 11, 12, 13, 14] {
+        for version in [9, 10, 11, 12, 13, 14, 15] {
             let dir = tempfile::tempdir().unwrap();
             let keys = Keys::generate();
             let account = keys.public_key().to_hex();
@@ -1364,6 +1412,18 @@ mod tests {
                     rusqlite::params![draft_id, draft],
                 )
                 .unwrap();
+            store.private.execute_batch(
+                "DROP TABLE private_replies;
+                 DROP TABLE private_inbox;
+                 DROP TABLE private_envelopes;
+                 DROP TABLE publication_envelopes;
+                 DROP INDEX publication_reply;
+                 ALTER TABLE publications DROP COLUMN reply_parent;
+                 ALTER TABLE publications DROP COLUMN private_post_id;
+                 INSERT INTO publications(token,request,unsigned_event,created_at,event_id)
+                    VALUES('existing','digest','',100,lower(hex(randomblob(32))));
+                 INSERT INTO publication_relays(token,url,state,attempts) VALUES('existing','wss://test.invalid/','acknowledged',2);"
+            ).unwrap();
             if version < 14 {
                 store
                     .private
@@ -1392,6 +1452,14 @@ mod tests {
                  DROP TABLE personalization_mutations;",
                     )
                     .unwrap();
+            } else if version == 15 {
+                store
+                    .private
+                    .execute(
+                        "INSERT INTO personalization_affinity VALUES(1,'ceramics',2.5,100,2.5)",
+                        [],
+                    )
+                    .unwrap();
             } else {
                 store
                     .private
@@ -1417,6 +1485,13 @@ mod tests {
             drop(store);
 
             let upgraded = open().unwrap();
+            let prior = crate::publication::status(&upgraded.private, "existing")
+                .unwrap()
+                .unwrap();
+            assert_eq!(prior.state, crate::PublicationState::Acknowledged);
+            assert_eq!(prior.relays[0].attempts, 2);
+            assert!(!prior.relays[0].sender_copy);
+            assert!(prior.private_post_id.is_none());
             if version >= 11 {
                 let weights: (f64, f64) = upgraded
                     .private

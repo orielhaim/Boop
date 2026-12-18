@@ -60,7 +60,8 @@ export function VideoFrame({ children }: { children: ReactNode }) {
       source?.kind === "attachment" && source.source.kind === "marmot"
         ? videoOrigin(source.source.target)
         : undefined;
-    router.push({
+    const navigate = path === "/incoming-file" ? router.replace : router.push;
+    navigate({
       pathname: "/video-player",
       params: origin ? { origin } : {},
     });

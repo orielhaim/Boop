@@ -54,7 +54,10 @@ export default function VoiceTranscriptionSettings() {
     }
   };
   return (
-    <Screen navigationHeader={<ScreenHeader title={t("title")} />}>
+    <Screen
+      keyboardAware
+      navigationHeader={<ScreenHeader title={t("title")} />}
+    >
       <SettingsDescription>{t("privacy")}</SettingsDescription>
       <ListGroup>
         <PreferenceToggle

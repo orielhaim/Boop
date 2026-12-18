@@ -27,12 +27,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { AppState, FlatList, Pressable, ScrollView, View } from "react-native";
+import { AppState, Pressable, ScrollView, View } from "react-native";
 import { useDialog } from "@/components/ui/dialog";
 import { StyleSheet } from "react-native-unistyles";
 import { EditableAvatar } from "@/components/avatars/editable-avatar";
-import { usePerson, usePresentedName } from "@/components/people/use-person";
-import { PersonAvatar } from "@/components/people/person-avatar";
+import { usePresentedName } from "@/components/people/use-person";
 import { AvatarCropScreen, useAvatarPicker } from "@/components/avatars/picker";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import { GlassAvatar } from "@/components/glassyui/glass-avatar";
@@ -41,7 +40,6 @@ import { LoadingStatus } from "@/components/ui/loading-status";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { SaveButton } from "@/components/ui/save-button";
 import {
-  backButtonSize,
   ChatProfileBackButton,
   GlassBackButton,
 } from "@/components/ui/back-button";
@@ -57,10 +55,7 @@ import {
 } from "@/components/ui/kit";
 import type { MenuAction } from "@expo/ui/community/menu";
 
-import { useAvatarVisibility } from "@/core/avatars/use-avatar";
-import { useDirectorySearch } from "@/core/profiles/use-directory-search";
-import { matchesContact } from "@/core/profiles/contact-search";
-import { parsePublicKey, toNpub } from "@/core/identity/keys";
+import { toNpub } from "@/core/identity/keys";
 import { blossomServer } from "@/core/media/blossom";
 import { isChatMuted } from "@/core/marmot/chat-mute";
 import {
@@ -70,12 +65,14 @@ import {
   type MarmotMemberOutcome,
 } from "@/core/marmot/native";
 import type { AccountDevicesReadiness } from "@/core/marmot/device-contract";
-import { useContactDirectory, useContacts } from "@/db/contacts";
+import { useContactDirectory } from "@/db/contacts";
 import { namespaces, resolveLanguage } from "@/i18n";
 import { formatDateTime, isolateText } from "@/i18n/format";
 import { useFeatureEnabled, useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
-import { GroupAdminGrants } from "./group-admin-grants";
+import { useTabPosition } from "@/components/ui/use-tab-position";
+import { GroupPeople } from "./group-people";
+import { ProfileBannerArtwork } from "@/components/people/profile-banner-artwork";
 import { GroupInvitations } from "./group-invitations";
 import { conversationRoute } from "./marmot-inbox";
 import { useChatClock, useMuteDuration } from "./chat-mute";
@@ -87,20 +84,6 @@ import {
   MarmotActiveCall,
 } from "./marmot-active-call";
 import { usePreparedGroupAvatar } from "./use-prepared-group-avatar";
-
-function resolveAddresses(addresses: string, own: string) {
-  const items = addresses
-    .trim()
-    .split(/[\s,]+/u)
-    .filter(Boolean);
-  const keys = new Set<string>();
-  for (const item of items) {
-    const key = parsePublicKey(item);
-    if (!key || key === own) return null;
-    keys.add(key);
-  }
-  return [...keys];
-}
 
 type Translate = ReturnType<typeof useTranslation<typeof namespaces>>["t"];
 
@@ -144,42 +127,12 @@ export function NewMarmotGroup() {
   } = useLocal();
   const { colors } = useTheme();
   const translateError = useMarmotError();
-  const saved = useContacts();
-  useSyncExternalStore(privacy.subscribe, privacy.revision);
-  const eligible = saved.filter(
-    ({ publicKey }) =>
-      publicKey !== identity.publicKey && !privacy.isBlocked(publicKey),
-  );
-  const [step, setStep] = useState(eligible.length ? "people" : "details");
+  const [selecting, setSelecting] = useState(false);
   const focused = useIsFocused();
-  const [query, setQuery] = useState("");
-  const { exactKey, current: results } = useDirectorySearch(
-    query,
-    focused && step === "people",
-  );
-  const term = query.trim().toLowerCase();
-  const candidates = term
-    ? [
-        ...new Set([
-          ...(exactKey ? [exactKey] : (results?.keys ?? [])),
-          ...eligible
-            .filter((person) => matchesContact(person, term))
-            .map(({ publicKey }) => publicKey),
-        ]),
-      ]
-    : eligible.map(({ publicKey }) => publicKey);
-  const avatarVisibility = useAvatarVisibility<string>(
-    (key) => key,
-    focused && step === "people",
-  );
-  const invitees = candidates.filter(
-    (key) => key !== identity.publicKey && !privacy.isBlocked(key),
-  );
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [members, setMembers] = useState<Set<string>>(() => new Set());
+  const [selected, setSelected] = useState<string[]>([]);
   const [admins, setAdmins] = useState<Set<string>>(() => new Set());
-  const selected = useMemo(() => [...members], [members]);
   const navigation = useNavigation();
   const [createdGroup, setCreatedGroup] = useState<string>();
   const [pending, setPending] = useState(false);
@@ -191,31 +144,34 @@ export function NewMarmotGroup() {
   useEffect(() => () => cleanImage(photo), [photo]);
 
   const busy = status !== "idle";
-  const selecting = step === "people";
-  const canReturnToPeople =
-    !selecting && (eligible.length > 0 || selected.length > 0);
+  const dirty = !!(
+    name.trim() ||
+    description.trim() ||
+    photo ||
+    selected.length
+  );
+  const [discarded, setDiscarded] = useState(false);
   const disablePrevention = usePreventRemove(
-    status !== "created" &&
-      (busy || Boolean(picker.image) || canReturnToPeople),
-    () => {
+    !discarded && status !== "created" && (dirty || busy || !!picker.image),
+    ({ repeat }) => {
       if (creating.current) return;
-      if (picker.image) picker.clear();
-      else setStep("people");
+      if (picker.image) return picker.clear();
+      void dialog.show({
+        title: t("messages:marmot.discardGroup"),
+        actions: [
+          { label: t("common:cancel"), tone: "cancel" },
+          {
+            label: t("settings:discardFields"),
+            tone: "danger",
+            onSelect: () => {
+              setDiscarded(true);
+              repeat();
+            },
+          },
+        ],
+      });
     },
   );
-
-  function back() {
-    if (status === "creating") return;
-    if (status === "idle" && canReturnToPeople) setStep("people");
-    else if (router.canGoBack()) router.back();
-    else router.replace("/chats");
-  }
-
-  function openDetails() {
-    tapFeedback();
-    setError("");
-    setStep("details");
-  }
 
   useEffect(() => {
     if (!focused || selecting || busy || !selected.length) return;
@@ -360,279 +316,135 @@ export function NewMarmotGroup() {
     );
 
   return (
-    <Screen scroll={false} topInset>
-      <View style={groupSetupStyles.header}>
-        <View style={groupSetupStyles.back}>
-          {status !== "creating" && (
-            <GlassBackButton onPress={back} elevation="none" />
-          )}
+    <Screen
+      keyboardAware
+      navigationHeader={
+        <ScreenHeader
+          title={t("messages:marmot.newGroup")}
+          showBack={status !== "creating"}
+        />
+      }
+    >
+      <View style={groupSetupStyles.identity}>
+        <View style={groupSetupStyles.cover}>
+          <ProfileBannerArtwork identityKey={identity.publicKey} />
         </View>
-        <Ink
-          kind="heading"
-          accessibilityRole="header"
-          numberOfLines={1}
-          style={groupSetupStyles.title}
-        >
-          {t(
-            selecting
-              ? "messages:marmot.selectGroupPeople"
-              : "messages:marmot.newGroup",
-          )}
-        </Ink>
+        <View style={[groupSetupStyles.avatar, groupSetupStyles.ring]}>
+          <EditableAvatar
+            disabled={busy || picker.busy}
+            onPick={(source) => void picker.pick(source)}
+            onRemove={photo ? () => setPhoto(null) : undefined}
+          >
+            <GlassAvatar
+              name={name.trim()}
+              identityKey={identity.publicKey}
+              src={photo?.uri}
+              size="xl"
+              fallback={
+                name.trim() ? undefined : (
+                  <Icon
+                    name="people"
+                    weight="duotone"
+                    color={colors.onMedia}
+                    size={36}
+                  />
+                )
+              }
+            />
+          </EditableAvatar>
+        </View>
       </View>
-      {selecting ? (
-        <>
-          <FlatList
-            data={invitees}
-            keyboardShouldPersistTaps="handled"
-            keyboardDismissMode="on-drag"
-            {...avatarVisibility}
-            ListHeaderComponent={
-              <GlassInput
-                label={t("messenger:searchHint")}
-                autoCapitalize="none"
-                value={query}
-                onChangeText={setQuery}
-              />
-            }
-            keyExtractor={(publicKey) => publicKey}
-            contentContainerStyle={groupSetupStyles.people}
-            renderItem={({ item: publicKey }) => (
-              <GroupInviteeRow
-                publicKey={publicKey}
-                selected={members.has(publicKey)}
-                onToggle={() => {
-                  const next = new Set(members);
-                  if (next.has(publicKey)) {
-                    next.delete(publicKey);
-                    if (admins.has(publicKey)) {
-                      const remaining = new Set(admins);
-                      remaining.delete(publicKey);
-                      setAdmins(remaining);
-                    }
-                  } else next.add(publicKey);
-                  setMembers(next);
-                }}
-              />
-            )}
-          />
-          <View style={groupSetupStyles.footer}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("messages:marmot.continueToGroupDetails")}
-              onPress={openDetails}
-              style={({ pressed }) => [
-                groupSetupStyles.continue,
-                {
-                  backgroundColor: colors.outgoing,
-                  opacity: pressed ? 0.72 : 1,
-                },
-              ]}
-            >
-              <Icon name="continue" size={24} color={colors.outgoingInk} />
-            </Pressable>
-          </View>
-        </>
-      ) : (
-        <ScrollView
-          contentContainerStyle={groupSetupStyles.form}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="on-drag"
+      <GlassInput
+        label={t("messages:marmot.groupName")}
+        value={name}
+        onChangeText={setName}
+        maxLength={128}
+        editable={!busy}
+        autoCapitalize="words"
+        returnKeyType="done"
+      />
+      <GlassInput
+        label={t("messages:marmot.groupDescriptionOptional")}
+        value={description}
+        onChangeText={setDescription}
+        multiline
+        textAlignVertical="top"
+        style={groupSetupStyles.description}
+        maxLength={512}
+        editable={!busy}
+      />
+      <GroupPeople
+        members={selected}
+        change={setSelected}
+        admins={admins}
+        setAdmins={setAdmins}
+        canGrant
+        disabled={busy}
+        onPicking={setSelecting}
+      />
+      {picker.error && (
+        <Ink accessibilityLiveRegion="polite">{picker.error}</Ink>
+      )}
+      {!mediaSdk.configured("attachment").length && (
+        <Ink kind="caption" muted>
+          {t("messages:marmot.textOnlyGroup")}
+        </Ink>
+      )}
+      {error ? (
+        <Ink
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          style={{ color: colors.danger }}
         >
-          <View style={groupSetupStyles.identityFields}>
-            <EditableAvatar
-              disabled={busy || picker.busy}
-              showEditBadge={Boolean(photo)}
-              onPick={(source) => void picker.pick(source)}
-              onRemove={photo ? () => setPhoto(null) : undefined}
-            >
-              {photo ? (
-                <GlassAvatar name={name} src={photo.uri} size="lg" />
-              ) : (
-                <View
-                  style={[
-                    groupSetupStyles.photoPlaceholder,
-                    { backgroundColor: colors.selected },
-                  ]}
-                >
-                  <Icon name="photo" size={24} />
-                </View>
-              )}
-            </EditableAvatar>
-            <View style={groupSetupStyles.nameField}>
-              <GlassInput
-                compact
-                label={t("messages:marmot.groupName")}
-                value={name}
-                onChangeText={setName}
-                maxLength={128}
-                editable={!busy}
-              />
-            </View>
-          </View>
-          <GlassInput
-            compact
-            label={t("messages:marmot.groupDescriptionOptional")}
-            value={description}
-            onChangeText={setDescription}
-            multiline
-            textAlignVertical="top"
-            style={groupSetupStyles.description}
-            maxLength={512}
-            editable={!busy}
+          {error}
+        </Ink>
+      ) : null}
+      {createdGroup ? (
+        <Action
+          variant="prominent"
+          style={groupSetupStyles.action}
+          onPress={() => openCreated(createdGroup)}
+        >
+          {t("messages:marmot.openCreated")}
+        </Action>
+      ) : (
+        <Action
+          size="lg"
+          style={groupSetupStyles.action}
+          disabled={busy || picker.busy || !name.trim()}
+          variant="prominent"
+          onPress={() => void create()}
+        >
+          <Icon
+            name="people"
+            weight="duotone"
+            size={21}
+            color={colors.outgoingInk}
           />
-          <GroupAdminGrants
-            members={selected}
-            selected={admins}
-            change={setAdmins}
-            disabled={busy}
-          />
-          {picker.error && (
-            <Ink accessibilityLiveRegion="polite">{picker.error}</Ink>
-          )}
-          {!mediaSdk.configured("attachment").length && (
-            <Ink kind="caption" muted>
-              {t("messages:marmot.textOnlyGroup")}
-            </Ink>
-          )}
-          {!canReturnToPeople && (
-            <Action disabled={busy} onPress={() => setStep("people")}>
-              {t("messages:marmot.selectGroupPeople")}
-            </Action>
-          )}
-          {error ? <Ink accessibilityLiveRegion="polite">{error}</Ink> : null}
-          {createdGroup ? (
-            <Action
-              variant="prominent"
-              onPress={() => openCreated(createdGroup)}
-            >
-              {t("messages:marmot.openCreated")}
-            </Action>
-          ) : (
-            <Action
-              disabled={busy || picker.busy || !name.trim()}
-              variant="prominent"
-              onPress={() => void create()}
-            >
-              {t(
-                busy
-                  ? "messages:marmot.creatingGroup"
-                  : "messages:marmot.create",
-              )}
-            </Action>
-          )}
-        </ScrollView>
+          {t(busy ? "messages:marmot.creatingGroup" : "messages:marmot.create")}
+        </Action>
       )}
     </Screen>
   );
 }
 
-function GroupInviteeRow({
-  publicKey,
-  selected,
-  onToggle,
-}: {
-  publicKey: string;
-  selected: boolean;
-  onToggle: () => void;
-}) {
-  const { colors } = useTheme();
-  const { contact, profile, photo, name } = usePerson(publicKey, false);
-  return (
-    <Pressable
-      accessibilityLabel={name}
-      accessibilityRole="checkbox"
-      accessibilityState={{ checked: selected }}
-      onPress={() => {
-        tapFeedback();
-        onToggle();
-      }}
-      style={({ pressed }) => [
-        groupSetupStyles.person,
-        (selected || pressed) && { backgroundColor: colors.selected },
-      ]}
-    >
-      <PersonAvatar
-        publicKey={publicKey}
-        name={name}
-        photo={photo}
-        hasName={Boolean(contact?.name || profile?.name)}
-      />
-      <Ink kind="label" numberOfLines={1} style={groupSetupStyles.personName}>
-        {name}
-      </Ink>
-      <View
-        style={[
-          groupSetupStyles.check,
-          {
-            borderColor: selected ? colors.outgoing : colors.line,
-            backgroundColor: selected ? colors.outgoing : undefined,
-          },
-        ]}
-      >
-        {selected && <Icon name="check" size={15} color={colors.outgoingInk} />}
-      </View>
-    </Pressable>
-  );
-}
-
-const groupSetupStyles = StyleSheet.create({
-  header: {
-    minHeight: backButtonSize,
-    justifyContent: "center",
-    marginHorizontal: space.lg,
-    marginBottom: space.sm,
+const groupSetupStyles = StyleSheet.create(({ space, colors, radius }) => ({
+  identity: { alignItems: "center" },
+  cover: {
+    width: "100%",
+    height: 98,
+    borderRadius: radius.group,
+    overflow: "hidden",
   },
-  back: { position: "absolute", start: 0, zIndex: 1 },
-  title: { textAlign: "center", marginHorizontal: backButtonSize + space.sm },
-  people: { paddingHorizontal: space.lg, paddingBottom: space.sm },
-  person: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: space.md,
-    minHeight: 56,
-    paddingHorizontal: space.sm,
-    borderRadius: 14,
+  avatar: { marginTop: -44 },
+  ring: {
+    padding: space.xs,
+    backgroundColor: colors.background,
+    borderRadius: radius.round,
   },
-  personName: { flex: 1 },
-  check: {
-    width: 23,
-    height: 23,
-    borderWidth: 1,
-    borderRadius: 12,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  footer: {
-    alignItems: "flex-end",
-    paddingHorizontal: space.lg,
-    paddingTop: space.sm,
-    paddingBottom: space.md,
-  },
-  continue: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  form: {
-    gap: space.md,
-    paddingHorizontal: space.lg,
-    paddingTop: space.xs,
-    paddingBottom: space.xxl,
-  },
-  identityFields: { flexDirection: "row", gap: space.md, alignItems: "center" },
-  photoPlaceholder: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  nameField: { flex: 1, minWidth: 0 },
-  description: { minHeight: 112 },
-});
+  description: { minHeight: 90, maxHeight: 160 },
+  action: { alignSelf: "stretch" },
+}));
 
 function useGroupOperation(retry: () => void) {
   const { t } = useTranslation(namespaces);
@@ -716,6 +528,14 @@ export function MarmotGroupDetailsScreen({
   const [showMembers, setShowMembers] = useState(false);
   const [profileTab, setProfileTab] = useState<"info" | "members" | "media">(
     "info",
+  );
+  const groupTabs: ProfileTab<"info" | "members" | "media">[] = [
+    { key: "info", label: t("messages:sharedMedia.info") },
+    { key: "members", label: t("messages:marmot.members") },
+    { key: "media", label: t("messages:sharedMedia.title") },
+  ];
+  const tabPosition = useTabPosition(
+    groupTabs.findIndex(({ key }) => key === profileTab),
   );
   const [visitedProfileTabs, setVisitedProfileTabs] = useState(
     () => new Set<typeof profileTab>(["info"]),
@@ -949,6 +769,7 @@ export function MarmotGroupDetailsScreen({
     !editing &&
     !details?.pendingInvitation && (
       <GroupProfileHeader
+        coverKey={!showActions ? id : undefined}
         morph={active ? morph : undefined}
         name={details || morph ? groupName : undefined}
         count={isGroup ? details?.members.length : undefined}
@@ -1046,13 +867,15 @@ export function MarmotGroupDetailsScreen({
             >
               {overview("info")}
               {ready?.tabs}
-              {ready
-                ? ready.info(status)
-                : (profileError ?? (
-                    <LoadingStatus
-                      label={t("messages:marmot.openingGroupDetails")}
-                    />
-                  ))}
+              <View style={styles.groupSections}>
+                {ready
+                  ? ready.info(status)
+                  : (profileError ?? (
+                      <LoadingStatus
+                        label={t("messages:marmot.openingGroupDetails")}
+                      />
+                    ))}
+              </View>
             </ScrollView>
           </View>
           {ready && visitedProfileTabs.has("members") && (
@@ -1075,7 +898,7 @@ export function MarmotGroupDetailsScreen({
               >
                 {overview("members")}
                 {ready.tabs}
-                {ready.roster()}
+                <View style={styles.groupSections}>{ready.roster()}</View>
               </ScrollView>
             </View>
           )}
@@ -1230,6 +1053,7 @@ export function MarmotGroupDetailsScreen({
         {editing && details.canInvite && showInvite && (
           <View style={styles.form}>
             <InviteMemberField
+              excluded={new Set(details.members.map((member) => member.id))}
               busy={busy}
               canGrant={ownGroupMember?.admin === true}
               invite={(keys, admins) => {
@@ -1604,14 +1428,10 @@ export function MarmotGroupDetailsScreen({
     return saved;
   }
 
-  const groupTabs: ProfileTab<"info" | "members" | "media">[] = [
-    { key: "info", label: t("messages:sharedMedia.info") },
-    { key: "members", label: t("messages:marmot.members") },
-    { key: "media", label: t("messages:marmot.shortcutMedia") },
-  ];
   const groupTabBar = (
     <ProfileTabs
       value={profileTab}
+      position={tabPosition}
       onChange={(tab) => {
         setProfileTab(tab);
         setVisitedProfileTabs((visited) =>
@@ -2011,7 +1831,7 @@ export function MarmotGroupDetailsScreen({
             <GroupShortcuts>
               <GroupShortcut
                 icon="media"
-                label={t("messages:marmot.shortcutMedia")}
+                label={t("messages:sharedMedia.title")}
                 description={t("messages:marmot.mediaAndFiles")}
                 onPress={() =>
                   router.push({
@@ -2144,6 +1964,7 @@ function GroupMemberIdentity({
 }
 
 function GroupProfileHeader({
+  coverKey,
   morph,
   name,
   avatar,
@@ -2153,6 +1974,7 @@ function GroupProfileHeader({
   edit,
   editTitle,
 }: {
+  coverKey?: string;
   morph?: string;
   name?: string;
   avatar?: ReactNode;
@@ -2165,11 +1987,18 @@ function GroupProfileHeader({
   const { t } = useTranslation(namespaces);
   return (
     <View style={styles.profileHeader}>
-      <View style={styles.profileAvatar}>
+      {coverKey && (
+        <View style={[groupSetupStyles.cover, styles.profileCover]}>
+          <ProfileBannerArtwork identityKey={coverKey} />
+        </View>
+      )}
+      <View style={[styles.profileAvatar, !!coverKey && styles.overlap]}>
         {back && <GlassBackButton onPress={back} style={styles.profileBack} />}
-        <ProfileElement profile={morph} part="avatar">
-          {avatar}
-        </ProfileElement>
+        <View style={coverKey ? groupSetupStyles.ring : undefined}>
+          <ProfileElement profile={morph} part="avatar">
+            {avatar}
+          </ProfileElement>
+        </View>
         {edit && <GroupProfileEditButton onPress={edit} label={editTitle} />}
       </View>
       {name && (
@@ -2289,66 +2118,36 @@ function InviteMemberField({
   busy,
   invite,
   canGrant,
+  excluded,
 }: {
   busy: boolean;
   canGrant: boolean;
+  excluded: ReadonlySet<string>;
   invite: (members: string[], admins: string[]) => void;
 }) {
   const { t } = useTranslation(namespaces);
-  const { identity, privacy } = useLocal();
-  const focused = useIsFocused();
-  const [addresses, setAddresses] = useState("");
+  const [members, setMembers] = useState<string[]>([]);
   const [admins, setAdmins] = useState<Set<string>>(() => new Set());
-  function edit(value: string) {
-    setAddresses(value);
-    if (admins.size) setAdmins(new Set());
-  }
-  const last = addresses.split(/[\s,]+/u).at(-1) ?? "";
-  const { exactKey, current } = useDirectorySearch(last, focused && !busy);
-  const parsed = resolveAddresses(addresses, identity.publicKey);
-  const suggestions = (
-    exactKey && !parsePublicKey(last) ? [exactKey] : (current?.keys ?? [])
-  )
-    .filter((key) => key !== identity.publicKey && !privacy.isBlocked(key))
-    .slice(0, 5);
+  const eligible = members.filter((key) => !excluded.has(key));
   return (
     <>
-      <GlassInput
-        label={t("messages:marmot.addresses")}
-        value={addresses}
-        onChangeText={edit}
-        editable={!busy}
-        autoCorrect={false}
-        multiline
-        autoCapitalize="none"
+      <GroupPeople
+        members={eligible}
+        change={setMembers}
+        admins={admins}
+        setAdmins={setAdmins}
+        disabled={busy}
+        canGrant={canGrant}
+        excluded={excluded}
       />
-      {suggestions.map((key) => (
-        <GroupInviteeRow
-          key={key}
-          publicKey={key}
-          selected={false}
-          onToggle={() =>
-            edit(
-              addresses.slice(0, addresses.length - last.length) + key + "\n",
-            )
-          }
-        />
-      ))}
-      {canGrant && parsed && (
-        <GroupAdminGrants
-          members={parsed}
-          selected={admins}
-          change={setAdmins}
-          disabled={busy}
-        />
-      )}
       <Action
-        disabled={busy || !parsed?.length}
+        variant="prominent"
+        style={groupSetupStyles.action}
+        disabled={busy || !eligible.length}
         onPress={() =>
-          parsed &&
           invite(
-            parsed,
-            parsed.filter((key) => admins.has(key)),
+            eligible,
+            canGrant ? eligible.filter((key) => admins.has(key)) : [],
           )
         }
       >
@@ -2373,17 +2172,19 @@ const styles = StyleSheet.create({
   groupNavigation: {
     marginHorizontal: space.lg,
     height: 44,
-    marginBottom: -space.lg,
+    marginBottom: space.md,
     zIndex: 1,
   },
-  groupMediaHeader: { paddingHorizontal: space.lg, paddingBottom: space.lg },
-  groupOverview: { gap: space.lg },
+  groupMediaHeader: { paddingBottom: space.lg },
+  groupSections: { paddingHorizontal: space.lg, gap: space.lg },
+  groupOverview: { paddingHorizontal: space.lg, gap: space.lg },
   groupProfileScroll: { flex: 1 },
   groupProfileBody: {
     gap: space.lg,
-    paddingHorizontal: space.lg,
     paddingBottom: space.xxl,
   },
+  profileCover: { height: 76 },
+  overlap: { marginTop: -48 },
   profileHeader: { alignItems: "center", gap: space.xs },
   profileAvatar: {
     alignSelf: "stretch",

@@ -32,6 +32,7 @@ export default function ExcludedLanguages() {
 
   return (
     <Screen
+      keyboardAware
       navigationHeader={<ScreenHeader title={t("translation:excluded")} />}
     >
       <SettingsDescription>{t("translation:excludedHelp")}</SettingsDescription>

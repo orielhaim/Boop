@@ -88,8 +88,8 @@ class MarmotRelayTest {
           kit.listAccounts().any { it.accountIdHex == requested && it.localSigning && !it.signedOut && !it.unlinked }
         },
         signWithMdk = { requested, event -> kit.signNostrEvent(requested, event) },
-        cipherWithMdk = { requested, payload, encrypt ->
-          kit.nostrCipher(requested, requested, payload, encrypt || !payload.contains("?iv="), encrypt)
+        cipherWithMdk = { request ->
+          kit.nostrCipher(request.account, request.peer, request.payload, request.nip44, request.encrypt)
         },
         readBlockList = { requested ->
           kit.subscribeBlockedUsers(requested).use { stream -> moderation(checkNotNull(stream.snapshot())) }

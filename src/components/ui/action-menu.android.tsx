@@ -131,6 +131,7 @@ export function ActionMenu({
         accessibilityLabel={label}
         accessibilityValue={value ? { text: value } : undefined}
         accessibilityState={{ expanded: open === true }}
+        style={({ pressed }) => pressed && { backgroundColor: colors.pressed }}
         onPress={() => setOpen(true)}
       >
         {children}

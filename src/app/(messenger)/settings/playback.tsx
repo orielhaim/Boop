@@ -65,13 +65,16 @@ export default function PlaybackSettings() {
           file.uri,
           file.name,
           file.mimeType ?? undefined,
-          scopedSelection && result.assets.length > 1
-            ? (signal) =>
-                readSelectedSubtitles(result.assets, {
-                  relatedTo: file.name,
-                  signal,
-                })
-            : undefined,
+          {
+            relatedSubtitles:
+              scopedSelection && result.assets.length > 1
+                ? (signal) =>
+                    readSelectedSubtitles(result.assets, {
+                      relatedTo: file.name,
+                      signal,
+                    })
+                : undefined,
+          },
         );
         if (!opened)
           void dialog.show({

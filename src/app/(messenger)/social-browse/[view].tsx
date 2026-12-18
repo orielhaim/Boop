@@ -57,7 +57,7 @@ export default function SocialBrowseRoute() {
 }
 
 function SocialBrowse() {
-  const { view, source, target, reply, title, key, direction } =
+  const { view, source, target, title, key, direction } =
     useLocalSearchParams();
   const focused = useIsFocused();
   const { t } = useTranslation("social");
@@ -65,7 +65,6 @@ function SocialBrowse() {
   const navigation = useSocialNavigation();
   const feed = useMemo(() => routeValue(source, feedSourceSchema), [source]);
   const thread = useMemo(() => routeValue(target, targetSchema), [target]);
-  const replyId = hexId.safeParse(reply);
   const connectionKey = hexId.safeParse(key);
   const connectionDirection = z
     .enum(["following", "followers", "shared"])
@@ -193,7 +192,7 @@ function SocialBrowse() {
     );
   } else if (view === "thread" && thread) {
     heading = t("post.title");
-    body = <SocialFeed thread={thread} reply={replyId.data} active={focused} />;
+    body = <SocialFeed thread={thread} active={focused} />;
   }
   return (
     <Screen scroll={false} navigationHeader={<ScreenHeader title={heading} />}>

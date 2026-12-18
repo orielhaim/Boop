@@ -28,6 +28,8 @@ type FabAction = {
 
 const triggerSize = 56;
 const actionSize = 48;
+// Include the full shadow in Android's composited layer without moving the button.
+const shadowInset = space.xl;
 const noActions: readonly FabAction[] = [];
 
 // Reacticx Morph FAB geometry and stagger, painted as native animated circles.
@@ -38,12 +40,14 @@ export function MorphFab(
     trigger: ReactNode;
     rtl: boolean;
     interactive: boolean;
+    presence: Readonly<SharedValue<number>>;
   } & (
     | { mode: "menu"; actions: readonly FabAction[] }
     | { mode: "action"; onPress: () => void }
   ),
 ) {
-  const { label, closeLabel, trigger, rtl, mode, interactive } = props;
+  const { label, closeLabel, trigger, rtl, mode, interactive, presence } =
+    props;
   const actions = props.mode === "menu" ? props.actions : noActions;
   const { colors, reduceMotion } = useTheme();
   const [openMenu, setOpenMenu] = useState<string | null>(null);
@@ -59,15 +63,16 @@ export function MorphFab(
     spacing: DEFAULT_SPACING,
     itemRadius: radius.round,
     triggerRadius: radius.round,
-    padding: 0,
+    padding: shadowInset,
   });
 
   useEffect(() => {
     const target = open ? 1 : 0;
-    progress.value =
+    progress.set(
       reduceMotion || mode === "action"
         ? target
-        : withSpring(target, open ? MORPH_OPEN_SPRING : MORPH_CLOSE_SPRING);
+        : withSpring(target, open ? MORPH_OPEN_SPRING : MORPH_CLOSE_SPRING),
+    );
   }, [mode, open, progress, reduceMotion]);
 
   useEffect(() => {
@@ -82,8 +87,12 @@ export function MorphFab(
     return () => subscription.remove();
   }, [open]);
 
+  const appearance = useAnimatedStyle(() => ({
+    opacity: presence.get(),
+    transform: [{ scale: reduceMotion ? 1 : 0.7 + 0.3 * presence.get() }],
+  }));
   const triggerIcon = useAnimatedStyle(() => ({
-    transform: [{ rotate: `${mode === "menu" ? 45 * progress.value : 0}deg` }],
+    transform: [{ rotate: `${mode === "menu" ? 45 * progress.get() : 0}deg` }],
   }));
 
   return (
@@ -100,9 +109,23 @@ export function MorphFab(
         pointerEvents="box-none"
         style={[styles.positioner, { direction: rtl ? "rtl" : "ltr" }]}
       >
-        <View
+        <Animated.View
           pointerEvents="box-none"
-          style={[styles.menu, { height: geo.layerH, width: geo.layerW }]}
+          needsOffscreenAlphaCompositing
+          renderToHardwareTextureAndroid
+          style={[
+            styles.menu,
+            {
+              height: geo.layerH,
+              width: geo.layerW,
+              transformOrigin: [
+                triggerSize / 2 - geo.left,
+                triggerSize / 2 - geo.top,
+                0,
+              ],
+            },
+            appearance,
+          ]}
         >
           {actions.map((action, index) => (
             <MorphAction
@@ -137,7 +160,7 @@ export function MorphFab(
           >
             <Animated.View style={triggerIcon}>{trigger}</Animated.View>
           </Pressable>
-        </View>
+        </Animated.View>
       </View>
     </View>
   );
@@ -162,7 +185,7 @@ function MorphAction({
   const slot = geo.slots[index];
   const surface = useAnimatedStyle(() => {
     const t = itemProgress(
-      progress.value,
+      progress.get(),
       index,
       geo.slots.length,
       DEFAULT_STAGGER,
@@ -179,7 +202,7 @@ function MorphAction({
   });
   const contents = useAnimatedStyle(() => {
     const t = itemProgress(
-      progress.value,
+      progress.get(),
       index,
       geo.slots.length,
       DEFAULT_STAGGER,
@@ -234,7 +257,7 @@ function MorphAction({
   );
 }
 
-const styles = StyleSheet.create({
+const styles = StyleSheet.create(({ glass }) => ({
   positioner: {
     ...StyleSheet.absoluteFill,
     alignItems: "flex-end",
@@ -242,16 +265,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.lg,
     paddingBottom: space.sm,
   },
-  menu: { direction: "ltr" },
+  menu: { direction: "ltr", margin: -shadowInset },
   trigger: {
     position: "absolute",
-    bottom: 0,
+    bottom: shadowInset,
     width: triggerSize,
     height: triggerSize,
     borderRadius: radius.round,
     alignItems: "center",
     justifyContent: "center",
-    elevation: 3,
+    boxShadow: glass.shadow,
   },
   action: {
     flex: 1,
@@ -259,4 +282,4 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     borderRadius: radius.round,
   },
-});
+}));

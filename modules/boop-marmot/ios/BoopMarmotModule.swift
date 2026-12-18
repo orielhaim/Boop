@@ -248,6 +248,20 @@ public final class BoopMarmotModule: Module {
         case "anchor":
           guard let target else { throw problem("SocialInvalidArgument") }
           result = ["revision": socialRevisionDocument(try await window.setAnchor(revision: revision, id: target)), "target": NSNull()]
+        case "order_replies":
+          let order: ReplyOrder
+          switch target {
+          case "newest": order = .newest
+          case "popular": order = .popular
+          case "private": order = .private
+          default: throw problem("SocialInvalidArgument")
+          }
+          let next = try await window.orderReplies(revision: revision, order: order)
+          result = ["revision": socialRevisionDocument(next), "target": NSNull()]
+        case "private_older", "private_newer":
+          guard let target else { throw problem("SocialInvalidArgument") }
+          let next = try await window.pagePrivateReplies(revision: revision, id: target, older: command == "private_older")
+          result = ["revision": socialRevisionDocument(next), "target": NSNull()]
         case "reveal":
           guard let target else { throw problem("SocialInvalidArgument") }
           let navigation = try await window.revealReply(revision: revision, eventId: target)
@@ -2495,12 +2509,16 @@ actor Runtime {
   }
 
   func socialCipher(
-    account: String, payload: String, encrypt: Bool, foreground: @Sendable () -> Bool
+    _ request: CipherRequest, foreground: @Sendable () -> Bool
   ) async throws -> String {
-    try await withSocialMdk(account, foreground: foreground) { kit in
-      try await kit.nostrCipher(
-        accountRef: account, peer: account, content: payload, nip44: encrypt || !payload.contains("?iv="), encrypt: encrypt
-      )
+    try await withSocialMdk(request.account, foreground: foreground) { kit in
+      do {
+        return try await kit.nostrCipher(
+          accountRef: request.account, peer: request.peer, content: request.payload, nip44: request.nip44, encrypt: request.encrypt
+        )
+      } catch MarmotKitError.InvalidIdentity {
+        throw HostError.SigningFailed
+      }
     }
   }
 

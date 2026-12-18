@@ -522,9 +522,8 @@ impl Moderation {
         Some(hidden.into_iter().map(|key| key.to_hex()).collect())
     }
 
-    /// Discovery is public and independent of feed policy, so suppress explicit blocks and
-    /// author mutes before ranking candidates into the bounded result window.
-    pub(crate) fn discovery_allowed(&self, author: PublicKey) -> bool {
+    /// Apply explicit author blocks and mutes independently of public feed ranking.
+    pub(crate) fn author_allowed(&self, author: PublicKey) -> bool {
         self.ready()
             && !self
                 .blocks
@@ -973,9 +972,9 @@ mod tests {
             })
             .unwrap();
 
-        assert!(!moderation.discovery_allowed(blocked));
-        assert!(!moderation.discovery_allowed(private_muted));
-        assert!(moderation.discovery_allowed(Keys::generate().public_key()));
+        assert!(!moderation.author_allowed(blocked));
+        assert!(!moderation.author_allowed(private_muted));
+        assert!(moderation.author_allowed(Keys::generate().public_key()));
     }
 
     #[test]

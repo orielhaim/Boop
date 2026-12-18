@@ -30,6 +30,11 @@ export function useSocialSession() {
   return useSyncExternalStore(social.subscribe, social.getState);
 }
 
+export function useSocialPresentation() {
+  const state = useSocialSession();
+  return state.status === "paused" ? state.presentation : state.session;
+}
+
 export function useSocialRelays(): SocialRelayConfig[] {
   const { accountRelays } = useLocal();
   const { eligible } = useSyncExternalStore(
@@ -142,7 +147,9 @@ export function useSocialWindow(
     keepWarm?: boolean;
   },
 ) {
-  const { session, status } = useSocialSession();
+  const state = useSocialSession();
+  const { session, status } = state;
+  const presentation = status === "paused" ? state.presentation : session;
   const { social } = useLocal();
   const [view, setView] = useState<View>();
   const [failed, setFailed] = useState(false);
@@ -152,6 +159,10 @@ export function useSocialWindow(
   const prepared = useRef(new WeakSet<Lease>());
   const recovered = useRef<SocialSessionHandle | undefined>(undefined);
   const latest = useRef<View>(undefined);
+  const preserved = useRef<View>(undefined);
+  useLayoutEffect(() => {
+    preserved.current = view;
+  }, [view]);
   const activityQueue = useRef(Promise.resolve());
   const visible = useRef<string[]>([]);
   const visibleRows = useRef(new Set<string>());
@@ -168,6 +179,13 @@ export function useSocialWindow(
     };
   }, [active, keepWarm]);
   const shouldOpen = active || keepWarm;
+  // Lease lifetime follows native authorization. Painted rows may outlive
+  // the lease, but never their source, lock boundary or account generation.
+  if (
+    view &&
+    (view.lease.session !== presentation || view.lease.source !== source)
+  )
+    setView(undefined);
 
   useEffect(() => {
     if (!session || !shouldOpen || mounted.current) return;
@@ -186,7 +204,6 @@ export function useSocialWindow(
         if (mounted.current === lease) {
           mounted.current = undefined;
           latest.current = undefined;
-          setView(undefined);
         }
         await lease.window?.close().catch(() => {});
       },
@@ -211,7 +228,23 @@ export function useSocialWindow(
           await window.close().catch(() => {});
           return;
         }
-        const next = settleView(lease, window.initial);
+        const prior = preserved.current;
+        const previous =
+          prior?.lease.source === source && prior.lease.session === session
+            ? prior
+            : undefined;
+        let initial = window.initial;
+        const order = previous?.snapshot.info.thread?.order;
+        if (order && order !== initial.info.thread?.order) {
+          await window.command(
+            { kind: "order_replies", target: order },
+            initial.revision,
+          );
+          if (abort.signal.aborted) return;
+          initial = await window.snapshot();
+          if (abort.signal.aborted) return;
+        }
+        const next = settleView(lease, initial, previous);
         let commandRevision = next.snapshot.revision;
         const admitted = () =>
           !abort.signal.aborted &&
@@ -269,10 +302,13 @@ export function useSocialWindow(
   );
 
   const current =
-    view?.lease.session === session && view?.lease.source === source
+    view?.lease.session === presentation && view?.lease.source === source
       ? view
       : undefined;
-  const lease = current?.lease;
+  const lease =
+    current?.lease.session === session && !current.lease.abort.signal.aborted
+      ? current.lease
+      : undefined;
 
   useEffect(() => {
     if (!lease?.window) return;
@@ -402,6 +438,7 @@ export function useSocialWindow(
   );
 
   return {
+    presentation,
     snapshot: current?.snapshot,
     settledSync: current?.settledSync,
     command,

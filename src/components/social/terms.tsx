@@ -1,18 +1,15 @@
 import { type ReactNode, useSyncExternalStore } from "react";
-import { Linking } from "react-native";
+import { ScrollView, View } from "react-native";
+import { StyleSheet } from "react-native-unistyles";
+import { BoopLinkRow } from "@/components/ui/boop-link-row";
+import { useTheme } from "@/theme";
+import { SocialEmptyState } from "./empty-state";
 import { useTranslation } from "react-i18next";
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { useDialog } from "@/components/ui/dialog";
-import { Empty, Screen } from "@/components/ui/kit";
-import {
-  ListGroup,
-  ListRow,
-  SettingsDescription,
-} from "@/components/ui/list-group";
+import { Action, Icon, Screen } from "@/components/ui/kit";
+import { ListGroup, ListRow } from "@/components/ui/list-group";
 import { useLocal } from "@/services/local-context";
-
-export const socialContentPolicyUrl =
-  "https://boop.orielhaim.com/social-policy";
 
 export function useSocialTermsAccepted() {
   const { socialTerms } = useLocal();
@@ -29,32 +26,47 @@ export function SocialTermsGate({
   const { t } = useTranslation("social");
   const { acceptSocialTerms } = useLocal();
   const accepted = useSocialTermsAccepted();
+  const { colors } = useTheme();
   const dialog = useDialog();
   if (accepted) return children;
   return (
     <Screen
-      tab={tab}
+      scroll={false}
+      topInset
       navigationHeader={tab ? undefined : <ScreenHeader title={t("title")} />}
     >
-      <Empty
-        icon="social"
-        title={t("terms.title")}
-        detail={t("terms.detail")}
-      />
-      <SettingsDescription>{t("terms.summary")}</SettingsDescription>
-      <ListGroup>
-        <ListRow
-          title={t("terms.read")}
-          icon="info"
-          onPress={() => {
-            void Linking.openURL(socialContentPolicyUrl).catch(() =>
-              dialog.show({ title: t("terms.openFailed"), tone: "error" }),
-            );
-          }}
+      <ScrollView contentContainerStyle={styles.content}>
+        <SocialEmptyState
+          scene="community"
+          title={t("terms.title")}
+          detail={t("terms.detail")}
         />
-        <ListRow
-          title={t("terms.accept")}
-          icon="check"
+        <ListGroup>
+          <ListRow
+            title={t("terms.respect")}
+            detail={t("terms.summary")}
+            detailLines={0}
+            icon="people"
+          />
+          <ListRow
+            title={t("terms.report")}
+            detail={t("terms.reportHelp")}
+            detailLines={0}
+            icon="report"
+          />
+          <ListRow
+            title={t("terms.public")}
+            detail={t("terms.publicHelp")}
+            detailLines={0}
+            icon="connection"
+          />
+          <BoopLinkRow page="social" />
+        </ListGroup>
+      </ScrollView>
+      <View style={styles.footer}>
+        <Action
+          style={styles.accept}
+          variant="prominent"
           onPress={() => {
             try {
               acceptSocialTerms();
@@ -62,8 +74,30 @@ export function SocialTermsGate({
               void dialog.show({ title: t("terms.saveFailed"), tone: "error" });
             }
           }}
-        />
-      </ListGroup>
+        >
+          {t("terms.accept")}
+          <Icon name="continue" size={20} color={colors.outgoingInk} />
+        </Action>
+      </View>
     </Screen>
   );
 }
+
+const styles = StyleSheet.create(({ space }) => ({
+  content: {
+    width: "100%",
+    maxWidth: 720,
+    alignSelf: "center",
+    paddingHorizontal: space.lg,
+    gap: space.md,
+    paddingBottom: space.md,
+  },
+  footer: {
+    alignSelf: "center",
+    width: "100%",
+    maxWidth: 720,
+    paddingHorizontal: space.lg,
+    paddingVertical: space.sm,
+  },
+  accept: { alignSelf: "stretch" },
+}));

@@ -34,7 +34,7 @@ export function postItemType(post: SocialPost) {
 export const SocialListPostScope = createContext<
   | (Omit<
       SocialPostRowProps,
-      "post" | "visible" | "focused" | "active" | "showReplyReference"
+      "post" | "visible" | "focused" | "active" | "showReplyReference" | "link"
     > & {
       active: boolean;
       onPostVisible?: (id: string, visible: boolean) => void;
@@ -47,8 +47,12 @@ export const SocialListPost = memo(function SocialListPost({
   itemKey,
   post,
   focused,
+  link,
   showReplyReference,
-}: Pick<SocialPostRowProps, "post" | "focused" | "showReplyReference"> & {
+}: Pick<
+  SocialPostRowProps,
+  "post" | "focused" | "showReplyReference" | "link"
+> & {
   itemKey: string;
 }) {
   const scope = useContext(SocialListPostScope);
@@ -72,13 +76,14 @@ export const SocialListPost = memo(function SocialListPost({
 
   return (
     <>
-      {recordReading && post.visibility === "visible" && (
-        <PostReading itemKey={itemKey} id={post.id} visible={visible} />
+      {recordReading && visible && post.visibility === "visible" && (
+        <PostReading itemKey={itemKey} id={post.id} />
       )}
       <SocialPostRow
         {...presentation}
         post={post}
         focused={focused}
+        link={link}
         showReplyReference={showReplyReference}
         active={active}
         visible={visible}
@@ -90,11 +95,9 @@ export const SocialListPost = memo(function SocialListPost({
 const PostReading = memo(function PostReading({
   itemKey,
   id,
-  visible,
 }: {
   itemKey: string;
   id: string;
-  visible: boolean;
 }) {
   const [readableKey, setReadableKey] = useState<string>();
   const latestKey = useRef<string>(undefined);
@@ -111,7 +114,7 @@ const PostReading = memo(function PostReading({
   );
   useSocialPersonalizationDwell(
     { kind: "post", eventId: id },
-    visible && readableKey === itemKey,
+    readableKey === itemKey,
   );
   return null;
 });

@@ -120,7 +120,9 @@ fn validate_payload(
 ) -> Result<PublicEventClass, SocialError> {
     let class = classify(kind)?;
     let latest = crate::time::shift(crate::time::now(), jiff::SignedDuration::from_mins(10));
-    if created_at > crate::time::to_nostr(latest)
+    if (matches!(kind, Kind::TextNote | Kind::Comment)
+        && tags.iter().any(|tag| tag.kind() == "private"))
+        || created_at > crate::time::to_nostr(latest)
         || tags.len()
             > if kind == Kind::ContactList {
                 8192

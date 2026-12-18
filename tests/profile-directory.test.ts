@@ -128,3 +128,37 @@ test("blocking a peer suppresses its in-flight profile and preserves other profi
   expect(directory.profile(first)).toBeUndefined();
   expect(directory.profile(second)?.name).toBe("Visible");
 });
+
+test("verified Social summaries display immediately without overriding saved or blocked profiles", async () => {
+  let blocked = true;
+  const directory = createProfileDirectory(
+    {
+      async read(keys) {
+        return keys.map((key) => row(key, "Local profile"));
+      },
+      async refresh() {},
+    },
+    () => true,
+    (key) => blocked && key === second,
+    () => [],
+  );
+  const author = {
+    key: first,
+    displayName: "First render",
+    about: "From a signed public post",
+  };
+  directory.presentVerified([author]);
+  expect(directory.profile(first)).toBeUndefined();
+  directory.setActive(true);
+  directory.presentVerified([author, { key: second, displayName: "Blocked" }]);
+  expect(directory.profile(first)?.name).toBe("First render");
+  expect(directory.profile(first)?.about).toBe(author.about);
+  expect(directory.profile(second)).toBeUndefined();
+  directory.read([first]);
+  await Bun.sleep(0);
+  directory.presentVerified([author]);
+  expect(directory.profile(first)?.name).toBe("Local profile");
+  blocked = false;
+  expect(directory.profile(second)).toBeUndefined();
+  directory.setActive(false);
+});

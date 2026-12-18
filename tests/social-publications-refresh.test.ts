@@ -15,9 +15,12 @@ function publication(
     event_id: null,
     state,
     cancelled: state === "cancelled",
+    created_at: 100,
+    private_post_id: null,
     local_cache_pending: options.localCachePending ?? false,
     relays: [
       {
+        sender_copy: false,
         url: "wss://relay.example",
         state: relayState,
         attempts: 0,

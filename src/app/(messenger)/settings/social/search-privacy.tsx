@@ -1,15 +1,13 @@
-import { Linking } from "react-native";
 import { useTranslation } from "react-i18next";
 import {
   SocialSettingsScreen,
   useSocialRelaySearch,
   useSocialSettings,
 } from "@/components/settings/social-settings-state";
-import { socialContentPolicyUrl } from "@/components/social/terms";
+import { BoopLinkRow } from "@/components/ui/boop-link-row";
 import { useDialog } from "@/components/ui/dialog";
 import {
   ListGroup,
-  ListRow,
   PreferenceToggle,
   SettingsDescription,
 } from "@/components/ui/list-group";
@@ -49,21 +47,14 @@ export default function SocialSearchPrivacy() {
       <ListGroup title={t("search")}>
         <PreferenceToggle
           title={t("settings.allowRelaySearch")}
+          icon="search"
           value={enabled}
           onChange={(next) => void change(next)}
         />
       </ListGroup>
       <SettingsDescription>{t("settings.relaySearchHelp")}</SettingsDescription>
       <ListGroup title={t("settings.privacy")}>
-        <ListRow
-          title={t("terms.read")}
-          icon="info"
-          onPress={() => {
-            void Linking.openURL(socialContentPolicyUrl).catch(() =>
-              dialog.show({ title: t("terms.openFailed"), tone: "error" }),
-            );
-          }}
-        />
+        <BoopLinkRow page="social" />
       </ListGroup>
       <SettingsDescription>{t("settings.privacyHelp")}</SettingsDescription>
     </SocialSettingsScreen>

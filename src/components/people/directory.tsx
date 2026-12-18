@@ -11,6 +11,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useState,
   useSyncExternalStore,
@@ -21,21 +22,20 @@ import { StyleSheet } from "react-native-unistyles";
 import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CallHistory } from "@/components/calls/call-history";
-import {
-  GlassSheet,
-  GlassSheetContent,
-  GlassSheetTitle,
-} from "@/components/glassyui/glass-sheet";
-import { GlassInput } from "@/components/glassyui/glass-input";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
+import { useTabFabVisibility } from "@/components/navigation/tab-fab-visibility";
+import { useIdentitySheet } from "./identity-sheet";
 import {
   GlassSegmentedControl,
   GlassSegmentedControlItem,
 } from "@/components/glassyui/glass-segmented-control";
 import {
+  Empty,
   Action,
   Icon,
   Ink,
   Row,
+  Search,
   Screen,
   tapFeedback,
 } from "@/components/ui/kit";
@@ -47,13 +47,12 @@ import { useAvatar, useAvatarVisibility } from "@/core/avatars/use-avatar";
 import { IllustratedEmptyState } from "@/components/ui/illustrated-empty-state";
 import { CompactHeader } from "@/components/ui/messenger-ui";
 import { useTabBarClearance } from "@/components/ui/tab-bar-insets";
-import { matchesContact } from "@/core/profiles/contact-search";
-import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
 import {
-  contactByKey,
-  removeContact,
-  updateContactPreferences,
-} from "@/db/queries";
+  availableContacts,
+  matchesContact,
+} from "@/core/profiles/contact-search";
+import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
+import { contactByKey, updateContactPreferences } from "@/db/queries";
 import { useContacts } from "@/db/contacts";
 import { directionFor, namespaces, resolveLanguage } from "@/i18n";
 import {
@@ -66,6 +65,7 @@ import { space, useTheme } from "@/theme";
 import { ContactCardArtwork } from "./contact-card-artwork";
 import { PersonAvatar } from "./person-avatar";
 import { usePublicProfile } from "./use-person";
+import { useContactRemoval } from "./contact-removal";
 
 type PersonItem = {
   contact: SavedContact;
@@ -79,6 +79,8 @@ export function PeopleDirectory() {
   const dockClearance = useTabBarClearance();
   const { t, i18n } = useTranslation(namespaces);
   const { colors } = useTheme();
+  const showIdentitySheet = useIdentitySheet();
+  const setPeopleVisible = useTabFabVisibility()?.setPeopleVisible;
   const favoritesDisplay = useAppPreferences((state) => state.favoritesDisplay);
   const { callsInsidePeople } = useFeatureNavigation();
   const params = useLocalSearchParams<{ section?: string }>();
@@ -95,10 +97,7 @@ export function PeopleDirectory() {
   );
   const [query, setQuery] = useState("");
   const [carouselVisible, setCarouselVisible] = useState(false);
-  const [contactMenu, setContactMenu] = useState<{
-    key: string;
-    kind: "actions" | "confirmRemoval";
-  }>();
+  const [contactMenu, setContactMenu] = useState<string>();
   const [contactActionError, setContactActionError] = useState(false);
   useFocusEffect(useCallback(() => () => setContactMenu(undefined), []));
   useEffect(
@@ -112,17 +111,13 @@ export function PeopleDirectory() {
   const term = useDeferredValue(query.trim().toLowerCase());
   const local = useMemo(
     () =>
-      blocks.status === "ready"
-        ? contacts
-            .filter((row) => !blocks.keys.has(row.publicKey))
-            .sort(
-              (a, b) =>
-                Number(b.favorite) - Number(a.favorite) ||
-                a.name.localeCompare(b.name),
-            )
-        : [],
+      blocks.status === "ready" ? availableContacts(contacts, blocks.keys) : [],
     [blocks, contacts],
   );
+  const hasContacts = local.length > 0;
+  useLayoutEffect(() => {
+    setPeopleVisible?.(hasContacts);
+  }, [hasContacts, setPeopleVisible]);
   const filtered = term
     ? local.filter((row) =>
         matchesContact(row, term, profiles.profile(row.publicKey)),
@@ -132,7 +127,7 @@ export function PeopleDirectory() {
   const savedPeople = term
     ? filtered
     : filtered.filter(({ favorite }) => !favorite);
-  const boringFavorites = favorites.length > 0 && favoritesDisplay === "boring";
+  const listFavorites = favorites.length > 0 && favoritesDisplay === "boring";
   const items: DirectoryItem[] = [
     ...(favorites.length
       ? favoritesDisplay === "cool"
@@ -141,7 +136,7 @@ export function PeopleDirectory() {
       : []),
     ...savedPeople.map((contact, index) => ({
       contact,
-      separated: boringFavorites && index === 0,
+      separated: listFavorites && index === 0,
     })),
   ];
   const { onViewableItemsChanged: onDirectoryViewable, viewabilityConfig } =
@@ -161,7 +156,7 @@ export function PeopleDirectory() {
     [onDirectoryViewable, setCarouselVisible],
   );
   const rtl = directionFor(resolveLanguage(i18n.resolvedLanguage)) === "rtl";
-  const menuContact = local.find((row) => row.publicKey === contactMenu?.key);
+  const menuContact = local.find((row) => row.publicKey === contactMenu);
   const menuName =
     menuContact &&
     (menuContact.name.trim() ||
@@ -175,10 +170,10 @@ export function PeopleDirectory() {
     tapFeedback();
     Keyboard.dismiss();
     setContactActionError(false);
-    setContactMenu({ key, kind: "actions" });
+    setContactMenu(key);
   }
 
-  function applyContactAction(action: "favorite" | "remove" | "message") {
+  function applyContactAction(action: "favorite" | "message") {
     if (!menuContact) return;
     const key = menuContact.publicKey;
     const state = lock.getState();
@@ -197,8 +192,7 @@ export function PeopleDirectory() {
       db.transaction((tx) => {
         const saved = contactByKey(tx, key).get();
         if (!saved) return;
-        if (action === "remove") removeContact(tx, key);
-        else updateContactPreferences(tx, key, { favorite: !saved.favorite });
+        updateContactPreferences(tx, key, { favorite: !saved.favorite });
       });
       setContactMenu(undefined);
     } catch {
@@ -236,18 +230,20 @@ export function PeopleDirectory() {
           accessibilityElementsHidden={showCalls}
           importantForAccessibility={showCalls ? "no-hide-descendants" : "auto"}
         >
-          <View style={styles.search}>
-            <GlassInput
-              accessibilityLabel={t("contacts:search")}
-              compact
-              placeholder={t("contacts:search")}
-              value={query}
-              onChangeText={setQuery}
-              autoCapitalize="none"
-              autoCorrect={false}
-              maxLength={1024}
-            />
-          </View>
+          {(hasContacts || query.length > 0) && (
+            <View style={styles.search}>
+              <Search
+                accessibilityLabel={t("contacts:search")}
+                compact
+                placeholder={t("contacts:search")}
+                value={query}
+                onChangeText={setQuery}
+                autoCapitalize="none"
+                autoCorrect={false}
+                maxLength={1024}
+              />
+            </View>
+          )}
           <Animated.FlatList
             data={items}
             viewabilityConfig={viewabilityConfig}
@@ -295,13 +291,39 @@ export function PeopleDirectory() {
                   layout="person"
                 />
               ) : term ? (
-                <Ink muted>{t("contacts:noResults")}</Ink>
+                <Empty
+                  compact
+                  icon="search"
+                  title={t("contacts:noResults")}
+                  detail={t("contacts:searchHint")}
+                />
               ) : (
                 <IllustratedEmptyState
                   artwork={<ContactCardArtwork />}
                   title={t("contacts:empty")}
                   detail={t("contacts:emptyHint")}
-                />
+                >
+                  <View style={styles.firstActions}>
+                    <Action
+                      variant="prominent"
+                      onPress={() => showIdentitySheet("addContact")}
+                    >
+                      <Icon
+                        name="addPerson"
+                        color={colors.outgoingInk}
+                        size={20}
+                      />
+                      {t("navigation:addContact")}
+                    </Action>
+                    <Action
+                      variant="soft"
+                      onPress={() => showIdentitySheet("scan")}
+                    >
+                      <Icon name="qr" color={colors.text} size={20} />
+                      {t("contacts:scanQr")}
+                    </Action>
+                  </View>
+                </IllustratedEmptyState>
               )
             }
           />
@@ -309,71 +331,66 @@ export function PeopleDirectory() {
         {showCalls && <CallHistory onScroll={onScroll} />}
       </View>
       <GlassSheet
+        title={menuName ?? t("contacts:contactActions")}
         open={menuOpen}
         onOpenChange={(open) => {
           if (!open) setContactMenu(undefined);
         }}
       >
-        <GlassSheetContent>
-          {contactMenu?.kind === "confirmRemoval" ? (
-            <>
-              <GlassSheetTitle>{t("messenger:removePerson")}</GlassSheetTitle>
-              <Action
-                variant="prominent"
-                onPress={() => applyContactAction("remove")}
-              >
-                {t("messenger:removePerson")}
-              </Action>
-              <Action
-                variant="soft"
-                onPress={() => {
-                  setContactActionError(false);
-                  setContactMenu({ key: contactMenu.key, kind: "actions" });
-                }}
-              >
-                {t("common:cancel")}
-              </Action>
-            </>
-          ) : menuContact ? (
-            <>
-              <GlassSheetTitle>{menuName}</GlassSheetTitle>
-              {enabled && (
-                <Row
-                  leading={<Icon name="chat" />}
-                  title={t("contacts:message")}
-                  onPress={() => applyContactAction("message")}
-                />
+        {menuContact ? (
+          <>
+            {enabled && (
+              <Row
+                leading={<Icon name="chat" />}
+                title={t("contacts:message")}
+                onPress={() => applyContactAction("message")}
+              />
+            )}
+            <Row
+              leading={<Icon name="favorite" />}
+              title={t(
+                menuContact.favorite
+                  ? "contacts:removeFavorite"
+                  : "contacts:addFavorite",
               )}
-              <Row
-                leading={<Icon name="favorite" />}
-                title={t(
-                  menuContact.favorite
-                    ? "contacts:removeFavorite"
-                    : "contacts:addFavorite",
-                )}
-                onPress={() => applyContactAction("favorite")}
-              />
-              <Row
-                leading={<Icon name="trash" color={colors.danger} />}
-                title={t("messenger:removePerson")}
-                onPress={() => {
-                  setContactActionError(false);
-                  setContactMenu({
-                    key: menuContact.publicKey,
-                    kind: "confirmRemoval",
-                  });
-                }}
-              />
-            </>
-          ) : null}
-          {contactActionError && (
-            <Ink accessibilityRole="alert" accessibilityLiveRegion="polite">
-              {t("security:privacyWriteFailed")}
-            </Ink>
-          )}
-        </GlassSheetContent>
+              onPress={() => applyContactAction("favorite")}
+            />
+            <RemoveContactRow
+              publicKey={menuContact.publicKey}
+              name={menuName || t("contacts:unnamed")}
+              removed={() => setContactMenu(undefined)}
+            />
+          </>
+        ) : null}
+        {contactActionError && (
+          <Ink accessibilityRole="alert" accessibilityLiveRegion="polite">
+            {t("security:privacyWriteFailed")}
+          </Ink>
+        )}
       </GlassSheet>
     </Screen>
+  );
+}
+
+// Render inside the tray's native window so its confirmation owns Android Back.
+function RemoveContactRow({
+  publicKey,
+  name,
+  removed,
+}: {
+  publicKey: string;
+  name: string;
+  removed: () => void;
+}) {
+  const { t } = useTranslation("messenger");
+  const { colors } = useTheme();
+  const confirm = useContactRemoval();
+  return (
+    <Row
+      leading={<Icon name="trash" color={colors.danger} />}
+      title={t("removePerson")}
+      onPress={() => confirm(publicKey, name, removed)}
+    />
   );
 }
 
@@ -479,9 +496,19 @@ function PersonRow({
           </Ink>
         )
       ) : (
-        <Ink kind="label" numberOfLines={1} style={styles.info}>
-          {name}
-        </Ink>
+        <>
+          <View style={styles.info}>
+            <Ink kind="rowTitle" numberOfLines={1}>
+              {name}
+            </Ink>
+            {contact.name && profile?.name && profile.name !== name && (
+              <Ink kind="caption" numberOfLines={1} muted>
+                {profile.name}
+              </Ink>
+            )}
+          </View>
+          {contact.favorite && <Icon name="favorite" size={17} />}
+        </>
       )}
     </Transition.Boundary>
   );
@@ -522,6 +549,13 @@ const styles = StyleSheet.create({
     gap: space.sm,
   },
   body: { flex: 1 },
+  firstActions: {
+    alignItems: "center",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    gap: space.sm,
+  },
   contacts: { ...StyleSheet.absoluteFill },
   hidden: { opacity: 0 },
   search: { paddingHorizontal: space.lg, paddingBottom: space.sm },

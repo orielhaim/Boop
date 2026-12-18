@@ -8,6 +8,10 @@ use crate::runtime::Operation;
 use crate::storage::PageAdmission;
 use crate::{SocialError, SocialSession};
 
+// Bound the number of live commit subscriptions and release the account
+// ingestion lock between groups so foreground requests and cache resets can run.
+pub(crate) const COMMIT_BATCH: usize = 16;
+
 enum Write {
     Committed(Event),
     Pending(SubscriptionStream),
@@ -28,31 +32,41 @@ impl SocialSession {
         relay: Option<&str>,
         operation: &Operation,
     ) -> Result<(Event, bool), SocialError> {
-        self.commit(event, relay, None, operation).await
+        let _ingest = operation
+            .wait(async { Ok(self.ingestion.lock().await) })
+            .await?;
+        self.commit(&event, relay, None, operation).await
     }
 
-    pub(crate) async fn commit_history(
+    pub(crate) async fn commit_batch(
         &self,
-        event: Event,
+        events: &[Event],
         relay: &str,
-        page: Option<&PageAdmission>,
-        epoch: u64,
+        history: Option<(u64, Option<&PageAdmission>)>,
         operation: &Operation,
-    ) -> Result<(Event, bool), SocialError> {
-        self.commit(event, Some(relay), Some((epoch, page)), operation)
-            .await
+    ) -> Result<Vec<(Event, bool)>, SocialError> {
+        debug_assert!(events.len() <= COMMIT_BATCH);
+        let _ingest = operation
+            .wait(async { Ok(self.ingestion.lock().await) })
+            .await?;
+        // Relay reads already deduplicate by ID. Let NostrDB ingest several
+        // verified events together, preserving the independent commit and relay
+        // provenance checks, input order, and one cancellation boundary.
+        futures::future::try_join_all(
+            events
+                .iter()
+                .map(|event| self.commit(event, Some(relay), history, operation)),
+        )
+        .await
     }
 
     async fn commit(
         &self,
-        event: Event,
+        event: &Event,
         relay: Option<&str>,
         history: Option<(u64, Option<&PageAdmission>)>,
         operation: &Operation,
     ) -> Result<(Event, bool), SocialError> {
-        let _ingest = operation
-            .wait(async { Ok(self.ingestion.lock().await) })
-            .await?;
         let id = event.id;
         let write = self
             .with_store(operation, |store| {
@@ -61,7 +75,7 @@ impl SocialSession {
                 }
                 // Identity and withdrawal evidence must survive a cache reset before
                 // the asynchronous writer confirms a commit.
-                if store.retain_identity_event(&event)? {
+                if store.retain_identity_event(event)? {
                     if matches!(event.kind, Kind::MuteList | Kind::EventDeletion) {
                         store.moderation.invalidate_mutes();
                         store.notify_moderation();
@@ -79,7 +93,7 @@ impl SocialSession {
                     return Ok(Write::Committed(observed));
                 }
                 store.collect_view_commits();
-                store.enqueue_event(&event, relay, history.and_then(|(_, page)| page))?;
+                store.enqueue_event(event, relay, history.and_then(|(_, page)| page))?;
                 Ok(Write::Pending(stream))
             })
             .await?;
@@ -122,7 +136,7 @@ impl SocialSession {
                     if public.seen_on_relay(id, relay)? {
                         return Ok(false);
                     }
-                    public.enqueue_from(&event, Some(relay))?;
+                    public.enqueue_from(event, Some(relay))?;
                     Ok(true)
                 })
                 .await?;

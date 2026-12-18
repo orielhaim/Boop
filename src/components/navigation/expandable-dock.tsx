@@ -94,6 +94,7 @@ type DockProps = Omit<TabListProps, "asChild" | "children"> & {
   socialChild?: ReactNode;
   items: readonly DockItem[];
   socialActive?: boolean;
+  socialPresence: Readonly<Pick<SharedValue<number>, "get">>;
   primaryLabel: string;
   socialItem?: DockItem;
   socialPlacement?: DockSectionPlacement;
@@ -119,6 +120,7 @@ export function ExpandableDock({
   style,
   items,
   socialActive,
+  socialPresence,
   socialItem,
   socialPlacement = "after",
   bottomOffset,
@@ -215,7 +217,8 @@ export function ExpandableDock({
   useAnimatedReaction(
     () =>
       socialEnabled &&
-      (motion.pageIntent.get() ?? motion.committedRoute.get()) === "social",
+      (motion.pageIntent.get()?.name ?? motion.committedRoute.get()) ===
+        "social",
     (selected, previous) => {
       if (selected === previous) return;
       const target = Number(selected);
@@ -229,7 +232,8 @@ export function ExpandableDock({
       const covered = settingsCovered.get();
       if (!covered && motion.profileOpen.get())
         return { to: "profile", covered };
-      const route = motion.pageIntent.get() ?? motion.committedRoute.get();
+      const route =
+        motion.pageIntent.get()?.name ?? motion.committedRoute.get();
       const to =
         socialEnabled && (route ? route === "social" : socialIsActive)
           ? "social"
@@ -273,7 +277,7 @@ export function ExpandableDock({
       if (index < 0) return;
       motion.selectedName.set(name);
       motion.selectedIndex.set(index);
-      const intent = motion.pageIntent.get();
+      const intent = motion.pageIntent.get()?.name;
       if (!motion.dragging.get() && (!intent || intent === route))
         animateDockSelection(motion, index, reduceMotion);
     },
@@ -363,9 +367,11 @@ export function ExpandableDock({
         : isolated
       ).push(shape);
     });
+    const coatingProgress =
+      androidDock && socialEnabled ? socialPresence.get() : 0;
     return {
-      isolated: { shapes: isolated, light },
-      merging: { shapes: merging, mergeSmoothness, light },
+      isolated: { shapes: isolated, light, coatingProgress },
+      merging: { shapes: merging, mergeSmoothness, light, coatingProgress },
     };
   });
   const isolatedGlass = useDerivedValue(() => glass.get().isolated);
@@ -501,14 +507,12 @@ export function ExpandableDock({
           >
             <GlassRenderer
               preset="dock"
-              overSocial={socialIsActive}
               scene={isolatedGlass}
               shapeCount={socialEnabled ? 3 : 2}
               style={styles.glass}
             />
             <GlassRenderer
               preset="dock"
-              overSocial={socialIsActive}
               scene={mergingGlass}
               shapeCount={2}
               style={styles.glass}

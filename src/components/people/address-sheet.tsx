@@ -1,109 +1,163 @@
 import * as Clipboard from "expo-clipboard";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Share, View } from "react-native";
+import { Platform, Share, useWindowDimensions, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { AnimatedQRCode } from "react-native-animated-codes";
-import { GlassSheetTitle } from "@/components/glassyui/glass-sheet";
-import { Ink } from "@/components/ui/kit";
-import { CompactAction } from "@/components/ui/messenger-ui";
+import { Action, Icon, IconButton, Ink } from "@/components/ui/kit";
 import { namespaces } from "@/i18n";
-import { space } from "@/theme";
+import { useTheme } from "@/theme";
+import { ProfileBannerArtwork } from "./profile-banner-artwork";
 
 export function AddressSheetContent({
   address,
   showQr,
-  hideAddress = false,
   onShowQr,
-  title,
   details,
 }: {
   address: string;
   showQr: boolean;
-  hideAddress?: boolean;
   onShowQr?: () => void;
-  title?: string;
   details?: ReactNode;
 }) {
   const { t } = useTranslation(namespaces);
-  const [copied, setCopied] = useState<boolean>();
+  const { colors, reduceMotion } = useTheme();
+  const [notice, setNotice] = useState<"copied" | "copyError" | "shareError">();
+  const { width, height } = useWindowDimensions();
+  const codeSize = Math.round(
+    Math.min(232, Math.max(144, width - 124), Math.max(144, height * 0.35)),
+  );
   const uri = `nostr:${address}`;
+
+  useEffect(() => {
+    if (notice !== "copied") return;
+    const clear = setTimeout(() => setNotice(undefined), 2400);
+    return () => clearTimeout(clear);
+  }, [notice]);
 
   async function copy() {
     try {
-      setCopied(await Clipboard.setStringAsync(address));
+      setNotice(
+        (await Clipboard.setStringAsync(address)) ? "copied" : "copyError",
+      );
     } catch {
-      setCopied(false);
+      setNotice("copyError");
     }
   }
 
   return (
-    <>
-      <GlassSheetTitle>{title ?? t("common:address")}</GlassSheetTitle>
-      <View style={styles.body}>
-        {details}
-        {!hideAddress && (
-          <Ink selectable kind="caption" style={styles.address}>
-            {address}
-          </Ink>
-        )}
-        {showQr && (
-          <AnimatedQRCode
-            value={uri}
-            size={208}
-            quietZone={4}
-            borderRadius={12}
-            animation="ripple"
-            dotTransition="grow"
-            delay={0}
-            duration={750}
-            style={styles.qr}
-            accessibilityLabel={t("settings:addressQr")}
-          />
-        )}
-        <View style={styles.actions}>
-          <CompactAction
-            icon="copy"
-            iconOnly
-            label={t("settings:copyAddress")}
-            onPress={() => void copy()}
-          />
-          <CompactAction
-            icon="forward"
-            iconOnly
-            label={t("messenger:share")}
-            onPress={() => {
-              void Share.share({ message: uri }).catch(() => undefined);
-            }}
-          />
-          {!showQr && onShowQr && (
-            <CompactAction
-              icon="qr"
-              iconOnly
-              label={t("security:showIdentityQr")}
-              onPress={onShowQr}
+    <View style={styles.body}>
+      {details}
+      {showQr && (
+        <View style={styles.panel}>
+          <ProfileBannerArtwork identityKey={address} />
+          <View style={styles.paper}>
+            <AnimatedQRCode
+              value={uri}
+              size={codeSize}
+              quietZone={4}
+              borderRadius={12}
+              animation={reduceMotion ? "none" : "ripple"}
+              dotTransition="grow"
+              delay={0}
+              duration={460}
+              color="#151C43"
+              backgroundColor="#FFFFFF"
+              accessibilityLabel={t("settings:addressQr")}
             />
-          )}
+          </View>
         </View>
-        {copied !== undefined && (
-          <Ink kind="caption" accessibilityLiveRegion="polite">
-            {t(copied ? "settings:addressCopied" : "settings:copyAddressError")}
-          </Ink>
+      )}
+      <Ink
+        selectable
+        kind="caption"
+        textBreakStrategy="balanced"
+        style={[styles.address, showQr && styles.center]}
+      >
+        {address}
+      </Ink>
+      <View style={styles.actions}>
+        <Action
+          variant="prominent"
+          accessibilityLiveRegion="polite"
+          onPress={() => void copy()}
+          style={styles.copy}
+        >
+          <Icon
+            name={notice === "copied" ? "check" : "copy"}
+            size={19}
+            color={colors.outgoingInk}
+          />
+          {t(
+            notice === "copied"
+              ? "settings:addressCopied"
+              : "settings:copyAddress",
+          )}
+        </Action>
+        {!showQr && onShowQr && (
+          <IconButton
+            icon="qr"
+            label={t("settings:addressQr")}
+            onPress={onShowQr}
+            style={styles.share}
+          />
         )}
+        <IconButton
+          icon="share"
+          label={t("settings:shareAddress")}
+          onPress={() => {
+            setNotice(undefined);
+            void Share.share({ message: uri }).catch(() =>
+              setNotice("shareError"),
+            );
+          }}
+          style={styles.share}
+        />
       </View>
-    </>
+      {notice && notice !== "copied" && (
+        <Ink
+          kind="caption"
+          style={styles.notice}
+          accessibilityLiveRegion="polite"
+        >
+          {t(
+            notice === "copyError"
+              ? "settings:copyAddressError"
+              : "common:dialogActionFailed",
+          )}
+        </Ink>
+      )}
+    </View>
   );
 }
 
-const styles = StyleSheet.create({
+const styles = StyleSheet.create(({ space, radius, glass }) => ({
   body: { gap: space.md, padding: space.md },
-  address: { writingDirection: "ltr", textAlign: "left" },
-  qr: { alignSelf: "center" },
+  address: {
+    writingDirection: "ltr",
+    textAlign: "left",
+    fontFamily: Platform.select({ android: "monospace", ios: "Menlo" }),
+  },
+  center: { textAlign: "center", maxWidth: 274, alignSelf: "center" },
+  panel: {
+    borderRadius: radius.card,
+    overflow: "hidden",
+    alignItems: "center",
+    paddingVertical: space.xl,
+  },
+  paper: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: radius.group,
+    padding: space.sm,
+    boxShadow: glass.shadow,
+  },
+  copy: { flex: 1, alignSelf: "center" },
   actions: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    flexWrap: "wrap",
     gap: space.sm,
   },
-});
+  share: { width: 48, height: 48 },
+  notice: { alignSelf: "center", textAlign: "center" },
+}));

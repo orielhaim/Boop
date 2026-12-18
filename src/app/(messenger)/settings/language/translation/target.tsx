@@ -32,7 +32,10 @@ export default function TranslationTarget() {
     .sort((a, b) => a.name.localeCompare(b.name, i18n.resolvedLanguage));
   const selected = catalog?.find(({ code }) => code === preferences.target);
   return (
-    <Screen navigationHeader={<ScreenHeader title={t("translation:target")} />}>
+    <Screen
+      keyboardAware
+      navigationHeader={<ScreenHeader title={t("translation:target")} />}
+    >
       {selected && !query && (
         <GlassPanel variant="card" style={{ gap: space.xs }}>
           <Ink kind="caption" muted>

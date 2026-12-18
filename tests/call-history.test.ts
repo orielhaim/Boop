@@ -1,7 +1,10 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { drizzle } from "drizzle-orm/bun-sqlite";
-import { recentCallDestination } from "../src/core/calling/history";
+import {
+  callHistoryRows,
+  recentCallDestination,
+} from "../src/core/calling/history";
 import { createCallHistory } from "../src/db/call-history";
 import { saveCallRecord } from "../src/db/queries";
 import * as schema from "../src/db/schema";
@@ -83,4 +86,23 @@ test("recents and profile headers have populated first snapshots, indexed lookup
   history.retire();
   sqlite.close();
   expect(history.snapshot()).toEqual([]);
+});
+
+test("call sections respect local midnight, retain row identity, and regroup filtered history", () => {
+  const calls = [
+    new Date(2026, 4, 2, 12),
+    new Date(2026, 4, 2, 0, 0),
+    new Date(2026, 4, 1, 23, 59),
+  ].map((time) => ({ startedAt: time.getTime() }));
+  const rows = callHistoryRows(calls);
+  expect(rows[0].entry).toBe(calls[0]);
+  expect(rows.map(({ first, last }) => [first, last])).toEqual([
+    [true, false],
+    [false, true],
+    [true, true],
+  ]);
+  expect(
+    callHistoryRows(calls.slice(1)).every(({ first, last }) => first && last),
+  ).toBeTrue();
+  expect(callHistoryRows([])).toEqual([]);
 });

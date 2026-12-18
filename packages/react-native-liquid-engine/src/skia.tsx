@@ -136,6 +136,7 @@ function uniformsFor(
     usesShapeMaterials: Number(usesShapeMaterials),
     shapeMaterials: mats,
     fallback,
+    coatingProgress: frame.coatingProgress ?? 0,
     refractContent: 0,
     lightA: [packed[1], packed[2], clamp(packed[3], 0, 2)],
     lightB: [packed[4], packed[5], clamp(packed[6], 0, 2)],

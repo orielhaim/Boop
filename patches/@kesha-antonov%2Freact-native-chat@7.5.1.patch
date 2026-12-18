@@ -1,0 +1,94 @@
+diff --git a/lib/Chat/Chat.js b/lib/Chat/Chat.js
+index 3f6140e..0f49392 100644
+--- a/lib/Chat/Chat.js
++++ b/lib/Chat/Chat.js
+@@ -141,6 +141,13 @@ export function Chat(props) {
+     startEdit,
+     stopEdit
+   } = composer;
++  useEffect(() => {
++    if (props.isConversationActive === false) {
++      composerPanels.close();
++      selectionStore.clear();
++      stopEdit();
++    }
++  }, [props.isConversationActive, composerPanels, selectionStore, stopEdit]);
+   let t10;
+   if ($[17] !== mediaController || $[18] !== messagesContainerRef || $[19] !== messagesRef) {
+     t10 = {
+diff --git a/lib/Chat/ChatSafeAreaProvider.js b/lib/Chat/ChatSafeAreaProvider.js
+index 5a68a27..9d44dc0 100644
+--- a/lib/Chat/ChatSafeAreaProvider.js
++++ b/lib/Chat/ChatSafeAreaProvider.js
+@@ -16,8 +16,9 @@ const ZERO_INSETS = {
+  */
+ export const insetsForFrame = (frame, window, windowInsets) => ({
+   ...ZERO_INSETS,
+-  top: Math.max(0, windowInsets.top - frame.y),
+-  bottom: Math.max(0, windowInsets.bottom - (window.height - (frame.y + frame.height)))
++  // Preloaded scenes can be translated outside the window. Translation is not an inset.
++  top: Math.max(0, windowInsets.top - Math.max(0, frame.y)),
++  bottom: Math.max(0, windowInsets.bottom - Math.max(0, window.height - (frame.y + frame.height)))
+ });
+ 
+ /**
+diff --git a/lib/Chat/types.d.ts b/lib/Chat/types.d.ts
+index 9794eb2..9632916 100644
+--- a/lib/Chat/types.d.ts
++++ b/lib/Chat/types.d.ts
+@@ -49,6 +49,8 @@ export interface ChatProps<TMessage extends IMessage> extends Partial<Omit<Messa
+     highlightTextStyle?: StyleProp<TextStyle>;
+     /** A handle for moving to a message from outside the chat; see `ChatHandle`. */
+     chatRef?: React.Ref<ChatHandle | null>;
++    /** Release transient interactions while retaining the message list and draft. */
++    isConversationActive?: boolean;
+     textInputRef?: RefObject<React.ComponentRef<typeof TextInput> | null>;
+     /**
+      * Show the sender's name on the first message of each run of incoming messages.
+diff --git a/lib/InputToolbar/index.js b/lib/InputToolbar/index.js
+index 957714f..6a3c10d 100644
+--- a/lib/InputToolbar/index.js
++++ b/lib/InputToolbar/index.js
+@@ -150,7 +150,8 @@ export function InputToolbar(props) {
+     t10 = $[27];
+   }
+   const hasText = !!t10;
+-  const attachStyle = useAttachStyle(hasText);
++  const hideAttachment = hasText && !props.isAttachButtonAlwaysVisible;
++  const attachStyle = useAttachStyle(hideAttachment);
+   let t11;
+   if ($[28] !== hasText || $[29] !== props) {
+     t11 = resolveRecordingOptions(props, hasText);
+@@ -349,8 +350,8 @@ export function InputToolbar(props) {
+     t20 = $[78];
+   }
+   let t21;
+-  if ($[79] !== actionsFragment || $[80] !== attachStyle || $[81] !== canTakeAway || $[82] !== cancelRecording || $[83] !== composerFragment || $[84] !== emojiFragment || $[85] !== hasHadTake || $[86] !== hasText || $[87] !== isCancelLingering || $[88] !== isPreviewing || $[89] !== isRecordingActive || $[90] !== isVideoTake || $[91] !== meter || $[92] !== recording || $[93] !== returning || $[94] !== take.slideDistance || $[95] !== take.slideProgress || $[96] !== take.trimVoicePreview || $[97] !== videoFragment || $[98] !== videoPreview || $[99] !== videoSession || $[100] !== voicePreview) {
+-    t21 = isPreviewing ? <TakePreviewBar voicePreview={voicePreview} videoPreview={videoPreview} onDelete={cancelRecording} onTrimVoice={take.trimVoicePreview} /> : isRecordingActive || isCancelLingering ? <RecordingBar elapsed={meter.elapsed} isLocked={isRecordingActive && recording.locked} isBlinking={!isVideoTake || videoSession.isCapturing} isCancelled={!isRecordingActive} slideProgress={take.slideProgress} slideDistance={take.slideDistance} onCancel={cancelRecording} /> : <FieldGroup emojiFragment={emojiFragment} composerFragment={composerFragment} actionsFragment={actionsFragment} videoFragment={videoFragment} attachStyle={attachStyle} hasText={hasText} hasHadTake={hasHadTake} canTakeAway={canTakeAway} returning={returning} />;
++  if ($[79] !== actionsFragment || $[80] !== attachStyle || $[81] !== canTakeAway || $[82] !== cancelRecording || $[83] !== composerFragment || $[84] !== emojiFragment || $[85] !== hasHadTake || $[86] !== hideAttachment || $[87] !== isCancelLingering || $[88] !== isPreviewing || $[89] !== isRecordingActive || $[90] !== isVideoTake || $[91] !== meter || $[92] !== recording || $[93] !== returning || $[94] !== take.slideDistance || $[95] !== take.slideProgress || $[96] !== take.trimVoicePreview || $[97] !== videoFragment || $[98] !== videoPreview || $[99] !== videoSession || $[100] !== voicePreview) {
++    t21 = isPreviewing ? <TakePreviewBar voicePreview={voicePreview} videoPreview={videoPreview} onDelete={cancelRecording} onTrimVoice={take.trimVoicePreview} /> : isRecordingActive || isCancelLingering ? <RecordingBar elapsed={meter.elapsed} isLocked={isRecordingActive && recording.locked} isBlinking={!isVideoTake || videoSession.isCapturing} isCancelled={!isRecordingActive} slideProgress={take.slideProgress} slideDistance={take.slideDistance} onCancel={cancelRecording} /> : <FieldGroup emojiFragment={emojiFragment} composerFragment={composerFragment} actionsFragment={actionsFragment} videoFragment={videoFragment} attachStyle={attachStyle} hasText={hideAttachment} hasHadTake={hasHadTake} canTakeAway={canTakeAway} returning={returning} />;
+     $[79] = actionsFragment;
+     $[80] = attachStyle;
+     $[81] = canTakeAway;
+@@ -358,7 +359,7 @@ export function InputToolbar(props) {
+     $[83] = composerFragment;
+     $[84] = emojiFragment;
+     $[85] = hasHadTake;
+-    $[86] = hasText;
++    $[86] = hideAttachment;
+     $[87] = isCancelLingering;
+     $[88] = isPreviewing;
+     $[89] = isRecordingActive;
+diff --git a/lib/InputToolbar/types.d.ts b/lib/InputToolbar/types.d.ts
+index c3bc9ae..c870c9d 100644
+--- a/lib/InputToolbar/types.d.ts
++++ b/lib/InputToolbar/types.d.ts
+@@ -74,6 +74,8 @@ export interface InputToolbarProps<TMessage extends IMessage> {
+      * and `renderActions` take precedence.
+      */
+     attachments?: boolean | AttachmentsProps<TMessage>;
++    /** Keep the attachment action available when the draft can become a caption. */
++    isAttachButtonAlwaysVisible?: boolean;
+     /**
+      * Whether the composer accepts multiple lines. `true` (default) keeps the
+      * return key inserting a newline; `false` turns it into Send.

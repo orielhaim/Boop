@@ -12,7 +12,11 @@ import { GlassBackIcon } from "@/components/ui/back-button";
 import type { ChatPresentation } from "@/core/marmot/chat-preferences";
 import { directionFor, resolveLanguage } from "@/i18n";
 import { dark, light, space, type, useTheme } from "@/theme";
-import { avatarGradients, themes } from "@/theme/tokens";
+import {
+  avatarGradients,
+  themes,
+  type ConversationMaterial,
+} from "@/theme/tokens";
 
 const appearance: ChatAppearanceName = "soft";
 const avatar = {
@@ -85,12 +89,14 @@ export function messagePresentation({ textSize, rounding }: ChatPresentation) {
 function chatTheme(
   colors: typeof light,
   detail?: {
-    material: (typeof conversationMaterials)["light"];
+    material: ConversationMaterial;
     presentation: ChatPresentation;
   },
 ): PartialChatTheme {
   const material = detail?.material;
   const message = detail && messagePresentation(detail.presentation);
+  const accent = material?.accent ?? colors.accent;
+  const selected = material?.selected ?? colors.selected;
   return {
     avatar,
     colors: {
@@ -102,7 +108,9 @@ function chatTheme(
       incomingMeta: colors.muted,
       outgoingBubble: material?.outgoing[0] ?? colors.outgoing,
       outgoingText: colors.outgoingInk,
-      outgoingMeta: "#E5EBFF",
+      outgoingMeta: colors.outgoingMeta,
+      ticksSent: colors.outgoingMeta,
+      ticksRead: colors.outgoingInk,
       outgoingVoiceFill: colors.outgoingInk,
       outgoingVoiceTrack: "#FFFFFF80",
       inputBarBackground: material ? "transparent" : colors.background,
@@ -110,26 +118,26 @@ function chatTheme(
       inputFieldBorder: material?.rim ?? colors.line,
       inputText: colors.text,
       placeholder: colors.muted,
-      composerIcon: colors.accent,
-      inputCursor: colors.accent,
-      selectionBackground: colors.selected,
+      composerIcon: accent,
+      inputCursor: accent,
+      selectionBackground: selected,
       surface: colors.raised,
       separator: colors.line,
       error: colors.danger,
-      incomingLink: colors.accent,
+      incomingLink: accent,
       outgoingLink: "#FFFFFF",
-      incomingReplyLine: colors.accent,
-      incomingReplyName: colors.accent,
+      incomingReplyLine: accent,
+      incomingReplyName: accent,
       outgoingReplyLine: "#E5EBFF",
       outgoingReplyName: "#FFFFFF",
-      dayPillBackground: colors.selected,
+      dayPillBackground: selected,
       dayPillText: colors.text,
-      unreadSeparatorBackground: colors.selected,
-      unreadSeparatorText: colors.accent,
-      unreadSeparatorArrow: colors.accent,
+      unreadSeparatorBackground: selected,
+      unreadSeparatorText: accent,
+      unreadSeparatorArrow: accent,
       scrollToBottomBackground: colors.raised,
-      scrollToBottomIcon: colors.accent,
-      scrollToBottomBadge: colors.outgoing,
+      scrollToBottomIcon: accent,
+      scrollToBottomBadge: material?.outgoing[0] ?? colors.outgoing,
       scrollToBottomBadgeText: colors.outgoingInk,
     },
     chatList: {
@@ -162,13 +170,13 @@ function chatTheme(
       icon: colors.muted,
       pressed: colors.selected,
       destructive: colors.danger,
-      reactionSelected: colors.selected,
+      reactionSelected: selected,
     },
     emojiKeyboard: {
       background: colors.raised,
-      tabIndicator: colors.selected,
+      tabIndicator: selected,
       icon: colors.muted,
-      iconSelected: colors.accent,
+      iconSelected: accent,
       sectionTitle: colors.text,
       searchBackground: colors.recessed,
       searchText: colors.text,
@@ -179,7 +187,8 @@ function chatTheme(
       outgoingGradient: material?.outgoing ?? null,
       outgoingGradientMode: "bubble",
       hasTail: false,
-      isTimeInline: false,
+      isTimeInline: true,
+      bigEmojiMaxCount: 3,
     },
     typography: {
       message: message?.text ?? type.message,
@@ -222,11 +231,11 @@ export function useChatAppearance(presentation?: ChatPresentation) {
       presentation
         ? {
             theme: chatTheme(light, {
-              material: conversationMaterials.light,
+              material: conversationMaterials.light[presentation.palette],
               presentation,
             }),
             darkTheme: chatTheme(dark, {
-              material: conversationMaterials.dark,
+              material: conversationMaterials.dark[presentation.palette],
               presentation,
             }),
           }

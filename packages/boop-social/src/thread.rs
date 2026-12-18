@@ -4,13 +4,13 @@ use std::ops::ControlFlow;
 use nostr::prelude::{Event, EventId, Filter, Kind, MatchEventOptions, Timestamp};
 
 use crate::SocialError;
-use crate::feed::Key;
 use crate::presentation::{
     ContentTarget, MAX_TAG_INDEX_BYTES, PostView, ReadView, Reference, Target, post_kind,
     reference_filters, reply_references, repost_reference, resolution_filters,
 };
 use crate::runtime::Operation;
 use crate::storage::{event_from_note, native_filter, public_error};
+use std::cmp::Reverse;
 
 const ANCESTOR_LIMIT: usize = 16;
 const MAX_REPLIES: usize = 120;
@@ -27,14 +27,26 @@ pub struct ThreadView {
     pub context: ThreadContext,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyOrder {
+    #[default]
+    Newest,
+    Popular,
+    Private,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize)]
 pub struct ThreadContext {
+    pub order: ReplyOrder,
     pub focus: ContentTarget,
     pub focus_id: Option<String>,
     pub root: ContentTarget,
     pub root_id: Option<String>,
     pub ancestors: Vec<String>,
     pub replies: Vec<ThreadReply>,
+    pub outgoing_replies: Vec<crate::publication::OutgoingReply>,
+    pub private_replies: Vec<crate::PrivateReply>,
     /// A reference is missing or does not agree with the reconstructed ancestry.
     pub incomplete: bool,
     /// Known ancestry or replies extend beyond the current projection.
@@ -80,6 +92,7 @@ enum PageDirection {
 
 #[derive(Clone, Default)]
 pub(crate) struct ThreadLayout {
+    pub(crate) order: ReplyOrder,
     start: Option<EventId>,
     anchor: Option<EventId>,
     count: usize,
@@ -91,6 +104,7 @@ pub(crate) struct ThreadLayout {
     context: Option<ThreadContext>,
     supplemental: Vec<EventId>,
     pending: PendingReplies,
+    pub(crate) private_cursors: BTreeMap<String, crate::private_replies::Cursor>,
 }
 
 #[derive(Clone, Default)]
@@ -176,9 +190,17 @@ pub(crate) fn project(
         .chain(focus_event.iter())
         .map(|event| event.id)
         .collect::<HashSet<_>>();
-    let mut walk = Traversal::new(view, operation, &path.root, root);
+    // Validate NIP-10/NIP-22 roots against the entire conversation, but only
+    // traverse the branch opened by the user. Ancestors are fixed context.
+    let branch = path
+        .events
+        .first()
+        .filter(|event| Some(event.id) != path.root_id && reply_references(event).parent.is_some());
+    let mut walk = Traversal::new(view, operation, &path.root, root, branch, layout.order);
     let revealing = matches!(command, Some(ThreadCommand::Reveal(_)));
-    let pending_ids = if matches!(&command, Some(ThreadCommand::Reveal(Some(_)))) {
+    let mut pending_ids = if layout.order == ReplyOrder::Private
+        || matches!(&command, Some(ThreadCommand::Reveal(Some(_))))
+    {
         Vec::new()
     } else {
         walk.pending_replies(&mut layout.pending, revealing)?
@@ -189,7 +211,9 @@ pub(crate) fn project(
         _ => None,
     };
     let passive = command.is_none();
-    let frozen_context = (!revealing).then(|| layout.context.clone()).flatten();
+    let frozen_context = (!revealing && layout.order != ReplyOrder::Private)
+        .then(|| layout.context.clone())
+        .flatten();
     let navigation_target = navigation_id.map(|id| id.to_hex());
     let supplemental = if let Some(id) = navigation_id {
         let target = Target::Event(id);
@@ -224,7 +248,11 @@ pub(crate) fn project(
         || matches!(command, Some(ThreadCommand::Next | ThreadCommand::Previous));
     let previously_retained: HashSet<_> =
         layout.retained.iter().map(|position| position.id).collect();
-    let page = walk.page(layout, command, page, &fixed, navigation_id, reply_limit)?;
+    let page = if layout.order == ReplyOrder::Private {
+        walk.private_page(layout, command, page, &fixed, reply_limit)?
+    } else {
+        walk.page(layout, command, page, &fixed, navigation_id, reply_limit)?
+    };
     let pagination_completed = was_waiting_for_page
         && layout.pending_page.is_none()
         && page
@@ -320,6 +348,51 @@ pub(crate) fn project(
             posts.push(event.clone());
         }
     }
+    // Merge our own newly indexed replies into this window without accepting
+    // anyone else's pending arrivals or moving the reader's scroll anchor.
+    let mut merged = false;
+    if !revealing && !pending_ids.is_empty() {
+        let local = crate::publication::states_for_events(view.private, &pending_ids)?;
+        for &id in pending_ids.iter().rev() {
+            if !local.contains_key(&id) || retained.contains(&id) {
+                continue;
+            }
+            let event = walk.event(id)?;
+            if event.pubkey != view.viewer {
+                continue;
+            }
+            let Some(parent) = reply_references(&event).parent else {
+                continue;
+            };
+            let Some(parent_event) = posts.iter().find(|post| parent.target.matches(post)) else {
+                continue;
+            };
+            let (index, depth) = if Some(parent_event.id) == focus_id {
+                (0, 1)
+            } else if let Some(index) = replies
+                .iter()
+                .position(|row| row.post_id == parent_event.id.to_hex())
+            {
+                (index + 1, replies[index].depth.saturating_add(1))
+            } else {
+                continue;
+            };
+            retained.insert(id);
+            child_targets.extend(Target::aliases(&event));
+            replies.insert(
+                index,
+                ThreadReply {
+                    post_id: id.to_hex(),
+                    parent: parent.target.view(),
+                    depth,
+                    detached: false,
+                },
+            );
+            posts.push(event);
+            merged = true;
+        }
+        pending_ids.retain(|id| !retained.contains(id));
+    }
     for alias in &walk.aliases {
         child_targets.remove(alias);
     }
@@ -352,12 +425,15 @@ pub(crate) fn project(
         .map(|event| event.id.to_hex())
         .collect();
     let current_context = ThreadContext {
+        order: layout.order,
         focus: focus.view(),
         focus_id: focus_id.map(|id| id.to_hex()),
         root: path.root.view(),
         root_id: path.root_id.map(|id| id.to_hex()),
         ancestors,
         replies,
+        outgoing_replies: Vec::new(),
+        private_replies: Vec::new(),
         incomplete: context.inconsistent || walk.inconsistent || !context.unavailable.is_empty(),
         limited: context.limited || page.next_cached || page.previous_cached,
     };
@@ -367,7 +443,7 @@ pub(crate) fn project(
             .iter()
             .any(|id| !previous.ancestors.contains(id))
             || (current_context.root_id.is_some() && current_context.root_id != previous.root_id);
-        if pagination_completed {
+        if pagination_completed || merged {
             previous.replies = current_context.replies;
             previous.limited = current_context.limited;
         } else {
@@ -653,11 +729,19 @@ enum Direction {
     Backward,
 }
 
+// Sort siblings, never their descendants, so an answer cannot precede its parent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct ReplyKey {
+    score: Reverse<u64>,
+    time: Reverse<u64>,
+    id: EventId,
+}
+
 struct SiblingBatch {
     group: Siblings,
     direction: Direction,
-    after: Option<Key>,
-    keys: VecDeque<Key>,
+    after: Option<ReplyKey>,
+    keys: VecDeque<ReplyKey>,
 }
 
 struct ReplyPage {
@@ -671,6 +755,8 @@ struct Traversal<'a, 'db> {
     operation: &'a Operation,
     aliases: BTreeSet<Target>,
     root: Option<&'a Event>,
+    branch: Option<&'a Event>,
+    order: ReplyOrder,
     batches: VecDeque<SiblingBatch>,
     watched: BTreeSet<Target>,
     inconsistent: bool,
@@ -683,6 +769,8 @@ impl<'a, 'db> Traversal<'a, 'db> {
         operation: &'a Operation,
         target: &Target,
         root: Option<&'a Event>,
+        branch: Option<&'a Event>,
+        order: ReplyOrder,
     ) -> Self {
         let mut aliases = BTreeSet::from([target.clone()]);
         aliases.extend(root.into_iter().flat_map(Target::aliases));
@@ -691,6 +779,8 @@ impl<'a, 'db> Traversal<'a, 'db> {
             operation,
             aliases,
             root,
+            branch,
+            order,
             batches: VecDeque::new(),
             watched: BTreeSet::new(),
             inconsistent: false,
@@ -699,9 +789,25 @@ impl<'a, 'db> Traversal<'a, 'db> {
     }
 
     fn root_filters(&self) -> Vec<Filter> {
-        let mut filters = reference_filters(self.aliases.iter(), PARENT_TAGS);
+        let mut filters = self.attached_filters();
         filters.extend(reference_filters(self.aliases.iter(), ROOT_TAGS));
         dedup_filters(filters)
+    }
+
+    fn attached_filters(&self) -> Vec<Filter> {
+        if let Some(branch) = self.branch {
+            let aliases: BTreeSet<_> = Target::aliases(branch).collect();
+            reference_filters(aliases.iter(), PARENT_TAGS)
+        } else {
+            reference_filters(self.aliases.iter(), PARENT_TAGS)
+        }
+    }
+
+    fn attached(&self, parent: &Target) -> bool {
+        self.branch.map_or_else(
+            || self.aliases.contains(parent),
+            |event| parent.matches(event),
+        )
     }
 
     fn pending_replies(
@@ -725,6 +831,8 @@ impl<'a, 'db> Traversal<'a, 'db> {
             operation: self.operation,
             aliases: self.aliases.clone(),
             root: self.root,
+            branch: self.branch,
+            order: self.order,
             batches: VecDeque::new(),
             watched: BTreeSet::new(),
             inconsistent: false,
@@ -809,6 +917,56 @@ impl<'a, 'db> Traversal<'a, 'db> {
         Ok(())
     }
 
+    fn private_page(
+        &mut self,
+        layout: &mut ThreadLayout,
+        command: Option<ThreadCommand>,
+        size: usize,
+        fixed: &HashSet<EventId>,
+        limit: usize,
+    ) -> Result<ReplyPage, SocialError> {
+        let anchors =
+            crate::private_replies::thread_anchors(self.read, self.aliases.iter(), self.operation)?;
+        let mut positions = Vec::new();
+        for id in anchors {
+            if !fixed.contains(&id)
+                && let Some(position) = self.position(id)?
+                && !position.detached
+            {
+                positions.push(position);
+            }
+        }
+        let mut start = layout
+            .start
+            .and_then(|id| positions.iter().position(|r| r.id == id))
+            .unwrap_or_default();
+        let mut count = layout.count.max(size);
+        match command {
+            Some(ThreadCommand::Next) => {
+                let end = (start + count + size).min(positions.len());
+                count = (end - start).min(limit);
+                start = end - count;
+            }
+            Some(ThreadCommand::Previous) => {
+                count = (count + start.min(size)).min(limit);
+                start = start.saturating_sub(size);
+            }
+            Some(ThreadCommand::Reveal(_)) => {
+                start = 0;
+                count = size;
+            }
+            None => {}
+        }
+        let end = (start + count).min(positions.len());
+        layout.count = count;
+        layout.start = (start > 0).then(|| positions[start].id);
+        Ok(ReplyPage {
+            rows: positions[start..end].to_vec(),
+            next_cached: end < positions.len(),
+            previous_cached: start > 0,
+        })
+    }
+
     fn page(
         &mut self,
         layout: &mut ThreadLayout,
@@ -820,6 +978,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
     ) -> Result<ReplyPage, SocialError> {
         if matches!(command, Some(ThreadCommand::Reveal(_))) || layout.count == 0 {
             *layout = ThreadLayout {
+                order: self.order,
                 count: size,
                 ..ThreadLayout::default()
             };
@@ -885,18 +1044,10 @@ impl<'a, 'db> Traversal<'a, 'db> {
         }
 
         if layout.pending_page == Some(PageDirection::Previous) && layout.initialized {
-            let mut preceding = Vec::new();
-            let mut cursor = first;
-            while preceding.len() < size {
-                let Some(top) = cursor else { break };
-                cursor = self.prior(top)?;
-                let Some(previous) = cursor else { break };
-                preceding.push(previous);
-            }
+            let mut preceding = self.preceding(first, size)?;
             if preceding.is_empty() {
                 return self.finish_page(layout, layout.retained.clone(), layout.next_cached);
             }
-            preceding.reverse();
             preceding.extend_from_slice(&layout.retained);
             let next_cached = layout.next_cached || preceding.len() > limit;
             preceding.truncate(limit);
@@ -927,6 +1078,17 @@ impl<'a, 'db> Traversal<'a, 'db> {
         let mut rows = self.collect(first, requested + 1)?;
         let next_cached = rows.len() > requested;
         rows.truncate(requested);
+        // A reveal is a navigation target, not the lower bound of the thread.
+        // Fill a short final page from earlier siblings without displacing the
+        // selected reply or advancing the cache boundary a second time.
+        if reveal_target.is_some() && rows.len() < requested {
+            let mut earlier = self.preceding(first, requested - rows.len())?;
+            if !earlier.is_empty() {
+                layout.start = earlier.first().map(|position| position.id);
+                earlier.append(&mut rows);
+                rows = earlier;
+            }
+        }
         if layout.pending_page == Some(PageDirection::Next) && rows.len() > current_count {
             if current_count < limit {
                 layout.count = requested.min(limit);
@@ -953,6 +1115,22 @@ impl<'a, 'db> Traversal<'a, 'db> {
             layout.anchor = None;
         }
         self.finish_page(layout, rows, next_cached)
+    }
+
+    fn preceding(
+        &mut self,
+        mut cursor: Option<Position>,
+        count: usize,
+    ) -> Result<Vec<Position>, SocialError> {
+        let mut rows = Vec::new();
+        while rows.len() < count {
+            let Some(top) = cursor else { break };
+            cursor = self.prior(top)?;
+            let Some(previous) = cursor else { break };
+            rows.push(previous);
+        }
+        rows.reverse();
+        Ok(rows)
     }
 
     fn collect(
@@ -985,7 +1163,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
             } else {
                 let event = self.event(first.id)?;
                 let group = self.group(*first, &event)?;
-                self.sibling(group, Direction::Backward, Some(key(&event)))?
+                self.sibling(group, Direction::Backward, Some(self.key(&event)?))?
                     .is_some()
                     || (first.detached
                         && self
@@ -1017,6 +1195,9 @@ impl<'a, 'db> Traversal<'a, 'db> {
     }
 
     fn first_detached(&mut self) -> Result<Option<Position>, SocialError> {
+        if self.branch.is_some() {
+            return Ok(None);
+        }
         Ok(self
             .sibling(Siblings::Detached, Direction::Forward, None)?
             .map(|id| Position {
@@ -1035,22 +1216,30 @@ impl<'a, 'db> Traversal<'a, 'db> {
         loop {
             self.operation.check()?;
             let links = reply_references(&event);
-            if !self.valid_root(&links) || self.root.is_some_and(|root| root.id == event.id) {
+            if !self.valid_root(&links)
+                || self.root.is_some_and(|root| root.id == event.id)
+                || self.branch.is_some_and(|branch| branch.id == event.id)
+            {
                 return Ok(None);
             }
             let Some(parent) = links.parent else {
                 return Ok(None);
             };
-            if self.aliases.contains(&parent.target) {
-                return Ok(self.matches_root(&parent, event.kind).then_some(Position {
-                    id,
-                    depth,
-                    detached: false,
-                }));
+            if self.attached(&parent.target) {
+                return Ok(self
+                    .matches_anchor(&parent, event.kind)
+                    .then_some(Position {
+                        id,
+                        depth,
+                        detached: false,
+                    }));
             }
             let Some(next) = self.parent_event(&parent.target)? else {
                 if self.watched.len() < MAX_REPLIES {
                     self.watched.insert(parent.target);
+                }
+                if self.branch.is_some() {
+                    return Ok(None);
                 }
                 return Ok(links
                     .root
@@ -1124,7 +1313,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
         loop {
             let event = self.event(position.id)?;
             let group = self.group(position, &event)?;
-            if let Some(id) = self.sibling(group, Direction::Forward, Some(key(&event)))? {
+            if let Some(id) = self.sibling(group, Direction::Forward, Some(self.key(&event)?))? {
                 return Ok(Some(Position { id, ..position }));
             }
             match group {
@@ -1144,7 +1333,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
     fn prior(&mut self, position: Position) -> Result<Option<Position>, SocialError> {
         let event = self.event(position.id)?;
         let group = self.group(position, &event)?;
-        if let Some(id) = self.sibling(group, Direction::Backward, Some(key(&event)))? {
+        if let Some(id) = self.sibling(group, Direction::Backward, Some(self.key(&event)?))? {
             return self.last_descendant(Position { id, ..position }).map(Some);
         }
         match group {
@@ -1181,11 +1370,26 @@ impl<'a, 'db> Traversal<'a, 'db> {
         Ok(position)
     }
 
+    fn key(&self, event: &Event) -> Result<ReplyKey, SocialError> {
+        // Use the same moderated, per-actor public evidence as Discover. It
+        // ignores duplicates and self-promotion and never reads private rows.
+        let score = if self.order == ReplyOrder::Popular {
+            self.read.recommendation_engagement(event)?.popularity
+        } else {
+            0
+        };
+        Ok(ReplyKey {
+            score: Reverse(score),
+            time: Reverse(event.created_at.as_secs()),
+            id: event.id,
+        })
+    }
+
     fn sibling(
         &mut self,
         group: Siblings,
         direction: Direction,
-        after: Option<Key>,
+        after: Option<ReplyKey>,
     ) -> Result<Option<EventId>, SocialError> {
         self.operation.check()?;
         let mut batch = if let Some(index) = self.batches.iter().position(|batch| {
@@ -1213,14 +1417,14 @@ impl<'a, 'db> Traversal<'a, 'db> {
         &mut self,
         group: Siblings,
         direction: Direction,
-        after: Option<Key>,
-    ) -> Result<VecDeque<Key>, SocialError> {
+        after: Option<ReplyKey>,
+    ) -> Result<VecDeque<ReplyKey>, SocialError> {
         let parent = match group {
             Siblings::Children(id) => Some(self.event(id)?),
             _ => None,
         };
         let filters = match group {
-            Siblings::Attached => reference_filters(self.aliases.iter(), PARENT_TAGS),
+            Siblings::Attached => self.attached_filters(),
             Siblings::Detached => reference_filters(self.aliases.iter(), ROOT_TAGS),
             Siblings::Children(_) => {
                 let aliases =
@@ -1231,11 +1435,13 @@ impl<'a, 'db> Traversal<'a, 'db> {
         let mut chosen = BTreeSet::new();
         let mut scanned = 0usize;
         for mut filter in filters {
-            if let Some(after) = after {
-                let timestamp = Timestamp::from_secs(after.time);
+            if self.order == ReplyOrder::Newest
+                && let Some(after) = after
+            {
+                let timestamp = Timestamp::from_secs(after.time.0);
                 filter = match direction {
-                    Direction::Forward => filter.since(timestamp),
-                    Direction::Backward => filter.until(timestamp),
+                    Direction::Forward => filter.until(timestamp),
+                    Direction::Backward => filter.since(timestamp),
                 };
             }
             // NostrDB does not index long address or external tags. Match the
@@ -1260,34 +1466,22 @@ impl<'a, 'db> Traversal<'a, 'db> {
                     if !self.include_pending && !self.read.allows_history(&note) {
                         return ControlFlow::Continue(Ok(()));
                     }
-                    let key = Key {
-                        time: note.created_at(),
-                        id: EventId::from_byte_array(*note.id()),
-                    };
-                    if after.is_some_and(|after| match direction {
-                        Direction::Forward => key <= after,
-                        Direction::Backward => key >= after,
-                    }) || chosen.contains(&key)
-                        || self.root.is_some_and(|root| root.id == key.id)
+                    let id = EventId::from_byte_array(*note.id());
+                    if self.root.is_some_and(|root| root.id == id)
+                        || self.branch.is_some_and(|branch| branch.id == id)
                     {
                         return ControlFlow::Continue(Ok(()));
                     }
-                    if chosen.len() == SIBLING_BATCH {
-                        if direction == Direction::Forward
-                            && chosen.last().is_some_and(|end| key >= *end)
-                        {
-                            return ControlFlow::Continue(Ok(()));
-                        }
-                        if direction == Direction::Backward
-                            && let Some(end) = chosen.first()
-                        {
-                            if key.time < end.time {
-                                return ControlFlow::Break(Ok(()));
-                            }
-                            if key <= *end {
-                                return ControlFlow::Continue(Ok(()));
-                            }
-                        }
+                    // NostrDB scans newest first. Once the batch is full only
+                    // ties can still improve the boundary of a chronological page.
+                    if self.order == ReplyOrder::Newest
+                        && direction == Direction::Forward
+                        && chosen.len() == SIBLING_BATCH
+                        && chosen
+                            .last()
+                            .is_some_and(|end: &ReplyKey| note.created_at() < end.time.0)
+                    {
+                        return ControlFlow::Break(Ok(()));
                     }
                     let event = match event_from_note(&note) {
                         Ok(event) => event,
@@ -1301,6 +1495,16 @@ impl<'a, 'db> Traversal<'a, 'db> {
                         Err(error) => return ControlFlow::Break(Err(error)),
                     };
                     if valid {
+                        let key = match self.key(&event) {
+                            Ok(key) => key,
+                            Err(error) => return ControlFlow::Break(Err(error)),
+                        };
+                        if after.is_some_and(|after| match direction {
+                            Direction::Forward => key <= after,
+                            Direction::Backward => key >= after,
+                        }) {
+                            return ControlFlow::Continue(Ok(()));
+                        }
                         chosen.insert(key);
                         if chosen.len() > SIBLING_BATCH {
                             match direction {
@@ -1330,7 +1534,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
             return Ok(false);
         };
         let scoped = match group {
-            Siblings::Attached => self.aliases.contains(&parent.target),
+            Siblings::Attached => self.attached(&parent.target),
             Siblings::Children(_) => parent
                 .target
                 .matches(known_parent.expect("children have a parent")),
@@ -1350,7 +1554,7 @@ impl<'a, 'db> Traversal<'a, 'db> {
             return Ok(false);
         }
         if group == Siblings::Attached {
-            return Ok(self.matches_root(parent, event.kind));
+            return Ok(self.matches_anchor(parent, event.kind));
         }
         if let Some(parent_event) = known_parent {
             let valid = parent.matches(parent_event) && valid_parent(event.kind, parent_event.kind);
@@ -1383,19 +1587,13 @@ impl<'a, 'db> Traversal<'a, 'db> {
                 .is_some_and(|parent| parent.target == root.target)
     }
 
-    fn matches_root(&mut self, parent: &Reference, kind: Kind) -> bool {
+    fn matches_anchor(&mut self, parent: &Reference, kind: Kind) -> bool {
         let valid = self
-            .root
+            .branch
+            .or(self.root)
             .is_none_or(|root| parent.matches(root) && valid_parent(kind, root.kind));
         self.inconsistent |= !valid;
         valid
-    }
-}
-
-fn key(event: &Event) -> Key {
-    Key {
-        time: event.created_at.as_secs(),
-        id: event.id,
     }
 }
 
@@ -1522,6 +1720,50 @@ mod tests {
             ]
         );
         assert_eq!(result.view.posts.len(), 3);
+        let preview = result
+            .view
+            .posts
+            .iter()
+            .find(|row| row.id == nested.id.to_hex())
+            .and_then(|row| row.reply_to.as_ref())
+            .and_then(|reference| reference.preview.as_ref())
+            .unwrap();
+        assert_eq!(preview.id, parent.id.to_hex());
+        assert_eq!(preview.excerpt.as_deref(), Some("parent"));
+        drop(read);
+        let sibling = TextNoteReplyBuilder::new("sibling", &root)
+            .finalize(&author)
+            .unwrap();
+        store(&public, &sibling).await;
+        let read = ReadView::new(&public.db, &private, viewer.public_key(), false).unwrap();
+        let focused = build(&read, &Target::Event(parent.id).view(), 20)
+            .unwrap()
+            .view;
+        assert_eq!(focused.context.focus_id, Some(parent.id.to_hex()));
+        assert_eq!(focused.context.ancestors, [root.id.to_hex()]);
+        assert_eq!(
+            focused.context.replies,
+            [ThreadReply {
+                post_id: nested.id.to_hex(),
+                parent: Target::Event(parent.id).view(),
+                depth: 1,
+                detached: false
+            }]
+        );
+        assert!(
+            !focused
+                .posts
+                .iter()
+                .any(|post| post.id == sibling.id.to_hex())
+        );
+        let leaf = build(&read, &Target::Event(nested.id).view(), 20)
+            .unwrap()
+            .view;
+        assert_eq!(
+            leaf.context.ancestors,
+            [root.id.to_hex(), parent.id.to_hex()]
+        );
+        assert!(leaf.context.replies.is_empty());
     }
 
     #[tokio::test]
@@ -1586,6 +1828,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revealing_a_new_reply_retains_previous_siblings_up_to_the_page_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let public = PublicStore::open(directory.path(), 16, None).unwrap();
+        let private = Connection::open_in_memory().unwrap();
+        crate::publication::migrate(&private).unwrap();
+        crate::lists::migrate(&private).unwrap();
+        let author = Keys::generate();
+        let root = EventBuilder::new(Kind::TextNote, "root")
+            .finalize(&author)
+            .unwrap();
+        store(&public, &root).await;
+        let mut ids = Vec::new();
+        for at in (100..104).rev() {
+            let note = EventBuilder::new(Kind::TextNote, at.to_string())
+                .tag(Tag::event(root.id))
+                .custom_created_at(Timestamp::from_secs(at))
+                .finalize(&author)
+                .unwrap();
+            store(&public, &note).await;
+            ids.push(note.id);
+        }
+        for _ in 0..2 {
+            let vote = EventBuilder::new(Kind::Reaction, "+")
+                .tag(Tag::event(ids[3]))
+                .finalize(&Keys::generate())
+                .unwrap();
+            store(&public, &vote).await;
+        }
+        let target = Target::Event(root.id).view();
+        let operation = Operation::background(&tokio_util::sync::CancellationToken::new(), None);
+        let read = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
+        // A popular reply outside the first chronological page still ranks first.
+        let newest = build(&read, &target, 2).unwrap();
+        assert_eq!(newest.view.context.replies[0].post_id, ids[0].to_hex());
+        let mut popular = ThreadLayout {
+            order: ReplyOrder::Popular,
+            ..Default::default()
+        };
+        let first = project(&read, &target, 2, &mut popular, None, &operation).unwrap();
+        assert_eq!(first.view.context.replies[0].post_id, ids[3].to_hex());
+        assert_eq!(first.view.context.replies[1].post_id, ids[0].to_hex());
+        assert!(first.next_cached);
+        let next = project(
+            &read,
+            &target,
+            2,
+            &mut popular,
+            Some(ThreadCommand::Next),
+            &operation,
+        )
+        .unwrap();
+        assert_eq!(
+            next.view
+                .context
+                .replies
+                .iter()
+                .map(|row| row.post_id.clone())
+                .collect::<Vec<_>>(),
+            [ids[3], ids[0], ids[1], ids[2]].map(|id| id.to_hex())
+        );
+        for (selected, page, expected) in [(3, 20, 0..4), (3, 2, 2..4), (2, 3, 1..4), (0, 2, 0..2)]
+        {
+            let mut layout = ThreadLayout::default();
+            let result = project(
+                &read,
+                &target,
+                page,
+                &mut layout,
+                Some(ThreadCommand::Reveal(Some(ids[selected]))),
+                &operation,
+            )
+            .unwrap();
+            assert_eq!(result.navigation_target, Some(ids[selected].to_hex()));
+            assert_eq!(
+                result
+                    .view
+                    .context
+                    .replies
+                    .iter()
+                    .map(|row| row.post_id.clone())
+                    .collect::<Vec<_>>(),
+                ids[expected]
+                    .iter()
+                    .map(|id| id.to_hex())
+                    .collect::<Vec<_>>()
+            );
+            let next = project(&read, &target, page, &mut layout, None, &operation).unwrap();
+            assert_eq!(next.view.context.replies, result.view.context.replies);
+        }
+    }
+
+    #[tokio::test]
     async fn completed_async_next_page_updates_posts_and_reply_context_together() {
         let directory = tempfile::tempdir().unwrap();
         let public = PublicStore::open(directory.path(), 16, None).unwrap();
@@ -1628,7 +1962,7 @@ mod tests {
 
         let second = EventBuilder::new(Kind::TextNote, "second")
             .tag(Tag::event(root.id))
-            .custom_created_at(Timestamp::from_secs(101))
+            .custom_created_at(Timestamp::from_secs(99))
             .finalize(&author)
             .unwrap();
         store(&public, &second).await;
@@ -1666,13 +2000,13 @@ mod tests {
         let root = EventBuilder::new(Kind::TextNote, "root")
             .finalize(&author)
             .unwrap();
-        let newest = EventBuilder::new(Kind::TextNote, "newest")
+        let first = EventBuilder::new(Kind::TextNote, "first")
             .tag(Tag::event(root.id))
             .custom_created_at(Timestamp::from_secs(100))
             .finalize(&author)
             .unwrap();
         store(&public, &root).await;
-        store(&public, &newest).await;
+        store(&public, &first).await;
         let target = Target::Event(root.id).view();
         let operation = Operation::background(&tokio_util::sync::CancellationToken::new(), None);
         let mut layout = ThreadLayout::default();
@@ -1696,19 +2030,19 @@ mod tests {
         assert!(layout.waiting_for_page());
         drop(waiting_read);
 
-        let older = EventBuilder::new(Kind::TextNote, "older")
+        let newer = EventBuilder::new(Kind::TextNote, "newer")
             .tag(Tag::event(root.id))
-            .custom_created_at(Timestamp::from_secs(99))
+            .custom_created_at(Timestamp::from_secs(101))
             .finalize(&author)
             .unwrap();
-        store(&public, &older).await;
+        store(&public, &newer).await;
 
         let arrived_read = ReadView::new(&public.db, &private, author.public_key(), false).unwrap();
         let arrived = project(&arrived_read, &target, 1, &mut layout, None, &operation).unwrap();
         assert!(!layout.waiting_for_page());
         assert_eq!(arrived.view.context.replies.len(), 2);
-        assert_eq!(arrived.view.context.replies[0].post_id, older.id.to_hex());
-        assert_eq!(arrived.view.context.replies[1].post_id, newest.id.to_hex());
+        assert_eq!(arrived.view.context.replies[0].post_id, newer.id.to_hex());
+        assert_eq!(arrived.view.context.replies[1].post_id, first.id.to_hex());
         let reply_ids: HashSet<_> = arrived
             .view
             .context
@@ -1766,10 +2100,13 @@ mod tests {
         crate::lists::migrate(&private).unwrap();
         let author = Keys::generate();
         let viewer = Keys::generate();
-        let article = EventBuilder::new(Kind::LongFormTextNote, "**original**")
-            .tag(Tag::identifier("article"))
-            .finalize(&author)
-            .unwrap();
+        let article = EventBuilder::new(
+            Kind::LongFormTextNote,
+            "**original** https://example.com/preview.jpg",
+        )
+        .tag(Tag::identifier("article"))
+        .finalize(&author)
+        .unwrap();
         let comment = CommentBuilder::new("comment", &article)
             .root(&article)
             .finalize(&viewer)
@@ -1849,6 +2186,21 @@ mod tests {
                 article_view.author.metadata_event_id.as_deref(),
                 Some(profile_winner.as_str())
             );
+            let references = read
+                .posts(&[quote.clone(), comment.clone(), repost.clone()])
+                .unwrap();
+            for reference in [
+                references.posts[0].quote.as_ref(),
+                references.posts[1].reply_to.as_ref(),
+                references.posts[2].repost.as_ref(),
+            ] {
+                let reference = reference.unwrap();
+                assert_eq!(reference.preview.as_ref().unwrap().id, article.id.to_hex());
+                assert_eq!(
+                    reference.preview_attachment.as_ref().unwrap().url,
+                    "https://example.com/preview.jpg"
+                );
+            }
             assert_eq!(article_view.engagement.known_quotes, 1);
             assert_eq!(article_view.engagement.known_replies, 1);
             assert_eq!(article_view.engagement.known_reposts, 1);
@@ -1866,6 +2218,14 @@ mod tests {
         store(&public, &withdrawal).await;
         let read = ReadView::new(&public.db, &private, viewer.public_key(), false).unwrap();
         let view = read.posts(&[quote, article.clone()]).unwrap();
+        assert!(
+            view.posts[0]
+                .quote
+                .as_ref()
+                .unwrap()
+                .preview_attachment
+                .is_none()
+        );
         let quote = view.posts[0]
             .quote
             .as_ref()

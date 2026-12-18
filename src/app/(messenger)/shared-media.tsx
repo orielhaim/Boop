@@ -18,7 +18,10 @@ export default function SharedMediaRoute() {
   return (
     <Screen
       scroll={false}
-      navigationHeader={<ScreenHeader title={t("sharedMedia.title")} />}
+      topInset
+      navigationHeader={
+        valid ? undefined : <ScreenHeader title={t("sharedMedia.title")} />
+      }
     >
       {valid ? (
         <SharedMediaLibrary

@@ -2,6 +2,7 @@ import { useRecyclingState } from "@legendapp/list/react-native";
 import {
   memo,
   useCallback,
+  useContext,
   useMemo,
   useState,
   useSyncExternalStore,
@@ -10,20 +11,28 @@ import {
 import { Pressable, Text, View, type TextStyle } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
-import {
-  GlassSheet,
-  GlassSheetContent,
-  GlassSheetTitle,
-} from "@/components/glassyui/glass-sheet";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { Avatar, Icon, Ink } from "@/components/ui/kit";
 import type {
   SocialAttachment,
+  SocialContentReference,
   SocialDocument,
   SocialPost,
   SocialProfile,
   SocialSessionHandle,
   SocialTarget,
 } from "@/core/social/native";
+import {
+  postPreview,
+  postPreviewLength,
+  lineBreakCost,
+  previewLink,
+} from "@/core/social/post-preview";
+import type { ThreadLink } from "@/core/social/projection";
+import { isolateText } from "@/i18n/format";
+import type { OutgoingReply } from "@/core/social/wire";
+import { useLocal } from "@/services/local-context";
+import { router } from "expo-router";
 import { space, useTheme } from "@/theme";
 import { SocialMedia, SocialMediaGallery, SocialMediaOwner } from "./media";
 import {
@@ -43,11 +52,13 @@ export type SocialPostRowProps = {
   post: SocialPost;
   session: SocialSessionHandle | null;
   focused?: boolean;
+  link?: ThreadLink;
   visible?: boolean;
   active: boolean;
   showReplyReference?: boolean;
+  afterActions?: ReactNode;
   onTarget(target: SocialTarget): void;
-  onProfile(key: string): void;
+  onProfile(key: string, profile?: SocialProfile): void;
   onHashtag(hashtag: string): void;
   openLink(value: string): void;
   allowHideRecommendation?: boolean;
@@ -57,9 +68,11 @@ export const SocialPostRow = memo(function SocialPostRow({
   post,
   session,
   focused = false,
+  link,
   visible = true,
   active,
   showReplyReference = true,
+  afterActions,
   onTarget,
   onProfile,
   onHashtag,
@@ -79,8 +92,8 @@ export const SocialPostRow = memo(function SocialPostRow({
     [onTarget, post.id],
   );
   const openAuthor = useCallback(
-    () => onProfile(post.author.public_key),
-    [onProfile, post.author.public_key],
+    () => onProfile(post.author.public_key, post.author),
+    [onProfile, post.author],
   );
   const supported =
     post.visibility === "visible" || post.visibility === "sensitive";
@@ -91,15 +104,6 @@ export const SocialPostRow = memo(function SocialPostRow({
   );
   const hiddenText = visibilityText(post.visibility, t);
   const authorLabel = profileLabel(post.author, t("post.unknownAuthor"));
-  const quote =
-    post.quote?.preview?.visibility === "visible"
-      ? post.quote.preview
-      : undefined;
-  const repost =
-    post.repost?.preview?.visibility === "visible"
-      ? post.repost.preview
-      : undefined;
-
   if (emoji && (emoji.postId !== post.id || !active || !supported))
     setEmoji(undefined);
 
@@ -111,18 +115,63 @@ export const SocialPostRow = memo(function SocialPostRow({
     );
   }
 
+  const ancestor = link === "start" || link === "middle";
+  const avatar = (
+    <Avatar
+      name={authorLabel}
+      publicKey={post.author.public_key}
+      size={focused ? "dock" : "md"}
+      autoLoad={false}
+    />
+  );
   return (
     <SocialMediaOwner value={mediaOwner}>
-      <View style={[styles.row, focused && styles.detail]}>
+      <View
+        style={[
+          styles.row,
+          focused && styles.detail,
+          focused &&
+            Boolean(afterActions) &&
+            contentRevealed &&
+            styles.withMenu,
+          ancestor && styles.ancestor,
+        ]}
+      >
+        {link ? (
+          <View
+            style={styles.threadLine}
+            pointerEvents="none"
+            accessible={false}
+          >
+            {link !== "start" ? (
+              <View
+                style={[
+                  styles.stroke,
+                  { height: (focused ? space.lg : space.md) - space.xs },
+                ]}
+              />
+            ) : null}
+            {ancestor ? (
+              <View style={[styles.stroke, styles.downstroke]} />
+            ) : null}
+          </View>
+        ) : null}
         <Pressable
           accessible={false}
           focusable={false}
           disabled={focused}
           hitSlop={space.md}
           onPress={openThread}
-          style={styles.content}
+          style={({ pressed }) => [styles.content, pressed && styles.pressed]}
         >
-          <View style={[styles.header, session && styles.headerWithMenu]}>
+          <View
+            style={[
+              styles.header,
+              session && styles.headerWithMenu,
+              ancestor && styles.ancestorHeader,
+              link && styles.linkedHeader,
+            ]}
+          >
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("post.openProfile", { name: authorLabel })}
@@ -136,14 +185,13 @@ export const SocialPostRow = memo(function SocialPostRow({
                   openThread();
               }}
               onPress={openAuthor}
-              style={[styles.author, focused && styles.detailAuthor]}
+              style={({ pressed }) => [
+                styles.author,
+                focused && styles.detailAuthor,
+                pressed && styles.pressed,
+              ]}
             >
-              <Avatar
-                name={authorLabel}
-                publicKey={post.author.public_key}
-                size={focused ? "md" : "sm"}
-                autoLoad={false}
-              />
+              {link ? <View style={styles.avatarSlot}>{avatar}</View> : avatar}
               <View style={styles.authorText}>
                 <Ink kind={focused ? "section" : "label"} numberOfLines={1}>
                   {authorLabel}
@@ -213,10 +261,12 @@ export const SocialPostRow = memo(function SocialPostRow({
                 />
               ) : null}
               {post.reply_to && showReplyReference ? (
-                <TargetCard
+                <ReferenceCard
                   label={t("post.replyingTo")}
-                  target={post.reply_to}
-                  onTarget={onTarget}
+                  reference={post.reply_to}
+                  visible={visible}
+                  onTarget={focused ? onTarget : openThread}
+                  onProfile={onProfile}
                 />
               ) : null}
               <SocialMediaGallery
@@ -229,9 +279,8 @@ export const SocialPostRow = memo(function SocialPostRow({
               {post.quote ? (
                 <ReferenceCard
                   label={t("post.quotedPost")}
-                  profile={quote?.author}
-                  text={quote?.title ?? quote?.excerpt}
-                  target={post.quote.target}
+                  reference={post.quote}
+                  visible={visible}
                   onTarget={onTarget}
                   onProfile={onProfile}
                 />
@@ -239,9 +288,8 @@ export const SocialPostRow = memo(function SocialPostRow({
               {post.repost ? (
                 <ReferenceCard
                   label={t("post.repostedPost")}
-                  profile={repost?.author}
-                  text={repost?.title ?? repost?.excerpt}
-                  target={post.repost.target}
+                  reference={post.repost}
+                  visible={visible}
                   onTarget={onTarget}
                   onProfile={onProfile}
                 />
@@ -259,23 +307,22 @@ export const SocialPostRow = memo(function SocialPostRow({
               active={active}
               allowHideRecommendation={allowHideRecommendation}
               detail={focused}
+              afterActions={focused ? afterActions : undefined}
               menuStyle={[styles.menu, focused && styles.detailMenu]}
               previewReaction={previewEmoji}
             />
             {emoji && active ? (
               <GlassSheet
+                title={emoji.label}
                 open
                 onOpenChange={(open) => {
                   if (!open) setEmoji(undefined);
                 }}
               >
-                <GlassSheetContent>
-                  <GlassSheetTitle>{emoji.label}</GlassSheetTitle>
-                  <SocialMedia
-                    attachment={inlineImage(emoji.url, emoji.label)}
-                    compact
-                  />
-                </GlassSheetContent>
+                <SocialMedia
+                  attachment={inlineImage(emoji.url, emoji.label)}
+                  compact
+                />
               </GlassSheet>
             ) : null}
           </>
@@ -300,25 +347,6 @@ function plainPostText(content: SocialDocument | null): string | null {
   return text || null;
 }
 
-function plainPostPreview(text: string): { text: string; truncated: boolean } {
-  let remaining = POST_PREVIEW_LENGTH;
-  let end = 0;
-  for (const character of text) {
-    remaining -= character === "\n" ? PREVIEW_LINE_BREAK_COST : 1;
-    if (remaining < 0) break;
-    end += character.length;
-  }
-  if (end === text.length) return { text, truncated: false };
-
-  let preview = text.slice(0, end).trimEnd();
-  if (end > 0 && !/\s/.test(text.charAt(end))) {
-    const lastSpace = preview.search(/\s+\S*$/u);
-    if (lastSpace > 0 && preview.length - lastSpace <= 24)
-      preview = preview.slice(0, lastSpace);
-  }
-  return { text: preview, truncated: true };
-}
-
 const blockMarks: ReadonlySet<ContentMark["kind"]> = new Set([
   "paragraph",
   "heading",
@@ -327,8 +355,6 @@ const blockMarks: ReadonlySet<ContentMark["kind"]> = new Set([
   "list",
   "list_item",
 ]);
-const POST_PREVIEW_LENGTH = 320;
-const PREVIEW_LINE_BREAK_COST = 32;
 
 const PostContent = memo(function PostContent({
   post,
@@ -354,9 +380,7 @@ const PostContent = memo(function PostContent({
   const plainText = useMemo(() => plainPostText(post.content), [post.content]);
   const preview = useMemo(
     () =>
-      plainText === null || focused || expanded
-        ? null
-        : plainPostPreview(plainText),
+      plainText === null || focused || expanded ? null : postPreview(plainText),
     [expanded, focused, plainText],
   );
 
@@ -395,7 +419,7 @@ const PostContent = memo(function PostContent({
     );
   }
 
-  let remaining = focused || expanded ? Infinity : POST_PREVIEW_LENGTH;
+  let remaining = focused || expanded ? Infinity : postPreviewLength;
   let truncated = false;
   const blocks: ReactNode[] = [];
   let spans: ReactNode[] = [];
@@ -430,10 +454,16 @@ const PostContent = memo(function PostContent({
     );
     spans = [];
   };
-  const link = (key: number, label: string, action: () => void) => (
+  const link = (
+    key: number,
+    label: string,
+    action: () => void,
+    destination?: string,
+  ) => (
     <Text
       key={key}
       accessibilityRole="link"
+      accessibilityLabel={destination}
       onPress={(event) => {
         event.stopPropagation();
         action();
@@ -448,28 +478,11 @@ const PostContent = memo(function PostContent({
     render: (part: string) => ReactNode = (part) => part,
   ) => {
     if (!text) return;
-    if (remaining === Infinity) {
-      spans.push(render(text));
-      return;
-    }
-    if (!spans.length && blocks.length) remaining -= PREVIEW_LINE_BREAK_COST;
-    let end = 0;
-    for (const character of text) {
-      remaining -= character === "\n" ? PREVIEW_LINE_BREAK_COST : 1;
-      if (remaining < 0) {
-        truncated = true;
-        break;
-      }
-      end += character.length;
-    }
-    let part = truncated ? text.slice(0, end).trimEnd() : text;
-    if (truncated && end > 0 && !/\s/.test(text.charAt(end))) {
-      const lastSpace = part.search(/\s+\S*$/u);
-      if (lastSpace > 0 && part.length - lastSpace <= 24) {
-        part = part.slice(0, lastSpace);
-      }
-    }
-    if (part) spans.push(render(part));
+    if (!spans.length && blocks.length) remaining -= lineBreakCost;
+    const preview = postPreview(text, remaining);
+    remaining = preview.remaining;
+    truncated = preview.truncated;
+    if (preview.text) spans.push(render(preview.text));
   };
 
   for (const [index, node] of post.content?.nodes.entries() ?? []) {
@@ -570,11 +583,19 @@ const PostContent = memo(function PostContent({
           ),
         );
         break;
-      case "link":
-        append(node.label, (part) =>
-          link(index, part, () => openLink(node.url)),
+      case "link": {
+        const label =
+          focused || expanded ? node.label : previewLink(node.label, node.url);
+        append(label, (part) =>
+          link(
+            index,
+            isolateText(part),
+            () => openLink(node.url),
+            label === node.label ? undefined : node.url,
+          ),
         );
         break;
+      }
       case "emoji": {
         const label = ":" + node.shortcode + ":";
         append(label, (part) =>
@@ -625,96 +646,143 @@ function markStyle(
   };
 }
 
-function ReferenceCard({
+export function OutgoingThreadReply({ reply }: { reply: OutgoingReply }) {
+  const { identity, initialProfile } = useLocal();
+  const { t } = useTranslation("social");
+  const { colors } = useTheme();
+  const name = initialProfile.name || t("composer.you");
+  return (
+    <View style={styles.row}>
+      <View style={styles.content}>
+        <View style={styles.author}>
+          <Avatar
+            publicKey={identity.publicKey}
+            autoLoad={false}
+            name={name}
+            size="md"
+          />
+          <View style={styles.authorText}>
+            <Ink kind="label" numberOfLines={1}>
+              {name}
+            </Ink>
+            <PostTime seconds={reply.created_at} visible />
+          </View>
+        </View>
+        <Ink>{reply.text}</Ink>
+      </View>
+      {reply.failed ? (
+        <Pressable
+          accessibilityRole="button"
+          style={styles.failedReply}
+          onPress={() => router.push("/social-compose/publications")}
+        >
+          <Icon name="warning" size={17} color={colors.danger} />
+          <Ink kind="caption">{t("composer.replyFailed")}</Ink>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+export function ReferenceCard({
   label,
-  profile,
-  text,
-  target,
+  reference,
+  visible,
   onTarget,
   onProfile,
 }: {
   label: string;
-  profile?: SocialProfile;
-  text?: string | null;
-  target: SocialTarget;
-  onTarget(target: SocialTarget): void;
-  onProfile(key: string): void;
+  reference: SocialContentReference;
+  visible: boolean;
+  onTarget?(target: SocialTarget): void;
+  onProfile?(key: string, profile?: SocialProfile): void;
 }) {
   const { t } = useTranslation("social");
-  const key = profile?.public_key;
-  const name = profile
-    ? profileLabel(profile, t("post.unknownAuthor"))
-    : undefined;
+  const owner = useContext(SocialMediaOwner);
+  const preview =
+    reference.preview?.visibility === "visible" ? reference.preview : null;
+  if (!preview) return <UnavailablePost />;
+  const name = profileLabel(preview.author, t("post.unknownAuthor"));
+  const attachment = reference.preview_attachment;
+  const excerpt = attachment
+    ? preview.excerpt?.replace(attachment.url, "").trim()
+    : preview.excerpt;
   return (
     <Pressable
-      accessibilityRole="button"
-      onPress={() => onTarget(target)}
-      style={styles.reference}
+      accessibilityRole={onTarget ? "button" : undefined}
+      accessibilityHint={label}
+      disabled={!onTarget}
+      onPress={(event) => {
+        event.stopPropagation();
+        onTarget?.(reference.target);
+      }}
+      style={({ pressed }) => [styles.reference, pressed && styles.pressed]}
     >
-      <Ink kind="caption" muted>
-        {label}
-      </Ink>
-      {profile && name ? (
+      <View style={styles.referenceHeader}>
         <Pressable
-          accessibilityRole="button"
+          accessibilityRole={onProfile ? "button" : undefined}
+          disabled={!onProfile}
+          accessibilityLabel={t("post.openProfile", { name })}
+          hitSlop={space.xs}
           onPress={(event) => {
             event.stopPropagation();
-            if (key) onProfile(key);
+            onProfile?.(preview.author.public_key, preview.author);
           }}
+          style={styles.referenceAuthor}
         >
-          <Ink kind="label">{name}</Ink>
+          <Avatar
+            name={name}
+            publicKey={preview.author.public_key}
+            autoLoad={false}
+            size="xs"
+          />
+          <Ink numberOfLines={1} kind="label" style={styles.referenceName}>
+            {name}
+          </Ink>
         </Pressable>
+        <PostTime seconds={preview.created_at} visible={visible} />
+      </View>
+      {preview.title ? (
+        <Ink kind="label" numberOfLines={2}>
+          {preview.title}
+        </Ink>
       ) : null}
-      {text ? (
-        <Ink numberOfLines={3}>{text}</Ink>
-      ) : (
-        <Ink muted>{t("post.referenceUnavailable")}</Ink>
-      )}
+      {excerpt ? (
+        <Ink numberOfLines={4}>{excerpt}</Ink>
+      ) : !preview.title && !attachment ? (
+        <Ink muted>{kindLabel(preview.kind, t)}</Ink>
+      ) : null}
+      {attachment ? (
+        <SocialMediaOwner
+          value={{ id: preview.id, visible, session: owner?.session ?? null }}
+        >
+          <SocialMedia attachment={attachment} compact />
+        </SocialMediaOwner>
+      ) : null}
     </Pressable>
   );
 }
 
-function TargetCard({
-  label,
-  target,
-  onTarget,
-}: {
-  label: string;
-  target: SocialTarget;
-  onTarget(target: SocialTarget): void;
-}) {
+export function UnavailablePost() {
+  const { t } = useTranslation("social");
   return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={() => onTarget(target)}
-      style={styles.target}
-    >
-      <Ink kind="caption" muted>
-        {label}
-      </Ink>
-      <Ink kind="label" style={styles.link}>
-        {targetLabel(target)}
-      </Ink>
-    </Pressable>
+    <View style={styles.reference}>
+      <Ink muted>{t("post.referenceUnavailable")}</Ink>
+    </View>
   );
-}
-
-function targetLabel(target: SocialTarget) {
-  switch (target.kind) {
-    case "event":
-      return target.id.slice(0, 12);
-    case "address":
-      return target.coordinate;
-    case "external":
-      return target.identifier;
-  }
 }
 
 function profileLabel(profile: SocialProfile, fallback: string) {
   return profile.display_name?.trim() || profile.name?.trim() || fallback;
 }
 
-function PostTime({ seconds, visible }: { seconds: number; visible: boolean }) {
+export function PostTime({
+  seconds,
+  visible,
+}: {
+  seconds: number;
+  visible: boolean;
+}) {
   const { t, i18n } = useTranslation("social");
   const locale = i18n.resolvedLanguage;
   const subscribe = useCallback(
@@ -825,15 +893,55 @@ function visibilityText(
   }
 }
 
+const avatarSlot = 48;
 const styles = StyleSheet.create(({ colors, space }) => ({
   row: {
     paddingVertical: space.md,
     paddingHorizontal: space.md,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
-    gap: space.sm,
+    gap: space.xs,
   },
-  detail: { paddingTop: space.lg, gap: space.md },
+  failedReply: {
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+  },
+  pressed: { opacity: 0.8 },
+  detail: { paddingTop: space.lg, gap: space.sm },
+  withMenu: { paddingBottom: 0 },
+  ancestor: {
+    borderBottomWidth: 0,
+    paddingStart: space.md + avatarSlot + space.sm,
+    paddingBottom: 0,
+  },
+  ancestorHeader: { marginStart: -(avatarSlot + space.sm) },
+  linkedHeader: { alignItems: "flex-start" },
+  avatarSlot: {
+    width: avatarSlot,
+    height: avatarSlot,
+    alignItems: "center",
+    justifyContent: "center",
+    alignSelf: "flex-start",
+  },
+  threadLine: {
+    position: "absolute",
+    start: space.md,
+    width: avatarSlot,
+    top: 0,
+    bottom: 0,
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  stroke: { width: 2, backgroundColor: colors.line },
+  downstroke: {
+    position: "absolute",
+    top: space.md + avatarSlot + space.xs,
+    bottom: 0,
+    borderTopLeftRadius: 1,
+    borderTopRightRadius: 1,
+  },
   detailText: { fontSize: 18, lineHeight: 25 },
   header: {
     flexDirection: "row",
@@ -855,6 +963,7 @@ const styles = StyleSheet.create(({ colors, space }) => ({
   },
   detailMenu: { top: space.lg },
   author: {
+    minHeight: 48,
     flexShrink: 1,
     minWidth: 0,
     flexDirection: "row",
@@ -899,14 +1008,19 @@ const styles = StyleSheet.create(({ colors, space }) => ({
     padding: space.sm,
     gap: space.xs,
   },
-  target: {
-    width: "100%",
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    borderRadius: 14,
-    padding: space.sm,
+  referenceHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+  },
+  referenceAuthor: {
+    flexShrink: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
     gap: space.xs,
   },
+  referenceName: { flexShrink: 1 },
   poll: {
     width: "100%",
     borderWidth: StyleSheet.hairlineWidth,

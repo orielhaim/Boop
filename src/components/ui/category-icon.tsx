@@ -96,20 +96,21 @@ export function CategoryIcon({ category }: { category: SettingsCategory }) {
         end={{ x: 1, y: 1 }}
         style={StyleSheet.absoluteFill}
       />
-      <Icon name={item.icon} size={17} color="#FFFFFF" weight="duotone" />
+      <Icon name={item.icon} size={19} color="#FFFFFF" weight="duotone" />
     </View>
   );
 }
 
 const styles = StyleSheet.create((theme) => ({
   frame: {
-    width: 28,
-    height: 30,
+    width: 34,
+    height: 34,
     alignItems: "center",
     justifyContent: "center",
-    borderRadius: theme.radius.small,
+    borderRadius: theme.space.md,
     borderCurve: "continuous",
     overflow: "hidden",
-    boxShadow: theme.glass.shadow,
+    boxShadow:
+      "inset 0px 1px 1px rgba(255,255,255,0.30), inset 0px -1px 1px rgba(22,31,60,0.14)",
   },
 }));

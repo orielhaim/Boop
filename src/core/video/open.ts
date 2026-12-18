@@ -171,7 +171,15 @@ export async function openLocalVideo(
   uri: string,
   name?: string,
   mimeType?: string,
-  relatedSubtitles?: (signal: AbortSignal) => Promise<SubtitleInput[]>,
+  {
+    relatedSubtitles,
+    signal,
+    openInBoop,
+  }: {
+    relatedSubtitles?: (signal: AbortSignal) => Promise<SubtitleInput[]>;
+    signal?: AbortSignal;
+    openInBoop?: true;
+  } = {},
 ) {
   const local = await initializeLocal();
   if (
@@ -180,6 +188,7 @@ export async function openLocalVideo(
     importing ||
     !isScopedVideoUri(uri) ||
     !(await waitForActive(local.lock)) ||
+    signal?.aborted ||
     importing
   )
     return false;
@@ -205,6 +214,7 @@ export async function openLocalVideo(
   try {
     await imported.copy(file);
     if (
+      signal?.aborted ||
       !local.isCurrent() ||
       local.lock.getState().locked ||
       file.size !== size
@@ -214,10 +224,16 @@ export async function openLocalVideo(
     const info = await marmot
       .inspectMediaFile(path, false, false)
       .catch(() => undefined);
-    if (!info?.dimensions || !local.isCurrent() || local.lock.getState().locked)
+    if (
+      signal?.aborted ||
+      !info?.dimensions ||
+      !local.isCurrent() ||
+      local.lock.getState().locked
+    )
       return false;
     const id = await localVideoId(file, size, name ?? title);
     if (
+      signal?.aborted ||
       !local.isCurrent() ||
       !local.lock.getState().active ||
       local.lock.getState().locked
@@ -236,7 +252,7 @@ export async function openLocalVideo(
         dimensions: info.dimensions,
         duration: info.duration ?? undefined,
       },
-      { dispose, relatedSubtitles },
+      { dispose, relatedSubtitles, openInBoop },
     );
     transferred = opened;
     return opened;

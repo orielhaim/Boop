@@ -38,13 +38,24 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
   ExpoView(context, modules) {
   var sourceId: String? = null
   var captureEnabled = true
-  var translucent = false
-    set(value) {
-      if (field == value) return
-      field = value
-      effectDirty = true
+  private var coatingProgress = 0f
+  private val translucent get() = coatingProgress >= 1f
+
+  fun setCoatingProgress(value: Double) {
+    val progress = value.finiteFloat(0f).coerceIn(0f, 1f)
+    if (coatingProgress == progress) return
+    val wasTranslucent = translucent
+    coatingProgress = progress
+    effectDirty = true
+    if (wasTranslucent != translucent) {
       boundsDirty = true
+      // Animated props may arrive independently of a React view transaction.
+      // Stop observing the source on the exact frame sampling reaches zero.
+      commit()
+    } else {
+      invalidate()
     }
+  }
   var refractContent = false
   private var contentEffectActive = false
   var fallbackColor = Color.rgb(32, 34, 40)
@@ -271,13 +282,13 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     if (refractContent) return
     if (count == 0) return
 
-    if (translucent && captureEnabled && canvas.isHardwareAccelerated &&
-        allowsGlass(modules) && drawCoating(canvas)) return
-
     val backdrop = source?.recording
     val ready = backdrop?.hasDisplayList() == true
-    if (canvas.isHardwareAccelerated && !failed && captureEnabled &&
-        !translucent && ready && allowsGlass(modules)) {
+    val render = canvas.isHardwareAccelerated && !failed && captureEnabled && allowsGlass(modules)
+    // On the first frame back the source may not yet have a display list.
+    // Keep the same coating until its first valid capture is available.
+    if (render && (translucent || (!ready && coatingProgress > 0f)) && drawCoating(canvas)) return
+    if (render && !translucent && ready) {
       Trace.beginSection("Boop/Glass/sourceOptics")
       try {
         if (drawOptics(canvas, backdrop, count)) return
@@ -465,6 +476,7 @@ internal class GlassOpticsView(context: Context, private val modules: AppContext
     shader.setFloatUniform("shapeRadii", cornerUniform)
     shader.setFloatUniform("shapeTransform", transformUniform)
     shader.setIntUniform("shapeCount", count)
+    shader.setFloatUniform("coatingProgress", coatingProgress)
     shader.setIntUniform("refractContent", if (refractContent) 1 else 0)
     shader.setFloatUniform("mergeRadius", scene[0].coerceIn(0f, 80f) * density)
     applyMaterial(shader, count)
