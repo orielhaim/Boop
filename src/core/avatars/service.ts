@@ -71,8 +71,14 @@ export function createAvatars<Result>(
   isCurrent: () => boolean,
   draftFiles: () => string[],
 ) {
-  const visible = new Map<string, number>();
-  const profileVisible = new Map<string, number>();
+  type Watcher = { profile: boolean; authorized?: () => boolean };
+  const visible = new Map<string, Set<Watcher>>();
+  // Tapping a chat avatar authorizes one visible photo source. It must never
+  // grant persistent profile access or extend to a banner or replacement URL.
+  const requestedPhotos = new Map<
+    string,
+    { source: string; authorized: () => boolean }
+  >();
   const profileSubscriptions = new Map<string, () => void>();
   const requested = new Map<string, string>();
   const jobs = new Map<string, { id: string; source: string }>();
@@ -130,14 +136,26 @@ export function createAvatars<Result>(
   const cacheName = (source: string) =>
     `${bytesToHex(sha256(new TextEncoder().encode(source)))}.jpg`;
   const field = (key: string) => (banner(key) ? "banner" : "photo");
+  function watched(key: string, profileOnly = false) {
+    for (const watcher of visible.get(key) ?? []) {
+      if (profileOnly && !watcher.profile) continue;
+      if (!watcher.authorized || watcher.authorized()) return true;
+    }
+    return false;
+  }
+  function photoRequested(key: string, source: string) {
+    const request = requestedPhotos.get(key);
+    return request?.source === source && request.authorized();
+  }
   const canFetch = (key: string, source: string) =>
     active &&
     allowed(key) &&
     !override(key) &&
     sourceFor(key) === source &&
     (requested.get(key) === source ||
-      (profileVisible.has(key) && grant(key) !== undefined) ||
-      (visible.has(key) && autoLoads(author(key))));
+      (watched(key, true) && grant(key) !== undefined) ||
+      (watched(key) &&
+        (photoRequested(key, source) || autoLoads(author(key)))));
 
   function saveConsent() {
     setPreference(
@@ -193,6 +211,16 @@ export function createAvatars<Result>(
     timer = setTimeout(tick, delay);
   }
   function reconcile(key: string) {
+    const photo = requestedPhotos.get(key);
+    if (
+      photo &&
+      (!watched(key) ||
+        !allowed(key) ||
+        override(key) ||
+        sourceFor(key) !== photo.source ||
+        !photo.authorized())
+    )
+      requestedPhotos.delete(key);
     const source = requested.get(key);
     if (source && (!allowed(key) || override(key) || sourceFor(key) !== source))
       requested.delete(key);
@@ -208,9 +236,14 @@ export function createAvatars<Result>(
       policy = next;
       consent = {};
       requested.clear();
+      requestedPhotos.clear();
       saveConsent();
     }
-    for (const key of new Set([...requested.keys(), ...jobs.keys()]))
+    for (const key of new Set([
+      ...requested.keys(),
+      ...requestedPhotos.keys(),
+      ...jobs.keys(),
+    ]))
       reconcile(key);
     for (const key of listeners.keys()) changed(key);
     schedule();
@@ -236,6 +269,7 @@ export function createAvatars<Result>(
     const filename = `${id}.jpg`;
     const current = () => jobs.get(key) === job && canFetch(key, source);
     jobs.set(key, job);
+    changed(key);
     running++;
     let retained = false;
     try {
@@ -287,7 +321,10 @@ export function createAvatars<Result>(
       if (!retained) disk.removeCached(filename);
       if (jobs.get(key) === job) {
         if (requested.get(key) === source) requested.delete(key);
+        if (requestedPhotos.get(key)?.source === source)
+          requestedPhotos.delete(key);
         jobs.delete(key);
+        changed(key);
       }
       running--;
       schedule();
@@ -320,6 +357,7 @@ export function createAvatars<Result>(
       if (disk.cached(cacheName(source))) {
         remember(key, source);
         requested.delete(key);
+        if (requestedPhotos.delete(key)) changed(key);
         continue;
       }
       if (authored(key, source)) continue;
@@ -335,15 +373,24 @@ export function createAvatars<Result>(
     }
     if (Number.isFinite(retryAt)) schedule(retryAt - now);
   }
-  function watch(key: string, wide = false, profile = false) {
+  function watch(
+    key: string,
+    wide = false,
+    profile = false,
+    authorized?: () => boolean,
+  ) {
     if (!publicKeyPattern.test(key)) return () => {};
     const media = wide ? `${key}:banner` : key;
-    visible.set(media, (visible.get(media) ?? 0) + 1);
-    if (profile)
-      profileVisible.set(media, (profileVisible.get(media) ?? 0) + 1);
+    const watchers = visible.get(media) ?? new Set<Watcher>();
+    const watcher = { profile, authorized };
+    watchers.add(watcher);
+    visible.set(media, watchers);
     const bannerKey = `${key}:banner`;
     if (!profileSubscriptions.has(key)) {
-      const stopWatching = directory.watch(key);
+      const stopWatching = directory.watch(
+        key,
+        () => watched(key) || watched(bannerKey),
+      );
       const stopUpdates = directory.subscribe(key, () => {
         const approved = grant(key);
         const updated = directory.profile(key);
@@ -366,23 +413,13 @@ export function createAvatars<Result>(
     }
     schedule();
     return () => {
-      if (profile) {
-        const count = profileVisible.get(media) ?? 0;
-        if (count <= 1) profileVisible.delete(media);
-        else profileVisible.set(media, count - 1);
-      }
-      const count = visible.get(media) ?? 0;
-      if (count <= 1) visible.delete(media);
-      else visible.set(media, count - 1);
+      if (!watchers.delete(watcher)) return;
+      if (!watchers.size) visible.delete(media);
       if (!visible.has(key) && !visible.has(bannerKey)) {
         profileSubscriptions.get(key)?.();
         profileSubscriptions.delete(key);
       }
-      const job = jobs.get(media);
-      if (job && !canFetch(media, job.source)) {
-        jobs.delete(media);
-        native?.cancel(job.id);
-      }
+      reconcile(media);
     };
   }
   return {
@@ -392,12 +429,44 @@ export function createAvatars<Result>(
       active = value;
       if (!active) {
         requested.clear();
+        requestedPhotos.clear();
         clearTimeout(timer);
         timer = undefined;
       }
       invalidate();
     },
     watch,
+    photoAction(peer: string) {
+      if (!active || !native || !allowed(peer)) return;
+      const source = sourceFor(peer);
+      if (!source || !publicImageUrl(source)) return;
+      if (jobs.has(peer) || requestedPhotos.has(peer))
+        return "loading" as const;
+      if (!autoLoads(peer) || failures.get(peer)?.source === source)
+        return "download" as const;
+    },
+    requestPhoto(peer: string, authorized: () => boolean) {
+      if (
+        !active ||
+        !native ||
+        !publicKeyPattern.test(peer) ||
+        !authorized() ||
+        !allowed(peer) ||
+        !watched(peer) ||
+        override(peer) ||
+        jobs.has(peer) ||
+        requestedPhotos.has(peer)
+      )
+        return;
+      const source = sourceFor(peer);
+      if (!source || !publicImageUrl(source) || authored(peer, source)) return;
+      if (!disk.cached(cacheName(source))) {
+        failures.delete(peer);
+        requestedPhotos.set(peer, { source, authorized });
+        schedule(0);
+      }
+      changed(peer);
+    },
     requestProfileImages(peer: string) {
       if (!active || !publicKeyPattern.test(peer) || !allowed(peer)) return;
       if (!grant(peer)) {
@@ -494,6 +563,7 @@ export function createAvatars<Result>(
       jobs.clear();
       failures.clear();
       requested.clear();
+      requestedPhotos.clear();
       consent = {};
       saveConsent();
       try {

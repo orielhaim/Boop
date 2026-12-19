@@ -71,8 +71,6 @@ type ViewerProps = {
   advancedGestures?: boolean;
   seekInterval?: number;
   onSave?: () => void;
-  onPrevious?: () => void;
-  onNext?: () => void;
   subtitleValue?: string;
   canManageSubtitles?: boolean;
   subtitleOptions?: (
@@ -108,8 +106,6 @@ export function VideoViewer({
   advancedGestures = false,
   seekInterval = 10,
   onSave,
-  onPrevious,
-  onNext,
   subtitleValue,
   canManageSubtitles,
   subtitleOptions,
@@ -433,8 +429,6 @@ export function VideoViewer({
               }
               onPlay={togglePlayback}
               onSeek={seekWithFeedback}
-              onPrevious={onPrevious}
-              onNext={onNext}
               subtitleActive={Boolean(subtitleValue || subtitleTrack)}
               onSubtitles={
                 subtitlesAvailable && !background

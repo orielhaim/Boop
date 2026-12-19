@@ -36,6 +36,11 @@ diff --git a/lib/Chat/types.d.ts b/lib/Chat/types.d.ts
 index 9794eb2..9632916 100644
 --- a/lib/Chat/types.d.ts
 +++ b/lib/Chat/types.d.ts
+@@ -41,3 +41,3 @@
+ export interface ChatProps<TMessage extends IMessage> extends Partial<Omit<MessagesContainerProps<TMessage>, 'messageReplyContainerStyle'>>, Pick<BubbleProps<TMessage>, 'fetchLinkPreview' | 'renderLinkPreview' | 'onPressLinkPreview' | 'onPressImage'> {
+-    messagesContainerRef?: RefObject<AnimatedList>;
++    messagesContainerRef?: RefObject<AnimatedList | null>;
+     /**
 @@ -49,6 +49,8 @@ export interface ChatProps<TMessage extends IMessage> extends Partial<Omit<Messa
      highlightTextStyle?: StyleProp<TextStyle>;
      /** A handle for moving to a message from outside the chat; see `ChatHandle`. */
@@ -92,3 +97,345 @@ index c3bc9ae..c870c9d 100644
      /**
       * Whether the composer accepts multiple lines. `true` (default) keeps the
       * return key inserting a newline; `false` turns it into Send.
+diff --git a/lib/attachments/buildMessages.js b/lib/attachments/buildMessages.js
+--- a/lib/attachments/buildMessages.js
++++ b/lib/attachments/buildMessages.js
+@@ -130,7 +130,8 @@
+ export async function takePhoto() {
+   const picker = getExpoImagePicker();
+   if (!picker?.launchCameraAsync) return [];
+-  const permission = await picker.requestCameraPermissionsAsync?.();
++  const current = await picker.getCameraPermissionsAsync?.();
++  const permission = current?.granted ? current : await picker.requestCameraPermissionsAsync?.();
+   if (permission && permission.granted === false) return [];
+   const result = await picker.launchCameraAsync({
+     mediaTypes: ['images', 'videos'],
+@@ -166,7 +167,8 @@
+     status: 'failed'
+   };
+   try {
+-    const permission = await location.requestForegroundPermissionsAsync();
++    const existing = await location.getForegroundPermissionsAsync?.();
++    const permission = existing?.granted ? existing : await location.requestForegroundPermissionsAsync();
+     if (permission?.status !== 'granted') return {
+       status: 'denied'
+     };
+diff --git a/lib/components/RecordButton/ModeButton.js b/lib/components/RecordButton/ModeButton.js
+--- a/lib/components/RecordButton/ModeButton.js
++++ b/lib/components/RecordButton/ModeButton.js
+@@ -2,6 +2,7 @@
+ import React, { useEffect } from 'react';
+ import { GestureDetector } from 'react-native-gesture-handler';
+ import Animated, { ReduceMotion, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
++import { useLabels } from '../../hooks/useLabels';
+ import { Icon } from '../Icon';
+ import { CameraIcon, MicIcon } from '../MediaControls';
+ /**
+@@ -71,7 +72,8 @@
+       }]
+     };
+   });
+-  const t1 = isVideo ? "record video message" : "record voice message";
++  const labels = useLabels();
++  const t1 = isVideo ? labels.holdToRecordVideoOnly : labels.holdToRecordAudioOnly;
+   let t2;
+   if ($[0] !== buttonStyle || $[1] !== styles.button) {
+     t2 = [styles.button, buttonStyle];
+diff --git a/lib/components/VoiceMessageInput/useVoiceTake.js b/lib/components/VoiceMessageInput/useVoiceTake.js
+--- a/lib/components/VoiceMessageInput/useVoiceTake.js
++++ b/lib/components/VoiceMessageInput/useVoiceTake.js
+@@ -442,7 +442,10 @@
+         return mountedRef.current && !cancelledRef.current;
+       };
+       const work_0 = (async () => {
+-        const permission = await expoAudio.AudioModule.requestRecordingPermissionsAsync();
++        // Requesting an existing grant pauses the Android activity and cancels the hold.
++        const existing = await expoAudio.AudioModule.getRecordingPermissionsAsync?.();
++        if (!isCurrent()) return;
++        const permission = existing?.granted ? existing : await expoAudio.AudioModule.requestRecordingPermissionsAsync();
+         if (!isCurrent()) {
+           return;
+         }
+diff --git a/lib/attachments/AttachmentMenu/TabBar.js b/lib/attachments/AttachmentMenu/TabBar.js
+index 12fba35..827973f 100644
+--- a/lib/attachments/AttachmentMenu/TabBar.js
++++ b/lib/attachments/AttachmentMenu/TabBar.js
+@@ -80,7 +80,7 @@ export function TabBar(t0) {
+   if ($[11] !== activeTab || $[12] !== onTabPress || $[13] !== styles || $[14] !== tabLabel || $[15] !== tabWidth || $[16] !== tabs || $[17] !== theme) {
+     let t8;
+     if ($[19] !== activeTab || $[20] !== onTabPress || $[21] !== styles || $[22] !== tabLabel || $[23] !== tabWidth || $[24] !== theme) {
+-      t8 = (tab_0, index) => <TabButton key={tab_0} tab={tab_0} index={index} label={tabLabel(tab_0)} width={tabWidth} isSelected={tab_0 === activeTab} onPress={onTabPress} styles={styles} theme={theme} />;
++      t8 = (tab_0, index) => <TabButton key={typeof tab_0 === 'string' ? tab_0 : 'extra'} tab={tab_0} index={index} label={typeof tab_0 === 'string' ? tabLabel(tab_0) : tab_0.label} width={tabWidth} isSelected={tab_0 === activeTab} onPress={onTabPress} styles={styles} theme={theme} />;
+       $[19] = activeTab;
+       $[20] = onTabPress;
+       $[21] = styles;
+diff --git a/lib/attachments/AttachmentMenu/TabButton.js b/lib/attachments/AttachmentMenu/TabButton.js
+index af6d385..fe374a7 100644
+--- a/lib/attachments/AttachmentMenu/TabButton.js
++++ b/lib/attachments/AttachmentMenu/TabButton.js
+@@ -86,7 +86,7 @@ export const TabButton = t0 => {
+   const color = isSelected ? theme.attachments.tabSelected : theme.attachments.tabText;
+   let t5;
+   if ($[9] !== onPress || $[10] !== tab) {
+-    t5 = () => onPress(tab);
++    t5 = typeof tab === 'string' ? () => onPress(tab) : tab.onPress;
+     $[9] = onPress;
+     $[10] = tab;
+     $[11] = t5;
+@@ -143,7 +143,7 @@ export const TabButton = t0 => {
+   const t11 = TAB_ICONS[tab];
+   let t12;
+   if ($[25] !== color || $[26] !== tab) {
+-    t12 = tab === "location" ? <PinIcon color={color} size={TAB_ICON} /> : <CameraIcon color={color} size={TAB_ICON} />;
++    t12 = typeof tab === 'object' ? tab.icon(color, TAB_ICON) : tab === "location" ? <PinIcon color={color} size={TAB_ICON} /> : <CameraIcon color={color} size={TAB_ICON} />;
+     $[25] = color;
+     $[26] = tab;
+     $[27] = t12;
+@@ -152,7 +152,7 @@ export const TabButton = t0 => {
+   }
+   let t13;
+   if ($[28] !== color || $[29] !== t11 || $[30] !== t12) {
+-    t13 = <Icon name={t11} color={color} size={TAB_ICON} fallback={t12} />;
++    t13 = typeof tab === 'object' ? t12 : <Icon name={t11} color={color} size={TAB_ICON} fallback={t12} />;
+     $[28] = color;
+     $[29] = t11;
+     $[30] = t12;
+diff --git a/lib/attachments/AttachmentMenu/index.d.ts b/lib/attachments/AttachmentMenu/index.d.ts
+index 057600a..e2ee7df 100644
+--- a/lib/attachments/AttachmentMenu/index.d.ts
++++ b/lib/attachments/AttachmentMenu/index.d.ts
+@@ -1,3 +1,3 @@
+ import React from 'react';
+-import { AttachmentPickers, AttachmentTab, PickedAttachment } from '../types';
++import { AttachmentPickers, AttachmentTab, PickedAttachment, CurrentLocation } from '../types';
+ export interface AttachmentMenuProps {
+@@ -16,2 +16,16 @@ export interface AttachmentMenuProps {
+     renderBackground?: () => React.ReactNode;
++    panelHeight?: Partial<Record<AttachmentTab, number>>;
++    mediaSelection?: {
++        count: number;
++        initialCaption?: string;
++        onPick: (items: Extract<PickedAttachment, { type: "image" | "video" }>[]) => void;
++        onSend: (caption: string) => void;
++    };
++    renderPanel?: (props: {
++        tab: AttachmentTab;
++        location: CurrentLocation | "locating" | null;
++        onSendLocation: () => void;
++        openGallery: () => void;
++    }) => React.ReactNode;
++    extraAction?: { label: string; icon: (color: string, size: number) => React.ReactNode; onPress: () => void };
+ }
+diff --git a/lib/attachments/AttachmentMenu/index.js b/lib/attachments/AttachmentMenu/index.js
+index 05c8c3e..ccff8f4 100644
+--- a/lib/attachments/AttachmentMenu/index.js
++++ b/lib/attachments/AttachmentMenu/index.js
+@@ -26,3 +26,3 @@ import { useSheetPresence } from './useSheetPresence';
+ export function AttachmentMenu(t0) {
+-  const $ = _c(151);
++  const $ = _c(152);
+   const {
+@@ -133,3 +133,4 @@ export function AttachmentMenu(t0) {
+   const [selected, setSelected] = useState(t8);
+-  const [caption, setCaption] = useState("");
++  const [caption, setCaption] = useState(t0.mediaSelection?.initialCaption ?? "");
++  const selectionCount = t0.mediaSelection?.count ?? selected.length;
+   const [location, setLocation] = useState(null);
+@@ -185,4 +186,4 @@ export function AttachmentMenu(t0) {
+       }
+-      if (caption) {
+-        setCaption("");
++      if (caption !== (t0.mediaSelection?.initialCaption ?? "")) {
++        setCaption(t0.mediaSelection?.initialCaption ?? "");
+       }
+@@ -211,5 +212,5 @@ export function AttachmentMenu(t0) {
+   let t15;
+-  if ($[23] !== captionShown || $[24] !== selected.length) {
++  if ($[23] !== captionShown || $[24] !== selectionCount) {
+     t14 = () => {
+-      captionShown.set(withTiming(selected.length > 0 ? 1 : 0, {
++      captionShown.set(withTiming(selectionCount > 0 ? 1 : 0, {
+         duration: CAPTION_SWAP_MS,
+@@ -219,5 +220,5 @@ export function AttachmentMenu(t0) {
+     };
+-    t15 = [selected.length, captionShown];
++    t15 = [selectionCount, captionShown];
+     $[23] = captionShown;
+-    $[24] = selected.length;
++    $[24] = selectionCount;
+     $[25] = t14;
+@@ -298,3 +299,4 @@ export function AttachmentMenu(t0) {
+   let t21;
+-  if ($[40] !== closeThen || $[41] !== sendPicked) {
++  const review = t0.mediaSelection?.onPick;
++  if ($[40] !== closeThen || $[41] !== sendPicked || $[151] !== review) {
+     t21 = picker => {
+@@ -305,3 +307,6 @@ export function AttachmentMenu(t0) {
+       picker().then(picked => {
+-        if (picked.length) {
++        if (picked.length && review && picked.every(item => item.type === "image" || item.type === "video")) {
++          setActiveTab("gallery");
++          review(picked);
++        } else if (picked.length) {
+           closeThen(() => sendPicked(picked));
+@@ -315,2 +320,3 @@ export function AttachmentMenu(t0) {
+     $[42] = t21;
++    $[151] = review;
+   } else {
+@@ -461,3 +467,5 @@ export function AttachmentMenu(t0) {
+   }
+-  const sendSelection = t28;
++  const sendSelection = t0.mediaSelection
++    ? () => t0.mediaSelection.onSend(caption)
++    : t28;
+   const keyboard = useReanimatedKeyboardAnimation();
+@@ -467,5 +475,7 @@ export function AttachmentMenu(t0) {
+   const bottomArea = TABS_ROW + insets.bottom;
+-  const fixedTop = screenHeight - bottomArea - PANEL_HEIGHT - HEADER;
++  const panelHeight = Math.min(t0.panelHeight?.[activeTab] ?? PANEL_HEIGHT, Math.max(96, screenHeight - bottomArea - HEADER - insets.top));
++  const fixedTop = screenHeight - bottomArea - panelHeight - HEADER;
+   const cellSize = Math.floor((screenWidth - GRID_GAP * 2 - GRID_GAP * (COLUMNS - 1)) / COLUMNS);
+-  const tabWidth = Math.min(TAB_MAX_WIDTH, Math.floor((screenWidth - 40) / Math.min(4.5, Math.max(1, tabs.length))));
++  const barTabs = t0.extraAction ? [...tabs, t0.extraAction] : tabs;
++  const tabWidth = Math.min(TAB_MAX_WIDTH, Math.floor((screenWidth - 40) / Math.max(1, barTabs.length)));
+   const scrollHandler = useAnimatedScrollHandler(event => {
+@@ -489,3 +499,3 @@ export function AttachmentMenu(t0) {
+   }
+-  const backgroundHeight = renderBackground && !hasGrid ? bottomArea + PANEL_HEIGHT + HEADER : screenHeight + 100;
++  const backgroundHeight = renderBackground && !hasGrid ? bottomArea + panelHeight + HEADER : screenHeight + 100;
+   let t29;
+@@ -568,3 +578,3 @@ export function AttachmentMenu(t0) {
+       top: fixedTop + HEADER,
+-      height: PANEL_HEIGHT
++      height: panelHeight
+     }, contentStyle]}><TabPanel activeTab={activeTab} location={location} onSendLocation={sendLocation} hasGrid={hasGrid} galleryStatus={gallery.status} runPicker={runPicker} pickGallery={pickGallery} /></Animated.View>;
+@@ -594,6 +604,13 @@ export function AttachmentMenu(t0) {
+   }
+-  const t39 = selected.length > 0;
++  const customPanel = !isGridShown && t0.renderPanel?.({
++    tab: activeTab, location, onSendLocation: sendLocation,
++    openGallery: () => pickGallery && runPicker(pickGallery)
++  });
++  if (customPanel) {
++    t38 = <Animated.View style={[styles.panel, { top: fixedTop + HEADER, height: panelHeight }, contentStyle]}>{customPanel}</Animated.View>;
++  }
++  const t39 = selectionCount > 0;
+   let t40;
+-  if ($[117] !== activeTab || $[118] !== captionShown || $[119] !== insets.bottom || $[120] !== onTabPress || $[121] !== t39 || $[122] !== tabWidth || $[123] !== tabs) {
+-    t40 = <TabBar tabs={tabs} activeTab={activeTab} tabWidth={tabWidth} bottomInset={insets.bottom} hasSelection={t39} captionShown={captionShown} onTabPress={onTabPress} />;
++  if ($[117] !== activeTab || $[118] !== captionShown || $[119] !== insets.bottom || $[120] !== onTabPress || $[121] !== t39 || $[122] !== tabWidth || $[123] !== barTabs) {
++    t40 = <TabBar tabs={barTabs} activeTab={activeTab} tabWidth={tabWidth} bottomInset={insets.bottom} hasSelection={t39} captionShown={captionShown} onTabPress={onTabPress} />;
+     $[117] = activeTab;
+@@ -604,3 +621,3 @@ export function AttachmentMenu(t0) {
+     $[122] = tabWidth;
+-    $[123] = tabs;
++    $[123] = barTabs;
+     $[124] = t40;
+@@ -610,4 +627,4 @@ export function AttachmentMenu(t0) {
+   let t41;
+-  if ($[125] !== caption || $[126] !== captionShown || $[127] !== insets.bottom || $[128] !== isDark || $[129] !== keyboardHeight || $[130] !== selected.length || $[131] !== sendSelection) {
+-    t41 = selected.length > 0 && <CaptionBar count={selected.length} caption={caption} onChangeCaption={setCaption} onSend={sendSelection} captionShown={captionShown} keyboardHeight={keyboardHeight} bottomInset={insets.bottom} isDark={isDark} />;
++  if ($[125] !== caption || $[126] !== captionShown || $[127] !== insets.bottom || $[128] !== isDark || $[129] !== keyboardHeight || $[130] !== selectionCount || $[131] !== sendSelection) {
++    t41 = selectionCount > 0 && <CaptionBar count={selectionCount} caption={caption} onChangeCaption={setCaption} onSend={sendSelection} captionShown={captionShown} keyboardHeight={keyboardHeight} bottomInset={insets.bottom} isDark={isDark} />;
+     $[125] = caption;
+@@ -617,3 +634,3 @@ export function AttachmentMenu(t0) {
+     $[129] = keyboardHeight;
+-    $[130] = selected.length;
++    $[130] = selectionCount;
+     $[131] = sendSelection;
+diff --git a/lib/components/keyboardLift.js b/lib/components/keyboardLift.js
+index 023055c..7f11f10 100644
+--- a/lib/components/keyboardLift.js
++++ b/lib/components/keyboardLift.js
+@@ -141,2 +141,3 @@ export function KeyboardLiftedOverlay(t0) {
+ /** Moves its children up with the keyboard, in place in the layout. */
++export const KeyboardPanelExtent = createContext(null);
+ export function KeyboardLifted(t0) {
+@@ -157,12 +158,9 @@ export function KeyboardLifted(t0) {
+   }
+-  let t2;
+-  if ($[3] !== children || $[4] !== t1) {
+-    t2 = <Animated.View style={t1} collapsable={false}>{children}</Animated.View>;
+-    $[3] = children;
+-    $[4] = t1;
+-    $[5] = t2;
+-  } else {
+-    t2 = $[5];
+-  }
+-  return t2;
++  // On Android a ScrollView drawn outside its native parent cannot take
++  // ownership of a drag. Include the panel in the parent's touch bounds,
++  // while keeping the composer's contribution to list layout constant.
++  const [extent, setExtent] = React.useState(0);
++  return <KeyboardPanelExtent.Provider value={setExtent}>
++    <Animated.View style={[t1, extent ? { marginBottom: -extent } : null]} collapsable={false}>{children}</Animated.View>
++  </KeyboardPanelExtent.Provider>;
+ }
+diff --git a/lib/emoji/EmojiGrid/styles.js b/lib/emoji/EmojiGrid/styles.js
+index d582f28..d83b38c 100644
+--- a/lib/emoji/EmojiGrid/styles.js
++++ b/lib/emoji/EmojiGrid/styles.js
+@@ -6,2 +6,4 @@ export const createStyles = theme => {
+     container: {
++      // The grid mirrors its own tab offsets, hit testing and rows.
++      direction: 'ltr',
+       flex: 1
+diff --git a/lib/emoji/EmojiKeyboard.js b/lib/emoji/EmojiKeyboard.js
+index c5f2e11..90eb97a 100644
+--- a/lib/emoji/EmojiKeyboard.js
++++ b/lib/emoji/EmojiKeyboard.js
+@@ -6,3 +6,3 @@ import Animated, { Easing, useAnimatedReaction, useAnimatedStyle, useSharedValue
+ import { useSafeAreaInsets } from 'react-native-safe-area-context';
+-import { holdKeyboardLift, useKeyboardLiftContext } from '../components/keyboardLift';
++import { holdKeyboardLift, useKeyboardLiftContext, KeyboardPanelExtent } from '../components/keyboardLift';
+ import { useThemedStyles } from '../hooks/useTheme';
+@@ -298,2 +298,9 @@ export function EmojiKeyboardPanel(t0) {
+   const liftOffset = keyboardLift?.offset ?? 0;
++  const setExtent = React.useContext(KeyboardPanelExtent);
++  const inFlow = Platform.OS === 'android' && keyboardLift && setExtent;
++  useLayoutEffect(() => {
++    if (!inFlow || !isMounted) return;
++    setExtent(panelHeight - composerInset);
++    return () => setExtent(0);
++  }, [inFlow, isMounted, setExtent, panelHeight, composerInset]);
+   useAnimatedReaction(() => {
+@@ -391,3 +398,3 @@ export function EmojiKeyboardPanel(t0) {
+     if ($[38] !== composerInset || $[39] !== keyboardLift || $[40] !== panelHeight || $[41] !== spacerStyle || $[42] !== styles.hanging || $[43] !== styles.spacer) {
+-      t12 = keyboardLift ? [styles.hanging, {
++      t12 = keyboardLift ? [inFlow ? null : styles.hanging, {
+         height: panelHeight,
+diff --git a/lib/Models.d.ts b/lib/Models.d.ts
+index 25c8bdc..6ff16b8 100644
+--- a/lib/Models.d.ts
++++ b/lib/Models.d.ts
+@@ -47,2 +47,4 @@ export interface MessageReaction {
+     emoji: string;
++    /** Total, when userIds only contains a sample of the reactors. */
++    count?: number;
+     /** IDs of the users who reacted with this emoji */
+diff --git a/lib/Reactions/MessageReactions.js b/lib/Reactions/MessageReactions.js
+index 64ff43d..7ad47b4 100644
+--- a/lib/Reactions/MessageReactions.js
++++ b/lib/Reactions/MessageReactions.js
+@@ -175,3 +175,3 @@ const ReactionPill = t0 => {
+   if ($[35] !== avatars || $[36] !== count || $[37] !== countStyle || $[38] !== styles.avatar || $[39] !== styles.avatarImage || $[40] !== styles.avatarOverlap || $[41] !== styles.avatarText || $[42] !== styles.avatars || $[43] !== styles.count || $[44] !== textColor) {
+-    t14 = avatars ? <View style={styles.avatars}>{avatars.map((user, index) => <View key={String(user._id)} style={[styles.avatar, index > 0 && styles.avatarOverlap, {
++    t14 = !avatars && count === 1 ? null : avatars ? <View style={styles.avatars}>{avatars.map((user, index) => <View key={String(user._id)} style={[styles.avatar, index > 0 && styles.avatarOverlap, {
+         zIndex: avatars.length - index
+@@ -265,3 +265,5 @@ export const MessageReactions = props => {
+   if ($[2] !== accent || $[3] !== chosenText || $[4] !== currentUserId || $[5] !== getUser || $[6] !== isGroupChat || $[7] !== onReactionPress || $[8] !== reactionActiveStyle || $[9] !== reactionCount || $[10] !== reactionCountStyle || $[11] !== reactionStyle || $[12] !== reactionTextStyle || $[13] !== reactions || $[14] !== renderReactionIcon || $[15] !== unchosenBackground || $[16] !== unchosenText) {
+-    const reactorsByEmoji = getUser && (!isGroupChat || reactionCount <= MAX_AVATARS) ? reactions.map(reaction_0 => reaction_0.userIds.map(getUser)) : null;
++    // Explicit totals may have only a sample of user ids. Avoid empty avatar
++    // slots and use the authoritative count when more than one person reacted.
++    const reactorsByEmoji = getUser && !reactions.some(reaction => reaction.count != null) && (!isGroupChat || reactionCount <= MAX_AVATARS) ? reactions.map(reaction_0 => reaction_0.userIds.map(getUser)) : null;
+     const canShowAvatars = !!reactorsByEmoji && reactorsByEmoji.every(_temp2);
+@@ -270,3 +272,3 @@ export const MessageReactions = props => {
+       const avatars = canShowAvatars ? reactorsByEmoji[index].slice(-MAX_AVATARS).reverse() : undefined;
+-      return <ReactionPill key={reaction_1.emoji} emoji={reaction_1.emoji} count={reaction_1.userIds.length} avatars={avatars} isChosen={isChosen} background={isChosen ? accent : unchosenBackground} textColor={isChosen ? chosenText : unchosenText} onPress={onReactionPress} style={isChosen ? reactionActiveStyle : reactionStyle} textStyle={reactionTextStyle} countStyle={reactionCountStyle} renderReactionIcon={renderReactionIcon} />;
++      return <ReactionPill key={reaction_1.emoji} emoji={reaction_1.emoji} count={reaction_1.count ?? reaction_1.userIds.length} avatars={avatars} isChosen={isChosen} background={isChosen ? accent : unchosenBackground} textColor={isChosen ? chosenText : unchosenText} onPress={onReactionPress} style={isChosen ? reactionActiveStyle : reactionStyle} textStyle={reactionTextStyle} countStyle={reactionCountStyle} renderReactionIcon={renderReactionIcon} />;
+     });
+@@ -409,3 +411,3 @@ const createStyles = theme => StyleSheet.create({
+ function _temp(total, reaction) {
+-  return total + reaction.userIds.length;
++  return total + (reaction.count ?? reaction.userIds.length);
+ }

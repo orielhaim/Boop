@@ -19,6 +19,7 @@ import {
   windowRevision,
 } from "./window-projection";
 import { acceptedAttachment, message } from "./message-projection";
+import { contactText } from "./contact-share";
 import {
   locationKind,
   timeLockKind,
@@ -716,6 +717,9 @@ type Bridge = {
     target: string | null,
     speculative: boolean,
   ): Promise<unknown>;
+  beginConversationOpen?(owner: string, id: string): Promise<void>;
+  cancelConversationOpen?(id: string): Promise<void>;
+  finishConversationOpen?(id: string): Promise<void>;
   observeWindow(id: string): Promise<void>;
   closeWindow(id: string): Promise<void>;
   windowSnapshot(id: string): Promise<unknown>;
@@ -1371,6 +1375,11 @@ async function openWindow<S extends Revision, Direction extends string>(
   applyRows?: (current: S, delta: WindowDelta) => S,
   profileConversationOpen = false,
   signal?: AbortSignal,
+  openControl?: {
+    begin: (bridge: Bridge, id: string) => Promise<void>;
+    cancel: (bridge: Bridge, id: string) => Promise<void>;
+    finish: (bridge: Bridge, id: string) => Promise<void>;
+  },
 ): Promise<MarmotWindow<S, Direction>> {
   if (signal?.aborted) throw new Error("WindowClosed");
   const bridge = native();
@@ -1380,6 +1389,14 @@ async function openWindow<S extends Revision, Direction extends string>(
   let closing: Promise<void> | undefined;
   let wantedSequence = 0n;
   let resyncing = false;
+  let openReserved = false;
+  let cancelOpening: Promise<void> | undefined;
+  let removeOpenAbort: (() => void) | undefined;
+  const cancelPendingOpen = () => {
+    if (!openReserved || !openControl) return Promise.resolve();
+    cancelOpening ??= openControl.cancel(bridge, id);
+    return cancelOpening;
+  };
   const changed = bridge.addListener("windowChanged", (event) => {
     if (event.id !== id) return;
     try {
@@ -1464,6 +1481,21 @@ async function openWindow<S extends Revision, Direction extends string>(
   }
   const openStarted = profileConversationOpen ? performance.now() : 0;
   try {
+    if (openControl) {
+      await openControl.begin(bridge, id);
+      openReserved = true;
+      if (signal) {
+        const abort = () => {
+          void cancelPendingOpen().catch(() => undefined);
+        };
+        signal.addEventListener("abort", abort, { once: true });
+        removeOpenAbort = () => signal.removeEventListener("abort", abort);
+        if (signal.aborted) {
+          await cancelPendingOpen();
+          throw new Error("WindowClosed");
+        }
+      }
+    }
     const raw = await open(bridge, id);
     if (signal?.aborted) throw new Error("WindowClosed");
     const nativeCompleted = profileConversationOpen ? performance.now() : 0;
@@ -1490,6 +1522,12 @@ async function openWindow<S extends Revision, Direction extends string>(
       });
     await close().catch(() => undefined);
     throw error;
+  } finally {
+    removeOpenAbort?.();
+    if (openReserved && openControl) {
+      await cancelOpening?.catch(() => undefined);
+      await openControl.finish(bridge, id).catch(() => undefined);
+    }
   }
   return {
     getState: () => state,
@@ -1674,6 +1712,14 @@ export function accountChats(owner: string) {
         },
         true,
         options.signal,
+        {
+          begin: (bridge, id) =>
+            bridge.beginConversationOpen?.(owner, id) ?? Promise.resolve(),
+          cancel: (bridge, id) =>
+            bridge.cancelConversationOpen?.(id) ?? Promise.resolve(),
+          finish: (bridge, id) =>
+            bridge.finishConversationOpen?.(id) ?? Promise.resolve(),
+        },
       ),
     async searchConversation(
       group: string,
@@ -1990,7 +2036,7 @@ export type MarmotOutbox = ReturnType<typeof accountOutbox>;
 export function accountOutbox(account: string) {
   return {
     account,
-    async status({ group, token }: OutgoingRecord) {
+    async status({ group, token }: Pick<OutgoingRecord, "group" | "token">) {
       return nativeSendStatus.parse(
         await native().queuedSendStatus(account, group, token),
       );
@@ -2002,6 +2048,15 @@ export function accountOutbox(account: string) {
     ) {
       const reply = outgoingReplyId(request.reply);
       switch (request.kind) {
+        case "contact":
+          return native().sendQueuedText(
+            account,
+            group,
+            contactText(request.publicKey),
+            token,
+            reply,
+            [...submissionTags(token), ["boop-contact", "1"]],
+          );
         case "text":
           return native().sendQueuedText(
             account,

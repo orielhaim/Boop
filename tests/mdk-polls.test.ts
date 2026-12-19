@@ -1,5 +1,17 @@
 import { expect, test } from "bun:test";
-import { nextSelection, pollDraft } from "../src/core/marmot/polls";
+import {
+  nextSelection,
+  pollDraft,
+  pollPercentages,
+} from "../src/core/marmot/polls";
+
+test("single-choice poll rounding preserves 100%, multi-choice counts people", () => {
+  const options = (votes: number[]) => votes.map((votes) => ({ votes }));
+  expect(pollPercentages(options([3, 5]), 8, false)).toEqual([38, 62]);
+  expect(pollPercentages(options([1, 1, 1]), 3, false)).toEqual([34, 33, 33]);
+  expect(pollPercentages(options([2, 3, 2]), 3, true)).toEqual([67, 100, 67]);
+  expect(pollPercentages(options([0, 0]), 0, false)).toEqual([0, 0]);
+});
 import {
   submissionTags,
   outgoingRecord,

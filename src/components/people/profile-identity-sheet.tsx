@@ -3,11 +3,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ScrollView, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
-import {
-  GlassTray,
-  GlassTrayScreen,
-  useGlassTray,
-} from "@/components/glassyui/glass-tray";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { Ink } from "@/components/ui/kit";
 import { CompactAction } from "@/components/ui/messenger-ui";
 import { AddressSheetContent } from "./address-sheet";
@@ -17,46 +13,34 @@ type IdentityDetails = {
   nip05?: string | null;
   verified: boolean;
 };
-type Mode = "details" | "qr" | null;
-
 export function ProfileIdentitySheet({
-  mode,
-  onChange,
+  open,
+  onOpenChange,
   ...details
 }: IdentityDetails & {
-  mode: Mode;
-  onChange: (mode: Mode) => void;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
 }) {
   const { t } = useTranslation("contacts");
   return (
-    <GlassTray
-      open={mode !== null}
-      initialScreen={mode ?? "details"}
-      presentation="sheet"
-      onOpenChange={() => onChange(null)}
+    <GlassSheet
+      open={open}
+      title={t("identityDetails")}
+      onOpenChange={onOpenChange}
     >
-      <GlassTrayScreen name="details" title={t("identityDetails")}>
-        <ProfileDetails {...details} />
-      </GlassTrayScreen>
-      <GlassTrayScreen name="qr" title={t("publicKeyLabel")}>
-        <ScrollView>
-          <AddressSheetContent address={details.address} showQr />
-        </ScrollView>
-      </GlassTrayScreen>
-    </GlassTray>
+      <ProfileDetails {...details} />
+    </GlassSheet>
   );
 }
 
 function ProfileDetails({ address, nip05, verified }: IdentityDetails) {
   const { t } = useTranslation("contacts");
-  const { push } = useGlassTray();
   const [copied, setCopied] = useState<boolean>();
   return (
     <ScrollView keyboardShouldPersistTaps="handled">
       <AddressSheetContent
         address={address}
-        showQr={false}
-        onShowQr={() => push("qr")}
+        showQr
         details={
           <>
             {nip05 && (

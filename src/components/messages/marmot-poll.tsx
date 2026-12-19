@@ -6,10 +6,18 @@ import {
   type Ref,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Keyboard, Pressable, View } from "react-native";
+import {
+  ActivityIndicator,
+  Keyboard,
+  Pressable,
+  View,
+  useWindowDimensions,
+} from "react-native";
+import Animated, { FadeIn, LinearTransition } from "react-native-reanimated";
+import { useTheme as useChatTheme } from "@kesha-antonov/react-native-chat";
 import { StyleSheet } from "react-native-unistyles";
 import { ScreenHeader } from "@/components/navigation/screen-header";
-import { PollChoices, PollOption } from "@/components/ui/poll";
+import { PollChoices } from "@/components/ui/poll";
 import { GlassInput } from "@/components/glassyui/glass-input";
 import { DialogModal, useDialog } from "@/components/ui/dialog";
 import {
@@ -17,13 +25,13 @@ import {
   PreferenceToggle,
   SettingsDescription,
 } from "@/components/ui/list-group";
-import { Action, Icon, Ink, Screen, tapFeedback } from "@/components/ui/kit";
+import { Icon, Ink, Screen, tapFeedback } from "@/components/ui/kit";
 import type { MarmotMessage } from "@/core/marmot/native";
 import type { OutgoingInput } from "@/core/marmot/outgoing-types";
-import { nextSelection, pollDraft } from "@/core/marmot/polls";
+import { nextSelection, pollDraft, pollPercentages } from "@/core/marmot/polls";
 import { formatDateTime } from "@/i18n/format";
 import { useChatClock } from "./chat-mute";
-import { resolveLanguage, namespaces } from "@/i18n";
+import { directionFor, resolveLanguage, namespaces } from "@/i18n";
 import { useLocal } from "@/services/local-context";
 import { useTheme } from "@/theme";
 import { useMarmotError } from "./use-marmot-error";
@@ -32,6 +40,7 @@ type ComposerProps = {
   group: string;
   peer?: string;
   cancel: () => void;
+  available: boolean;
   canSend: () => boolean;
   reply: OutgoingInput["reply"];
   sent: () => void;
@@ -55,6 +64,7 @@ function MarmotPollComposerContent({
   group,
   peer,
   cancel,
+  available,
   canSend,
   reply,
   sent,
@@ -125,6 +135,24 @@ function MarmotPollComposerContent({
           title={t("messages:marmot.newPoll")}
           onBack={cancelDraft}
           showBack={!working}
+          action={
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("messages:marmot.sendPoll")}
+              disabled={working || !draft.ready || !available}
+              onPress={() => void create()}
+              style={({ pressed }) => [
+                styles.send,
+                (!draft.ready || pressed) && styles.pressed,
+              ]}
+            >
+              {working ? (
+                <ActivityIndicator color={colors.outgoingInk} />
+              ) : (
+                <Icon name="send" size={21} color={colors.outgoingInk} />
+              )}
+            </Pressable>
+          }
         />
       }
     >
@@ -220,54 +248,87 @@ function MarmotPollComposerContent({
           {t(`messages:marmot.${draft.error}`)}
         </Ink>
       )}
-      <Action
-        variant="prominent"
-        style={styles.submit}
-        onPress={() => void create()}
-        disabled={working || !draft.ready || !canSend()}
-      >
-        <Icon name="poll" size={20} color={colors.outgoingInk} />
-        {t(working ? "messages:messageSending" : "messages:marmot.sendPoll")}
-      </Action>
     </Screen>
   );
 }
 
+const revealResult = FadeIn.duration(180);
+const trackChange = LinearTransition.duration(210);
+
 export function MarmotPoll({
   group,
   row,
+  queued,
+  available,
   canSend,
 }: {
   group: string;
-  row: MarmotMessage;
+  row?: MarmotMessage;
+  queued?: Extract<OutgoingInput, { kind: "poll" }>;
+  available: boolean;
   canSend: () => boolean;
 }) {
   const { t, i18n } = useTranslation(namespaces);
   const error = useMarmotError();
   const dialog = useDialog();
-  const { marmotChats } = useLocal();
+  const { marmotChats, identity } = useLocal();
+  const { colors } = useChatTheme();
+  const { reduceMotion } = useTheme();
+  const { width } = useWindowDimensions();
   const [busy, setBusy] = useState(false);
+  const [choices, setChoices] = useState<string[]>([]);
   const voting = useRef(false);
-  const poll = row.poll;
+  const poll =
+    row?.poll ??
+    (queued && {
+      ...queued,
+      open: true,
+      participants: 0,
+      selected: [] as string[],
+      options: queued.options.map((name, index) => ({
+        name,
+        id: String(index),
+        votes: 0,
+      })),
+    });
   const expires = poll?.expiresAt;
   const deadlines = useMemo(
     () => (expires == null ? [] : [expires * 1000]),
     [expires],
   );
   const now = useChatClock(deadlines, Boolean(poll?.open));
-  if (!poll || row.deleted || row.invalidationStatus) return null;
+  if (!poll || row?.deleted || row?.invalidationStatus) return null;
+  const outgoing = !row || row.sender === identity.publicKey;
+  const foreground = outgoing ? colors.outgoingText : colors.incomingText;
+  const muted = outgoing ? colors.outgoingMeta : colors.incomingMeta;
+  const accent = outgoing ? colors.outgoingText : colors.incomingLink;
+  const language = resolveLanguage(i18n.resolvedLanguage);
   const open = poll.open && (expires == null || expires * 1000 > now);
+  const results = !open || poll.selected.length > 0;
   const enabled =
     open &&
     !busy &&
-    canSend() &&
-    Boolean(row.sourceId || row.recipientConfirmed);
-  async function vote(selected: string[]) {
-    if (!enabled || !canSend() || voting.current) return;
+    available &&
+    Boolean(row?.sourceId || row?.recipientConfirmed);
+  const percentages = pollPercentages(
+    poll.options,
+    poll.participants,
+    poll.multiple,
+  );
+  async function vote(selected: string[], pressedAt: number) {
+    if (
+      !row ||
+      !enabled ||
+      !canSend() ||
+      voting.current ||
+      (expires != null && expires * 1000 <= pressedAt)
+    )
+      return;
     voting.current = true;
     setBusy(true);
     try {
       await marmotChats.vote(group, row.id, selected);
+      setChoices([]);
     } catch (reason) {
       if (canSend()) dialog.show({ title: error(reason), tone: "error" });
     } finally {
@@ -276,27 +337,142 @@ export function MarmotPoll({
     }
   }
   return (
-    <View style={styles.poll}>
-      <Ink kind="section">{poll.question}</Ink>
-      {poll.options.map((option) => (
-        <PollOption
-          key={option.id}
-          title={option.name}
-          votes={String(option.votes)}
-          share={poll.participants > 0 ? option.votes / poll.participants : 0}
-          selected={poll.selected.includes(option.id)}
-          multiple={poll.multiple}
-          disabled={!enabled}
-          onPress={() =>
-            void vote(nextSelection(poll.selected, option.id, poll.multiple))
-          }
-        />
-      ))}
-      <Ink muted kind="caption">
-        {t("messages:marmot.pollParticipants", { count: poll.participants })}
+    <View
+      style={[
+        styles.poll,
+        {
+          width: Math.min(300, Math.floor(width * 0.72)),
+          direction: directionFor(language),
+        },
+      ]}
+    >
+      <Ink kind="rowTitle" style={[styles.question, { color: foreground }]}>
+        {poll.question}
       </Ink>
+      <Ink kind="caption" style={{ color: muted }}>
+        {t(
+          !open
+            ? "messages:marmot.pollClosed"
+            : poll.multiple
+              ? "messages:marmot.pollMulti"
+              : "messages:marmot.pollSingle",
+        )}
+      </Ink>
+      {poll.options.map((option, index) => {
+        const checked = (results ? poll.selected : choices).includes(option.id);
+        const percent = percentages[index] ?? 0;
+        return (
+          <Pressable
+            key={option.id}
+            accessibilityRole={poll.multiple ? "checkbox" : "radio"}
+            accessibilityState={{ checked, disabled: results || !enabled }}
+            accessibilityLabel={
+              results
+                ? `${option.name}, ${percent}%, ${option.votes}`
+                : option.name
+            }
+            disabled={results || !enabled}
+            onPress={() => {
+              tapFeedback();
+              if (poll.multiple)
+                setChoices((current) =>
+                  nextSelection(current, option.id, true),
+                );
+              else void vote([option.id], Date.now());
+            }}
+            style={({ pressed }) => [styles.option, pressed && styles.pressed]}
+          >
+            {results ? (
+              <Ink
+                kind="caption"
+                style={[styles.percent, { color: foreground }]}
+              >
+                {percent}%
+              </Ink>
+            ) : (
+              <View
+                style={[
+                  styles.choice,
+                  {
+                    borderColor: checked ? accent : muted,
+                    borderRadius: poll.multiple ? 5 : 12,
+                  },
+                ]}
+              >
+                {checked && <Icon name="check" size={14} color={accent} />}
+              </View>
+            )}
+            <View style={styles.optionContent}>
+              <View style={styles.line}>
+                <Ink style={[styles.choiceName, { color: foreground }]}>
+                  {option.name}
+                </Ink>
+                {results && checked && (
+                  <Icon name="checkCircle" size={17} color={accent} />
+                )}
+              </View>
+              <View style={[styles.track, results && styles.resultTrack]}>
+                <View
+                  style={[
+                    StyleSheet.absoluteFill,
+                    { backgroundColor: muted, opacity: 0.23 },
+                  ]}
+                />
+                {results && (
+                  <Animated.View
+                    entering={reduceMotion ? undefined : revealResult}
+                    layout={reduceMotion ? undefined : trackChange}
+                    style={[
+                      styles.result,
+                      {
+                        width: `${percent}%`,
+                        backgroundColor: accent,
+                      },
+                    ]}
+                  />
+                )}
+              </View>
+            </View>
+          </Pressable>
+        );
+      })}
+      <View style={styles.footer}>
+        <Ink kind="caption" style={[styles.total, { color: muted }]}>
+          {poll.participants
+            ? t("messages:marmot.voteCount", { count: poll.participants })
+            : t("messages:marmot.noVotes")}
+        </Ink>
+        {busy ? (
+          <ActivityIndicator size="small" color={accent} />
+        ) : (
+          open &&
+          (results || poll.multiple) && (
+            <Pressable
+              accessibilityRole="button"
+              disabled={!enabled || (!results && !choices.length)}
+              onPress={() => void vote(results ? [] : choices, Date.now())}
+              style={styles.vote}
+            >
+              <Ink
+                kind="caption"
+                style={{
+                  color: accent,
+                  fontWeight: "600",
+                  opacity: results || choices.length ? 1 : 0.5,
+                }}
+              >
+                {t(
+                  results
+                    ? "messages:marmot.withdrawVote"
+                    : "messages:marmot.vote",
+                )}
+              </Ink>
+            </Pressable>
+          )
+        )}
+      </View>
       {open && expires != null && (
-        <Ink muted kind="caption">
+        <Ink kind="caption" style={{ color: muted }}>
           {t("messages:marmot.pollCloses", {
             date: formatDateTime(
               expires * 1000,
@@ -305,28 +481,63 @@ export function MarmotPoll({
           })}
         </Ink>
       )}
-      {open && poll.selected.length > 0 && (
-        <Action
-          size="sm"
-          variant="ghost"
-          disabled={!enabled}
-          onPress={() => void vote([])}
-        >
-          {t("messages:marmot.withdrawVote")}
-        </Action>
-      )}
-      {!open && <Ink kind="caption">{t("messages:marmot.pollClosed")}</Ink>}
     </View>
   );
 }
 
 const styles = StyleSheet.create(({ colors, space, radius }) => ({
   poll: {
-    padding: space.sm,
-    gap: space.sm,
-    backgroundColor: colors.raised,
-    borderRadius: radius.control,
+    maxWidth: "100%",
+    paddingHorizontal: space.md,
+    paddingTop: space.sm,
+    paddingBottom: space.xs,
+    gap: space.xs,
   },
+  question: { fontWeight: "600" },
+  option: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.md,
+    minHeight: 46,
+  },
+  choice: {
+    width: 19,
+    height: 19,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1.5,
+  },
+  optionContent: { flex: 1, alignSelf: "stretch", justifyContent: "center" },
+  line: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+    paddingVertical: space.sm,
+  },
+  choiceName: { flex: 1 },
+  percent: {
+    minWidth: 37,
+    textAlign: "center",
+    fontVariant: ["tabular-nums"],
+    fontWeight: "600",
+  },
+  track: {
+    position: "absolute",
+    bottom: 0,
+    width: "100%",
+    height: StyleSheet.hairlineWidth,
+    overflow: "hidden",
+  },
+  resultTrack: { height: 4, borderRadius: radius.round },
+  result: { height: "100%", borderRadius: radius.round },
+  footer: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
+    minHeight: 30,
+  },
+  total: { flex: 1, textAlign: "center" },
+  vote: { minHeight: 44, maxWidth: "60%", justifyContent: "center" },
   answers: { padding: space.md, paddingBottom: space.xs },
   duration: { padding: space.lg, gap: space.sm },
   presets: { flexDirection: "row", flexWrap: "wrap", gap: space.sm },
@@ -342,5 +553,12 @@ const styles = StyleSheet.create(({ colors, space, radius }) => ({
   active: { backgroundColor: colors.outgoing },
   pressed: { opacity: 0.75 },
   error: { color: colors.danger, paddingHorizontal: space.sm },
-  submit: { alignSelf: "stretch" },
+  send: {
+    width: 44,
+    height: 44,
+    borderRadius: radius.round,
+    backgroundColor: colors.outgoing,
+    alignItems: "center",
+    justifyContent: "center",
+  },
 }));

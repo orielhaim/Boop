@@ -2,7 +2,7 @@
   "expo": {
     "name": "Boop",
     "slug": "boop",
-    "version": "0.1.1-beta.5",
+    "version": "0.1.1-beta.6",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": ["boop", "nostr"],
@@ -20,7 +20,7 @@
     },
     "android": {
       "allowBackup": false,
-      "versionCode": 8,
+      "versionCode": 9,
       "adaptiveIcon": {
         "backgroundColor": "#414DC3",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -205,7 +205,29 @@
       ],
       "react-native-webgpu",
       "expo-image",
-      "expo-sharing",
+      "./plugins/with-share-into-scheme",
+      [
+        "expo-sharing",
+        {
+          "android": {
+            "enabled": true,
+            "singleShareMimeTypes": [
+              "text/plain",
+              "image/*",
+              "audio/*",
+              "video/*",
+              "application/*"
+            ],
+            "multipleShareMimeTypes": [
+              "image/*",
+              "audio/*",
+              "video/*",
+              "application/*",
+              "*/*"
+            ]
+          }
+        }
+      ],
       "expo-status-bar"
     ],
     "experiments": {

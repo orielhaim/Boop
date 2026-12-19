@@ -165,6 +165,10 @@ class GlassShaderTest {
     assertEquals(255, render(0f, 52, 70))
     assertEquals(0, render(0f, 39, 12))
     assertEquals(255, render(0.55f, 44, 36))
+    // The neck enters the camera, leaving the sides of its reserved box clear.
+    assertEquals(255, render(0.7f, 40, 16))
+    assertEquals(0, render(0.7f, 30, 12))
+    assertEquals(0, render(0.7f, 48, 12))
     assertEquals(0, render(1f, 39, 12))
     assertEquals(255, render(0f, 52, 70))
   }

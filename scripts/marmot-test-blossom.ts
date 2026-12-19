@@ -6,6 +6,7 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   idleTimeout: 30,
+  maxRequestBodySize: 40 * 1024 * 1024,
   async fetch(request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/_fixture/stats")
@@ -23,7 +24,7 @@ const server = Bun.serve({
       if (!request.headers.get("Authorization")?.startsWith("Nostr "))
         return new Response(null, { status: 401 });
       const size = Number(request.headers.get("Content-Length"));
-      if (!Number.isInteger(size) || size < 1 || size > 2 * 1024 * 1024)
+      if (!Number.isInteger(size) || size < 1 || size > 40 * 1024 * 1024)
         return new Response(null, { status: 413 });
       const bytes = await request.arrayBuffer();
       const hash = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");

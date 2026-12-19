@@ -441,12 +441,14 @@ export function createConversationCache({
         speculative,
         signal,
       }).catch((error: unknown) => {
+        // Only promote a request that actually began as speculative. Repeating
+        // an interactive message-target open is the same slow native query.
         if (
           signal.aborted ||
           !ready() ||
           !foreground ||
           !entry.consumers ||
-          (!entry.target && !speculative)
+          !speculative
         )
           throw error;
         return open(entry.group, { speculative: false, signal });

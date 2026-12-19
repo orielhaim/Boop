@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Image } from "expo-image";
 import { useNetworkState } from "expo-network";
 import { router, useNavigation } from "expo-router";
@@ -7,6 +7,7 @@ import { useStore } from "zustand";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import { VideoViewer } from "@/components/video/viewer";
+import { useRevealPlayerSource } from "@/components/navigation/profile-reopen";
 import { Captions } from "@/components/video/captions";
 import { SubtitleOptions } from "@/components/video/subtitle-options";
 import { selectedExternal } from "@/core/video/subtitles/tracks";
@@ -25,6 +26,8 @@ export default function VideoPlayerRoute() {
   const { current, preferences, captionAppearance } = useStore(video.store);
   const navigation = useNavigation();
   const { t } = useTranslation("video");
+  const revealSource = useRevealPlayerSource();
+  const leavingForSource = useRef(false);
   const presentation = current?.presentation;
   const sessionId = current?.id;
   const transferId = current?.progressive ? mediaId(current.source) : undefined;
@@ -71,7 +74,11 @@ export default function VideoPlayerRoute() {
   );
 
   useEffect(() => {
-    if (presentation !== "full" && navigation.isFocused()) {
+    if (
+      presentation !== "full" &&
+      navigation.isFocused() &&
+      !leavingForSource.current
+    ) {
       if (router.canGoBack()) router.back();
       else router.replace("/");
     }
@@ -128,13 +135,8 @@ export default function VideoPlayerRoute() {
     allowBackground,
     canExport,
     background,
-    neighbors,
     subtitles,
   } = current;
-  const origin =
-    source.kind === "attachment" && source.source.kind === "marmot"
-      ? source.source.target
-      : undefined;
   const handoff = (action: "external" | "share" | "save") => {
     void video
       .exportFile(action)
@@ -144,6 +146,10 @@ export default function VideoPlayerRoute() {
   };
   const canImportSubtitles = canExport || current.progressive;
   const canHandoff = canExport || completed;
+  const origin =
+    source.kind === "attachment" && source.source.kind === "marmot"
+      ? source.source.target
+      : undefined;
   const subtitleManagerAvailable =
     canImportSubtitles || subtitles.tracks.length > 0;
   return (
@@ -164,9 +170,13 @@ export default function VideoPlayerRoute() {
       onOrigin={
         origin
           ? () => {
+              if (leavingForSource.current || !navigation.isFocused()) return;
+              leavingForSource.current = true;
+              const returnToChat =
+                router.canGoBack() && revealSource(origin[0], origin[1]);
               void video.close();
-              router.back();
-              router.navigate({
+              if (returnToChat) return router.back();
+              router.replace({
                 pathname: "/chat/[key]",
                 params: {
                   key: `marmot-${origin[0]}`,
@@ -188,22 +198,6 @@ export default function VideoPlayerRoute() {
       progressive={current.progressive}
       transfer={transfer}
       onRetry={retryTransfer}
-      onPrevious={
-        neighbors?.previous
-          ? () => {
-              void video.close();
-              neighbors.previous?.();
-            }
-          : undefined
-      }
-      onNext={
-        neighbors?.next
-          ? () => {
-              void video.close();
-              neighbors.next?.();
-            }
-          : undefined
-      }
       advancedGestures={preferences.advancedGestures}
       seekInterval={preferences.seekInterval}
       subtitleValue={

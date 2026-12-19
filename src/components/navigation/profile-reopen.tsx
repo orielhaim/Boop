@@ -28,6 +28,7 @@ import { createStore, type StoreApi, useStore } from "zustand";
 import { ChatProfileBackButton } from "@/components/ui/back-button";
 import { tapFeedback } from "@/components/ui/kit";
 import {
+  marmotChatScene,
   profileBackTarget,
   profileMorphParam,
 } from "@/core/marmot/conversation-route";
@@ -37,6 +38,7 @@ import { space } from "@/theme";
 type ChatHeader = {
   profile: string;
   onBack: () => void;
+  revealMessage: (id: string) => boolean;
   topOffset: number;
   tint: string;
   profileLayout?: LayoutRectangle;
@@ -158,6 +160,31 @@ export function useChatNavigation(header: ChatHeader | undefined) {
       }, true);
     };
   }, [header, headers, key]);
+}
+
+/** A player opened over a conversation can reveal its source in the live
+ * window, preserving the original chat's draft, scroll history and stack. */
+export function useRevealPlayerSource() {
+  const { headers } = useChatNavigationContext();
+  const { isCurrent, lock } = useLocal();
+  const routes = useBlankStackStore((stack) => stack.routes);
+  const route = useRoute();
+  return (group: string, message: string) => {
+    const previous = routes.at(-2);
+    if (
+      !previous ||
+      routes.at(-1)?.key !== route.key ||
+      !isCurrent() ||
+      lock.getState().locked
+    )
+      return false;
+    const chat = marmotChatScene(previous);
+    return (
+      chat?.kind === "conversation" &&
+      chat.group === group &&
+      !!headers.getState().get(previous.key)?.revealMessage(message)
+    );
+  };
 }
 
 export function useSharedProfileBack(morph?: string) {

@@ -1,10 +1,16 @@
 import { HistoryNotice } from "./history-notice";
+import type { LegendListRef } from "@legendapp/list/react-native";
 import {
   acceptedAttachments,
   delivery,
+  messageReactions,
 } from "@/core/marmot/message-projection";
 import { plainMessageText, quoteText } from "@/core/marmot/message-content";
 import { PreparedMessageText } from "./prepared-message-text";
+import { ContactPicker } from "./contact-picker";
+import { ContactCard } from "./contact-card";
+import { GlassSheet } from "@/components/glassyui/glass-sheet";
+import { contactIdentity } from "@/core/marmot/contact-share";
 import { SocialReferencePreview } from "./social-reference-preview";
 import {
   AttachmentTray,
@@ -47,10 +53,12 @@ import { useNavigationState } from "expo-router/react-navigation";
 import { useBlankStackStore } from "react-native-screen-transitions";
 import {
   type ComponentRef,
+  startTransition,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
+  useOptimistic,
   useRef,
   useState,
   useSyncExternalStore,
@@ -140,7 +148,7 @@ import {
   conversationMedia,
   MarmotAttachments,
   exportMarmotAttachment,
-  type PendingVideoFile,
+  type PendingMediaFile,
   MediaTimestampBackground,
 } from "./marmot-attachments";
 import { useMarmotError } from "./use-marmot-error";
@@ -319,6 +327,7 @@ export function OpenMarmotDirect({ peer }: { peer: string }) {
 type ChatMessage = IMessage & {
   _id: string;
   row?: MarmotMessage;
+  sharedContact?: string;
   direction: "incoming" | "outgoing";
   originalText?: string;
   singleVisual?: boolean;
@@ -332,6 +341,8 @@ function outgoingRowKey(id: string) {
 
 function outgoingText({ request }: OutgoingMessage) {
   switch (request.kind) {
+    case "contact":
+      return "";
     case "text":
       return request.text;
     case "poll":
@@ -368,8 +379,8 @@ function messageLocation(row: MarmotMessage) {
 
 type InlineUpload = {
   message: OutgoingMessage;
-  files: PendingVideoFile[];
-  kind: "voice" | "video" | "file";
+  files: PendingMediaFile[];
+  kind: "voice" | "media";
 };
 
 type MarmotConversationScreenProps = {
@@ -410,6 +421,7 @@ function MarmotConversationContent({
   const navigation = useNavigation();
   const {
     identity,
+    contacts: directory,
     privacy,
     features,
     lock,
@@ -582,7 +594,7 @@ function MarmotConversationContent({
       ? visibility.ids
       : noVisibleMessages;
   const [panel, setPanel] = useState<
-    "search" | "edits" | "forward" | "poll" | null
+    "search" | "edits" | "forward" | "poll" | "contact" | null
   >(initialPanel ?? null);
   const [searchQuery, setSearchQuery] = useState("");
   const searching = panel === "search";
@@ -603,7 +615,28 @@ function MarmotConversationContent({
   const [highlight, setHighlight] = useState("");
   const [resolvedTarget, setResolvedTarget] = useState(false);
   const [pinOffset, setPinOffset] = useState(0);
+  const reacting = useRef(new Set<string>());
   const chatRef = useRef<ChatHandle | null>(null);
+  const listRef = useRef<LegendListRef>(null);
+  const topClearance = chromeHeight + chromeOffset;
+  const lastClearance = useRef(topClearance);
+  useLayoutEffect(() => {
+    const previous = lastClearance.current;
+    lastClearance.current = topClearance;
+    const list = listRef.current;
+    // LegendList compensates for padding changes itself on iOS. On Android
+    // move its native scroll anchor by the same amount as the floating header.
+    // At the start of history let the oldest message clear the header instead.
+    if (
+      Platform.OS === "android" &&
+      list &&
+      previous !== topClearance &&
+      list.getState().scroll >= previous
+    )
+      list.setVisibleContentAnchorOffset(
+        (offset) => offset + topClearance - previous,
+      );
+  }, [topClearance]);
   const lastRead = useRef<string | undefined>(undefined);
   const draftWrites = useRef(Promise.resolve());
   const draftWriteRevision = useRef(0);
@@ -866,6 +899,8 @@ function MarmotConversationContent({
           missingQuote,
           (row.system ||
             row.deleted ||
+            row.sharedContact ||
+            row.invalidationStatus ||
             missingQuote ||
             row.eventKind === 1068) &&
             t,
@@ -889,19 +924,26 @@ function MarmotConversationContent({
           direction: row.sender === self ? "outgoing" : "incoming",
           createdAt: row.sentAt * 1_000,
           user: { _id: row.sender, name: sender },
+          sharedContact: row.sharedContact,
           text: row.system
             ? [t(groupActivity(row.system.type)[1]), eventName]
                 .filter(Boolean)
                 .join(" · ")
             : row.deleted
               ? deletionLabel(row.deletionSource)
-              : row.eventKind === 1068 && (!row.poll || row.invalidationStatus)
-                ? t("messages:marmot.unsupportedPoll")
-                : row.eventKind === timeLockKind ||
-                    row.eventKind === locationKind ||
-                    row.poll
-                  ? ""
-                  : row.text,
+              : row.sharedContact
+                ? t("messages:sharedContact")
+                : row.invalidationStatus && contactIdentity(row.text)
+                  ? t("messages:unavailable")
+                  : row.eventKind === 1068 &&
+                      (!row.poll || row.invalidationStatus)
+                    ? t("messages:marmot.unsupportedPoll")
+                    : row.poll
+                      ? row.poll.question
+                      : row.eventKind === timeLockKind ||
+                          row.eventKind === locationKind
+                        ? ""
+                        : row.text,
           location:
             row.eventKind === locationKind && !row.deleted
               ? messageLocation(row)
@@ -951,13 +993,15 @@ function MarmotConversationContent({
                     ? t("messages:unavailableQuote")
                     : visibleQuote.eventKind === timeLockKind
                       ? t("messages:lockedMessage")
-                      : visibleQuote.content
-                        ? quoteText(
-                            visibleQuote.content,
-                            visibleQuote.text,
-                            mentionNames,
-                          )
-                        : visibleQuote.text,
+                      : visibleQuote.sharedContact
+                        ? t("messages:sharedContact")
+                        : visibleQuote.content
+                          ? quoteText(
+                              visibleQuote.content,
+                              visibleQuote.text,
+                              mentionNames,
+                            )
+                          : visibleQuote.text,
                 user: user(visibleQuote.sender),
               }
             : missingQuote
@@ -967,13 +1011,10 @@ function MarmotConversationContent({
                   user: { _id: "" },
                 }
               : undefined,
-          reactions: row.reactions.map((reaction) => ({
-            emoji: reaction.emoji,
-            userIds:
-              reaction.own && !reaction.users.includes(self)
-                ? [...reaction.users, self]
-                : reaction.users,
-          })),
+          reactions:
+            row.deleted || row.invalidationStatus
+              ? []
+              : messageReactions(row.reactions, self),
           row,
         };
         if (!visibleQuote) preparedMessages.set(row, { context, message });
@@ -1029,19 +1070,49 @@ function MarmotConversationContent({
   const viewport = useRef<ReturnType<typeof marmotViewport.open>>(undefined);
   useLayoutEffect(() => {
     if (!canPresentText) return;
-    const owner = marmotViewport.open(id);
+    const owner = marmotViewport.open(id, (message, key) => {
+      const state = window?.getState();
+      if (
+        state?.status !== "ready" ||
+        state.snapshot.invited ||
+        !state.snapshot.participating ||
+        !navigation.isFocused() ||
+        !isForeground() ||
+        !features.getSnapshot().enabled.chats ||
+        (state.snapshot.peer && privacy.isBlocked(state.snapshot.peer)) ||
+        chatPreferences.hidden(id).includes(message)
+      )
+        return false;
+      return state.snapshot.messages.some(
+        (row) =>
+          row.id === message &&
+          row.sharedContact === key &&
+          !row.deleted &&
+          !row.invalidationStatus &&
+          (row.expiresAt == null || row.expiresAt * 1000 > Date.now()),
+      );
+    });
     viewport.current = owner;
     return () => {
       viewport.current = undefined;
       owner.close();
     };
-  }, [canPresentText, id, marmotViewport]);
+  }, [
+    canPresentText,
+    id,
+    marmotViewport,
+    window,
+    navigation,
+    features,
+    privacy,
+    chatPreferences,
+  ]);
   useLayoutEffect(() => {
     if (!canPresentText || !rows) return;
     viewport.current?.update(
       rows.filter((row) => visible.has(row.id) && !hidden.includes(row.id)),
     );
-  }, [canPresentText, hidden, id, marmotViewport, rows, visible]);
+  }, [canPresentText, hidden, id, marmotViewport, rows, visible, window]);
   const visibleIds = useMemo(() => [...visible], [visible]);
   const translated = useMessageTranslations(
     messages,
@@ -1093,9 +1164,16 @@ function MarmotConversationContent({
     composer === undefined &&
     outgoingMessages.hasSubmittedDraft(id, savedText, savedReply);
   const draftText = composer ?? (savedTextQueued ? "" : savedText);
-  // Capability controls what Chat Kit draws. Focus only controls interaction.
-  // Changing the toolbar configuration on blur replays the send/record morph.
-  const composerAvailable = canQueueText && foreground && !locked;
+  // Android permission dialogs and system pickers pause the activity. Keep
+  // the open tray attached to this chat until it loses focus or locks.
+  const attachmentsAvailable = canQueueText && !locked;
+  const allowAttachmentTray = attachmentsAvailable && focused;
+  useEffect(() => {
+    if (panel === "contact" && (!allowAttachmentTray || !foreground))
+      setPanel(null);
+  }, [allowAttachmentTray, foreground, panel]);
+  // Changing the recording controls on route blur replays the send/record morph.
+  const composerAvailable = attachmentsAvailable && foreground;
   const canEditText = composerAvailable && focused;
   const groupCreatedAt = useMemo(
     () => chatPreferences.groupCreatedAt(id),
@@ -1137,6 +1215,8 @@ function MarmotConversationContent({
   }, [blocked, id, locked, outgoingMessages, queuedSends, visibleEchoes]);
   const sourceUnavailable = (send: OutgoingMessage) =>
     send.failure === "refused" ||
+    (send.request.kind === "contact" &&
+      privacy.isBlocked(send.request.publicKey)) ||
     Boolean(send.sourcePeer && privacy.isBlocked(send.sourcePeer));
   const localSends =
     blocked || locked
@@ -1160,20 +1240,22 @@ function MarmotConversationContent({
     localSends.map((send) => [outgoingRowKey(send.id), send]),
   );
   const byUploadId = new Map(
-    localSends.flatMap((message): [string, InlineUpload][] => {
-      if (sourceUnavailable(message)) return [];
+    queuedSends.flatMap((message): [string, InlineUpload][] => {
+      if (locked || blocked || sourceUnavailable(message)) return [];
       const { request } = message;
       if (request.kind !== "media") return [];
-      const { files } = request;
-      const kind = files.some(({ file }) => videoFile(file.name, file.type))
-        ? "video"
-        : files.length === 1 && files[0]?.file.presentation === "voice"
+      const files = request.files.map(({ file }, index) => ({
+        file,
+        imagePath: outgoingMessages.imagePreview(message.id, index),
+      }));
+      const kind =
+        files.length === 1 && files[0]?.file.presentation === "voice"
           ? "voice"
-          : "file";
+          : "media";
       return [[outgoingRowKey(message.id), { message, files, kind }]];
     }),
   );
-  const displayed: ChatMessage[] = invited
+  const projected: ChatMessage[] = invited
     ? requestVisible
       ? messages.filter((item) => item.row && item.row.sender !== self)
       : []
@@ -1183,10 +1265,9 @@ function MarmotConversationContent({
           ...localSends.map((send): ChatMessage => {
             const key = outgoingRowKey(send.id);
             const entry = byUploadId.get(key);
-            const round =
-              entry?.kind === "video" &&
-              entry.files.length === 1 &&
-              entry.files[0]?.file.presentation === "round";
+            const file =
+              entry?.files.length === 1 ? entry.files[0].file : undefined;
+            const round = file?.presentation === "round";
             const reply = send.request.reply;
             const unavailable = sourceUnavailable(send);
             return {
@@ -1194,12 +1275,18 @@ function MarmotConversationContent({
               rowKey: key,
               direction: "outgoing",
               user: { _id: self },
+              sharedContact:
+                !unavailable && send.request.kind === "contact"
+                  ? send.request.publicKey
+                  : undefined,
               text:
                 send.failure === "refused"
                   ? t("messages:audienceChanged")
                   : unavailable
                     ? t("messages:unavailable")
-                    : outgoingText(send),
+                    : send.request.kind === "contact"
+                      ? t("messages:sharedContact")
+                      : outgoingText(send),
               location:
                 !unavailable && send.request.kind === "location"
                   ? (locationFromText(send.request.body) ?? undefined)
@@ -1224,8 +1311,12 @@ function MarmotConversationContent({
                   ? send.request.requestedAt
                   : undefined,
               videoNote: round,
-              singleVisual:
-                entry?.kind === "video" && entry.files.length === 1 && !round,
+              singleVisual: Boolean(
+                file &&
+                !round &&
+                (file.type.startsWith("image/") ||
+                  videoFile(file.name, file.type)),
+              ),
             };
           }),
           ...currentTimeline.filter(
@@ -1235,6 +1326,43 @@ function MarmotConversationContent({
               !localSends.some((send) => send.token === row.token),
           ),
         ];
+  const [displayed, showReaction] = useOptimistic(
+    projected,
+    (rows, action: { id: string; emoji: string; remove: boolean }) =>
+      rows.map((message) =>
+        message._id === action.id &&
+        message.row &&
+        !message.row.deleted &&
+        !message.row.invalidationStatus
+          ? {
+              ...message,
+              reactions: messageReactions(message.row.reactions, self, action),
+            }
+          : message,
+      ),
+  );
+  // Media, polls and contacts bypass Chat Kit's text send handler. A newly
+  // queued item should reveal itself even if an Android share was picked with
+  // the keyboard open. The MDK echo, progress and retries are the same send.
+  const previousOutbox = useRef(queuedSends);
+  useLayoutEffect(() => {
+    const previous = previousOutbox.current;
+    previousOutbox.current = queuedSends;
+    const newest = queuedSends[0];
+    if (
+      !newest ||
+      !focused ||
+      !foreground ||
+      locked ||
+      blocked ||
+      previous.some((entry) => entry.id === newest.id) ||
+      (newest.request.kind !== "media" &&
+        newest.request.kind !== "contact" &&
+        newest.request.kind !== "poll")
+    )
+      return;
+    void listRef.current?.scrollToEnd({ animated: false });
+  }, [blocked, focused, foreground, locked, queuedSends]);
   const initialMessage =
     target ?? (snapshot?.firstUnread ? undefined : opening.position?.id);
   const initialMessageIndex = initialMessage
@@ -1278,6 +1406,44 @@ function MarmotConversationContent({
   };
   const canDispatch = () => isForeground() && canSendFromWindow();
   const canDispatchText = () => isForeground() && canSendFromWindow(true);
+  function liveMessage(messageId: string) {
+    const state = window?.getState();
+    if (
+      state?.status !== "ready" ||
+      state.snapshot.invited ||
+      chatPreferences.hidden(id).includes(messageId)
+    )
+      return;
+    const row = state.snapshot.messages.find((item) => item.id === messageId);
+    if (
+      row &&
+      !row.system &&
+      !row.deleted &&
+      !row.invalidationStatus &&
+      !privacy.isBlocked(row.sender) &&
+      (row.expiresAt == null || row.expiresAt * 1000 > Date.now())
+    )
+      return row;
+  }
+  function reactToMessage(message: ChatMessage, emoji: string) {
+    if (!canDispatch() || reacting.current.has(message._id)) return;
+    const row = liveMessage(message._id);
+    if (!row) return;
+    const remove = row.reactions.some(
+      (item) => item.emoji === emoji && item.own,
+    );
+    reacting.current.add(row.id);
+    startTransition(async () => {
+      showReaction({ id: row.id, emoji, remove });
+      try {
+        await marmotChats.reactToMessage(id, row.id, emoji, remove);
+      } catch (reason) {
+        if (canDispatch()) showError(reason);
+      } finally {
+        reacting.current.delete(row.id);
+      }
+    });
+  }
   const run = (fn: () => Promise<unknown>) => {
     if (canDispatch()) void fn().catch(showError);
   };
@@ -1418,7 +1584,9 @@ function MarmotConversationContent({
             deferredDraft.current = draft;
             return;
           }
-          deferredDraft.current = draft;
+          // Only session interruptions are replayed automatically. Re-queueing
+          // a rejected write here opened a new dialog on every rerender.
+          deferredDraft.current = undefined;
           void dialog.show({
             title: t("messages:updateError"),
             message: String(translateError(reason)),
@@ -1503,6 +1671,30 @@ function MarmotConversationContent({
       saveDraft("", null);
     } catch (reason) {
       showError(reason);
+    }
+  }
+  function shareContact(publicKey: string) {
+    if (
+      !canEnqueueText() ||
+      publicKey === self ||
+      privacy.isBlocked(publicKey) ||
+      !directory.get(publicKey)
+    )
+      return false;
+    try {
+      void outgoingMessages.enqueue(id, {
+        kind: "contact",
+        publicKey,
+        reply: composerReply(),
+        peer: peer ?? undefined,
+      });
+      setPanel(null);
+      setReply(null);
+      saveDraft(draftText, null);
+      return true;
+    } catch (reason) {
+      showError(reason);
+      return false;
     }
   }
   const onVisible = useCallback(
@@ -1660,14 +1852,14 @@ function MarmotConversationContent({
   }
 
   async function sendMedia(files: MarmotUpload[], caption?: string) {
-    if (!canEnqueueText() || !files.length) return;
+    if (!canEnqueueText() || !files.length) return false;
     const revision = draftWriteRevision.current;
     const currentReplyRevision = replyRevision.current;
     try {
       await outgoingMessages.enqueue(id, {
         kind: "media",
         files,
-        caption: caption?.trim() || draftText.trim() || null,
+        caption: (caption ?? draftText).trim() || null,
         reply: composerReply(),
         peer: peer ?? undefined,
       });
@@ -1677,8 +1869,9 @@ function MarmotConversationContent({
         replyRevision.current === currentReplyRevision
       ) {
         setReply(null);
-        saveDraft("", null);
+        if (draftText || reply || savedReply) saveDraft("", null);
       }
+      return true;
     } catch (reason) {
       if (
         isCurrent() &&
@@ -1688,6 +1881,7 @@ function MarmotConversationContent({
         !(reason instanceof Error && reason.name === "AbortError")
       )
         showError(reason);
+      return false;
     }
   }
 
@@ -1761,7 +1955,12 @@ function MarmotConversationContent({
 
   const unavailableTarget =
     target && snapshot?.authorityReady && !targetAvailable && !resolvedTarget;
-  const showHeader = Boolean(snapshot && !error && !unavailableTarget);
+  // The shared chat/profile back button lives above the entire scene. An
+  // inline attachment sheet owns navigation until it finishes closing.
+  const trayOpen = useStore(attachmentTray, Boolean);
+  const showHeader = Boolean(
+    snapshot && !error && !unavailableTarget && !trayOpen,
+  );
   const [profileLayout, setProfileLayout] = useState<LayoutRectangle>();
   const measureProfile = useCallback(
     ({ nativeEvent: { layout } }: LayoutChangeEvent) => {
@@ -1783,6 +1982,28 @@ function MarmotConversationContent({
           ? {
               profile: profileMorph,
               onBack: searching ? closeSearch : goBack,
+              revealMessage(message: string) {
+                const state = window?.getState();
+                if (
+                  state?.status !== "ready" ||
+                  state.snapshot.invited ||
+                  chatPreferences.hidden(id).includes(message) ||
+                  !state.snapshot.messages.some(
+                    (row) =>
+                      row.id === message &&
+                      !row.deleted &&
+                      !row.invalidationStatus &&
+                      !privacy.isBlocked(row.sender) &&
+                      (row.expiresAt == null ||
+                        row.expiresAt * 1000 > Date.now()),
+                  )
+                )
+                  return false;
+                setPanel(null);
+                setHighlight("");
+                setJump({ message });
+                return true;
+              },
               topOffset: chromeOffset,
               tint: material.headerTint,
               profileLayout,
@@ -1790,6 +2011,10 @@ function MarmotConversationContent({
           : undefined,
       [
         chromeOffset,
+        chatPreferences,
+        window,
+        id,
+        privacy,
         closeSearch,
         goBack,
         material.headerTint,
@@ -1852,9 +2077,6 @@ function MarmotConversationContent({
 
   const menu = [
     { id: "search", title: t("messages:marmot.searchConversation") },
-    ...(!snapshot.invited && canSend
-      ? [{ id: "shared-media", title: t("messages:sharedMedia.title") }]
-      : []),
     ...(pins.length
       ? [
           {
@@ -1867,7 +2089,7 @@ function MarmotConversationContent({
           },
         ]
       : []),
-    ...(!peer && canQueueText
+    ...(canQueueText
       ? [{ id: "poll", title: t("messages:marmot.newPoll") }]
       : []),
     ...(canEditText && draftText.trim()
@@ -1875,14 +2097,11 @@ function MarmotConversationContent({
       : []),
   ];
 
+  const pinPosition = pins.length ? pinOffset % pins.length : 0;
+  const pin = pins[pins.length - 1 - pinPosition];
+  const pinned = pin && messages.find((message) => message._id === pin);
   function selectMenuAction(action: string) {
     switch (action) {
-      case "shared-media":
-        router.push({
-          pathname: "/shared-media",
-          params: { group: id, scope: peer ? "direct" : "group" },
-        });
-        break;
       case "search":
         setSearchQuery("");
         setPanel("search");
@@ -1892,10 +2111,8 @@ function MarmotConversationContent({
         break;
       case "pins": {
         if (!pins.length) break;
-        const position = pinOffset % pins.length;
-        const message = pins[position];
-        if (message) moveTo(message);
-        setPinOffset(position + 1);
+        if (pin) moveTo(pin);
+        setPinOffset(pinPosition + 1);
         break;
       }
       case "openLater":
@@ -2041,7 +2258,9 @@ function MarmotConversationContent({
 
   const chrome = (
     <View
-      pointerEvents="box-none"
+      pointerEvents={trayOpen ? "none" : "box-none"}
+      accessibilityElementsHidden={trayOpen}
+      importantForAccessibility={trayOpen ? "no-hide-descendants" : "auto"}
       onLayout={({ nativeEvent }) => setChromeHeight(nativeEvent.layout.height)}
       style={[
         styles.chrome,
@@ -2071,6 +2290,60 @@ function MarmotConversationContent({
       {!snapshot.invited && (
         <>
           {!searching && !blocked && !locked && <HistoryNotice group={id} />}
+          {!searching && !blocked && !locked && pin && (
+            <GlassSurface
+              preset="control"
+              elevation="none"
+              lensTint={material.headerTint}
+              style={[styles.pin, { direction: kit.rtl ? "rtl" : "ltr" }]}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityHint={
+                  pins.length > 1 ? t("messages:nextPinnedMessage") : undefined
+                }
+                onPress={() => selectMenuAction("pins")}
+                style={styles.pinTarget}
+              >
+                <Icon name="pin" color={kit.colors.text} size={17} />
+                <View style={styles.pinLabel}>
+                  <Ink
+                    kind="caption"
+                    numberOfLines={1}
+                    accessibilityLiveRegion="polite"
+                  >
+                    {pins.length > 1
+                      ? t("messages:pinnedPosition", {
+                          current: pinPosition + 1,
+                          total: pins.length,
+                        })
+                      : t("messages:pinnedMessage")}
+                  </Ink>
+                  {pinned &&
+                    !pinned.row?.deleted &&
+                    !pinned.row?.invalidationStatus && (
+                      <Ink numberOfLines={1} kind="caption" muted>
+                        {pinned.text ||
+                          (pinned.row?.eventKind === timeLockKind
+                            ? t("messages:lockedMessage")
+                            : pinned.location
+                              ? t("messages:mediaLocation")
+                              : t("messages:marmot.mediaAndFiles"))}
+                      </Ink>
+                    )}
+                </View>
+              </Pressable>
+              <IconButton
+                icon="unpin"
+                label={t("messages:unpinMessage")}
+                tone="plain"
+                onPress={() => {
+                  chatPreferences.setPin(id, pin, false);
+                  setPinOffset(0);
+                }}
+              />
+            </GlassSurface>
+          )}
           {searching && toolsActive && (
             <ConversationSearch
               group={id}
@@ -2087,15 +2360,6 @@ function MarmotConversationContent({
               key={selected.id}
               group={id}
               message={selected.id}
-              onClose={() => setPanel(null)}
-            />
-          )}
-          {panel === "forward" && selected && (
-            <ForwardMessage
-              key={selected.id}
-              group={id}
-              row={selected}
-              canDispatch={canDispatchText}
               onClose={() => setPanel(null)}
             />
           )}
@@ -2130,6 +2394,7 @@ function MarmotConversationContent({
               messages={displayed}
               isDayAnimationEnabled={false}
               chatRef={chatRef}
+              messagesContainerRef={listRef}
               highlightText={highlight}
               user={{ _id: self }}
               mediaPlayback={{
@@ -2206,6 +2471,8 @@ function MarmotConversationContent({
                   : undefined;
                 const plain =
                   message?.plainText &&
+                  !kit.rtl &&
+                  !/[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(message.text) &&
                   !message.originalText &&
                   !message.isViewOnce;
                 const overlayTime =
@@ -2233,7 +2500,11 @@ function MarmotConversationContent({
                           }
                         : props.messageTextProps
                     }
-                    isCustomViewBottom={overlayTime || props.isCustomViewBottom}
+                    isCustomViewBottom={
+                      message?.singleVisual
+                        ? overlayTime
+                        : props.isCustomViewBottom
+                    }
                     formatTimeLabel={(item, label) => {
                       const time = item.isEdited
                         ? label.replace(
@@ -2313,6 +2584,21 @@ function MarmotConversationContent({
               }}
               renderMessageText={(props) => {
                 const { currentMessage } = props;
+                if (
+                  !invited &&
+                  ((currentMessage.row?.poll &&
+                    !currentMessage.row.deleted &&
+                    !currentMessage.row.invalidationStatus) ||
+                    byLocalId.get(currentMessage._id)?.request.kind === "poll")
+                )
+                  return null;
+                if (
+                  currentMessage.sharedContact &&
+                  !invited &&
+                  !locked &&
+                  !blocked
+                )
+                  return null;
                 const row = currentMessage.row;
                 const pluginEmbeds =
                   row?.sourceId &&
@@ -2416,6 +2702,7 @@ function MarmotConversationContent({
                     )}
                     <InputToolbar
                       {...props}
+                      containerStyle={[props.containerStyle, styles.toolbar]}
                       isAttachButtonAlwaysVisible
                       attachments={
                         props.editMessage ? false : props.attachments
@@ -2478,11 +2765,23 @@ function MarmotConversationContent({
                     ms: performance.now() - opening.at,
                   });
                 },
-                // Chat Kit lays out the timeline oldest first, so this space
-                // scrolls away at the top without shrinking the viewport.
-                contentContainerStyle: {
-                  paddingTop: chromeHeight + chromeOffset,
-                },
+                contentContainerStyle: { paddingTop: topClearance },
+                // The send queue inserts a measured outgoing bubble before
+                // native delivery. Follow its final size in the same layout
+                // pass instead of animating a second scroll on receipt.
+                ...(displayed[0]?.direction === "outgoing" &&
+                  (displayed[0].row?.attachments.length ||
+                    byUploadId.has(String(displayed[0].rowKey))) && {
+                    maintainScrollAtEnd: {
+                      animated: false,
+                      on: {
+                        dataChange: true,
+                        itemLayout: true,
+                        footerLayout: true,
+                        layout: false,
+                      },
+                    },
+                  }),
                 ...(initialScrollOffset !== undefined
                   ? {
                       initialScrollAtEnd: false,
@@ -2498,12 +2797,12 @@ function MarmotConversationContent({
                     }),
               }}
               attachments={{
-                isEnabled: composerAvailable,
+                isEnabled: attachmentsAvailable,
                 isGalleryGridEnabled: false,
                 renderAttachmentMenu: (props) => (
                   <AttachmentTrayTrigger
                     {...props}
-                    allowed={canEditText}
+                    allowed={allowAttachmentTray}
                     tray={attachmentTray}
                   />
                 ),
@@ -2579,7 +2878,9 @@ function MarmotConversationContent({
                           void submitRecording(
                             item,
                             Paths.cache.uri,
-                            (file) => sendMedia([file], item.text),
+                            async (file) => {
+                              await sendMedia([file], item.text);
+                            },
                             (path) =>
                               removeMediaFile(new File("file://" + path)),
                           ).catch(recordingFailed);
@@ -2625,13 +2926,13 @@ function MarmotConversationContent({
                 requestDeletion(messages.map((message) => message._id))
               }
               onPinMessage={(message) => {
-                if (
-                  message.row &&
-                  !message.row.deleted &&
-                  !message.row.system
-                ) {
-                  chatPreferences.setPin(id, message._id, !message.isPinned);
-                }
+                if (!toolsActive || !liveMessage(message._id)) return;
+                chatPreferences.setPin(
+                  id,
+                  message._id,
+                  !chatPreferences.pinned(id).includes(message._id),
+                );
+                setPinOffset(0);
               }}
               onForwardMessage={(message) => {
                 setSelectedId(message.row?.id);
@@ -2663,21 +2964,33 @@ function MarmotConversationContent({
                 if (message.openLaterPreview !== undefined)
                   return defaults.filter(({ key }) => key === "retry");
                 if (invited || !row || row.deleted || row.system) return [];
-                const forwardable = [9, 1111, locationKind].includes(
-                  row.eventKind,
-                );
+                const forwardable =
+                  !row.invalidationStatus &&
+                  (!row.sharedContact ||
+                    !privacy.isBlocked(row.sharedContact)) &&
+                  (Boolean(row.poll) ||
+                    [9, 1111, locationKind].includes(row.eventKind));
                 const textEditable =
                   (row.eventKind === 9 || row.eventKind === 1111) &&
+                  !row.sharedContact &&
                   !row.attachments.length;
                 const actions = defaults.filter(
                   (action) =>
                     (action.key !== "forward" || forwardable) &&
+                    (action.key !== "copy" || !row.sharedContact) &&
                     (action.key !== "edit" || textEditable) &&
                     action.key !== "delete",
                 );
-                if (row.sourceId && !message.isViewOnce) {
+                if (
+                  row.sourceId &&
+                  !message.isViewOnce &&
+                  toolsActive &&
+                  !row.invalidationStatus
+                ) {
                   for (const item of acceptedAttachments(row)) {
-                    const source = presentation.authorize([
+                    // Chat Kit also builds the menu while rendering bubbles.
+                    // Read the local projection here and check focus on use.
+                    const source = presentation.sourceFor([
                       id,
                       row.id,
                       row.sourceId,
@@ -2721,6 +3034,9 @@ function MarmotConversationContent({
                       }
                     }
                     if (!audioFile(item.name, item.type)) continue;
+                    const whenAuthorized = (action: () => void) => () => {
+                      if (presentation.authorize(source.target)) action();
+                    };
                     const track = audioTrackForMessage(
                       source,
                       item,
@@ -2741,8 +3057,9 @@ function MarmotConversationContent({
                             size={size}
                           />
                         ),
-                        onPress: () =>
-                          void openAudio(track, "internal", !cached),
+                        onPress: whenAuthorized(
+                          () => void openAudio(track, "internal", !cached),
+                        ),
                       });
                     actions.push(
                       {
@@ -2751,7 +3068,7 @@ function MarmotConversationContent({
                         icon: ({ color, size }) => (
                           <Icon name="skipNext" color={color} size={size} />
                         ),
-                        onPress: () => queueAudio(track, true),
+                        onPress: whenAuthorized(() => queueAudio(track, true)),
                       },
                       {
                         key: `queue:${item.index}`,
@@ -2759,7 +3076,7 @@ function MarmotConversationContent({
                         icon: ({ color, size }) => (
                           <Icon name="addToQueue" color={color} size={size} />
                         ),
-                        onPress: () => queueAudio(track),
+                        onPress: whenAuthorized(() => queueAudio(track)),
                       },
                     );
                     if (!track.voice && cached)
@@ -2769,7 +3086,9 @@ function MarmotConversationContent({
                         icon: ({ color, size }) => (
                           <Icon name="openExternal" color={color} size={size} />
                         ),
-                        onPress: () => void openAudio(track, "external"),
+                        onPress: whenAuthorized(
+                          () => void openAudio(track, "external"),
+                        ),
                       });
                   }
                 }
@@ -2863,56 +3182,18 @@ function MarmotConversationContent({
               }}
               reactions={{
                 isEnabled: canSend,
-                renderReactions: ({
-                  message,
-                  onReactionPress,
-                  containerStyle,
-                  reactionStyle,
-                  reactionActiveStyle,
-                  reactionCountStyle,
-                  reactionTextStyle,
-                }) => (
-                  <View style={[styles.reactionCounts, containerStyle]}>
-                    {message.row?.reactions.map(({ emoji, count, own }) => (
-                      <Pressable
-                        key={emoji}
-                        style={[
-                          styles.reactionCount,
-                          reactionStyle,
-                          own && reactionActiveStyle,
-                        ]}
-                        accessibilityRole="button"
-                        accessibilityState={{
-                          selected: own,
-                          disabled: !onReactionPress,
-                        }}
-                        disabled={!onReactionPress}
-                        onPress={() => onReactionPress?.(emoji)}
-                      >
-                        <Ink style={reactionTextStyle}>{emoji}</Ink>
-                        <Ink style={reactionCountStyle}>{count}</Ink>
-                      </Pressable>
-                    ))}
-                  </View>
-                ),
-                onReactionPress: (row, emoji) => {
-                  const own = row.row?.reactions.some(
-                    (reaction) => reaction.emoji === emoji && reaction.own,
-                  );
-                  run(() =>
-                    marmotChats.reactToMessage(
-                      id,
-                      row._id,
-                      emoji,
-                      Boolean(own),
-                    ),
-                  );
-                },
+                onReactionPress: reactToMessage,
               }}
               renderCustomView={({ currentMessage, mediaOverlay }) => {
                 const timestampBackdrop = Boolean(mediaOverlay);
                 const entry =
-                  currentMessage && byUploadId.get(currentMessage._id);
+                  currentMessage &&
+                  !currentMessage.row?.sourceId &&
+                  !currentMessage.row?.invalidationStatus
+                    ? byUploadId.get(
+                        String(currentMessage.rowKey ?? currentMessage._id),
+                      )
+                    : undefined;
                 const progress =
                   entry?.message.status === "accepted"
                     ? 1
@@ -2939,50 +3220,58 @@ function MarmotConversationContent({
                 }
                 const row = currentMessage?.row;
                 if (!currentMessage || row?.deleted) return null;
+                if (
+                  currentMessage.sharedContact &&
+                  !invited &&
+                  !locked &&
+                  !blocked
+                )
+                  return (
+                    <ContactCard
+                      key={currentMessage.sharedContact}
+                      group={id}
+                      message={currentMessage._id}
+                      publicKey={currentMessage.sharedContact}
+                      rtl={kit.rtl}
+                      authorizeQueued={
+                        row
+                          ? undefined
+                          : () =>
+                              canDispatchText() &&
+                              outgoingMessages
+                                .get(id)
+                                .some(
+                                  (send) =>
+                                    outgoingRowKey(send.id) ===
+                                      currentMessage._id &&
+                                    send.request.kind === "contact" &&
+                                    send.request.publicKey ===
+                                      currentMessage.sharedContact &&
+                                    !sourceUnavailable(send),
+                                )
+                      }
+                    />
+                  );
                 if (invited) {
                   const files = row && acceptedAttachments(row);
                   return files?.length ? (
                     <View style={styles.uploadStatus}>
                       <Ink kind="caption">
-                        {files.map((file) => file.name).join("\n")}
+                        {files
+                          .map((file) => {
+                            if (file.type.startsWith("image/"))
+                              return t("messages:chatPreview.photo");
+                            if (videoFile(file.name, file.type))
+                              return t("messages:chatPreview.video");
+                            if (audioFile(file.name, file.type))
+                              return t("messages:chatPreview.audio");
+                            return t("messages:chatPreview.file");
+                          })
+                          .join("\n")}
                       </Ink>
                     </View>
                   ) : null;
                 }
-                const inlineAudio =
-                  entry?.kind === "file" &&
-                  entry.files.some(({ file }) =>
-                    audioFile(file.name, file.type),
-                  );
-                if (entry?.kind === "file" && !inlineAudio)
-                  return (
-                    <View>
-                      <View style={styles.uploadStatus}>
-                        <Ink kind="caption">
-                          {entry.files.map(({ file }) => file.name).join("\n")}
-                        </Ink>
-                        {entry.message.status === "failed" ? (
-                          <Action
-                            size="sm"
-                            onPress={() => retryOutgoing(entry.message.id)}
-                          >
-                            {t("common:retry")}
-                          </Action>
-                        ) : entry.message.progress !== undefined ? (
-                          <Ink kind="caption">
-                            {t("messages:mediaUploadProgress", {
-                              percent: Math.floor(progress * 100),
-                            })}
-                          </Ink>
-                        ) : null}
-                      </View>
-                      {entry.message.failure && (
-                        <Ink kind="caption" style={styles.uploadFailure}>
-                          {t("messages:mediaUploadFailed")}
-                        </Ink>
-                      )}
-                    </View>
-                  );
                 if (currentMessage.openLaterPreview !== undefined)
                   return (
                     <MarmotLocked
@@ -2994,21 +3283,20 @@ function MarmotConversationContent({
                       outgoing
                     />
                   );
-                const attachmentUpload =
-                  entry && (entry.kind === "video" || inlineAudio)
-                    ? {
-                        id: currentMessage._id,
-                        files: entry.files,
-                        retry:
-                          entry.message.status === "failed"
-                            ? () => retryOutgoing(entry.message.id)
-                            : undefined,
-                        progress:
-                          entry.message.status === "uploading"
-                            ? progress
-                            : undefined,
-                      }
-                    : undefined;
+                const attachmentUpload = entry
+                  ? {
+                      id: currentMessage._id,
+                      files: entry.files,
+                      retry:
+                        entry.message.status === "failed"
+                          ? () => retryOutgoing(entry.message.id)
+                          : undefined,
+                      progress:
+                        entry.message.status === "uploading"
+                          ? progress
+                          : undefined,
+                    }
+                  : undefined;
                 const failedVoice =
                   row?.invalidationStatus &&
                   row.sender === self &&
@@ -3022,9 +3310,21 @@ function MarmotConversationContent({
                       retry={() => run(() => marmotChats.retryConversation(id))}
                     />
                   );
-                if (row?.poll)
+                const queued = byLocalId.get(currentMessage._id)?.request;
+                if (
+                  (row?.poll && !row.invalidationStatus) ||
+                  queued?.kind === "poll"
+                )
                   return (
-                    <MarmotPoll group={id} row={row} canSend={canDispatch} />
+                    <MarmotPoll
+                      group={id}
+                      row={row}
+                      queued={queued?.kind === "poll" ? queued : undefined}
+                      available={toolsActive && canSend}
+                      canSend={() =>
+                        !!row && !!liveMessage(row.id) && canDispatch()
+                      }
+                    />
                   );
                 if (row?.eventKind === timeLockKind)
                   return (
@@ -3123,7 +3423,6 @@ function MarmotConversationContent({
               }}
             />
           </AttachmentTrayBoundary>
-          {canEditText && <AttachmentTray tray={attachmentTray} />}
           {panel === "poll" && canQueueText && (
             <MarmotPollComposer
               group={id}
@@ -3137,6 +3436,7 @@ function MarmotConversationContent({
                   saveDraft(draftText, null);
                 }
               }}
+              available={toolsActive && canEditText}
               canSend={canEnqueueText}
             />
           )}
@@ -3174,6 +3474,45 @@ function MarmotConversationContent({
         </ScreenInsets>
       </GlassBackdropTarget>
       {chrome}
+      {panel === "forward" && selected && (
+        <ForwardMessage
+          key={selected.id}
+          group={id}
+          row={selected}
+          canDispatch={() => {
+            if (!canDispatchText()) return false;
+            const live = liveMessage(selected.id);
+            return (
+              !!live &&
+              live.text === selected.text &&
+              live.sourceId === selected.sourceId
+            );
+          }}
+          onClose={() => setPanel(null)}
+        />
+      )}
+      {allowAttachmentTray && (
+        <AttachmentTray
+          tray={attachmentTray}
+          onMedia={sendMedia}
+          draft={draftText}
+          onContact={() => {
+            if (canEnqueueText()) setPanel("contact");
+          }}
+        />
+      )}
+      <GlassSheet
+        title={t("messages:shareContact")}
+        open={allowAttachmentTray && foreground && panel === "contact"}
+        onOpenChange={(open) => {
+          if (!open)
+            setPanel((current) => (current === "contact" ? null : current));
+        }}
+      >
+        {allowAttachmentTray && foreground && panel === "contact" && (
+          <ContactPicker onPick={shareContact} />
+        )}
+      </GlassSheet>
     </View>
   );
 }
@@ -3288,16 +3627,32 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: "#E5EBFF",
   },
-  reactionCounts: { flexDirection: "row", flexWrap: "wrap", gap: space.xs },
-  reactionCount: { flexDirection: "row", alignItems: "center", gap: space.xs },
+  pin: {
+    marginHorizontal: space.sm,
+    marginBottom: space.xs,
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: radius.control,
+  },
+  pinTarget: {
+    minHeight: 44,
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.sm,
+    paddingStart: space.md,
+    paddingVertical: space.xs,
+  },
+  pinLabel: { flex: 1, minWidth: 0 },
   uploadStatus: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: space.md,
   },
-  uploadFailure: { marginHorizontal: space.md, marginBottom: space.xs },
   screen: { flex: 1 },
+  // Chat Kit mirrors its rows and the slide-to-cancel gesture via forceRTL.
+  toolbar: { direction: "ltr" },
   chrome: { position: "absolute", zIndex: 1 },
   composeStatus: { alignItems: "center", padding: space.lg },
   header: {

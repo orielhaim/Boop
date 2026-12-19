@@ -2,6 +2,65 @@ import { marmotErrorCode } from "./errors";
 import type { MarmotUpload } from "./native";
 import type { StagedOutgoingFile } from "./outgoing-types";
 
+// MDK 0.23 starts its HTTP body idle clock only when the first chunk is
+// consumed. A stalled connection between the digest pass and that chunk
+// can otherwise occupy the conversation's queue for the full request timeout.
+// Its counter is a per-file high water mark, not aggregate progress for albums.
+export async function uploadWithStartupDeadline<T>({
+  signal,
+  progress,
+  submit,
+  unadmitted,
+  idleMs = 30_000,
+}: {
+  signal: AbortSignal;
+  progress: (fraction: number) => void;
+  submit(signal: AbortSignal, progress: (fraction: number) => void): Promise<T>;
+  unadmitted(): Promise<boolean>;
+  idleMs?: number;
+}) {
+  signal.throwIfAborted();
+  const attempt = new AbortController();
+  const cancel = () => attempt.abort();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  let last = -1;
+  const armDeadline = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      cancel();
+    }, idleMs);
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    armDeadline();
+    return await submit(attempt.signal, (fraction) => {
+      if (
+        attempt.signal.aborted ||
+        !Number.isFinite(fraction) ||
+        fraction <= last
+      )
+        return;
+      last = fraction;
+      progress(fraction);
+      if (fraction < 0.99) armDeadline();
+      else clearTimeout(timer);
+    });
+  } catch (reason) {
+    // Always await the native operation. Cancellation can race admission.
+    // Only a verified absence permits another server attempt with this token.
+    if (timedOut && !signal.aborted && (await unadmitted()))
+      throw Object.assign(new Error("UploadEndpointFailed"), {
+        code: "UploadEndpointFailed",
+      });
+    throw reason;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
 export function localAttachmentUpload(
   uri: string,
   name: string | undefined,

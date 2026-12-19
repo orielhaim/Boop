@@ -1,5 +1,5 @@
 import { router, usePathname } from "expo-router";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { View } from "react-native";
 import { useStore } from "zustand";
 import { videoOrigin } from "@/core/video/types";
@@ -49,13 +49,24 @@ export function VideoFrame({ children }: { children: ReactNode }) {
   const presentation = current?.presentation;
   const source = current?.source;
   const player = current?.player;
+  const session = current?.id;
+  const routed = useRef<number | undefined>(undefined);
   const external =
     current?.subtitles.rendering === "fallback"
       ? selectedExternal(current.subtitles)
       : undefined;
 
   useEffect(() => {
-    if (presentation !== "full" || path === "/video-player") return;
+    if (presentation !== "full" || session == null) {
+      routed.current = undefined;
+      return;
+    }
+    // A native Back changes the pathname before the old route unmounts.
+    // Opening is a transition of the playback session, never a response to
+    // that pathname alone. Otherwise we push a second, already empty viewer.
+    if (routed.current === session) return;
+    routed.current = session;
+    if (path === "/video-player") return;
     const origin =
       source?.kind === "attachment" && source.source.kind === "marmot"
         ? videoOrigin(source.source.target)
@@ -65,7 +76,7 @@ export function VideoFrame({ children }: { children: ReactNode }) {
       pathname: "/video-player",
       params: origin ? { origin } : {},
     });
-  }, [path, presentation, source]);
+  }, [path, presentation, session, source]);
 
   return (
     <>

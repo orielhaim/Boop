@@ -83,7 +83,7 @@ The native suite covers cancellable verified reads, Media3 seeking, and Android 
 
 ### Media
 
-Profiles, the chat shortcut, and Chats → Media use the same library. Person profiles use MDK's read-only direct conversation lookup. The Media tab appears for an eligible direct conversation even when its attachment history is empty.
+Profiles and Chats → Media use the same library. Person profiles open on Posts when Social is available, including when opened from a chat. Selecting Media uses MDK's read-only direct conversation lookup. The Media tab appears for an eligible direct conversation even when its attachment history is empty.
 
 The library combines categories and search in Boop's adaptation of Reacticx Gooey Search Tabs. The tabs divide the measured space equally and adapt to font scale. Check the first and last selections in both directions, closing search with a query, changing categories, and removing filters individually. Calendar stays in the toolbar.
 

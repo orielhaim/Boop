@@ -101,8 +101,13 @@ export function createOutgoingQueue({
   };
   access(
     row: Pick<OutgoingRecord, "peer" | "sourcePeer" | "request">,
+    inFlightMedia?: boolean,
   ): "ready" | "wait" | "blocked";
-  canEnqueue(peer?: string, sourcePeer?: string): boolean;
+  canEnqueue(
+    peer?: string,
+    sourcePeer?: string,
+    sharedContact?: string,
+  ): boolean;
   status(row: OutgoingRecord): Promise<NativeSendStatus>;
   send(
     row: OutgoingRecord,
@@ -114,6 +119,7 @@ export function createOutgoingQueue({
     id: string,
     signal: AbortSignal,
     allowed: () => boolean,
+    prepared: (index: number, file: MarmotUpload) => void,
   ): Promise<StagedOutgoingFile[]>;
   cleanup(id: string): void;
   encodeLater(text: string, time: number, createdAt: number): Promise<string>;
@@ -126,6 +132,9 @@ export function createOutgoingQueue({
   let retired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const jobs = new Map(initial.map((row) => [row.id, row]));
+  // Local picker paths live only until handoff. Never put them in a sealed
+  // request, projected chat text, or the metadata passed to another account.
+  const imagePreviews = new Map<string, (string | undefined)[]>();
   const presentations = new Map<string, readonly OutgoingMessage[]>();
   const listeners = new Map<string, Set<() => void>>();
   const running = new Map<
@@ -160,6 +169,7 @@ export function createOutgoingQueue({
 
   function show(group: string, message: OutgoingMessage | null, key: string) {
     if (retired) return;
+    if (!message) imagePreviews.delete(key);
     const rows = get(group);
     const previous = rows.findIndex((row) => row.id === key);
     const next = [...rows];
@@ -354,6 +364,18 @@ export function createOutgoingQueue({
       }
       const failure = access(row) === "blocked" ? "blocked" : failureOf(reason);
       if (failure) fail(failure);
+      else if (
+        row.request.kind === "media" &&
+        row.attempts >= 2 &&
+        [
+          "UploadEndpointFailed",
+          "timeout",
+          "network",
+          "server",
+          "rate-limit",
+        ].includes(marmotErrorCode(reason))
+      )
+        fail("unavailable");
       else postpone(row, false);
     }
   }
@@ -365,9 +387,9 @@ export function createOutgoingQueue({
       for (const row of jobs.values())
         if (row.retryAt) deferred.set(row.id, row.retryAt);
     }
-    for (const { id, control } of running.values()) {
+    for (const { id, control, media } of running.values()) {
       const row = jobs.get(id);
-      if (row && access(row) !== "ready") control.abort();
+      if (row && access(row, media) !== "ready") control.abort();
     }
     const heads = new Map<string, OutgoingRecord>();
     const receipts = new Map<string, OutgoingRecord>();
@@ -433,13 +455,20 @@ export function createOutgoingQueue({
       timer = setTimeout(sync, Math.max(0, nextAttempt - now()));
   }
 
-  const requireAccess = (peer?: string, sourcePeer?: string) => {
-    if (retired || !canEnqueue(peer, sourcePeer))
+  const requireAccess = (
+    peer?: string,
+    sourcePeer?: string,
+    sharedContact?: string,
+  ) => {
+    if (retired || !canEnqueue(peer, sourcePeer, sharedContact))
       throw new Error("AccountClosed");
   };
 
   return {
     get,
+    imagePreview(id: string, index: number) {
+      return imagePreviews.get(id)?.[index];
+    },
     // Saving a native draft and persisting a send are separate operations.
     // After a restart, inspect the private request without exposing a time-
     // locked message's plaintext or ciphertext in the presentation snapshot.
@@ -481,7 +510,11 @@ export function createOutgoingQueue({
     sync,
     enqueue(group: string, input: OutgoingInput): Promise<string> {
       const { peer, sourcePeer, ...request } = input;
-      requireAccess(peer, sourcePeer);
+      requireAccess(
+        peer,
+        sourcePeer,
+        request.kind === "contact" ? request.publicKey : undefined,
+      );
       const token = id();
       if (jobs.has(token) || staging.has(token))
         throw new Error("Outgoing operation has already been used");
@@ -502,14 +535,29 @@ export function createOutgoingQueue({
         sync();
         return Promise.resolve(token);
       }
+      const previews = request.files.map(({ type, path }) =>
+        type.startsWith("image/") && path.startsWith("/") ? path : undefined,
+      );
+      if (previews.some(Boolean)) imagePreviews.set(token, previews);
       const control = new AbortController();
+      const previewFiles = request.files.map(({ path: _path, ...file }) => ({
+        file,
+      }));
+      // Android content providers often omit dimensions. Publishing the 4:3
+      // placeholder and then correcting it moves the entire bottom-anchored
+      // list. Use the local metadata pass before the first paint in that case.
+      const unsized = new Set(
+        request.files.flatMap((file, index) =>
+          !file.dimensions &&
+          (file.type.startsWith("image/") || file.type.startsWith("video/"))
+            ? [index]
+            : [],
+        ),
+      );
       const row: OutgoingMessage = {
         ...base,
         status: "preparing",
-        request: {
-          ...request,
-          files: request.files.map(({ path: _path, ...file }) => ({ file })),
-        },
+        request: { ...request, files: previewFiles },
       };
       const lane = nextStagingLane++ % stagingLanes.length;
       const done = Promise.resolve(stagingLanes[lane]).then(async () => {
@@ -521,6 +569,12 @@ export function createOutgoingQueue({
             token,
             control.signal,
             () => !retired && canEnqueue(peer, sourcePeer),
+            (index, { path: _path, ...file }) => {
+              if (!unsized.delete(index) || retired || control.signal.aborted)
+                return;
+              previewFiles[index] = { file };
+              if (!unsized.size) show(group, row, token);
+            },
           );
           control.signal.throwIfAborted();
           requireAccess(peer, sourcePeer);
@@ -539,7 +593,7 @@ export function createOutgoingQueue({
       });
       stagingLanes[lane] = done.catch(() => undefined);
       staging.set(token, { group, sequence: base.sequence, control, done });
-      show(group, row, token);
+      if (!unsized.size) show(group, row, token);
       return done;
     },
     retry(group: string, key: string) {
@@ -552,7 +606,11 @@ export function createOutgoingQueue({
         cancelling.has(key)
       )
         return;
-      requireAccess(row.peer, row.sourcePeer);
+      requireAccess(
+        row.peer,
+        row.sourcePeer,
+        row.request.kind === "contact" ? row.request.publicKey : undefined,
+      );
       const token = row.failure === "rejected" ? id() : row.token;
       save(
         {
@@ -618,6 +676,7 @@ export function createOutgoingQueue({
       for (const row of get(group)) {
         if (!echoes.has(row.token)) continue;
         if (row.status === "accepted") {
+          if (row.request.kind === "media" && !echoes.get(row.token)) continue;
           show(group, null, row.id);
           continue;
         }
@@ -641,6 +700,7 @@ export function createOutgoingQueue({
       for (const entry of staging.values()) entry.control.abort();
       for (const entry of running.values()) entry.control.abort();
       jobs.clear();
+      imagePreviews.clear();
       presentations.clear();
       for (const group of listeners.values())
         for (const notify of group) notify();

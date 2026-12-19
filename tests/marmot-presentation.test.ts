@@ -8,10 +8,44 @@ import {
   acceptedAttachments,
   delivery,
   message,
+  messageReactions,
 } from "../src/core/marmot/message-projection";
 import { mergeRows, windowDelta } from "../src/core/marmot/window-projection";
+import {
+  contactIdentity,
+  contactText,
+  contactPrefix,
+} from "@/core/marmot/contact-share";
+import { presentChatPreview } from "@/core/marmot/chat-preview";
+import { createMarmotViewport } from "@/core/marmot/viewport";
+import { toNpub } from "@/core/identity/keys";
 
 const text = (value: string) => ({ kind: "text", text: value });
+
+test("reaction pills preserve native totals, reflect the viewer outside a sample and settle once", () => {
+  const who = "viewer";
+  const change = { emoji: "🎈", remove: false };
+  const reaction = { emoji: "🎈", count: 24, users: ["peer"], own: true };
+  const projected = [{ emoji: "🎈", count: 24, userIds: ["peer", who] }];
+  expect(messageReactions([reaction], who)).toEqual(projected);
+  expect(messageReactions([reaction], who, change)).toEqual(projected);
+  expect(
+    messageReactions([{ ...reaction, count: 23, own: false }], who, change),
+  ).toEqual(projected);
+  expect(messageReactions([], who, change)).toEqual([
+    { emoji: "🎈", count: 1, userIds: [who] },
+  ]);
+  expect(
+    messageReactions([{ ...reaction, count: 1, users: [who] }], who, {
+      ...change,
+      remove: true,
+    }),
+  ).toEqual([]);
+  expect(
+    messageReactions([reaction], who, { ...change, remove: true }),
+  ).toEqual([{ emoji: "🎈", count: 23, userIds: ["peer"] }]);
+  expect(reaction.users).toEqual(["peer"]);
+});
 const content = {
   truncated: false,
   blocks: [
@@ -54,6 +88,110 @@ const wireMessage = {
   recipientConfirmed: false,
   historyImport: "backup",
 };
+
+const publicKey =
+  "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const body = contactText(publicKey);
+const share = { ...wireMessage, eventKind: 9, text: body };
+
+test("only an exact, valid public contact reference is eligible for a card", () => {
+  expect(body).toBe(
+    "👤 nostr:npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d",
+  );
+  expect(contactIdentity(body)).toBe(publicKey);
+  for (const invalid of [
+    "nostr:" + toNpub(publicKey),
+    "Hi " + body,
+    body + " ",
+    body + "\n",
+    body + body,
+    body.slice(0, -1) + "a",
+    contactPrefix + toNpub("0".repeat(64)),
+    contactPrefix + publicKey,
+    body.replace("npub1", "nsec1"),
+  ])
+    expect(contactIdentity(invalid)).toBeUndefined();
+  for (const change of [
+    { deleted: true },
+    { edited: true },
+    { eventKind: 1111 },
+    { invalidationStatus: "rejected" },
+    {
+      attachments: [{ outcome: "rejected", index: 0, reason: "missing_field" }],
+    },
+  ])
+    expect(
+      message.parse({ ...share, ...change }).sharedContact,
+    ).toBeUndefined();
+});
+
+test("contact cards use the same identity in inbox, linked, backup and quote projections", () => {
+  for (const historyImport of ["device", "backup", null]) {
+    const row = message.parse({ ...share, historyImport, replyPreview: share });
+    expect(row.sharedContact).toBe(publicKey);
+    expect(row.replyPreview?.sharedContact).toBe(publicKey);
+    expect(row.text).toBe(body);
+  }
+  const preview = { id: "contact", sender: "alice", kind: 9, text: body };
+  expect(presentChatPreview(preview)).toEqual({
+    kind: "activity",
+    icon: "person",
+    label: "messages:chatPreview.contact",
+  });
+  expect(presentChatPreview({ ...preview, deleted: true })).toMatchObject({
+    icon: "trash",
+  });
+  expect(presentChatPreview({ ...preview, text: "See " + body })).toMatchObject(
+    { kind: "text" },
+  );
+});
+
+test("contact privacy checks both identities and the live viewport independently of translation", () => {
+  let active = true;
+  let valid = true;
+  const blocked = new Set<string>();
+  const viewport = createMarmotViewport(
+    "self",
+    () => active,
+    (key) => blocked.has(key),
+  );
+  const chat = viewport.open("chat", () => valid);
+  const row = message.parse(share);
+  const allowed = () => viewport.authorizeContact("chat", row.id, publicKey);
+  const visible = () => viewport.isContactVisible("chat", row.id, publicKey);
+  expect(visible()).toBeFalse();
+  expect(allowed()).toBeFalse();
+  chat.update([row]);
+  expect(allowed()).toBeTrue();
+  expect(visible()).toBeTrue();
+  expect(viewport.isContactVisible("chat", row.id, row.sender)).toBeFalse();
+  expect(viewport.incomingText(row.id)).toBeUndefined();
+  expect(viewport.authorizeContact("other", row.id, publicKey)).toBeFalse();
+  for (const key of [row.sender, publicKey]) {
+    blocked.add(key);
+    expect(allowed()).toBeFalse();
+    blocked.clear();
+  }
+  active = false;
+  expect(allowed()).toBeFalse();
+  active = true;
+  valid = false;
+  expect(allowed()).toBeFalse();
+  valid = true;
+  for (const change of [
+    { deleted: true },
+    { expiresAt: 1 },
+    { invalidationStatus: "invalid" },
+    { sharedContact: undefined },
+  ]) {
+    chat.update([{ ...row, ...change }]);
+    expect(allowed()).toBeFalse();
+  }
+  chat.update([row]);
+  chat.close();
+  expect(visible()).toBeFalse();
+  expect(allowed()).toBeFalse();
+});
 
 test("inline timestamps are limited to unmodified text without previews", () => {
   const plain = messageContent.parse({

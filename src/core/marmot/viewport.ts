@@ -11,6 +11,7 @@ type VisibleMessage = Pick<
   | "attachments"
   | "expiresAt"
   | "invalidationStatus"
+  | "sharedContact"
 >;
 
 // The active Chat Kit viewport is the authorization source for derived text
@@ -20,7 +21,13 @@ export function createMarmotViewport(
   allowed: () => boolean,
   blocked: (key: string) => boolean,
 ) {
-  let live: { group: string; rows: Map<string, VisibleMessage> } | undefined;
+  let live:
+    | {
+        group: string;
+        rows: Map<string, VisibleMessage>;
+        contactAllowed?: (id: string, key: string) => boolean;
+      }
+    | undefined;
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of listeners) listener();
@@ -36,8 +43,12 @@ export function createMarmotViewport(
       return item;
   }
   return {
-    open(group: string) {
-      const owner = { group, rows: new Map<string, VisibleMessage>() };
+    open(group: string, contactAllowed?: (id: string, key: string) => boolean) {
+      const owner = {
+        group,
+        contactAllowed,
+        rows: new Map<string, VisibleMessage>(),
+      };
       const previous = live;
       live = owner;
       if (previous?.rows.size) notify();
@@ -59,6 +70,7 @@ export function createMarmotViewport(
               !before ||
               before.sender !== row.sender ||
               before.text !== row.text ||
+              before.sharedContact !== row.sharedContact ||
               before.expiresAt !== row.expiresAt ||
               before.attachments.length !== row.attachments.length
             )
@@ -84,12 +96,27 @@ export function createMarmotViewport(
         listeners.delete(listener);
       };
     },
+    // React reads this snapshot during render. Recheck the current route,
+    // account and live window in authorizeContact before every side effect.
+    isContactVisible(group: string, id: string, key: string) {
+      return live?.group === group && live.rows.get(id)?.sharedContact === key;
+    },
+    authorizeContact(group: string, id: string, key: string) {
+      const row = message(id);
+      return (
+        live?.group === group &&
+        row?.sharedContact === key &&
+        !blocked(key) &&
+        (live.contactAllowed?.(id, key) ?? true)
+      );
+    },
     authorizePreview(target: { peer: string; id: string; url: string }) {
       const row = message(target.id);
       return (
         live?.group === target.peer &&
         Boolean(
           row &&
+          !row.sharedContact &&
           row.attachments.length === 0 &&
           firstPreviewUrl(row.text) === target.url,
         )
@@ -97,7 +124,7 @@ export function createMarmotViewport(
     },
     incomingText(id: string) {
       const row = message(id);
-      return live && row && row.sender !== localKey
+      return live && row && !row.sharedContact && row.sender !== localKey
         ? { id, text: row.text, group: live.group, expiresAt: row.expiresAt }
         : undefined;
     },

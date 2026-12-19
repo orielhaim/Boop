@@ -144,6 +144,143 @@ test("offline sends are sealed in the migrated account SQLite database and resum
   unsubscribe();
 });
 
+test("contact shares resume offline using only the public identity and the same token", async () => {
+  const f = fixture();
+  f.permission.online = false;
+  let queue = f.open();
+  const publicKey =
+    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+  const input = {
+    kind: "contact" as const,
+    publicKey,
+    reply: gamma,
+    name: "My private nickname",
+    localAvatarFile: "private.jpg",
+    favorite: true,
+  };
+  const id = await queue.enqueue(alpha, input);
+  expect(queue.get(alpha)[0].request).toEqual({
+    kind: "contact",
+    publicKey,
+    reply: gamma,
+  });
+  expect(() =>
+    queue.enqueue(alpha, { ...input, publicKey: "0".repeat(64) }),
+  ).toThrow();
+  expect(
+    JSON.stringify(f.sqlite.query("SELECT * FROM outgoing_messages").all()),
+  ).not.toContain(publicKey);
+  await queue.retire();
+  queue = f.open();
+  expect(queue.get(alpha)[0]).toMatchObject({
+    id,
+    token: id,
+    status: "queued",
+  });
+  f.permission.online = true;
+  queue.sync(true);
+  await until(() => !f.store.load().length);
+  expect(f.calls).toHaveLength(1);
+  expect(f.calls[0]).toMatchObject({
+    id,
+    token: id,
+    request: { publicKey, reply: gamma },
+  });
+  expect(JSON.stringify(f.calls)).not.toContain("private");
+});
+
+test("a pending photo retains its in-memory source through the pending echo and discards it on handoff", async () => {
+  const f = fixture();
+  f.permission.online = false;
+  const queue = f.open();
+  const stop = queue.subscribe(alpha, () => {});
+  const creating = queue.enqueue(alpha, {
+    kind: "media",
+    files: [{ ...image, dimensions: "1200x1200" }],
+    reply: null,
+    caption: null,
+  });
+  const pending = queue.get(alpha)[0];
+  expect(queue.imagePreview(pending.id, 0)).toBe(image.path);
+  expect(JSON.stringify(pending)).not.toContain(image.path);
+  const token = await creating;
+  expect(JSON.stringify(f.store.load())).not.toContain(image.path);
+  f.permission.online = true;
+  queue.sync(true);
+  await until(() => queue.get(alpha)[0]?.status === "accepted");
+  queue.reconcile(alpha, new Map([[token, null]]));
+  expect(queue.imagePreview(token, 0)).toBe(image.path);
+  queue.reconcile(alpha, new Map([[token, "delivered"]]));
+  expect(queue.imagePreview(token, 0)).toBeUndefined();
+  stop();
+});
+
+test("the first shared-photo bubble has its measured size even when Android supplies only a URI", async () => {
+  const hold = Promise.withResolvers<void>();
+  const f = fixture({
+    stage: async (files, _, signal, allowed, prepared) => {
+      const sized = { ...files[0], dimensions: "1080x1920" };
+      if (allowed() && !signal.aborted) prepared(0, sized);
+      await hold.promise;
+      return [
+        { ...staged, file: { ...staged.file, dimensions: sized.dimensions } },
+      ];
+    },
+  });
+  f.permission.online = false;
+  const q = f.open();
+  const sizes: (string | undefined)[] = [];
+  const stop = q.subscribe(alpha, () => {
+    const row = q.get(alpha)[0]?.request;
+    if (row?.kind === "media") sizes.push(row.files[0].file.dimensions);
+  });
+  const enqueued = q.enqueue(alpha, {
+    kind: "media",
+    files: [image],
+    caption: null,
+    reply: null,
+  });
+  expect(sizes).toEqual([]);
+  await until(() => sizes.length > 0);
+  hold.resolve();
+  await enqueued;
+  expect(sizes).toEqual(["1080x1920", "1080x1920"]);
+  stop();
+});
+
+test("an explicitly started media upload can finish across an app switch but cannot survive a lock", async () => {
+  let active = true;
+  let locked = false;
+  let running: AbortSignal | undefined;
+  const f = fixture({
+    access: (_, continuing) =>
+      !locked && (active || continuing) ? "ready" : "wait",
+    send: async (row, signal) => {
+      running = signal;
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve()),
+      );
+      signal.throwIfAborted();
+      return row.id;
+    },
+  });
+  const q = f.open();
+  await q.enqueue(alpha, {
+    kind: "media",
+    files: [image],
+    reply: null,
+    caption: null,
+  });
+  await until(() => !!running);
+  active = false;
+  q.sync();
+  expect(running?.aborted).toBeFalse();
+  locked = true;
+  q.sync();
+  expect(running?.aborted).toBeTrue();
+  await until(() => q.get(alpha)[0]?.status === "queued");
+});
+
 test("an unfinished media stage holds its conversation while another chat makes progress", async () => {
   const prepared = Promise.withResolvers<(typeof staged)[]>();
   const f = fixture({ stage: () => prepared.promise });
@@ -373,6 +510,36 @@ test("retryable delivery errors persist a backoff and permission changes prevent
   const followup = await q.enqueue(alpha, text("still allowed"));
   expect(await q.cancel(alpha, id)).toBe(true);
   await until(() => f.admitted.get(followup)?.state === "owned");
+});
+
+test("consecutive upload failures stop after three attempts and a manual retry reuses the encrypted file", async () => {
+  let attempts = 0;
+  const f = fixture({
+    send: async (row) => {
+      if (++attempts <= 3) throw { code: "UploadEndpointFailed" };
+      f.admitted.set(row.token, { state: "owned", id: row.id });
+      return row.id;
+    },
+  });
+  const q = f.open();
+  const id = await q.enqueue(alpha, {
+    kind: "media",
+    files: [image],
+    caption: null,
+    reply: null,
+  });
+  for (const count of [1, 2]) {
+    await until(() => f.store.load()[0]?.attempts === count);
+    q.sync(true);
+  }
+  await until(() => q.get(alpha)[0]?.status === "failed");
+  expect(attempts).toBe(3);
+  expect(f.removed).toHaveLength(0);
+  q.retry(alpha, id);
+  await until(() => f.store.load().length === 0);
+  expect(attempts).toBe(4);
+  expect(f.admitted.get(id)?.state).toBe("owned");
+  expect(f.removed).toEqual([id]);
 });
 
 test("an attachment without a configured server waits for manual retry", async () => {

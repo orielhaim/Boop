@@ -77,6 +77,9 @@ class BoopMarmotModule : Module() {
   private val sharedMedia = SharedMediaHistory()
   private val windows = mutableMapOf<String, NativeWindow>()
   private val windowSessions = mutableMapOf<String, Session>()
+  // Guarded by lifecycle. The reservation closes the cancel-before-open race;
+  // the Job cancels UniFFI's Rust future while it is still opening.
+  private val conversationOpens = mutableMapOf<String, ConversationOpenRequest>()
   private val uploads = mutableMapOf<String, MediaFileTransferControlFfi>()
   private var attachmentHandoff: CompletableDeferred<Unit>? = null
   private var session: Session? = null
@@ -1000,6 +1003,12 @@ class BoopMarmotModule : Module() {
     AsyncFunction("openConversation") Coroutine { owner: String, id: String, group: String, target: String?, speculative: Boolean ->
       val requested = SystemClock.elapsedRealtime()
       withSession(owner) { active ->
+        val openJob = currentCoroutineContext().job
+        lifecycle.withLock {
+          val request = conversationOpens[id] ?: throw problem("WindowClosed")
+          if (request.owner !== active || request.cancelled) throw CancellationException("WindowClosed")
+          request.job = openJob
+        }
         val started = SystemClock.elapsedRealtime()
         val mode = when {
           target != null -> ConversationOpenModeFfi.MESSAGE
@@ -1008,11 +1017,18 @@ class BoopMarmotModule : Module() {
         }
         val rows = if (speculative) 56u else if (target != null) 40u else 100u
         val timeoutMs = if (speculative) 1_500u else 0u
+        currentCoroutineContext().ensureActive()
         val handle = active.kit.openConversationWindow(
           active.account, group, mode, target, rows, timeoutMs,
         )
         try {
-          val snapshot = install(active, id, ConversationWindow(handle))
+          currentCoroutineContext().ensureActive()
+        } catch (error: Throwable) {
+          withContext(NonCancellable) { ConversationWindow(handle).stop() }
+          throw error
+        }
+        try {
+          val snapshot = install(active, id, ConversationWindow(handle), id)
           if (isDebuggable()) Log.i(
             "BoopMarmot",
             "conversation_open admissionMs=${started - requested} elapsedMs=${SystemClock.elapsedRealtime() - started} speculative=$speculative rows=$rows ok=true",
@@ -1026,6 +1042,32 @@ class BoopMarmotModule : Module() {
           throw error
         }
       }
+    }
+    AsyncFunction("beginConversationOpen") Coroutine { owner: String, id: String ->
+      withSession(owner) { active ->
+        lifecycle.withLock {
+          if (id in windows || id in conversationOpens) throw problem("WindowLimit")
+          val pending = conversationOpens.values.count { !it.installed }
+          if (windows.size + retiringWindows + pending >= 16) throw problem("WindowLimit")
+          conversationOpens[id] = ConversationOpenRequest(active)
+        }
+      }
+      Unit
+    }
+    AsyncFunction("cancelConversationOpen") Coroutine { id: String ->
+      val request = lifecycle.withLock {
+        conversationOpens[id]?.also {
+          it.cancelled = true
+          it.installed = false
+        }
+      }
+      request?.job?.cancel(CancellationException("WindowClosed"))
+      if (request != null) releaseWindow(id)
+      Unit
+    }
+    AsyncFunction("finishConversationOpen") Coroutine { id: String ->
+      lifecycle.withLock { conversationOpens.remove(id) }
+      Unit
     }
     AsyncFunction("openGroupCall") Coroutine { owner: String, id: String, group: String ->
       withSession(owner) { active ->
@@ -1907,12 +1949,24 @@ class BoopMarmotModule : Module() {
       !Regex("[0-9]+\\.stage").matches(file.name)) throw problem("InvalidMediaPath")
   }
 
-  private suspend fun install(owner: Session, id: String, window: NativeWindow): Document {
+  private suspend fun install(
+    owner: Session,
+    id: String,
+    window: NativeWindow,
+    conversationOpenId: String? = null,
+  ): Document {
     try {
       val initial = window.initial() ?: throw problem("WindowClosed")
       lifecycle.withLock {
         if (session !== owner || closingAccount || owner.closing) throw problem("AccountClosed")
         requireEligibleAccount(owner.kit, owner.account)
+        if (conversationOpenId != null) {
+          val request = conversationOpens[conversationOpenId]
+            ?: throw problem("WindowClosed")
+          if (request.owner !== owner || request.cancelled || request.job?.isActive != true)
+            throw CancellationException("WindowClosed")
+          request.installed = true
+        }
         if (id in windows || windows.size + retiringWindows >= 16) throw problem("WindowLimit")
         window.latest = initial
         windows[id] = window
@@ -2016,9 +2070,15 @@ class BoopMarmotModule : Module() {
       val open = windows.toMap()
       windows.clear()
       windowSessions.clear()
-      Triple(active, open, transferControls)
+      val openingJobs = conversationOpens.values.mapNotNull { request ->
+        request.cancelled = true
+        request.job
+      }
+      conversationOpens.clear()
+      ClosingSessionWork(active, open, transferControls, openingJobs)
     } ?: return
-    val (active, open, transferControls) = closing
+    val (active, open, transferControls, openingJobs) = closing
+    openingJobs.forEach { it.cancel(CancellationException("AccountClosed")) }
     transferControls.forEach { runCatching { it.cancel() } }
     try {
       for ((id, window) in open) {
@@ -2122,6 +2182,20 @@ class BoopMarmotModule : Module() {
   ) {
     fun readiness() = kit.accountSetupReadiness(account).name.lowercase()
   }
+
+  private data class ConversationOpenRequest(
+    val owner: Session,
+    var job: Job? = null,
+    var cancelled: Boolean = false,
+    var installed: Boolean = false,
+  )
+
+  private data class ClosingSessionWork(
+    val session: Session,
+    val windows: Map<String, NativeWindow>,
+    val transferControls: List<AttachmentTransferControl>,
+    val openingJobs: List<Job>,
+  )
 
   private data class RuntimeConfiguration(
     val general: List<String>, val discovery: List<String>, val mediaOrigin: String?,

@@ -75,9 +75,17 @@ export const GlassSurface = forwardRef<
             : preset === "prominent"
               ? colors.glassFill.tinted
               : colors.glassFill.clear);
-    const [red, green, blue] = glassTint(fill);
+    const rgba = glassTint(fill);
+    const [red, green, blue] = rgba;
+    // When Android hands focus to the camera the backdrop stops sampling.
+    // Keep the header's own tint instead of flashing the generic surface.
     const opaque =
-      tint ?? (cinematic ? mediaMaterial.opaque : colors.opaqueSurface);
+      tint ??
+      (cinematic
+        ? mediaMaterial.opaque
+        : lensColor
+          ? `rgb(${Math.round(red * 255)}, ${Math.round(green * 255)}, ${Math.round(blue * 255)})`
+          : colors.opaqueSurface);
     return (
       <EngineSurface
         {...props}
@@ -98,7 +106,7 @@ export const GlassSurface = forwardRef<
         shape={{ radius: corners, kind: "roundedRect" }}
         material={{
           ...optics[preset],
-          tint: tint ? [red, green, blue, 0.92] : glassTint(fill),
+          tint: tint ? [red, green, blue, 0.92] : rgba,
           outerShadow: 0,
         }}
         opaqueColor={opaque}

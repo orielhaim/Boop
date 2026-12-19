@@ -466,6 +466,144 @@ class MarmotRelayTest {
           cursorGroupId = null, before = null, beforeMessageId = null, after = null, afterMessageId = null, limit = 40u)).messages
         received.filter { it.messageIdHex in expected }.map { it.messageIdHex }.toSet() == expected
       }
+      verifyPollVoting(alice, bob, group, poll.messageIdHex, "Pick one")
+    } finally {
+      alice.close()
+      bob.close()
+      root.deleteRecursively()
+    }
+  }
+
+  @Test fun contactShareSurvivesPreparedHistoryReplySearchAndDeletion() = runBlocking {
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    val relay = checkNotNull(InstrumentationRegistry.getArguments().getString("relay"))
+    BoopMarmotModule.initializeBindings(instrumentation.targetContext)
+    val root = File(instrumentation.targetContext.noBackupFilesDir, "contact-fixture-${UUID.randomUUID()}")
+    val alice = Client(File(root, "alice"), relay, null)
+    val bob = Client(File(root, "bob"), relay, null)
+    val body = "👤 nostr:npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+    val tag = listOf("boop-contact", "1")
+    try {
+      alice.start()
+      bob.start()
+      for (client in listOf(alice, bob)) await("contact fixture ready") {
+        client.kit.accountSetupReadiness(client.key) == AccountSetupReadinessFfi.NETWORK_READY
+      }
+      val group = alice.kit.startDirectConversation(alice.key, bob.key)
+      bob.accept(group)
+      val tags = listOf(listOf("boop-send-nonce", "e".repeat(64)), tag)
+      val sent = alice.kit.submitTaggedText(alice.key, group, body, tags, "share-contact")
+      bob.receives(group, alice.key, body)
+      await("inbox projection has the shared identity") {
+        bob.kit.chatListRow(bob.key, group)?.lastMessage?.plaintext == body
+      }
+      val hit = bob.kit.timelineMessages(bob.key, latestTimeline(group, "👤 nostr:")).messages.single()
+      assertEquals(sent.messageIdHex, hit.messageIdHex)
+      assertEquals(body, hit.plaintext)
+      assertTrue(hit.tags.any { it.values == tag })
+      val reply = bob.kit.submitTaggedReply(bob.key, group, sent.messageIdHex, body,
+        listOf(listOf("boop-send-nonce", "f".repeat(64)), tag), "reply-contact")
+      alice.receives(group, bob.key, body)
+      alice.close()
+      alice.start()
+      assertEquals(sent.messageIdHex,
+        alice.kit.submitTaggedText(alice.key, group, body, tags, "share-contact").messageIdHex)
+      val window = ConversationWindow(alice.kit.openConversationWindow(
+        alice.key, group, ConversationOpenModeFfi.LATEST, null, 20u, 15_000u))
+      try {
+        val rows = (checkNotNull(window.initial())["messages"] as List<*>).filterIsInstance<Map<*, *>>()
+        val original = rows.single { it["id"] == sent.messageIdHex }
+        val response = rows.single { it["id"] == reply.messageIdHex }
+        for (row in listOf(original, response)) {
+          assertEquals(9, row["eventKind"])
+          assertEquals(body, row["text"])
+          assertTrue((row["attachments"] as List<*>).isEmpty())
+        }
+        assertEquals(body, (response["replyPreview"] as Map<*, *>)["text"])
+      } finally {
+        window.stop()
+      }
+      val reactionWindow = ConversationWindow(bob.kit.openConversationWindow(
+        bob.key, group, ConversationOpenModeFfi.LATEST, null, 20u, 15_000u))
+      try {
+        checkNotNull(reactionWindow.initial())
+        suspend fun waitForReaction(added: Boolean) {
+          withTimeout(20_000) {
+            do {
+              val update = checkNotNull(reactionWindow.next())
+              val item = (update["messages"] as List<*>).filterIsInstance<Map<*, *>>().single { it["id"] == sent.messageIdHex }
+              val reactions = (item["reactions"] as List<*>).filterIsInstance<Map<*, *>>()
+              val own = reactions.any { it["own"] == true && it["emoji"] == "👍" }
+            } while (own != added)
+          }
+        }
+        bob.kit.reactToMessage(bob.key, group, sent.messageIdHex, "👍")
+        waitForReaction(true)
+        bob.kit.unreactFromMessageMatching(bob.key, group, sent.messageIdHex, "👍")
+        waitForReaction(false)
+      } finally {
+        reactionWindow.stop()
+      }
+      alice.kit.deleteMessage(alice.key, group, sent.messageIdHex)
+      await("deleted share and its quote are unavailable") {
+        val rows = bob.kit.timelineMessages(bob.key, latestTimeline(group).copy(limit = 20u)).messages
+        rows.none { it.messageIdHex == sent.messageIdHex && !it.deleted } &&
+          rows.single { it.messageIdHex == reply.messageIdHex }.replyPreview?.deleted != false
+      }
+    } finally {
+      alice.close()
+      bob.close()
+      root.deleteRecursively()
+    }
+  }
+
+  @Test fun largeSealedVideoReachesTheRecipientOnce() = runBlocking {
+    val context = InstrumentationRegistry.getInstrumentation().targetContext
+    val args = InstrumentationRegistry.getArguments()
+    val relay = checkNotNull(args.getString("relay"))
+    val blossom = checkNotNull(args.getString("blossom"))
+    require(URI(blossom).host == "127.0.0.1")
+    BoopMarmotModule.initializeBindings(context)
+    val root = File(context.noBackupFilesDir, "video-fixture-${UUID.randomUUID()}")
+    val alice = Client(File(root, "alice"), relay, blossom)
+    val bob = Client(File(root, "bob"), relay, blossom)
+    try {
+      alice.start()
+      bob.start()
+      for (client in listOf(alice, bob)) await("video fixture ready") {
+        client.kit.accountSetupReadiness(client.key) == AccountSetupReadinessFfi.NETWORK_READY
+      }
+      val group = alice.kit.startDirectConversation(alice.key, bob.key)
+      bob.accept(group)
+      val clip = File(root, "clip.mp4")
+      // Append a valid ISO BMFF free-space box so the checked-in clip spans
+      // hundreds of encrypted chunks without storing a large binary fixture.
+      java.io.DataOutputStream(clip.outputStream().buffered()).use { output ->
+        InstrumentationRegistry.getInstrumentation().context.assets.open("multitrack.mp4").use { it.copyTo(output) }
+        val block = ByteArray(64 * 1024) { it.toByte() }
+        output.writeInt(block.size * 384 + 8)
+        output.writeBytes("free")
+        repeat(384) { output.write(block) }
+      }
+      val staged = File(root, "clip.stage")
+      val key = "75".repeat(32)
+      val bytes = alice.stageOutgoingFile(clip.canonicalPath, staged.canonicalPath, key)
+      assertEquals(clip.length().toULong(), bytes)
+      val file = MediaFileUploadAttachmentRequestFfi(staged.canonicalPath, key, bytes, clip.name, "video/mp4", "640x360", null)
+      val request = MediaFileUploadRequestFfi(listOf(file), null, true, blossom,
+        listOf(mediaMetadata(0, bytes, null, emptyList(), "file"), listOf("boop-send-nonce", "c".repeat(64))))
+      suspend fun submit() = MediaFileTransferControlFfi().use { control ->
+        withTimeout(90_000) {
+          val result = alice.kit.uploadMediaFilesWithClientToken(alice.key, group, request, control, "large-video")
+          checkNotNull(result.acceptance).messageIdHex
+        }
+      }
+      val id = submit()
+      assertEquals(id, submit())
+      await("one large video arrives without a filename caption") {
+        val row = bob.kit.timelineMessages(bob.key, latestTimeline(group)).messages.singleOrNull()
+        row?.messageIdHex == id && row.plaintext.isEmpty() && row.media.singleOrNull() is MediaAttachmentOutcomeFfi.Accepted
+      }
     } finally {
       alice.close()
       bob.close()
@@ -1273,13 +1411,17 @@ class MarmotRelayTest {
     val accepted = alice.kit.submitPoll(alice.key, group, draft, tags, "group-poll")
     val replay = alice.kit.submitPoll(alice.key, group, draft, tags, "group-poll")
     assertEquals(accepted.messageIdHex, replay.messageIdHex)
+    verifyPollVoting(alice, bob, group, accepted.messageIdHex, question)
+  }
+
+  private suspend fun verifyPollVoting(alice: Client, bob: Client, group: String, message: String, question: String) {
     val query = TimelineMessageQueryFfi(group, null, null, null, null, cursorGroupId = null,
       before = null, beforeMessageId = null, after = null, afterMessageId = null, limit = 40u)
     await("encrypted poll projection") {
       bob.kit.timelineMessages(bob.key, query).messages.any { it.poll?.question == question }
     }
     val pollRow = bob.kit.timelineMessages(bob.key, query).messages.single { it.poll?.question == question }
-    assertEquals(accepted.messageIdHex, pollRow.messageIdHex)
+    assertEquals(message, pollRow.messageIdHex)
     val option = checkNotNull(pollRow.poll).options.first()
     bob.kit.castPollVote(bob.key, group, pollRow.messageIdHex, listOf(option.id))
     await("encrypted poll result") {

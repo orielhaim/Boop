@@ -1,4 +1,4 @@
-import { Text, useWindowDimensions, View } from "react-native";
+import { Text, View } from "react-native";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import Animated, {
@@ -44,8 +44,6 @@ type ChromeProps = {
   onPictureInPicture?: () => void;
   onPlay: () => void;
   onSeek: (seconds: number) => void;
-  onPrevious?: () => void;
-  onNext?: () => void;
   subtitleActive: boolean;
   onSubtitles?: () => void;
   muted: boolean;
@@ -76,8 +74,6 @@ export function VideoChrome({
   onPictureInPicture,
   onPlay,
   onSeek,
-  onPrevious,
-  onNext,
   subtitleActive,
   onSubtitles,
   muted,
@@ -90,7 +86,6 @@ export function VideoChrome({
   const { t, i18n } = useTranslation("video");
   const direction = directionFor(resolveLanguage(i18n.resolvedLanguage));
   const { reduceMotion } = useTheme();
-  const { width } = useWindowDimensions();
   const { left, right, top, bottom } = insets;
   const seekable = Number.isFinite(timeline.duration) && timeline.duration > 0;
   const lastFrame = useAnimatedStyle(() => ({
@@ -199,24 +194,6 @@ export function VideoChrome({
               onChange={onTimeDisplay}
             />
             <View style={styles.spacer} />
-            {(onPrevious || onNext) && width > 385 && (
-              <ControlGroup>
-                {onPrevious && (
-                  <MediaControl
-                    label={t("viewer.previous")}
-                    icon="previous"
-                    onPress={onPrevious}
-                  />
-                )}
-                {onNext && (
-                  <MediaControl
-                    label={t("viewer.next")}
-                    icon="next"
-                    onPress={onNext}
-                  />
-                )}
-              </ControlGroup>
-            )}
             <ControlGroup>
               {onSubtitles && (
                 <MediaControl
@@ -247,24 +224,6 @@ export function VideoChrome({
               />
             </ControlGroup>
           </View>
-          {(onPrevious || onNext) && width <= 385 && (
-            <ControlGroup style={styles.gallery}>
-              {onPrevious && (
-                <MediaControl
-                  label={t("viewer.previous")}
-                  icon="previous"
-                  onPress={onPrevious}
-                />
-              )}
-              {onNext && (
-                <MediaControl
-                  label={t("viewer.next")}
-                  icon="next"
-                  onPress={onNext}
-                />
-              )}
-            </ControlGroup>
-          )}
         </View>
       )}
     </Animated.View>
@@ -322,5 +281,4 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     gap: theme.space.xs,
   },
-  gallery: { alignSelf: "flex-end" },
 }));

@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import {
   createConversationSearch,
+  mergeContactResults,
   visibleSearchResult,
 } from "@/core/marmot/conversation-search";
+import { contactText } from "@/core/marmot/contact-share";
 
 const row = (id: string) => ({
   id,
@@ -12,6 +14,19 @@ const row = (id: string) => ({
   expiresAt: null,
 });
 const first = { id: "older", at: 20 };
+
+test("contact search merges localized matches without holes or duplicates at a same-second cursor", () => {
+  const key =
+    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+  const reference = { ...row("b"), text: contactText(key) };
+  const result = mergeContactResults(
+    { rows: [row("d"), reference, row("a")], next: { id: "a", at: 20 } },
+    { rows: [{ ...reference, id: "c" }, reference], next: { id: "b", at: 20 } },
+    (match) => key === match,
+  );
+  expect(result.rows.map((hit) => hit.id)).toEqual(["d", "c", "b"]);
+  expect(result.next).toEqual({ id: "b", at: 20 });
+});
 
 test("search keeps earlier results on failure, retries the same page and ignores overlapping loads", async () => {
   const cursors: unknown[] = [];

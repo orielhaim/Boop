@@ -203,6 +203,87 @@ function fixture(
   };
 }
 
+test("chat avatar requests coalesce, retry and never grant banner or future photo access", async () => {
+  const f = fixture("nobody", false);
+  f.profile({ ...photo(url), banner: "https://photos.example.com/banner.jpg" });
+  const stop = f.avatars.watch(key);
+  const other = f.avatars.watch(key);
+  try {
+    await Bun.sleep(130);
+    expect(f.requests).toHaveLength(0);
+    expect(f.avatars.photoAction(key)).toBe("download");
+    f.avatars.requestPhoto(key, () => true);
+    f.avatars.requestPhoto(key, () => true);
+    expect(f.avatars.photoAction(key)).toBe("loading");
+    await Bun.sleep(30);
+    expect(f.requests.map((item) => item.url)).toEqual([url]);
+    f.requests[0].finish(0);
+    await Bun.sleep(10);
+    expect(f.avatars.photoAction(key)).toBe("download");
+    f.avatars.requestPhoto(key, () => true);
+    await Bun.sleep(30);
+    expect(f.requests).toHaveLength(2);
+    f.requests[1].finish(1024);
+    await Bun.sleep(10);
+    expect(f.avatars.resolve(key)).toStartWith("file:///cache/");
+    expect(f.avatars.profileImagesRequested(key)).toBeFalse();
+    expect(f.avatars.resolve(key, true)).toBeUndefined();
+    f.profile(photo("https://photos.example.com/replacement.jpg"));
+    await Bun.sleep(150);
+    expect(f.requests).toHaveLength(2);
+    expect(f.avatars.resolve(key)).toBeUndefined();
+  } finally {
+    stop();
+    other();
+    f.close();
+  }
+});
+
+test("a second visible card cannot inherit a revoked card's one-time photo request", async () => {
+  const f = fixture("nobody", false);
+  f.profile(photo(url));
+  let valid = true;
+  const authorized = () => valid;
+  const stop = f.avatars.watch(key, false, false, authorized);
+  const other = f.avatars.watch(key);
+  try {
+    await Bun.sleep(120);
+    f.avatars.requestPhoto(key, authorized);
+    valid = false;
+    stop();
+    await Bun.sleep(30);
+    expect(f.requests).toHaveLength(0);
+    expect(f.avatars.photoAction(key)).toBe("download");
+  } finally {
+    other();
+    f.close();
+  }
+});
+
+test("a revoked chat cannot start an avatar transfer or publish a stale result", async () => {
+  const f = fixture("everyone", false);
+  let live = true;
+  const stop = f.avatars.watch(key, false, false, () => live);
+  try {
+    live = false;
+    await Bun.sleep(130);
+    expect(f.requests).toHaveLength(0);
+    live = true;
+    f.avatars.requestPhoto(key, () => live);
+    await Bun.sleep(30);
+    expect(f.requests).toHaveLength(1);
+    live = false;
+    stop();
+    expect(f.cancelled).toEqual([f.requests[0].id]);
+    f.requests[0].finish(1024);
+    await Bun.sleep(20);
+    expect(f.avatars.resolve(key)).toBeUndefined();
+  } finally {
+    stop();
+    f.close();
+  }
+});
+
 const matrix = [
   ["everyone", true, false, true, "contact"],
   ["everyone", false, false, true, "caller"],

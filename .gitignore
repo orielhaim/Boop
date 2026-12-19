@@ -13,6 +13,7 @@ expo-env.d.ts
 .kotlin/
 *.orig.*
 *.jks
+*.keystore
 *.p8
 *.p12
 *.key
@@ -41,12 +42,11 @@ example
 # generated native folders
 /ios
 /android
+/android-preserved-release-*/
+/target/
 /modules/*/android/.gradle/
 /extensions/*/android/.gradle/
 /modules/boop-marmot/sdk/
-/modules/boop-marmot/android/build/
-/modules/boop-storage/android/build/
-/modules/boop-theme-snapshot/android/build/
-/modules/boop-plugins/android/build/
+/modules/*/android/build/
 /extensions/torrents/android/build/
 /extensions/torrents/rust/target/

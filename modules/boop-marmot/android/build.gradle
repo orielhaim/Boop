@@ -34,6 +34,7 @@ android {
   sourceSets.main.jniLibs.srcDir(sdk.toPath().resolve('jniLibs').toFile())
   sourceSets.main.java.srcDir(new File(socialSdk, 'kotlin'))
   sourceSets.main.jniLibs.srcDir(new File(socialSdk, 'jniLibs'))
+  sourceSets.androidTest.assets.srcDir(file('../../../tests/fixtures/subtitles'))
   defaultConfig.consumerProguardFiles('marmot.pro')
   defaultConfig.testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
 }

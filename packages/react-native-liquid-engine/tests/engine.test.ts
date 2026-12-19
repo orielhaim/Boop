@@ -47,12 +47,12 @@ test("the canvas maps the avatar and an offset cutout into the same coordinates"
     { x: 24, y: 4, width: 32, height: 24 },
   );
   expect(frame).toEqual({
-    left: -54,
-    top: -74,
-    width: 381,
-    height: 391,
-    source: [251, 261, 52, 52],
-    sink: [94, 90, 16, 12],
+    left: -14,
+    top: -38,
+    width: 265,
+    height: 279,
+    source: [211, 225, 52, 52],
+    sink: [54, 54, 16, 12],
   });
 });
 

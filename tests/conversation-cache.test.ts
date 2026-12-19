@@ -471,6 +471,58 @@ describe("protected conversation cache", () => {
     }
   });
 
+  test("does not repeat a failed source-target window open", async () => {
+    let opens = 0;
+    const cache = createConversationCache({
+      canOpen: () => true,
+      async open() {
+        opens++;
+        throw Object.assign(new Error("opening timed out"), {
+          code: "ConversationWindowTimedOut",
+        });
+      },
+    });
+    cache.setAvailable(true);
+    try {
+      const release = cache.acquire("chat", "target");
+      await until(
+        () =>
+          cache.get("chat", "target")?.error === "ConversationWindowTimedOut",
+      );
+      expect(opens).toBe(1);
+      release?.();
+    } finally {
+      cache.setAvailable(false);
+    }
+  });
+
+  test("aborts a pending message-target open when its route releases", async () => {
+    const opening =
+      Promise.withResolvers<ReturnType<typeof windowFor>["window"]>();
+    const fixture = windowFor(snapshot([message("target")]));
+    let openSignal: AbortSignal | undefined;
+    const cache = createConversationCache({
+      canOpen: () => true,
+      open(_group, { signal }) {
+        openSignal = signal;
+        return opening.promise;
+      },
+    });
+    cache.setAvailable(true);
+    try {
+      const release = cache.acquire("chat", "target");
+      await until(() => Boolean(openSignal));
+      release?.();
+      expect(openSignal?.aborted).toBe(true);
+      opening.resolve(fixture.window);
+      await until(() => fixture.closes() === 1);
+      expect(cache.get("chat", "target")).toBeUndefined();
+    } finally {
+      opening.resolve(fixture.window);
+      cache.setAvailable(false);
+    }
+  });
+
   test("reopens an acquired window when its in-flight open fails during suspension", async () => {
     const pending =
       Promise.withResolvers<ReturnType<typeof windowFor>["window"]>();

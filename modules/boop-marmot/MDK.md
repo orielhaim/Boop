@@ -25,6 +25,16 @@ Review [the release notes](https://github.com/marmot-protocol/mdk/tree/v0.23.0/d
 - An inbox check is an authenticated probe. Only probe enabled chat-read destinations. Re-read local health while a check runs because an unchanged verdict does not emit a completion event. Keep missing relay-list publication and dismissing a possible device notice behind the onboarding choices.
 - Recovery words belong to one confirmation flow. Show them once, clear the display before asking for the two one-based positions, and cancel pending setup on lock, blur or background. MDK owns the backup format and writer election. Report runtime conditions before worker startup and when Wi-Fi, charging or session eligibility changes. Keep admission closed until fresh device facts are available. NIP-49 protects a different secret, the identity key.
 
+## Sharing a contact
+
+Send a kind 9 chat with the exact body `👤 nostr:<npub>`, using the existing tagged text or tagged reply submission. Include `["boop-contact","1"]` and the usual submission nonce. The address is a [NIP-21 URI](https://github.com/nostr-protocol/nips/blob/master/21.md). Other clients can display the address. No relay hints, local names, photos or contact preferences belong in the event.
+
+The pinned SDK's prepared timeline, reply previews, search results and inbox do not all expose application tags. Recognize only the complete marked body with a validated public key. A standalone URI and an ordinary mention stay text. The original bytes remain available for search and history. A forward constructs a new share from the public key.
+
+Resolve names and avatars in the viewing account. Only a visible, accepted, live message in a focused, unlocked conversation can start a refresh for its shared identity. Recheck both the author and the shared identity before work starts. A manual image request authorizes one photo URL for that card. It never requests a banner or persists profile-wide consent. Local contact creation is independent of follows, invitations and calls.
+
+Run `MarmotRelayTest#contactShareSurvivesPreparedHistoryReplySearchAndDeletion` with the local relay to exercise tagged submissions, prepared projections, restart, replies, reactions, search and deletion.
+
 ## Patch review
 
 This is the disposition of the former five patch sets. The tree contains only the changes still required by the host.

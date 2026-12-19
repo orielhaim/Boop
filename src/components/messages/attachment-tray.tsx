@@ -6,11 +6,15 @@ import {
   useChatContext,
 } from "@kesha-antonov/react-native-chat";
 import { type ReactNode, useLayoutEffect } from "react";
+import { useTranslation } from "react-i18next";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { GlassSurface } from "@/components/glassyui/glass-surface";
+import { Icon } from "@/components/ui/kit";
+import type { MarmotUpload } from "@/core/marmot/native";
+import { useGallerySelection } from "./embedded-gallery";
 
 type AttachmentTrayRequest = AttachmentMenuRenderProps & {
   chat: IChatContext;
@@ -63,18 +67,70 @@ export function AttachmentTrayBoundary({
   );
 }
 
-export function AttachmentTray({ tray }: { tray: AttachmentTrayStore }) {
+export function AttachmentTray({
+  tray,
+  onContact,
+  onMedia,
+  draft,
+}: {
+  tray: AttachmentTrayStore;
+  onContact: () => void;
+  onMedia: (files: MarmotUpload[], caption: string) => Promise<boolean>;
+  draft: string;
+}) {
   const request = useStore(tray);
   if (!request) return null;
+  return (
+    <OpenTray
+      request={request}
+      onContact={onContact}
+      onMedia={onMedia}
+      draft={draft}
+    />
+  );
+}
+
+function OpenTray({
+  request,
+  onContact,
+  onMedia,
+  draft,
+}: {
+  request: AttachmentTrayRequest;
+  onContact: () => void;
+  onMedia: (files: MarmotUpload[], caption: string) => Promise<boolean>;
+  draft: string;
+}) {
+  const { t } = useTranslation("navigation");
   const { chat, ...menu } = request;
+  const gallery = useGallerySelection({
+    onSend: onMedia,
+    onClose: menu.onClose,
+    draft,
+  });
   return (
     <ChatContext.Provider value={chat}>
-      <View style={styles.layer}>
+      <View style={styles.layer} accessibilityViewIsModal>
         <AttachmentMenu
           {...menu}
           inline
           isGalleryGridEnabled={false}
           galleryQuality={1}
+          panelHeight={{ gallery: gallery.panelHeight }}
+          mediaSelection={gallery.selection}
+          renderPanel={({ tab, openGallery }) =>
+            tab === "gallery" ? gallery.panel(openGallery) : null
+          }
+          extraAction={{
+            label: t("contact"),
+            icon: (color, size) => (
+              <Icon name="person" color={color} size={size} />
+            ),
+            onPress: () => {
+              menu.onClose();
+              onContact();
+            },
+          }}
           renderBackground={() => (
             <GlassSurface
               preset="overlay"
@@ -92,6 +148,8 @@ const styles = StyleSheet.create({
   content: { flex: 1 },
   layer: {
     ...StyleSheet.absoluteFillObject,
+    // Chat Kit reverses the tab row itself for an RTL chat.
+    direction: "ltr",
     zIndex: 30,
   },
   background: {

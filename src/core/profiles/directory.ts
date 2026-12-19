@@ -33,7 +33,7 @@ export function createProfileDirectory(
 ) {
   const profiles = new Map<string, ReturnType<typeof present>>();
   const listeners = new Map<string, Set<() => void>>();
-  const visible = new Map<string, number>();
+  const visible = new Map<string, Set<() => boolean>>();
   const pending = new Set<string>();
   const refreshed = new Map<string, number>();
   let generation = 0;
@@ -92,7 +92,12 @@ export function createProfileDirectory(
       const keys = [...visible.keys()]
         .reverse()
         .slice(0, visibleLimit)
-        .filter((key) => !blocked(key) && (refreshed.get(key) ?? 0) <= now)
+        .filter(
+          (key) =>
+            !blocked(key) &&
+            (refreshed.get(key) ?? 0) <= now &&
+            [...(visible.get(key) ?? [])].some((allowed) => allowed()),
+        )
         .slice(0, 3);
       if (!keys.length) return;
       refreshing = true;
@@ -165,15 +170,16 @@ export function createProfileDirectory(
         if (!callbacks.size) listeners.delete(key);
       };
     },
-    watch(key: string) {
+    watch(key: string, allowed?: () => boolean) {
       if (!/^[a-f0-9]{64}$/u.test(key)) return () => {};
-      visible.set(key, (visible.get(key) ?? 0) + 1);
+      const watchers = visible.get(key) ?? new Set<() => boolean>();
+      const current = () => allowed?.() ?? true;
+      watchers.add(current);
+      visible.set(key, watchers);
       pending.add(key);
       schedule();
       return () => {
-        const count = visible.get(key) ?? 0;
-        if (count <= 1) visible.delete(key);
-        else visible.set(key, count - 1);
+        if (watchers.delete(current) && !watchers.size) visible.delete(key);
       };
     },
     async refresh(key: string, hints: readonly string[], signal: AbortSignal) {

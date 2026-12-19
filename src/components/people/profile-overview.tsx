@@ -6,6 +6,7 @@ import Transition from "react-native-screen-transitions";
 import { StyleSheet } from "react-native-unistyles";
 import { ProfileElement } from "@/components/navigation/profile-elements";
 import { Icon, Ink, tapFeedback } from "@/components/ui/kit";
+import { useTheme } from "@/theme";
 import { PersonAvatar } from "./person-avatar";
 import { ProfileBannerArtwork } from "./profile-banner-artwork";
 
@@ -31,6 +32,9 @@ export function ProfileOverview({
   onToggleBio,
   onPhoto,
   onIdentity,
+  favorite,
+  favoriteLabel,
+  onToggleFavorite,
   onLinkError,
   onLayout,
   onNameLayout,
@@ -58,6 +62,9 @@ export function ProfileOverview({
   onToggleBio: () => void;
   onPhoto?: () => void;
   onIdentity: () => void;
+  favorite?: boolean;
+  favoriteLabel?: string;
+  onToggleFavorite?: () => void;
   onLinkError: () => void;
   onLayout?: (event: LayoutChangeEvent) => void;
   onNameLayout: (event: LayoutChangeEvent) => void;
@@ -65,6 +72,7 @@ export function ProfileOverview({
   avatarMotion: ComponentProps<typeof Animated.View>["style"];
 }) {
   const { t } = useTranslation(["contacts", "messenger"]);
+  const { colors } = useTheme();
   const username = handle?.replace(/^@+/, "").trim();
   const secondaryName =
     publicName && publicName !== name && publicName !== username
@@ -105,6 +113,29 @@ export function ProfileOverview({
               </ProfileElement>
             </Transition.Boundary>
           </Animated.View>
+          {favorite !== undefined && favoriteLabel && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={favoriteLabel}
+              accessibilityState={{ selected: favorite }}
+              hitSlop={4}
+              onPress={() => {
+                tapFeedback();
+                onToggleFavorite?.();
+              }}
+              style={({ pressed }) => [
+                styles.favoriteButton,
+                favorite && styles.favoriteSelected,
+                pressed && styles.favoritePressed,
+              ]}
+            >
+              <Icon
+                name={favorite ? "favorite" : "star"}
+                size={20}
+                color={favorite ? colors.accent : colors.text}
+              />
+            </Pressable>
+          )}
           {actions}
         </View>
         <View style={styles.identity} onLayout={onNameLayout}>
@@ -240,6 +271,21 @@ const styles = StyleSheet.create(({ colors, radius, space }) => ({
     borderRadius: radius.round,
     backgroundColor: colors.background,
   },
+  favoriteButton: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: radius.round,
+    borderWidth: 1,
+    borderColor: colors.line,
+    backgroundColor: colors.raised,
+  },
+  favoriteSelected: {
+    borderColor: colors.accent,
+    backgroundColor: colors.selected,
+  },
+  favoritePressed: { opacity: 0.72 },
   identity: { gap: 2 },
   identityLine: {
     flexDirection: "row",

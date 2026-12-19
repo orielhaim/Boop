@@ -28,18 +28,14 @@ import {
 import { SharedMediaLibrary } from "@/components/shared-media/library";
 import { type ProfileTab } from "@/components/shared-media/profile-tabs";
 import { type ActionMenuProps } from "@/components/ui/action-menu";
-import { useDialog } from "@/components/ui/dialog";
+import { useContactAddition } from "./contact-addition";
 import { useContactRemoval } from "./contact-removal";
 import { Action, Empty, Ink, Screen } from "@/components/ui/kit";
 import { useBlockAction } from "@/components/ui/privacy-actions";
 import { AuraLift } from "@/components/ui/organisms/aura-lift";
 import { useAvatar } from "@/core/avatars/use-avatar";
 import { parsePublicIdentity, toNpub } from "@/core/identity/keys";
-import {
-  contactByKey,
-  saveContact,
-  updateContactPreferences,
-} from "@/db/queries";
+import { contactByKey, updateContactPreferences } from "@/db/queries";
 import { namespaces } from "@/i18n";
 import {
   useChatsEnabled,
@@ -117,7 +113,7 @@ function ProfileContent({
   morph?: string;
 }) {
   const { t } = useTranslation(namespaces);
-  const dialog = useDialog();
+  const confirmAddition = useContactAddition();
   const confirmRemoval = useContactRemoval();
   const {
     avatars,
@@ -159,9 +155,7 @@ function ProfileContent({
     marmotSession.revision,
   );
   const address = toNpub(publicKey);
-  const [identityMode, setIdentityMode] = useState<"details" | "qr" | null>(
-    null,
-  );
+  const [identityOpen, setIdentityOpen] = useState(false);
   const [bioExpanded, setBioExpanded] = useState(false);
   const [contactEdit, setContactEdit] = useState<
     { kind: "rename"; name: string } | { kind: "saved"; added: boolean }
@@ -185,7 +179,6 @@ function ProfileContent({
   }>();
   const [mediaRetry, setMediaRetry] = useState(0);
   const [explicitTab, setSelectedTab] = useState<PersonProfileTab>();
-  const tabChoice = explicitTab ?? (socialOrigin ? "posts" : "media");
   const mediaScrollPosition = useRef(0);
   const mediaConversation =
     conversationRecord?.peer === publicKey &&
@@ -199,20 +192,14 @@ function ProfileContent({
       : undefined;
   const hasMediaTab = chatsEnabled && !restricted && !self;
   const hasSocialTab = socialEnabled && !restricted;
+  const tabs: ProfileTab<PersonProfileTab>[] = [];
+  if (hasSocialTab)
+    tabs.push({ key: "posts", label: t("social:profilePosts") });
+  if (hasMediaTab)
+    tabs.push({ key: "media", label: t("messages:sharedMedia.title") });
+  tabs.push({ key: "groups", label: t("contacts:groupsTab") });
   const selectedTab =
-    tabChoice === "media"
-      ? hasMediaTab
-        ? "media"
-        : hasSocialTab
-          ? "posts"
-          : "groups"
-      : tabChoice === "posts"
-        ? hasSocialTab
-          ? "posts"
-          : hasMediaTab
-            ? "media"
-            : "groups"
-        : "groups";
+    tabs.find((tab) => tab.key === explicitTab)?.key ?? tabs[0].key;
   const showingMedia = selectedTab === "media";
   const showingGroups = selectedTab === "groups";
   const showingPosts = selectedTab === "posts";
@@ -294,7 +281,7 @@ function ProfileContent({
     useCallback(() => {
       leaving.current = false;
       return () => {
-        setIdentityMode(null);
+        setIdentityOpen(false);
         setContactEdit(undefined);
       };
     }, []),
@@ -305,7 +292,7 @@ function ProfileContent({
         const state = lock.getState();
         if (state.locked || !state.active) {
           setContactEdit(undefined);
-          setIdentityMode(null);
+          setIdentityOpen(false);
         }
       }),
     [lock],
@@ -354,35 +341,26 @@ function ProfileContent({
     }
   }
 
-  function saveProfileContact(edit: { kind: "add" | "rename"; name: string }) {
+  function saveProfileContact(edit: { kind: "rename"; name: string }) {
     if (!navigation.isFocused()) return;
     const state = lock.getState();
     if (!state.active || state.locked || privacy.isBlocked(publicKey)) return;
 
     try {
       const name = edit.name.trim();
-      const saved = db.transaction((tx) => {
-        const query = contactByKey(tx, publicKey);
-        const previous = query.get();
-        if (edit.kind === "add" && previous) return null;
-        if (edit.kind === "add") {
-          saveContact(tx, publicKey, name);
-        } else {
-          if (!previous) throw new Error("Contact was removed");
-          updateContactPreferences(tx, publicKey, { name });
-        }
-        return true;
+      db.transaction((tx) => {
+        if (!contactByKey(tx, publicKey).get())
+          throw new Error("Contact was removed");
+        updateContactPreferences(tx, publicKey, { name });
       });
-      if (!saved) return;
       contacts.refresh();
       // Remove the tray in the same render that starts the profile's success effect.
       setContactEdit({
         kind: "saved",
-        added: edit.kind === "add",
+        added: false,
       });
     } catch {
-      if (edit.kind === "rename") setContactEditorError(true);
-      else void dialog.show({ title: t("contacts:saveError"), tone: "error" });
+      setContactEditorError(true);
       return;
     }
     Keyboard.dismiss();
@@ -426,18 +404,9 @@ function ProfileContent({
   }
 
   function confirmAddContact() {
-    void dialog.show({
-      title: t("contacts:confirmAdd", { name }),
-      actions: [
-        { label: t("common:cancel"), tone: "cancel" },
-        {
-          label: t("contacts:addToContacts"),
-          tone: "primary",
-          onSelect: () =>
-            saveProfileContact({ kind: "add", name: profile?.name ?? "" }),
-        },
-      ],
-    });
+    confirmAddition(publicKey, name, undefined, () =>
+      setContactEdit({ kind: "saved", added: true }),
+    );
   }
 
   const menu: (ActionMenuProps["actions"][number] & {
@@ -473,20 +442,6 @@ function ProfileContent({
           run: openContactEditor,
         });
       }
-      menu.push({
-        id: "favorite",
-        icon: "star",
-        image: contact.favorite ? "star.slash" : "star",
-        title: t(
-          contact.favorite ? "contacts:removeFavorite" : "contacts:addFavorite",
-        ),
-        run: () =>
-          write(() =>
-            updateContactPreferences(db, publicKey, {
-              favorite: !contact.favorite,
-            }),
-          ),
-      });
       if (!restricted) {
         menu.push({
           id: "changePhoto",
@@ -536,21 +491,6 @@ function ProfileContent({
       });
     }
   }
-  if (menu.length > 0) {
-    menu.unshift({
-      id: "identity",
-      icon: "qr",
-      image: "person.text.rectangle",
-      title: t("contacts:identityDetails"),
-      run: () => setIdentityMode("details"),
-    });
-  }
-  const tabs: ProfileTab<PersonProfileTab>[] = [];
-  if (hasSocialTab)
-    tabs.push({ key: "posts", label: t("social:profilePosts") });
-  if (hasMediaTab)
-    tabs.push({ key: "media", label: t("messages:sharedMedia.title") });
-  tabs.push({ key: "groups", label: t("contacts:groupsTab") });
 
   const command = (
     icon: Extract<ProfileAction, { kind: "command" }>["icon"],
@@ -646,7 +586,7 @@ function ProfileContent({
           onNameLayout={chrome[tab].onNameLayout}
           nameMotion={chrome[tab].nameMotion}
           avatarMotion={chrome[tab].avatarMotion}
-          onIdentity={() => setIdentityMode("details")}
+          onIdentity={() => setIdentityOpen(true)}
           onLinkError={() => setNotice(t("contacts:unavailable"))}
           onPhoto={
             photo
@@ -664,6 +604,36 @@ function ProfileContent({
               active={active && canManageProfile}
             />
           }
+          favorite={
+            contact && !self && canManageProfile ? contact.favorite : undefined
+          }
+          favoriteLabel={t(
+            contact?.favorite
+              ? "contacts:removeFavorite"
+              : "contacts:addFavorite",
+          )}
+          onToggleFavorite={() => {
+            const state = lock.getState();
+            if (
+              !contact ||
+              self ||
+              !navigation.isFocused() ||
+              !state.active ||
+              state.locked ||
+              privacy.isBlocked(publicKey)
+            )
+              return;
+            write(() => {
+              db.transaction((tx) => {
+                const saved = contactByKey(tx, publicKey).get();
+                if (!saved) throw new Error("Contact was removed");
+                updateContactPreferences(tx, publicKey, {
+                  favorite: !saved.favorite,
+                });
+              });
+              contacts.refresh();
+            });
+          }}
         >
           {hasSocialTab && (
             <SocialProfileHeader
@@ -699,7 +669,7 @@ function ProfileContent({
           tab={selectedTab}
           onTabChange={setSelectedTab}
           onBack={sharedBack ? undefined : back}
-          onQr={() => setIdentityMode("qr")}
+          onQr={() => setIdentityOpen(true)}
           menu={menu.map(({ run, ...action }) => action)}
           onMenu={(id) => {
             const state = lock.getState();
@@ -819,8 +789,8 @@ function ProfileContent({
         address={address}
         nip05={profile?.nip05}
         verified={verified}
-        mode={canManageProfile ? identityMode : null}
-        onChange={setIdentityMode}
+        open={canManageProfile && identityOpen}
+        onOpenChange={setIdentityOpen}
       />
       {focused &&
         !reduceMotion &&

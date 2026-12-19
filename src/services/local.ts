@@ -614,15 +614,30 @@ async function start() {
     const conversations = createConversationCache({
       open: marmotChats.openConversation,
       canOpen: canReadConversations,
-      invalidateText: derivedText.remove,
+      invalidateText(group, revoked) {
+        derivedText.remove(group, revoked);
+        for (const pin of chatPreferences.pinned(group))
+          if (revoked.includes(pin)) chatPreferences.setPin(group, pin, false);
+      },
     });
-    const outgoingEligible = () =>
-      active() &&
+    const outgoingEligible = (inFlightMedia = false) =>
+      // A user-initiated native transfer may finish through an app switch
+      // when App Lock is off. Never start a new send in the background.
+      (active() ||
+        (inFlightMedia &&
+          isCurrent() &&
+          !lock.getState().enabled &&
+          !lock.getState().locked)) &&
       featureEnabled("chats") &&
       deviceController.getState().connection !== "unlinked";
-    const sendBlocked = (peer?: string, sourcePeer?: string) =>
+    const sendBlocked = (
+      peer?: string,
+      sourcePeer?: string,
+      sharedContact?: string,
+    ) =>
       Boolean(
         (peer && privacy.isBlocked(peer)) ||
+        (sharedContact && privacy.isBlocked(sharedContact)) ||
         (sourcePeer && privacy.isBlocked(sourcePeer)),
       );
     let outgoingNetworkAvailable: boolean | undefined;
@@ -631,22 +646,31 @@ async function start() {
       store: outgoingMessageStore(db, account.key, outgoingKey, (size) =>
         getRandomValues(new Uint8Array(size)),
       ),
-      canEnqueue: (peer, sourcePeer) =>
-        outgoingEligible() && !sendBlocked(peer, sourcePeer),
-      access({ peer, sourcePeer }) {
-        if (!outgoingEligible() || !messagingAvailable()) return "wait";
-        if (sendBlocked(peer, sourcePeer)) return "blocked";
+      canEnqueue: (peer, sourcePeer, sharedContact) =>
+        outgoingEligible() && !sendBlocked(peer, sourcePeer, sharedContact),
+      access({ peer, sourcePeer, request }, inFlightMedia) {
+        if (!outgoingEligible(inFlightMedia) || !messagingAvailable())
+          return "wait";
+        if (
+          sendBlocked(
+            peer,
+            sourcePeer,
+            request.kind === "contact" ? request.publicKey : undefined,
+          )
+        )
+          return "blocked";
         if (!outgoingNetworkAvailable) return "wait";
         return "ready";
       },
       id: randomUUID,
-      stage: (files, token, signal, allowed) =>
+      stage: (files, token, signal, allowed, prepared) =>
         stageOutgoingMedia({
           outbox,
           files,
           token,
           signal,
           allowed,
+          prepared,
         }),
       cleanup: (id) => removeOutgoingMedia(account.key, id),
       encodeLater: async (text, time, createdAt) =>
@@ -657,7 +681,11 @@ async function start() {
         const allowed = () =>
           outgoingEligible() &&
           messagingAvailable() &&
-          !sendBlocked(peer, sourcePeer);
+          !sendBlocked(
+            peer,
+            sourcePeer,
+            request.kind === "contact" ? request.publicKey : undefined,
+          );
         signal.throwIfAborted();
         if (!allowed()) throw new Error("AccountClosed");
         if (request.kind !== "media")

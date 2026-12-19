@@ -5,6 +5,7 @@ import {
 import type { IconName } from "@/components/ui/kit";
 import { z } from "zod";
 import { messageContent } from "./message-content";
+import { contactIdentity } from "./contact-share";
 
 export const chatPreview = z.object({
   id: z.string(),
@@ -62,6 +63,7 @@ type ActivityLabel =
   | "messages:lockedMessage"
   | "messages:marmot.locationPreview"
   | "messages:chatPreview.poll"
+  | "messages:chatPreview.contact"
   | "messages:chatPreview.sticker"
   | "messages:voiceMessage"
   | "messages:chatPreview.videoNote";
@@ -115,6 +117,16 @@ export function presentChatPreview(preview: Preview): Presentation | undefined {
       detail: preview.text?.trim() || undefined,
     };
   if (preview.kind !== 9 && preview.kind !== 1111) return;
+  if (
+    preview.kind === 9 &&
+    !preview.attachmentKind &&
+    contactIdentity(preview.text)
+  )
+    return {
+      kind: "activity",
+      icon: "person",
+      label: "messages:chatPreview.contact",
+    };
   if (preview.sticker)
     return {
       kind: "activity",

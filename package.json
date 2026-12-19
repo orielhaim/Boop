@@ -8,6 +8,7 @@
         "buildFromSource": [
           "expo-video",
           "expo-audio",
+          "expo-image-picker",
           "expo-intent-launcher"
         ]
       },
@@ -85,13 +86,13 @@
     "expo-system-ui": "~58.0.7",
     "expo-video": "~58.0.14",
     "htmlparser2": "^12.0.0",
-    "i18next": "^27.2.14",
+    "i18next": "^27.2.15",
     "immer": "^11.2.15",
     "lru-cache": "11.6.0",
     "nostr-tools": "^2.26.1",
     "phosphor-react-native": "3.0.6",
     "react": "19.3.1",
-    "react-i18next": "^18.0.3",
+    "react-i18next": "^18.0.4",
     "react-native": "0.89.1",
     "react-native-animated-codes": "1.0.2",
     "react-native-gesture-handler": "~3.5.1",
@@ -120,7 +121,7 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "@types/react": "~19.3.4",
     "babel-plugin-inline-import": "^3.0.0",
     "drizzle-kit": "^0.31.11",
@@ -148,6 +149,7 @@
     "react-native-animated-codes@1.0.2": "patches/react-native-animated-codes@1.0.2.patch",
     "react-native-keyboard-controller@1.25.1": "patches/react-native-keyboard-controller@1.25.1.patch",
     "expo-audio@58.0.12": "patches/expo-audio@58.0.12.patch",
+    "expo-image-picker@58.0.10": "patches/expo-image-picker@58.0.10.patch",
     "expo-video@58.0.14": "patches/expo-video@58.0.14.patch",
     "expo-intent-launcher@58.0.3": "patches/expo-intent-launcher@58.0.3.patch",
     "@nostr-dev-kit/ndk@3.0.3": "patches/@nostr-dev-kit%2Fndk@3.0.3.patch",

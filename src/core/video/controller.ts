@@ -21,7 +21,6 @@ import {
 } from "./subtitles/types";
 
 export type VideoPresentation = "full" | "floating";
-export type VideoNeighbors = { previous?: () => void; next?: () => void };
 
 type SessionView = {
   id: number;
@@ -33,7 +32,6 @@ type SessionView = {
   allowBackground: boolean;
   canExport: boolean;
   progressive: boolean;
-  neighbors?: VideoNeighbors;
   subtitles: SubtitleState;
   suspended?: boolean;
 };
@@ -211,7 +209,6 @@ export function createVideoController(deps: {
       progressive?: boolean;
       replace?: boolean;
       dispose?: () => void;
-      neighbors?: VideoNeighbors;
       restore?: SuspendedVideo;
       relatedSubtitles?: (signal: AbortSignal) => Promise<SubtitleInput[]>;
     } = {},
@@ -253,7 +250,6 @@ export function createVideoController(deps: {
         allowBackground: false,
         canExport: false,
         progressive: options.progressive === true,
-        neighbors: options.neighbors,
         subtitles: emptySubtitles,
       },
       abort: new AbortController(),
@@ -580,7 +576,6 @@ export function createVideoController(deps: {
           return open(restore.view.source, {
             restore,
             progressive: restore.view.progressive,
-            neighbors: restore.view.neighbors,
             dispose: restore.dispose,
           });
         }

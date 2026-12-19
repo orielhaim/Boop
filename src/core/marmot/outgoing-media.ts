@@ -5,7 +5,11 @@ import { Directory, File, Paths } from "expo-file-system";
 import { Image } from "expo-image";
 import type { MediaSdk } from "../media";
 import { localMediaUri } from "../media/open-local-attachment";
-import { mediaUploadArguments, sendOnAttachmentServers } from "./media-send";
+import {
+  mediaUploadArguments,
+  sendOnAttachmentServers,
+  uploadWithStartupDeadline,
+} from "./media-send";
 import { marmot, type MarmotUpload, type MarmotOutbox } from "./native";
 import { videoFile } from "../video/types";
 import type { StagedOutgoingFile } from "./outgoing-types";
@@ -120,12 +124,14 @@ export async function stageOutgoingMedia({
   token,
   signal,
   allowed,
+  prepared,
 }: {
   outbox: MarmotOutbox;
   files: readonly MarmotUpload[];
   token: string;
   signal: AbortSignal;
   allowed: () => boolean;
+  prepared: (index: number, file: MarmotUpload) => void;
 }): Promise<StagedOutgoingFile[]> {
   checkOperation(signal, allowed);
   if (!files.length || files.length > 64) throw new Error("InvalidMediaPath");
@@ -147,6 +153,8 @@ export async function stageOutgoingMedia({
     for (const [index, { file: input, source }] of sources.entries()) {
       checkOperation(signal, allowed);
       const file = await prepareOutgoingFile(input, signal, allowed);
+      checkOperation(signal, allowed);
+      prepared(index, file);
       const keyBytes = await getRandomBytesAsync(32);
       const key = bytesToHex(keyBytes);
       keyBytes.fill(0);
@@ -221,17 +229,28 @@ export async function processOutgoingMedia({
     isEnabled: (origin) => allowed() && origins().includes(origin),
     signal,
     check: (origin) => sdk.check(origin, "attachment", signal, maxCiphertext),
-    send: (origin) =>
-      outbox.sendQueuedMedia(
-        group,
-        uploads,
-        caption,
-        token,
-        origin,
-        reply,
-        progress,
-        signal,
-      ),
+    send: (origin) => {
+      const submit = (attempt: AbortSignal, report: typeof progress) =>
+        outbox.sendQueuedMedia(
+          group,
+          uploads,
+          caption,
+          token,
+          origin,
+          reply,
+          report,
+          attempt,
+        );
+      return files.length === 1
+        ? uploadWithStartupDeadline({
+            signal,
+            progress,
+            submit,
+            unadmitted: async () =>
+              (await outbox.status({ group, token })).state === "absent",
+          })
+        : submit(signal, progress);
+    },
   });
   if (accepted.blobs.length && !signal.aborted && allowed())
     void sdk

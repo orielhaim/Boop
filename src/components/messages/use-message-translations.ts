@@ -18,6 +18,7 @@ type TranslationMessage = {
   direction: "incoming" | "outgoing";
   locked?: unknown;
   originalText?: string;
+  sharedContact?: string;
 };
 
 const maxRemembered = 120;
@@ -64,8 +65,8 @@ export function useMessageTranslations<T extends TranslationMessage>(
   const viewport = useMemo(() => {
     if (!settings.automatic || !focused || !active || locked) return [];
     const visible = new Set(visibleIds);
-    const indexes = items.flatMap(({ _id, locked }, index) =>
-      !locked && visible.has(_id) ? [index] : [],
+    const indexes = items.flatMap(({ _id, locked, sharedContact }, index) =>
+      !locked && !sharedContact && visible.has(_id) ? [index] : [],
     );
     return viewportMessages(items, indexes).map(({ _id, text, direction }) => ({
       id: _id,

@@ -23,6 +23,7 @@ import { LoadingStatus } from "@/components/ui/loading-status";
 import { AuraLift } from "@/components/ui/organisms/aura-lift";
 import { SaveButton } from "@/components/ui/save-button";
 import { parsePublicKey, toNpub } from "@/core/identity/keys";
+import { useAvatar } from "@/core/avatars/use-avatar";
 import { useRecipientSearch } from "./use-recipient-search";
 import { contactByKey, saveContact } from "@/db/queries";
 import { namespaces } from "@/i18n";
@@ -154,7 +155,7 @@ function Shortcut({
   );
 }
 
-function RecipientRow({
+export function RecipientRow({
   publicKey,
   nickname,
   mode,
@@ -163,17 +164,23 @@ function RecipientRow({
 }: {
   publicKey: string;
   nickname?: string;
-  mode: Mode;
+  mode: Mode | "share";
   onPick: (key: string) => void;
   search: boolean;
 }) {
   const { t } = useTranslation(namespaces);
-  const { avatars } = useLocal();
+  const photo = useAvatar(publicKey, false);
   const profile = usePublicProfile(publicKey, search);
   const name = nickname || profile?.name;
   const address = toNpub(publicKey);
   const short = address.slice(0, 12) + "…" + address.slice(-7);
-  const action = t(mode === "chat" ? "messages:startChat" : "calls:call");
+  const action = t(
+    mode === "share"
+      ? "messages:shareContact"
+      : mode === "chat"
+        ? "messages:startChat"
+        : "calls:call",
+  );
   return (
     <Pressable
       accessibilityRole="button"
@@ -188,7 +195,7 @@ function RecipientRow({
         publicKey={publicKey}
         name={name || short}
         hasName={!!name}
-        photo={avatars.resolve(publicKey) ?? undefined}
+        photo={photo}
         size="dock"
       />
       <View style={styles.recipientCopy}>
@@ -199,7 +206,10 @@ function RecipientRow({
           {short}
         </Ink>
       </View>
-      <Icon name={mode === "chat" ? "chat" : "phone"} weight="duotone" />
+      <Icon
+        name={mode === "share" ? "send" : mode === "chat" ? "chat" : "phone"}
+        weight="duotone"
+      />
     </Pressable>
   );
 }

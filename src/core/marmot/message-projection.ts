@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { messageContent } from "./message-content";
+import { projectContact } from "./contact-share";
 
 const decimal = z.string().regex(/^\d{1,20}$/);
 const deletionSource = z.enum(["author", "admin", "unknown"]);
@@ -64,73 +65,100 @@ const availability = {
   deletionSource,
   invalidationStatus: z.string().nullish(),
 };
-export const message = z.object({
-  id: z.string(),
-  token: z.string().nullish(),
-  sender: z.string(),
-  text: z.string(),
-  sentAt: z.number().nonnegative(),
-  expiresAt: z.number().nonnegative().nullish(),
-  retentionSeconds: decimal.nullish(),
-  content: messageContent.nullish(),
-  eventKind: z.number().int().nonnegative(),
-  replyTo: z.string().nullish(),
-  thread: thread.nullish(),
-  replyPreview: z
-    .object({
-      id: z.string(),
-      sender: z.string(),
-      text: z.string(),
-      eventKind: z.number().int().nonnegative(),
-      content: messageContent.nullish(),
-      mentions: z.array(z.string()),
-      expiresAt: z.number().nonnegative().nullish(),
-      ...availability,
-    })
-    .nullish(),
-  mentions: z.array(z.string()),
-  reactions: z.array(
-    z.object({
-      emoji: z.string(),
-      count: z.number().nonnegative(),
-      users: z.array(z.string()),
-      own: z.boolean(),
-    }),
-  ),
-  attachments,
-  sourceId: z.string().nullish(),
-  poll: z
-    .object({
-      question: z.string(),
-      multiple: z.boolean(),
-      open: z.boolean(),
-      participants: z.number().int().nonnegative(),
-      selected: z.array(z.string()),
-      expiresAt: z.number().nullish(),
-      options: z.array(
-        z.object({ id: z.string(), name: z.string(), votes: z.number() }),
-      ),
-    })
-    .nullish(),
-  ...availability,
-  edited: z.boolean(),
-  recipientConfirmed: z.boolean(),
-  historyImport: z.enum(["device", "backup"]).nullish(),
-  system: z
-    .object({
-      type: z.string(),
-      actor: z.string().nullish(),
-      subject: z.string().nullish(),
-      name: z.string().nullish(),
-      oldName: z.string().nullish(),
-      retentionSeconds: decimal.nullish(),
-    })
-    .nullish(),
-});
+export const message = z
+  .object({
+    id: z.string(),
+    token: z.string().nullish(),
+    sender: z.string(),
+    text: z.string(),
+    sentAt: z.number().nonnegative(),
+    expiresAt: z.number().nonnegative().nullish(),
+    retentionSeconds: decimal.nullish(),
+    content: messageContent.nullish(),
+    eventKind: z.number().int().nonnegative(),
+    replyTo: z.string().nullish(),
+    thread: thread.nullish(),
+    replyPreview: z
+      .object({
+        id: z.string(),
+        sender: z.string(),
+        text: z.string(),
+        eventKind: z.number().int().nonnegative(),
+        content: messageContent.nullish(),
+        mentions: z.array(z.string()),
+        expiresAt: z.number().nonnegative().nullish(),
+        ...availability,
+      })
+      .transform(projectContact)
+      .nullish(),
+    mentions: z.array(z.string()),
+    reactions: z.array(
+      z.object({
+        emoji: z.string(),
+        count: z.number().nonnegative(),
+        users: z.array(z.string()),
+        own: z.boolean(),
+      }),
+    ),
+    attachments,
+    sourceId: z.string().nullish(),
+    poll: z
+      .object({
+        question: z.string(),
+        multiple: z.boolean(),
+        open: z.boolean(),
+        participants: z.number().int().nonnegative(),
+        selected: z.array(z.string()),
+        expiresAt: z.number().nullish(),
+        options: z.array(
+          z.object({ id: z.string(), name: z.string(), votes: z.number() }),
+        ),
+      })
+      .nullish(),
+    ...availability,
+    edited: z.boolean(),
+    recipientConfirmed: z.boolean(),
+    historyImport: z.enum(["device", "backup"]).nullish(),
+    system: z
+      .object({
+        type: z.string(),
+        actor: z.string().nullish(),
+        subject: z.string().nullish(),
+        name: z.string().nullish(),
+        oldName: z.string().nullish(),
+        retentionSeconds: decimal.nullish(),
+      })
+      .nullish(),
+  })
+  .transform(projectContact);
 
 type Message = z.infer<typeof message>;
 export function acceptedAttachments(row: Message) {
   return row.attachments.filter((item) => item.outcome === "accepted");
+}
+
+/** MDK can return a bounded reactor sample. Its viewer flag and total are
+ * authoritative, including when the viewer is outside the sample. */
+export function messageReactions(
+  reactions: Message["reactions"],
+  self: string,
+  change?: { emoji: string; remove: boolean },
+) {
+  const result = reactions.flatMap(({ emoji, count, users, own }) => {
+    const selected = change?.emoji === emoji ? !change.remove : own;
+    const total = count + Number(selected) - Number(own);
+    if (total <= 0) return [];
+    const userIds = users.filter((user) => user !== self);
+    if (selected) userIds.push(self);
+    return [{ emoji, count: total, userIds }];
+  });
+  if (
+    change &&
+    !change.remove &&
+    !reactions.some((item) => item.emoji === change.emoji)
+  )
+    result.push({ emoji: change.emoji, count: 1, userIds: [self] });
+  return result;
 }
 
 // These are the states a timeline row actually proves. Admission errors belong

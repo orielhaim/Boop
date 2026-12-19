@@ -3,7 +3,8 @@
   "android": {
     "modules": [
       "com.oney.WebRTCModule.BoopCameraPreviewModule",
-      "com.oney.WebRTCModule.BoopSystemCallingModule"
+      "com.oney.WebRTCModule.BoopSystemCallingModule",
+      "com.oney.WebRTCModule.BoopPhotoPickerModule"
     ]
   }
 }

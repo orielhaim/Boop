@@ -1,0 +1,16 @@
+diff --git a/android/src/main/java/expo/modules/imagepicker/ImagePickerModule.kt b/android/src/main/java/expo/modules/imagepicker/ImagePickerModule.kt
+--- a/android/src/main/java/expo/modules/imagepicker/ImagePickerModule.kt
++++ b/android/src/main/java/expo/modules/imagepicker/ImagePickerModule.kt
+@@ -278,6 +278,12 @@
+       return@suspendCancellableCoroutine
+     }
+ 
++    // A redundant permission activity pauses and resumes the chat before the camera opens.
++    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && permissions.hasGrantedPermissions(Manifest.permission.CAMERA)) {
++      continuation.resume(Unit)
++      return@suspendCancellableCoroutine
++    }
++
+     permissions.askForPermissions(
+       { permissionsResponse ->
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

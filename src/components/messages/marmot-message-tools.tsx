@@ -14,8 +14,11 @@ import { AppState, FlatList, ScrollView, View } from "react-native";
 import { useNavigation } from "expo-router";
 import {
   createConversationSearch,
+  mergeContactResults,
   visibleSearchResult,
 } from "@/core/marmot/conversation-search";
+import { contactPrefix, contactIdentity } from "@/core/marmot/contact-share";
+import { useContactDirectory } from "@/db/contacts";
 import { useChatClock } from "./chat-mute";
 import { StyleSheet } from "react-native-unistyles";
 import { useDialog } from "@/components/ui/dialog";
@@ -30,7 +33,14 @@ import { namespaces } from "@/i18n";
 import { useLocal } from "@/services/local-context";
 import { space } from "@/theme";
 import { useMarmotError } from "./use-marmot-error";
-import { useMarmotWindow } from "./marmot-window";
+import {
+  recipientDestination,
+  type ConversationRecipient,
+} from "@/core/marmot/recipients";
+import {
+  ConversationRecipientList,
+  ConversationRecipientSheet,
+} from "./conversation-recipient-sheet";
 import type { useMentionMembers } from "./use-mention-members";
 
 export function MentionMember({
@@ -104,6 +114,7 @@ export function ConversationSearch({
   const {
     privacy,
     chatPreferences,
+    profiles,
     isCurrent,
     lock,
     marmotSession,
@@ -111,6 +122,27 @@ export function ConversationSearch({
   } = useLocal();
   const navigation = useNavigation();
   const term = query.trim();
+  const { byKey } = useContactDirectory();
+  const summary = t("messages:sharedContact");
+  const contactLabel = t("messages:chatPreview.contact");
+  // Resolve each hit against cached account data, even if the card is outside
+  // the current timeline window. Paging or a receipt must not reset a search.
+  const matches = useCallback(
+    (key: string) => {
+      if (privacy.isBlocked(key)) return false;
+      const needle = term.toLowerCase();
+      const profile = profiles.profile(key);
+      return [
+        summary,
+        contactLabel,
+        key,
+        byKey.get(key)?.name,
+        profile?.name,
+        profile?.handle,
+      ].some((value) => value?.toLowerCase().includes(needle));
+    },
+    [byKey, privacy, profiles, summary, contactLabel, term],
+  );
   const revision = useSyncExternalStore(
     marmotSession.subscribe,
     marmotSession.revision,
@@ -126,7 +158,12 @@ export function ConversationSearch({
           revision !== marmotSession.revision()
         )
           throw new Error("AccountClosed");
-        return marmotChats.searchConversation(group, term, before);
+        const page = marmotChats.searchConversation(group, term, before);
+        const [text, shares] = await Promise.all([
+          page,
+          marmotChats.searchConversation(group, contactPrefix, before),
+        ]);
+        return mergeContactResults(text, shares, matches);
       }),
     [
       group,
@@ -134,6 +171,7 @@ export function ConversationSearch({
       lock,
       marmotSession,
       marmotChats,
+      matches,
       navigation,
       revision,
       term,
@@ -169,6 +207,18 @@ export function ConversationSearch({
   );
   if (!term) return null;
 
+  function title(row: MarmotSearchResult) {
+    const key = contactIdentity(row.text);
+    if (!key)
+      return (
+        row.text.trim().slice(0, 140) || t("messages:marmot.mediaAndFiles")
+      );
+    if (privacy.isBlocked(key)) return t("contacts:unavailable");
+    const name = byKey.get(key)?.name || profiles.profile(key)?.name;
+    return name
+      ? t("messages:chatPreview.detail", { type: contactLabel, detail: name })
+      : summary;
+  }
   const excluded = new Set(hidden);
   for (const message of messages) {
     if (message.deleted || message.invalidationStatus) excluded.add(message.id);
@@ -198,9 +248,7 @@ export function ConversationSearch({
       keyExtractor={(row) => row.id}
       renderItem={({ item }) => (
         <Row
-          title={
-            item.text.trim().slice(0, 140) || t("messages:marmot.mediaAndFiles")
-          }
+          title={title(item)}
           detail={date.format(item.sentAt * 1000)}
           onPress={() => select(item, Date.now())}
         />
@@ -297,7 +345,11 @@ export function MessageEditHistory({
             <Ink kind="caption">
               {new Date(version.at * 1_000).toLocaleString()}
             </Ink>
-            <Ink>{version.text}</Ink>
+            <Ink>
+              {contactIdentity(version.text)
+                ? t("messages:sharedContact")
+                : version.text}
+            </Ink>
           </View>
         ))}
       </ScrollView>
@@ -328,44 +380,51 @@ export function ForwardMessage({
 }) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
-  const { identity, privacy, outgoingMessages, marmotChats, marmotMedia } =
-    useLocal();
-  const open = marmotChats.openInbox;
-  const { snapshot, window, error } = useMarmotWindow(open);
+  const {
+    identity,
+    privacy,
+    outgoingMessages,
+    marmotChats,
+    marmotMedia,
+    contacts,
+    lock,
+    isCurrent,
+  } = useLocal();
   const [busy, setBusy] = useState(false);
   const translateError = useMarmotError();
   const attempt = useRef<AbortController>(undefined);
   useEffect(() => () => attempt.current?.abort(), []);
-  async function send(destination: string, peer: string | null | undefined) {
-    if (
-      attempt.current ||
-      busy ||
-      !canDispatch() ||
-      privacy.isBlocked(row.sender) ||
-      (peer && privacy.isBlocked(peer))
-    )
-      return;
+  async function send(recipient: ConversationRecipient) {
+    const { peer } = recipient;
+    const foreground = lock.foregroundGuard();
+    const valid = () =>
+      foreground() &&
+      isCurrent() &&
+      canDispatch() &&
+      !privacy.isBlocked(row.sender) &&
+      (!peer || !privacy.isBlocked(peer)) &&
+      (recipient.group != null || !!contacts.get(recipient.peer)) &&
+      (!row.sharedContact || !privacy.isBlocked(row.sharedContact)) &&
+      !row.deleted &&
+      !row.invalidationStatus &&
+      (row.expiresAt == null || row.expiresAt * 1000 > Date.now());
+    if (attempt.current || busy || !valid()) return;
     const abort = new AbortController();
     attempt.current = abort;
     setBusy(true);
     const leases: string[] = [];
     try {
-      const details = await marmotChats.groupAccess(
-        destination,
+      const allowed = () => !abort.signal.aborted && valid();
+      const details = await recipientDestination(
+        recipient,
+        marmotChats,
+        allowed,
+        group,
         row.eventKind === locationKind,
       );
-      if (
-        details.membership !== "member" ||
-        details.pendingInvitation ||
-        details.unrecoverable ||
-        details.pendingLeave ||
-        details.disbanding ||
-        abort.signal.aborted ||
-        privacy.isBlocked(row.sender) ||
-        (peer && privacy.isBlocked(peer)) ||
-        !canDispatch()
-      )
-        return;
+      if (!details || !allowed()) return;
+      const destination = details.id;
+      const context = { reply: null, peer, sourcePeer: row.sender };
       if (row.attachments.length && row.sourceId) {
         const files: MarmotUpload[] = [];
         const attachments = acceptedAttachments(row).filter(
@@ -373,7 +432,7 @@ export function ForwardMessage({
         );
         if (!attachments.length) throw new Error("MediaUnavailable");
         for (const item of attachments) {
-          if (!canDispatch() || privacy.isBlocked(row.sender)) return;
+          if (!allowed()) return;
           const file = await marmotMedia.openAttachment(
             group,
             row.id,
@@ -400,37 +459,46 @@ export function ForwardMessage({
                 : undefined,
           });
         }
-        if (
-          canDispatch() &&
-          !privacy.isBlocked(row.sender) &&
-          !abort.signal.aborted
-        )
+        if (allowed())
           await outgoingMessages.enqueue(destination, {
             kind: "media",
             files,
             caption: onlyAttachment == null ? row.text || null : null,
-            reply: null,
-            peer: peer ?? undefined,
-            sourcePeer: row.sender,
+            ...context,
           });
-      } else if (onlyAttachment != null) {
+      } else if (onlyAttachment != null || row.attachments.length) {
         throw new Error("MediaUnavailable");
+      } else if (row.poll) {
+        // Votes and voter identities belong to the original conversation.
+        await outgoingMessages.enqueue(destination, {
+          kind: "poll",
+          question: row.poll.question,
+          multiple: row.poll.multiple,
+          options: row.poll.options.map(({ name }) => name),
+          expiresAt:
+            row.poll.expiresAt && row.poll.expiresAt * 1000 > Date.now()
+              ? row.poll.expiresAt
+              : null,
+          ...context,
+        });
+      } else if (row.sharedContact) {
+        await outgoingMessages.enqueue(destination, {
+          kind: "contact",
+          publicKey: row.sharedContact,
+          ...context,
+        });
       } else if (row.eventKind === locationKind) {
         await outgoingMessages.enqueue(destination, {
           kind: "location",
           recipients: recipientAccounts(identity.publicKey, details.members),
           body: row.text,
-          reply: null,
-          peer: peer ?? undefined,
-          sourcePeer: row.sender,
+          ...context,
         });
       } else if (row.eventKind === 9 || row.eventKind === 1111) {
         await outgoingMessages.enqueue(destination, {
           kind: "text",
           text: row.text,
-          reply: null,
-          peer: peer ?? undefined,
-          sourcePeer: row.sender,
+          ...context,
         });
       } else {
         return;
@@ -447,41 +515,24 @@ export function ForwardMessage({
       setBusy(false);
     }
   }
+  const props = {
+    excludeGroup: group,
+    busy,
+    onPick: (recipient: ConversationRecipient) => void send(recipient),
+  };
+  if (onlyAttachment != null) return <ConversationRecipientList {...props} />;
   return (
-    <View style={{ padding: space.sm }}>
-      <Ink kind="title">{t("messages:marmot.forwardTo")}</Ink>
-      {error && <Ink>{t("messages:marmot.accountError")}</Ink>}
-      <ScrollView style={{ maxHeight: 240 }}>
-        {snapshot?.rows
-          .filter(
-            (chat) =>
-              chat.id !== group &&
-              !chat.invited &&
-              chat.membership === "member" &&
-              !(chat.peer && privacy.isBlocked(chat.peer)),
-          )
-          .map((chat) => (
-            <Action
-              size="sm"
-              disabled={busy}
-              key={chat.id}
-              onPress={() => void send(chat.id, chat.peer)}
-            >
-              {chat.title || chat.peer || t("messages:marmot.group")}
-            </Action>
-          ))}
-      </ScrollView>
-      {snapshot?.hasMoreAfter && (
-        <Action
-          size="sm"
-          onPress={() => void window?.page("forward").catch(() => undefined)}
-        >
-          {t("messages:marmot.loadMore")}
-        </Action>
+    <ConversationRecipientSheet
+      {...props}
+      open
+      title={t("messages:marmot.forwardTo")}
+      onClose={onClose}
+    >
+      {row.poll && (
+        <Ink kind="caption" muted>
+          {t("messages:forwardPollHint")}
+        </Ink>
       )}
-      <Action size="sm" onPress={onClose}>
-        {t("common:close")}
-      </Action>
-    </View>
+    </ConversationRecipientSheet>
   );
 }

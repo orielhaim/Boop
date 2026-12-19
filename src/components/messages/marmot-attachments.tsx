@@ -17,7 +17,6 @@ import {
   MediaViewerPage,
   type MediaViewerPageProps,
   MessageFile,
-  MessageImage,
   MessageVideo,
   RoundVideoNote,
   useIsMessageViewable,
@@ -42,7 +41,6 @@ import { useDialog } from "@/components/ui/dialog";
 import {
   ActivityIndicator,
   Pressable,
-  Modal,
   Platform,
   View,
   useWindowDimensions,
@@ -67,9 +65,9 @@ import { formatDuration } from "@/i18n/format";
 import { prepareRoundNote, type AcquireNote } from "@/core/video/round-note";
 import { createVideoEngine } from "@/core/video/engine";
 import { videoFile, videoOrigin } from "@/core/video/types";
-import type { VideoNeighbors } from "@/core/video/controller";
 import { useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
+import { albumFrames, albumGap, type AlbumFrame } from "./album-layout";
 import { useVoiceTranscript } from "./voice-transcript";
 
 type Item = ReturnType<typeof acceptedAttachments>[number];
@@ -216,7 +214,7 @@ function useAttachment({
   return { key, state, uri, shown };
 }
 
-function posterSize(item: Item, max: number) {
+function posterSize(item: Pick<Item, "dimensions">, max: number) {
   const match = /^(\d{1,5})x(\d{1,5})$/.exec(item.dimensions ?? "");
   const ratio = match ? Number(match[1]) / Number(match[2]) : 4 / 3;
   return Math.max(100, Math.min(max * 1.2, max / (ratio || 1)));
@@ -240,7 +238,7 @@ function Poster({
   const { preferences } = useGlassTheme();
   const poster = (
     <Image
-      accessibilityLabel={item.name}
+      accessible={false}
       style={StyleSheet.absoluteFill}
       source={source}
       contentFit="cover"
@@ -309,14 +307,15 @@ function useVideoFrame(dimensions?: string | null) {
   };
 }
 
-export type PendingVideoFile = {
+export type PendingMediaFile = {
   file: Omit<MarmotUpload, "path">;
   poster?: ImageRef;
+  imagePath?: string;
 };
 
 export type AttachmentUpload = {
   id: string;
-  files: readonly PendingVideoFile[];
+  files: readonly PendingMediaFile[];
   progress?: number;
   retry?: () => void;
 };
@@ -346,7 +345,6 @@ export function MarmotAttachments({
 }) {
   const [selected, setSelected] = useState<string>();
   const dialog = useDialog();
-  const { reduceMotion } = useTheme();
   const { identity } = useLocal();
   const { t } = useTranslation("messages");
   const assets = useMemo(() => {
@@ -364,47 +362,81 @@ export function MarmotAttachments({
     }
     return indexed;
   }, [group, identity.publicKey, message.isViewOnce, row]);
-  const galleryIndex = gallery.findIndex(
-    ({ asset }) => attachmentKey(asset.target) === selected,
-  );
+  const galleryIndex = !selected
+    ? -1
+    : gallery.findIndex(
+        ({ asset }) => attachmentKey(asset.target) === selected,
+      );
   const pending = !row?.sourceId ? upload : undefined;
   const entries = pending
-    ? pending.files.map((_, index) => ({ index, outcome: "accepted" as const }))
-    : (row?.attachments ?? []);
+    ? pending.files.map(({ file }, index) => ({ index, metadata: file }))
+    : (row?.attachments ?? []).map((item) => ({
+        index: item.index,
+        metadata: item.outcome === "accepted" ? item : undefined,
+      }));
+  const { width } = useWindowDimensions();
+  const albumWidth = Math.floor(Math.min(width * 0.67, 300));
+  const album =
+    entries.length > 1 &&
+    !message.isViewOnce &&
+    entries.every(
+      ({ metadata }) =>
+        metadata &&
+        (metadata.type.startsWith("image/") ||
+          (videoFile(metadata.name, metadata.type) &&
+            !("round" in metadata
+              ? metadata.round
+              : metadata.presentation === "round"))),
+    );
+  const frames = album ? albumFrames(entries.length, albumWidth) : undefined;
+  const edgeToEdge =
+    entries.length === 1 &&
+    (timestampBackdrop ||
+      message.videoNote ||
+      entries.some(
+        ({ metadata }) => metadata && videoFile(metadata.name, metadata.type),
+      ));
 
-  function neighbors(index: number): VideoNeighbors | undefined {
-    if (index < 0) return;
-    const previous = gallery[index - 1];
-    const next = gallery[index + 1];
-    return {
-      previous:
-        previous && (() => setSelected(attachmentKey(previous.asset.target))),
-      next: next && (() => setSelected(attachmentKey(next.asset.target))),
-    };
-  }
   return (
     <View
       style={
-        entries.length === 1 &&
-        (timestampBackdrop ||
-          message.videoNote ||
-          Array.from(assets.values()).some(({ item }) =>
-            videoFile(item.name, item.type),
-          ) ||
-          pending?.files.some(({ file }) => videoFile(file.name, file.type)))
-          ? undefined
-          : styles.stack
+        frames
+          ? [styles.album, { width: albumWidth + 2 * space.xs }]
+          : edgeToEdge
+            ? undefined
+            : styles.stack
       }
     >
-      {entries.map((item) => {
-        if (item.outcome === "rejected")
+      {entries.map((item, position) => {
+        const { metadata } = item;
+        if (!metadata)
           return (
             <Ink key={item.index}>{t("marmot.mediaReferenceUnavailable")}</Ink>
           );
         const asset = assets.get(item.index);
         const preview = upload?.files[item.index];
-        const metadata = asset?.item ?? (pending ? preview?.file : undefined);
-        if (metadata && videoFile(metadata.name, metadata.type)) {
+        const frame = frames?.[position];
+        if (metadata.type.startsWith("image/")) {
+          return (
+            <PhotoAttachment
+              key={item.index}
+              asset={asset}
+              metadata={metadata}
+              frame={frame}
+              message={message}
+              presentation={presentation}
+              foreground={foreground}
+              timestampBackdrop={timestampBackdrop}
+              imagePath={preview?.imagePath}
+              upload={pending}
+              openPhoto={() => {
+                if (asset && presentation.authorize(asset.target))
+                  setSelected(attachmentKey(asset.target));
+              }}
+            />
+          );
+        }
+        if (videoFile(metadata.name, metadata.type)) {
           if (message.isViewOnce) return null;
           return (
             <VideoAttachment
@@ -414,6 +446,7 @@ export function MarmotAttachments({
               dialog={dialog}
               metadata={metadata}
               presentation={presentation}
+              frame={frame}
               poster={preview?.poster}
               upload={pending}
               position={
@@ -421,16 +454,6 @@ export function MarmotAttachments({
               }
               foreground={foreground}
               timestampBackdrop={timestampBackdrop}
-              neighbors={
-                asset &&
-                neighbors(
-                  gallery.findIndex(
-                    (entry) =>
-                      attachmentKey(entry.asset.target) ===
-                      attachmentKey(asset.target),
-                  ),
-                )
-              }
             />
           );
         }
@@ -471,45 +494,38 @@ export function MarmotAttachments({
               presentation={presentation}
               foreground={foreground}
               visible={visible}
-              timestampBackdrop={timestampBackdrop}
-              openPhoto={() => setSelected(attachmentKey(asset.target))}
             />
           )
         );
       })}
-      {galleryIndex >= 0 && (
-        <Modal
-          animationType={reduceMotion ? "none" : "fade"}
-          visible
-          onRequestClose={() => setSelected(undefined)}
-        >
-          <MediaViewer
-            items={gallery.map(({ asset, message: item }) => ({
-              _id: attachmentKey(asset.target),
-              user: item.user,
-              text: item.text,
-              createdAt: item.createdAt,
-            }))}
-            initialIndex={galleryIndex}
-            onClose={() => setSelected(undefined)}
-            renderPage={(props) => {
-              const asset = gallery[props.index]?.asset;
-              return (
-                asset && (
-                  <GalleryPage
-                    {...props}
-                    asset={asset}
-                    dialog={dialog}
-                    presentation={presentation}
-                    foreground={foreground}
-                    onPlay={() => setSelected(undefined)}
-                    neighbors={neighbors(props.index)}
-                  />
-                )
-              );
-            }}
-          />
-        </Modal>
+      {/* MediaViewer owns the full-window OverKeyboardView. An outer native
+          Modal covers that window with an empty Android dialog. */}
+      {galleryIndex >= 0 && foreground && (
+        <MediaViewer
+          items={gallery.map(({ asset, message: item }) => ({
+            _id: attachmentKey(asset.target),
+            user: item.user,
+            text: item.text,
+            createdAt: item.createdAt,
+          }))}
+          initialIndex={galleryIndex}
+          onClose={() => setSelected(undefined)}
+          renderPage={(props) => {
+            const asset = gallery[props.index]?.asset;
+            return (
+              asset && (
+                <GalleryPage
+                  {...props}
+                  asset={asset}
+                  dialog={dialog}
+                  presentation={presentation}
+                  foreground={foreground}
+                  onPlay={() => setSelected(undefined)}
+                />
+              )
+            );
+          }}
+        />
       )}
     </View>
   );
@@ -544,7 +560,6 @@ function GalleryPage({
   presentation,
   foreground,
   onPlay,
-  neighbors,
   ...page
 }: MediaViewerPageProps<IMessage> & {
   asset: Asset;
@@ -552,8 +567,8 @@ function GalleryPage({
   presentation: AttachmentPresentation;
   foreground: boolean;
   onPlay?(): void;
-  neighbors?: VideoNeighbors;
 }) {
+  const { t } = useTranslation(["messages", "common"]);
   const isVideo = videoFile(asset.item.name, asset.item.type);
   const { key, state, uri, shown } = useAttachment({
     asset: isVideo ? undefined : asset,
@@ -575,7 +590,6 @@ function GalleryPage({
         foreground={foreground}
         frame={{ width: page.width, height: page.height, borderRadius: 0 }}
         onOpen={onPlay}
-        neighbors={neighbors}
       />
     );
   if (uri)
@@ -585,7 +599,12 @@ function GalleryPage({
       style={[styles.placeholder, { width: page.width, height: page.height }]}
     >
       <Poster item={asset.item} />
-      <VideoTransferOverlay message={shown} />
+      <VideoTransferOverlay
+        message={shown}
+        accessibilityLabel={t(
+          shown.transfer ? "common:cancel" : "messages:mediaDownload",
+        )}
+      />
     </View>
   );
 }
@@ -624,81 +643,163 @@ export function SharedMediaPhotoPage({
   );
 }
 
+function PhotoAttachment({
+  asset,
+  metadata,
+  message,
+  presentation,
+  foreground,
+  timestampBackdrop,
+  imagePath,
+  frame: tile,
+  upload,
+  openPhoto,
+}: Omit<AttachmentProps, "asset"> & {
+  asset?: Asset;
+  metadata: Item | PendingMediaFile["file"];
+  foreground: boolean;
+  timestampBackdrop: boolean;
+  imagePath?: string;
+  frame?: AlbumFrame;
+  upload?: AttachmentUpload;
+  openPhoto: () => void;
+}) {
+  const { t } = useTranslation(["messages", "common"]);
+  const { width } = useWindowDimensions();
+  const backdrop = useGlassBackdropTarget();
+  const { preferences } = useGlassTheme();
+  const { state, key, uri, shown } = useAttachment({
+    asset,
+    message,
+    presentation,
+  });
+  const visualWidth = Math.min(width * 0.67, 300);
+  const frame = tile ?? {
+    width: visualWidth,
+    height: posterSize(metadata, visualWidth),
+    borderRadius: 16,
+  };
+  // Chat Kit preserves rowKey across the MDK echo. Keep the selected local
+  // image mounted until the verified lease is ready, without a second bubble.
+  const [preview, setPreview] = useState(
+    () => imagePath && localUri(imagePath),
+  );
+  const local =
+    uri ??
+    (upload ||
+    state.kind === "checking" ||
+    state.kind === "cached" ||
+    state.kind === "preparing"
+      ? preview
+      : undefined);
+  useEffect(() => {
+    if (foreground && state.kind === "cached") presentation.prepare(key);
+  }, [foreground, key, presentation, state.kind]);
+  const photo = (
+    <Image
+      source={local}
+      style={StyleSheet.absoluteFill}
+      contentFit="cover"
+      placeholder={
+        metadata.thumbhash ? { thumbhash: metadata.thumbhash } : undefined
+      }
+      placeholderContentFit="cover"
+      onDisplay={() => {
+        if (uri && preview) setPreview(undefined);
+      }}
+      cachePolicy="none"
+    />
+  );
+  const notice = attachmentNotice(state);
+  return (
+    <View style={[styles.item, tile && { width: tile.width }]}>
+      <View style={[styles.placeholder, frame]}>
+        {timestampBackdrop && backdrop && !preferences.reduceTransparency ? (
+          <BlurTargetView ref={backdrop} style={StyleSheet.absoluteFill}>
+            {photo}
+          </BlurTargetView>
+        ) : (
+          photo
+        )}
+        {upload ? (
+          upload.retry ? (
+            <Pressable
+              style={styles.photoControl}
+              accessibilityRole="button"
+              accessibilityLabel={t("common:retry")}
+              onPress={upload.retry}
+            >
+              <Icon name="refresh" color="#fff" size={25} />
+            </Pressable>
+          ) : (
+            <View
+              style={StyleSheet.absoluteFill}
+              pointerEvents="none"
+              accessible
+              accessibilityRole="progressbar"
+              accessibilityLabel={t("messages:messageSending")}
+            >
+              <View style={styles.photoControl}>
+                <ActivityIndicator size="large" color="#fff" />
+              </View>
+            </View>
+          )
+        ) : uri ? (
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            accessibilityRole="imagebutton"
+            accessibilityLabel={t("messages:sharedMedia.view")}
+            onPress={openPhoto}
+          />
+        ) : (
+          <VideoTransferOverlay
+            message={shown}
+            accessibilityLabel={t(
+              shown.transfer ? "common:cancel" : "messages:mediaDownload",
+            )}
+          />
+        )}
+        {metadata.duration != null && (
+          <Ink kind="caption" style={styles.duration}>
+            {formatDuration(Number(metadata.duration))}
+          </Ink>
+        )}
+      </View>
+      {notice && <Ink kind="caption">{t(`messages:${notice}`)}</Ink>}
+    </View>
+  );
+}
+
 function Attachment({
   dialog,
-  openPhoto,
   conversation,
-  foreground,
   visible,
-  timestampBackdrop,
   ...props
 }: AttachmentProps & {
   dialog: ReturnType<typeof useDialog>;
-  openPhoto: () => void;
   conversation: string;
   foreground: boolean;
   visible: boolean;
-  timestampBackdrop: boolean;
 }) {
   const { t } = useTranslation("messages");
   const {
     asset: { item, target, speech: source },
     presentation,
   } = props;
-  const { state, key, uri, shown } = useAttachment(props);
+  const { state, uri, shown } = useAttachment(props);
   const { identity } = useLocal();
-  const backdrop = useGlassBackdropTarget();
-  const { preferences } = useGlassTheme();
   const transcript = useVoiceTranscript(
     source,
     state.kind === "cached" || state.kind === "local",
     visible,
   );
-  const { width } = useWindowDimensions();
   const position =
     props.message.user._id === identity.publicKey ? "right" : "left";
-  const isPhoto = photo(item);
   const audio = audioFile(item.name, item.type);
-  const visualWidth = Math.min(width * 0.67, 300);
-  const frame = {
-    width: visualWidth,
-    height: posterSize(item, visualWidth),
-    borderRadius: 16,
-  };
-  useEffect(() => {
-    if (foreground && state.kind === "cached" && isPhoto)
-      presentation.prepare(key);
-  }, [foreground, isPhoto, key, presentation, state.kind]);
   const notice = attachmentNotice(state);
 
   let body;
-  if (isPhoto && uri) {
-    const image = (
-      <MessageImage
-        currentMessage={{ ...shown, image: uri }}
-        imageStyle={frame}
-        onPressImage={openPhoto}
-      />
-    );
-    body =
-      timestampBackdrop && backdrop && !preferences.reduceTransparency ? (
-        <BlurTargetView ref={backdrop}>{image}</BlurTargetView>
-      ) : (
-        image
-      );
-  } else if (isPhoto) {
-    body = (
-      <View style={[styles.placeholder, frame]}>
-        <Poster item={item} timestampBackdrop={timestampBackdrop} />
-        <VideoTransferOverlay message={shown} />
-        {item.duration != null && (
-          <Ink kind="caption" style={styles.duration}>
-            {formatDuration(item.duration)}
-          </Ink>
-        )}
-      </View>
-    );
-  } else if (audio) {
+  if (audio) {
     const source = presentation.sourceFor(target);
     if (!source || props.message.isViewOnce) return null;
     const player = {
@@ -769,19 +870,17 @@ function VideoAttachment({
   foreground,
   frame,
   onOpen,
-  neighbors,
   timestampBackdrop,
 }: Omit<AttachmentProps, "asset"> & {
   asset?: Asset;
   dialog: ReturnType<typeof useDialog>;
-  metadata: Item | PendingVideoFile["file"];
+  metadata: Item | PendingMediaFile["file"];
   poster?: ImageRef;
   upload?: AttachmentUpload;
   position?: "left" | "right";
   foreground: boolean;
-  frame?: { width: number; height: number; borderRadius: number };
+  frame?: AlbumFrame;
   onOpen?: () => void;
-  neighbors?: VideoNeighbors;
   timestampBackdrop?: boolean;
 }) {
   const { video, roundNotes } = useLocal();
@@ -869,18 +968,15 @@ function VideoAttachment({
     setOpening(true);
     onOpen?.();
     try {
-      const opened = await video.open(
-        {
-          kind: "attachment",
-          source,
-          title: metadata.name,
-          duration:
-            Number.isFinite(duration) && duration > 0 ? duration : undefined,
-          dimensions: metadata.dimensions,
-          thumbhash: metadata.thumbhash,
-        },
-        { neighbors },
-      );
+      const opened = await video.open({
+        kind: "attachment",
+        source,
+        title: metadata.name,
+        duration:
+          Number.isFinite(duration) && duration > 0 ? duration : undefined,
+        dimensions: metadata.dimensions,
+        thumbhash: metadata.thumbhash,
+      });
       if (!opened && presentation.authorize(target))
         void dialog.show({
           title: t("video:settings.openFailed"),
@@ -893,7 +989,7 @@ function VideoAttachment({
 
   const notice = target ? attachmentNotice(state) : undefined;
   return (
-    <View style={styles.item}>
+    <View style={[styles.item, frame && { width: frame.width }]}>
       <Transition.Boundary
         id={
           target ? videoOrigin(target) : String(message.rowKey ?? message._id)
@@ -967,8 +1063,27 @@ function VideoAttachment({
 
 const styles = StyleSheet.create({
   stack: { gap: space.xs, padding: space.xs },
+  album: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    padding: space.xs,
+    gap: albumGap,
+  },
   item: { gap: space.xs },
   placeholder: { backgroundColor: "#333438", overflow: "hidden" },
+  photoControl: {
+    position: "absolute",
+    top: "50%",
+    left: "50%",
+    marginTop: -24,
+    marginLeft: -24,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: "#0006",
+    justifyContent: "center",
+    alignItems: "center",
+  },
   videoControl: {
     ...StyleSheet.absoluteFillObject,
     alignItems: "center",

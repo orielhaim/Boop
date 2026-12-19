@@ -1,6 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { z } from "zod";
+import { publicKeySchema } from "../identity/keys";
 import type { MarmotUpload } from "./native";
 
 const opaqueId = z.string().min(1).max(256);
@@ -50,6 +51,11 @@ const replySchema = z.union([
 ]);
 
 const request = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("contact"),
+    publicKey: publicKeySchema,
+    reply: replySchema,
+  }),
   z.object({
     kind: z.literal("text"),
     text: z.string().min(1),

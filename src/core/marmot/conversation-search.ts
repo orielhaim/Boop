@@ -1,5 +1,6 @@
 import { createStore } from "zustand/vanilla";
 import type { MarmotSearchResult } from "./native";
+import { contactIdentity } from "./contact-share";
 
 export type SearchCursor = { at: number; id: string };
 type SearchPage = { rows: MarmotSearchResult[]; next: SearchCursor | null };
@@ -8,6 +9,36 @@ type Results = {
   next?: SearchCursor | null;
   status: "pending" | "loading" | "ready" | "failed";
 };
+
+// Local nicknames are never indexed in MDK. Merge a page of public references
+// with ordinary text hits, stopping at the first incomplete page's boundary.
+// This keeps the MDK (timestamp, message id) cursor stable across equal times.
+export function mergeContactResults(
+  text: SearchPage,
+  contacts: SearchPage,
+  matches: (key: string) => boolean,
+): SearchPage {
+  const newer = (a: SearchCursor, b: SearchCursor) =>
+    b.at - a.at || (a.id === b.id ? 0 : a.id > b.id ? -1 : 1);
+  const next =
+    text.next && contacts.next
+      ? newer(text.next, contacts.next) <= 0
+        ? text.next
+        : contacts.next
+      : (text.next ?? contacts.next);
+  const rows = new Map(text.rows.map((row) => [row.id, row]));
+  for (const row of contacts.rows) {
+    const key = contactIdentity(row.text);
+    if (key && matches(key)) rows.set(row.id, row);
+  }
+  const cursor = (row: MarmotSearchResult) => ({ at: row.sentAt, id: row.id });
+  return {
+    rows: [...rows.values()]
+      .filter((row) => !next || newer(cursor(row), next) <= 0)
+      .sort((a, b) => newer(cursor(a), cursor(b))),
+    next,
+  };
+}
 
 /** A search owns one ordered sequence of pages for one conversation and term. */
 export function createConversationSearch(

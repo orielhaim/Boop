@@ -1,4 +1,5 @@
 import { AudioFrame } from "@/components/audio/mini-player";
+import { IncomingShareHost } from "@/components/messages/incoming-share";
 import { chatStackRouter } from "@/components/navigation/chat-stack-router";
 import { Platform } from "react-native";
 import {
@@ -152,6 +153,7 @@ export default function MessengerLayout() {
               </BlankStack.Protected>
             </BlankStack>
             <IdentitySheetHost />
+            {Platform.OS === "android" && <IncomingShareHost />}
           </SocialReplyProvider>
         </ChatNavigationProvider>
       </VideoFrame>

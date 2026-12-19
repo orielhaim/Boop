@@ -37,3 +37,29 @@ export function nextSelection(
   if (current.includes(id)) return current.filter((item) => item !== id);
   return multiple ? [...current, id] : [id];
 }
+
+/** A single choice divides the electorate. Allocate the remaining percentage
+ * points to the largest remainders so a tie or a third never creates 101%. */
+export function pollPercentages(
+  options: readonly { votes: number }[],
+  participants: number,
+  multiple: boolean,
+) {
+  if (participants <= 0) return options.map(() => 0);
+  const shares = options.map(({ votes }) =>
+    Math.min(100, (100 * votes) / participants),
+  );
+  if (
+    multiple ||
+    options.reduce((sum, option) => sum + option.votes, 0) !== participants
+  )
+    return shares.map(Math.round);
+  const rounded = shares.map(Math.floor);
+  const remaining = 100 - rounded.reduce((sum, percent) => sum + percent, 0);
+  const order = shares
+    .map((n, index) => ({ index, fraction: n - Math.floor(n) }))
+    .sort((a, b) => b.fraction - a.fraction);
+  for (const { index } of order.slice(0, remaining))
+    rounded[index] = (rounded[index] ?? 0) + 1;
+  return rounded;
+}
