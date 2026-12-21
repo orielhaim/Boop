@@ -1,57 +1,41 @@
 import { createContext, type ReactNode, useContext, useMemo } from "react";
-import {
-  ReduceMotion,
-  useAnimatedScrollHandler,
-  useSharedValue,
-  withSpring,
-  type SharedValue,
-} from "react-native-reanimated";
-import { useTheme } from "@/theme";
-import { MORPH_SPRING } from "./dock-geometry";
+import { useSharedValue, type SharedValue } from "react-native-reanimated";
+import { springConfig, useGlassTravel } from "react-native-liquid-engine";
 import type { TabIntent } from "./tab-travel";
 
 type DockMotion = {
-  minimized: SharedValue<number>;
-  target: SharedValue<number>;
   profileOpen: SharedValue<boolean>;
   selectedIndex: SharedValue<number>;
   selectedName: SharedValue<string | undefined>;
   socialSelected: SharedValue<number>;
   committedRoute: SharedValue<string | undefined>;
   pageIntent: SharedValue<TabIntent | undefined>;
-  slideTarget: SharedValue<number>;
-  slideIndex: SharedValue<number>;
+  slide: ReturnType<typeof useGlassTravel>;
   dragging: SharedValue<boolean>;
   dragVelocity: SharedValue<number>;
 };
 
 const DockMotionContext = createContext<DockMotion | null>(null);
 
-export function DockMinimizeProvider({ children }: { children: ReactNode }) {
-  const minimized = useSharedValue(0);
-  const target = useSharedValue(0);
+export function DockMotionProvider({ children }: { children: ReactNode }) {
   const profileOpen = useSharedValue(false);
   const selectedIndex = useSharedValue(0);
   const selectedName = useSharedValue<string | undefined>(undefined);
   const socialSelected = useSharedValue(0);
   const committedRoute = useSharedValue<string | undefined>(undefined);
   const pageIntent = useSharedValue<TabIntent | undefined>(undefined);
-  const slideTarget = useSharedValue(0);
-  const slideIndex = useSharedValue(0);
+  const slide = useGlassTravel(0);
   const dragging = useSharedValue(false);
   const dragVelocity = useSharedValue(0);
   const motion = useMemo(
     () => ({
-      minimized,
-      target,
       profileOpen,
       selectedIndex,
       selectedName,
       socialSelected,
       committedRoute,
       pageIntent,
-      slideTarget,
-      slideIndex,
+      slide,
       dragging,
       dragVelocity,
     }),
@@ -59,15 +43,12 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
       committedRoute,
       dragging,
       dragVelocity,
-      minimized,
       pageIntent,
       profileOpen,
       selectedIndex,
       selectedName,
       socialSelected,
-      slideIndex,
-      slideTarget,
-      target,
+      slide,
     ],
   );
 
@@ -80,77 +61,30 @@ export function DockMinimizeProvider({ children }: { children: ReactNode }) {
 
 export function useDockMotion() {
   const motion = useContext(DockMotionContext);
-  if (!motion) throw new Error("DockMinimizeProvider is missing");
+  if (!motion) throw new Error("DockMotionProvider is missing");
   return motion;
 }
 
-export const LENS_SPRING = { damping: 20, mass: 0.7, stiffness: 320 };
+// The finger and selected artwork have different mass from the traveling lens.
+export const LENS_SPRING = springConfig(0.294, 0.668);
+export const TINT_SPRING = springConfig(0.35, 1);
 
 export function animateDockSelection(
-  motion: Pick<DockMotion, "slideTarget" | "slideIndex">,
+  motion: Pick<DockMotion, "slide">,
   index: number,
   reduceMotion: boolean,
   velocity?: number,
 ) {
   "worklet";
-  if (velocity === undefined && motion.slideTarget.get() === index) return;
-  motion.slideTarget.set(index);
-  motion.slideIndex.set(
-    reduceMotion
-      ? index
-      : withSpring(index, {
-          ...LENS_SPRING,
-          damping: 28,
-          overshootClamping: true,
-          velocity,
-        }),
+  const { slide } = motion;
+  if (!reduceMotion && velocity === undefined && slide.target.get() === index)
+    return;
+  const distance = Math.abs(slide.state.get().value - index);
+  // Keep a quick detent, but leave room for the eye to follow a multi-slot jump.
+  const response = 0.34 + 0.08 * Math.max(0, Math.min(1, distance - 1));
+  slide.moveTo(
+    index,
+    reduceMotion ? undefined : { response, dampingRatio: 0.935 },
+    velocity,
   );
-}
-
-export function setMinimized(
-  motion: Pick<DockMotion, "minimized" | "target">,
-  next: 0 | 1,
-  reduceMotion: boolean,
-) {
-  "worklet";
-  if (motion.target.get() === next) return;
-  motion.target.set(next);
-  motion.minimized.set(
-    withSpring(next, {
-      ...MORPH_SPRING,
-      reduceMotion: reduceMotion ? ReduceMotion.Always : ReduceMotion.System,
-    }),
-  );
-}
-
-export function useMinimizeOnScroll() {
-  const motion = useContext(DockMotionContext);
-  const { reduceMotion } = useTheme();
-  const previousY = useSharedValue(0);
-
-  return useAnimatedScrollHandler({
-    onScroll: (event) => {
-      if (
-        !motion ||
-        motion.profileOpen.get() ||
-        motion.committedRoute.get() === "social"
-      )
-        return;
-      const maxY = Math.max(
-        event.contentSize.height - event.layoutMeasurement.height,
-        0,
-      );
-      const y = Math.min(Math.max(event.contentOffset.y, 0), maxY);
-      const dy = y - previousY.get();
-      previousY.set(y);
-
-      if (y < 24) {
-        setMinimized(motion, 0, reduceMotion);
-      } else if (dy > 3) {
-        setMinimized(motion, 1, reduceMotion);
-      } else if (dy < -3) {
-        setMinimized(motion, 0, reduceMotion);
-      }
-    },
-  });
 }

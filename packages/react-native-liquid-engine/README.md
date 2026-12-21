@@ -82,6 +82,22 @@ Shapes have a top-left origin in layout points. Rotation is in radians around th
 
 `mergeSmoothness` is a smoothing radius in points. For two mirrored contours, a gap smaller than half the radius can close. Larger values also soften the neck. Animating shape size, pose, radius, material and light from one derived value keeps them aligned. The two optical backends share the shader source. Android clamps lengths, light intensity and color controls at the renderer boundary.
 
+Set `cornerAxes: [rx, ry]` for independent horizontal and vertical radii. A positive `fusionSigma` uses an analytic Gaussian approximation at each join. For two local tangent planes the standard deviation of the distance difference is sigma times the length of the difference of their normals. The shader integrates the smaller distance and uses the same Gaussian probability to blend normals, refraction centers, and materials. This avoids a per-frame field texture. Use `shadow: { radius, offsetY }` for a soft shadow evaluated on the displaced field and `pointer: { x, y, radius, intensity }` for directional illumination.
+
+### Moving surfaces
+
+`useGlassMorph(expanded, { reduceMotion, tuning, onRest })` owns a UI-thread timeline. Read its frame in a derived value and pass it to `morphGlass(from, to, frame, pull, tuning)`. Both endpoints have `x`, `y`, `width`, `height` and `radius` in the renderer's coordinate space. Supply raw gesture deltas as `pull.x` and `pull.y` plus normalized `pressure`. Use `[body, origin]` as the shapes until `absorbed` becomes true, then use `[body]`. Apply the returned `fusionSigma` and use `progress` with `interpolateGlassMaterial`.
+
+The independent travel, size, corner, neck, recoil, blur, lens and reveal channels sample closed-form springs in seconds. Retargeting carries position and velocity into the next stage. For custom motion, compose `glassSpringTrack` and `sampleGlassTrack`, or use `advanceGlassSpring` for a single segment. For ordinary Reanimated springs, `springConfig` converts the same period and damping ratio into stiffness and damping.
+
+For a slider, segmented control or movable surface, `useGlassTravel(initial)` owns one coordinate. Call `follow(position, spring)` from a gesture worklet and `moveTo(destination, spring, velocity)` on release. A spring has a response in seconds and a damping ratio. Omit the spring for immediate placement. Calling `moveTo` again during a transition retains the current velocity unless you supply one. Read `state.get().value` and `state.get().velocity` in worklets. The equivalent pure functions are `glassTravel` and `sampleGlassTravel`.
+
+Foreground optics are independent of coordinate motion. Give `GlassContentLens` an empty shape list to show the original content and release its filtered layer. While manipulating the surface, `scene.lens.reflection` adds directional highlights behind the artwork. The optional `scene.lens.exposure` vector describes travel in points during an exposure. The shader integrates the bevel's refraction along the local normal. Tangential movement and stationary surfaces keep their original profile.
+
+For live foreground optics, pass `projection={{ frame, children }}` to `GlassRenderer`. Here `frame` is the derived `projection` from `morphGlass`. Lay the children out once at their measured destination. The Android renderer projects their display list through the first shape and draws the native children directly at rest. Supplying a `sourceId` also borrows artwork from the matching `GlassAnchor` while the new surface replaces it. Omit the ID when the original control stays visible. Ordinary backdrop consumers cannot sample an anchor. The two nodes must share a window.
+
+Android prefilters the backdrop and the two foreground poses independently. Empty or discarded foreground recordings are rebuilt before reuse, including after a mid-close reversal. Shared shader variants for two-shape transfers omit unused optical branches. Other scenes retain the eight-shape shader. Only numeric shader builders and source-free blur filters can enter the reusable pools. Hiding, detaching, or revoking a consumer releases its input nodes.
+
 `SkiaLiquidAbsorption` from `react-native-liquid-engine/skia` takes an authorized texture, source and sink bounds in overlay coordinates, and shared progress in the range 0–1. Android can also bind a prepared PNG to the native scroll view. That path samples the offset during the window draw and runs the same shader as Skia, so the avatar and scroll view present together. Decreasing progress retraces the same geometry. The caller owns texture preparation, layout measurement and reduced-motion behavior.
 
 ## Backend and resource ownership
@@ -102,7 +118,11 @@ For Skia texture sharing, use the device returned by `importDevice(Skia.getNativ
 
 ## Implementation references
 
-The Android path uses HWUI for native view content and regional GPU shading. The WebGPU route would require a separate view rasterization, asynchronous render submission, and shared-device synchronization for each updated region. Both installed versions expose the requested APIs (WebGPU 0.26.0 and Skia 3.13.1). On Android, WebGPU can import a hardware buffer but has a fallback which reads pixels. The Apple path can rasterize UIKit into a CPU-backed IOSurface. For those reasons, the production dock does not drive backdrop capture through WebGPU. The Skia path is used for explicitly supplied imagery.
+Boop uses [React Native Skia 3.15.0](https://github.com/wcandillon/react-native-skia/compare/v3.14.0...v3.15.0) and [React Native WebGPU 0.30.0](https://github.com/wcandillon/react-native-webgpu/tree/v0.30.0). Their native binary manifests agree on release 158.1.0 and the same Dawn commit. The [upstream Android color-space header](https://github.com/wcandillon/react-native-webgpu/blob/v0.30.0/packages/webgpu/android/cpp/AndroidColorSpace.h) now handles both the NDK 28 data-space names and the older aliases. No Boop color-space patch is needed. Rebuild the development client after upgrading either package.
+
+Native menus and the dock use scoped HWUI display lists. Routing each live view through a WebGPU texture would add rasterization, queue submission and synchronization, and some import paths read pixels. Use `SkiaGlass` with an explicitly supplied image or shared-device texture. Its `layer` selects backdrop, foreground mask, or in-place lens behavior.
+
+- [Custom glass menu transfer dynamics and foreground projection](https://github.com/rit3zh/expo-glass-custom-menu/tree/0021efd8ab0d068f155bbdac62c5f673ccc39a24/modules/glass-menu-android)
 
 - [Expo Android Glass View 2.0 display-list source, regional alignment and invalidation](https://github.com/kagantemizkan/expo-android-glass-view/blob/7e3a038643cb646e71ced06f279dd2f20bd67ecb/android/src/main/java/expo/modules/androidglassview/GlassBackdropSource.kt)
 - [AndroidLiquidGlass backdrop transform and layered effects](https://github.com/Kyant0/AndroidLiquidGlass/blob/eb4a0ea2e17542ea28c2e71088f7dd9acf77aad5/backdrop/src/commonMain/kotlin/com/kyant/backdrop/DrawBackdropModifier.kt)

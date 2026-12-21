@@ -11,7 +11,6 @@ test("Social remains an independent touch destination while Profile is expanded"
       const frame = resolveDockFrame(
         360,
         dockExpansion("profile"),
-        0,
         rtl,
         true,
         placement,
@@ -23,8 +22,6 @@ test("Social remains an independent touch destination while Profile is expanded"
           x,
           y: 31,
           frame,
-          stripWidth: 208,
-          rtl,
           primary: ["chats", "people", "calls"],
           previousPrimary: "people",
         });
@@ -46,7 +43,6 @@ test("a primary slot uses physical order and a collapsed primary remembers a rou
   const active = resolveDockFrame(
     360,
     dockExpansion("primary"),
-    0,
     true,
     true,
     "after",
@@ -56,8 +52,6 @@ test("a primary slot uses physical order and a collapsed primary remembers a rou
       x,
       y: 31,
       frame,
-      stripWidth: 208,
-      rtl: true,
       primary: order,
       previousPrimary: "calls",
     });
@@ -68,7 +62,6 @@ test("a primary slot uses physical order and a collapsed primary remembers a rou
   const folded = resolveDockFrame(
     360,
     dockExpansion("social"),
-    0,
     true,
     true,
     "after",

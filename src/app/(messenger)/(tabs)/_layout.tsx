@@ -5,7 +5,7 @@ import {
 } from "@/components/navigation/expandable-dock";
 import {
   animateDockSelection,
-  DockMinimizeProvider,
+  DockMotionProvider,
   useDockMotion,
 } from "@/components/navigation/dock-motion";
 import { router, useIsFocused } from "expo-router";
@@ -62,9 +62,9 @@ import {
 
 export default function TabLayout() {
   return (
-    <DockMinimizeProvider>
+    <DockMotionProvider>
       <DockNavigator />
-    </DockMinimizeProvider>
+    </DockMotionProvider>
   );
 }
 

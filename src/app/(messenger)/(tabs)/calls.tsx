@@ -1,4 +1,3 @@
-import { useMinimizeOnScroll } from "@/components/navigation/dock-motion";
 import { FeatureScreen } from "@/components/navigation/feature-screen";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
@@ -18,14 +17,13 @@ export default function Calls() {
 
 function CallsTab() {
   const { t } = useTranslation("navigation");
-  const onScroll = useMinimizeOnScroll();
 
   return (
     <Screen tab scroll={false}>
       <View style={styles.header}>
         <CompactHeader title={t("calls")} />
       </View>
-      <CallHistory onScroll={onScroll} />
+      <CallHistory />
     </Screen>
   );
 }

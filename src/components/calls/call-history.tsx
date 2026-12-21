@@ -2,9 +2,8 @@ import { useCalendars } from "expo-localization";
 import { router } from "expo-router";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
-import Animated from "react-native-reanimated";
 import { useLayoutEffect, useMemo, useState } from "react";
-import { Pressable, View } from "react-native";
+import { FlatList, Pressable, View } from "react-native";
 import { CountBadge } from "@/components/kinetik/count-badge";
 import { Action, Icon, Ink, Row, tapFeedback } from "@/components/ui/kit";
 import { useTabFabVisibility } from "@/components/navigation/tab-fab-visibility";
@@ -38,11 +37,7 @@ const outcomes = {
   "remote-disconnected": "calls:disconnected",
 } as const;
 
-export function CallHistory({
-  onScroll,
-}: {
-  onScroll?: React.ComponentProps<typeof Animated.FlatList>["onScroll"];
-}) {
+export function CallHistory() {
   const { t, i18n } = useTranslation(namespaces);
   const locale = resolveLanguage(i18n.resolvedLanguage);
   const calendar = useCalendars()[0];
@@ -84,16 +79,14 @@ export function CallHistory({
     ({ entry }) =>
       entry.groupId || entry.participantKeys.length > 1 ? "" : entry.peerKey,
   );
-  const { colors, reduceMotion } = useTheme();
+  const { colors } = useTheme();
   const dockClearance = useTabBarClearance();
 
   return (
-    <Animated.FlatList
+    <FlatList
       {...visibleAvatars}
       data={rows}
       keyExtractor={({ entry }) => entry.id}
-      onScroll={reduceMotion ? undefined : onScroll}
-      scrollEventThrottle={16}
       initialNumToRender={8}
       maxToRenderPerBatch={8}
       windowSize={3}

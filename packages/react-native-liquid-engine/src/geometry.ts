@@ -15,6 +15,8 @@ export interface GlassShape {
   width: number;
   height: number;
   radius: number | GlassCorners;
+  /** Elliptical corners. The two axes clamp independently to the half extents. */
+  cornerAxes?: readonly [horizontal: number, vertical: number];
   rotation?: number;
   kind?: "roundedRect" | "ellipse" | "continuous";
   /** Overrides this shape's share of the optical field where shapes meet. */
@@ -30,6 +32,18 @@ export interface GlassLight {
 export interface GlassScene {
   shapes: readonly GlassShape[];
   mergeSmoothness?: number;
+  /** Gaussian convolution of the local distance fields, in points. Overrides polynomial fusion. */
+  fusionSigma?: number;
+  /** A local pool of light with a directional rim response. */
+  pointer?: GlassLight & { radius: number };
+  /** Blur applied before displacement. Android uses a cached HWUI Gaussian prefilter. */
+  backdropBlurRadius?: number;
+  foregroundBlurRadius?: number;
+  /** Content-lens lighting and travel during an exposure, in layout points.
+   * Only the moving contour is antialiased. Stationary ink stays sharp. */
+  lens?: { exposure?: { x: number; y: number }; reflection?: number };
+  /** Distance to the soft shadow's tail and vertical offset, in points. */
+  shadow?: { radius: number; offsetY: number };
   /** Mix optical glass into a coating. At one Android releases the backdrop. */
   coatingProgress?: number;
   light?: GlassLight;
@@ -39,6 +53,10 @@ export interface GlassScene {
 
 export function shapeCorners(shape: GlassShape): GlassCorners {
   "worklet";
+  if (shape.cornerAxes) {
+    const r = Math.min(...shape.cornerAxes);
+    return [r, r, r, r];
+  }
   const radius =
     shape.kind === "ellipse"
       ? Math.min(shape.width, shape.height) / 2
@@ -80,12 +98,40 @@ export function packScene(scene: GlassScene): number[] {
       shape.y,
       shape.width,
       shape.height,
-      ...shapeCorners(shape),
+      ...(shape.cornerAxes
+        ? [shape.cornerAxes[0], shape.cornerAxes[1], 0, 0]
+        : shapeCorners(shape)),
       shape.rotation ?? 0,
-      shape.kind === "ellipse" ? 1 : shape.kind === "continuous" ? 2 : 0,
+      shape.cornerAxes
+        ? 3
+        : shape.kind === "ellipse"
+          ? 1
+          : shape.kind === "continuous"
+            ? 2
+            : 0,
     );
   }
   return props;
+}
+
+/** Kept out of the fixed geometry header so existing scenes cost no additional work. */
+export function packGlassEffects(scene: GlassScene): number[] {
+  "worklet";
+  const p = scene.pointer;
+  const effects = [
+    scene.fusionSigma ?? 0,
+    p?.x ?? 0,
+    p?.y ?? 0,
+    p?.radius ?? 0,
+    p ? (p.intensity ?? 1) : 0,
+    scene.shadow?.radius ?? 0,
+    scene.shadow?.offsetY ?? 0,
+  ];
+  if (scene.lens) {
+    const { exposure, reflection } = scene.lens;
+    effects.push(exposure?.x ?? 0, exposure?.y ?? 0, reflection ?? 0);
+  }
+  return effects;
 }
 
 export function packSceneOptics(

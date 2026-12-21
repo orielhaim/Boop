@@ -19,9 +19,88 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GlassShaderTest {
-  private fun shader(translucent: Boolean = false): RuntimeShader {
+  @Test
+  fun aReversedTransferRebuildsRowsDiscardedByHwui() {
+    val rows = RenderNode("Test rows")
+    val layer = GlassProjection(1f, rows)
+    val host = RenderNode("Test overlay")
+    val shader = shader()
+    val scene = FloatArray(17)
+    floatArrayOf(8f, 8f, 70f, 64f, 20f, 14f, 0f, 0f, 0f, 3f).copyInto(scene, 7)
+    val rects = FloatArray(32)
+    floatArrayOf(43f, 40f, 35f, 32f).copyInto(rects)
+    val radii = FloatArray(32)
+    radii[0] = 20f
+    radii[1] = 14f
+    val transforms = FloatArray(32)
+    transforms[0] = 1f
+    transforms[2] = 3f
+    shader.setIntUniform("shapeCount", 1)
+    shader.setFloatUniform("shapeRect", rects)
+    shader.setFloatUniform("shapeRadii", radii)
+    shader.setFloatUniform("shapeTransform", transforms)
+    var recordings = 0
+    fun frame(alpha: Double) {
+      layer.update(listOf(8.0, 8.0, 70.0, 64.0, alpha, 1.0, 0.0, 0.01, 0.0, 1.0, 0.0))
+      val canvas = host.beginRecording()
+      try {
+        layer.draw(canvas, scene, null, shader, { _, _, _ -> }) {
+          recordings++
+          it.drawColor(Color.WHITE)
+        }
+      } finally {
+        host.endRecording()
+      }
+    }
+    try {
+      host.setPosition(0, 0, 96, 96)
+      frame(0.75)
+      frame(0.85)
+      assertEquals("Stable geometry reuses the display list", 1, recordings)
+      frame(0.0)
+      rows.discardDisplayList()
+      assertTrue(!layer.dirty)
+      frame(0.6)
+      assertEquals("The same session must recover lost content on reopen", 2, recordings)
+      assertTrue(rows.hasDisplayList())
+      layer.dirty = true
+      frame(0.8)
+      assertEquals(3, recordings)
+      layer.release()
+      assertTrue(!rows.hasDisplayList())
+    } finally {
+      layer.release()
+      host.discardDisplayList()
+    }
+  }
+
+  @Test
+  fun gaussianNeckBendsLightAndClipsOnlyTheProjectedForeground() {
+    val split = render(0f, 0f)
+    val fused = render(0f, 0f, sigma = 6f)
+    val clipped = render(0f, 0f, content = true, clip = true)
+    assertTrue(split[0][3] < 8)
+    assertTrue(fused[0][3] > 220)
+    assertEquals(0, clipped[5][3])
+    assertEquals(255, clipped[20][3])
+    assertNotEquals(fused[1][0], render(0f, 2f, sigma = 6f)[1][0])
+  }
+
+  @Test
+  fun specializedTransferMatchesTheSharedProgramOnDevice() {
+    for (sigma in listOf(0f, 6f, 17f)) {
+      for (content in listOf(false, true)) {
+        val standard = render(0f, 1.2f, sigma = sigma, content = content, clip = content)
+        val optimized = render(0f, 1.2f, sigma = sigma, content = content, clip = content, specialized = true)
+        assertEquals(standard, optimized)
+      }
+    }
+  }
+
+  private fun shader(translucent: Boolean = false, variant: String? = null): RuntimeShader {
     val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
-    val file = if (translucent) "dev.liquidglass.translucent.agsl" else "dev.liquidglass.engine.agsl"
+    val name = variant ?: if (translucent) "translucent" else "engine"
+    val file = "dev.liquidglass.$name.agsl"
     return assets.open(file).bufferedReader().use {
       RuntimeShader(it.readText())
     }
@@ -189,7 +268,8 @@ class GlassShaderTest {
     val refracted = render(0f, 2f, content = true)
     assertEquals(listOf(0, 0, 0, 255), refracted[5])
     assertEquals(listOf(0, 0, 0, 0), refracted[90])
-    assertTrue("Ink should shift inside the lens", original[14] != refracted[14])
+    assertNotEquals("The original lens must bend light at its rim", original[14], refracted[14])
+    assertTrue("Ink still bends inside the lens", (16..26).any { original[it] != refracted[it] })
     assertTrue("Separated coverage should produce a colored fringe", refracted.any {
       it[3] > 0 && (it[0] != it[1] || it[0] != it[2])
     })
@@ -201,6 +281,20 @@ class GlassShaderTest {
     assertTrue("The stroke must cross the center of the lens without a seam", pixels.all {
       it[3] > 240
     })
+  }
+
+  @Test
+  fun motionCoverageFiltersOnlyTheMovingEdgeAndMatchesTheSingleLensProgram() {
+    fun lens(travel: Float, specialized: Boolean) = render(
+      0f, 1.1f, content = true, specialized = specialized, singleLens = true, exposure = travel,
+    )
+    val still = lens(0f, false)
+    val moving = lens(14f, false)
+    assertEquals(moving, lens(14f, true))
+    assertEquals(moving, lens(-14f, true))
+    assertEquals(still[5], moving[5])
+    assertEquals(still[90], moving[90])
+    assertTrue((9..20).any { moving[it] != still[it] })
   }
 
   @Test
@@ -220,6 +314,11 @@ class GlassShaderTest {
     outputClip: Rect? = null,
     translucent: Boolean = false,
     coatingProgress: Float = 0f,
+    sigma: Float = 0f,
+    clip: Boolean = false,
+    specialized: Boolean = false,
+    singleLens: Boolean = false,
+    exposure: Float = 0f,
   ): List<List<Int>> {
     val size = 96
     val renderer = HardwareRenderer()
@@ -246,7 +345,13 @@ class GlassShaderTest {
         }
         source.endRecording()
 
-        val shader = shader(translucent)
+        val variant = when {
+          !specialized -> null
+          singleLens -> "lens"
+          clip -> "foreground"
+          else -> "transfer"
+        }
+        val shader = shader(translucent, variant)
         val rects = FloatArray(32)
         if (magnification > 0f) {
           floatArrayOf(48f, 48f, 38f, 16f).copyInto(rects)
@@ -257,7 +362,7 @@ class GlassShaderTest {
         transforms[0] = 1f
         transforms[4] = 1f
         shader.setFloatUniform("coatingProgress", coatingProgress)
-        shader.setIntUniform("shapeCount", if (magnification > 0f) 1 else 2)
+        shader.setIntUniform("shapeCount", if (magnification > 0f || singleLens) 1 else 2)
         shader.setFloatUniform("shapeRect", rects)
         shader.setFloatUniform("shapeRadii", FloatArray(32) { 16f })
         shader.setFloatUniform("shapeTransform", transforms)
@@ -275,7 +380,10 @@ class GlassShaderTest {
         shader.setFloatUniform("tint", 0f, 0f, 0f, 0f)
         val matte = if (content) 1f else 0f
         shader.setFloatUniform("fallback", matte, matte, matte, 1f)
-        shader.setIntUniform("refractContent", if (content) 1 else 0)
+        shader.setIntUniform("refractContent", if (clip) 2 else if (content) 1 else 0)
+        shader.setFloatUniform("fieldOptions", sigma, 0f, 0f)
+        shader.setFloatUniform("lensOptions", exposure, 0f, 0f)
+        shader.setFloatUniform("pointerLight", 36f, 18f, 44f, 0f)
         shader.setFloatUniform("lightA", 0f, 0f, 0f)
         shader.setFloatUniform("lightB", 0f, 0f, 0f)
         shader.setIntUniform("usesShapeMaterials", if (varied) 1 else 0)

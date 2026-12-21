@@ -97,15 +97,17 @@ export type DockStripFrame = { x: number; width: number };
 
 export function resolveDockStripFrame(
   nav: Pick<DockRect, "x" | "width">,
-  stripWidth: number,
-  scale: number,
-  rtl: boolean,
-  inset: number,
+  progress = 0,
 ): DockStripFrame {
   "worklet";
+  const diameter = Math.max(
+    0,
+    Math.min(EXPANDED_HEIGHT, nav.width) - STRIP_INSET * 2,
+  );
+  const inset = STRIP_INSET + diameter * progress * 0.5;
   return {
-    x: rtl ? nav.x + nav.width - inset - stripWidth * scale : nav.x + inset,
-    width: stripWidth * scale,
+    x: nav.x + inset,
+    width: Math.max(0, nav.width - 2 * inset),
   };
 }
 
@@ -126,34 +128,37 @@ export function resolveDockPrimaryIndex(
 
 export function resolveDockThumbFrame(
   nav: DockRect,
-  stripLeft: number,
-  itemWidth: number,
+  itemCount: number,
   index: number,
-  scale: number,
+  progress: number,
   dragStretch: number,
-  inset: number,
   thumbHeight: number,
   press: number,
 ): DockRect {
   "worklet";
-  const center = stripLeft + (index + 0.5) * itemWidth * scale;
-  const left = nav.x + inset;
-  const right = nav.x + nav.width - inset;
+  // The slot centers converge at the center of the folded button. The
+  // selection keeps both round end caps while the straight section shortens.
+  const strip = resolveDockStripFrame(nav, progress);
+  const itemWidth = strip.width / Math.max(1, itemCount);
+  const center = strip.x + (index + 0.5) * itemWidth;
+  const left = nav.x + STRIP_INSET;
+  const right = nav.x + nav.width - STRIP_INSET;
+  const capWidth = strip.x - left;
   const halfWidth = Math.max(
     0,
     Math.min(
-      (itemWidth * scale) / 2 + dragStretch / 2,
+      (itemWidth + dragStretch) / 2 + capWidth,
       center - left,
       right - center,
     ),
   );
-  const height = Math.max(0, thumbHeight * scale + 4 * press);
+  const height = Math.max(0, thumbHeight + 4 * press);
   return {
     x: center - halfWidth,
     y: nav.y + (nav.height - height) / 2,
     width: halfWidth * 2,
     height,
-    radius: height / 2,
+    radius: Math.min(halfWidth, height / 2),
   };
 }
 
@@ -183,19 +188,33 @@ export function dockPhysicalOrder<T extends string>(
 
 export function dockLensIntensity(
   position: number,
-  target: number,
+  touchOrigin: number,
   pressure: number,
 ) {
   "worklet";
-  const distance = Math.abs(position - target);
-  const surface = Math.min(1, Math.max(pressure, distance * 2));
-  return { surface, content: Math.min(surface, 0.28 + distance * 1.4) };
+  const distance = Math.abs(position - touchOrigin);
+  const lift = Math.min(1, Math.max(0, pressure));
+  return {
+    surface: lift,
+    content: Math.min(lift, 0.28 + distance * 1.4),
+  };
+}
+
+export function dockSelectionWeight(
+  index: number,
+  target: number,
+  finger?: number,
+) {
+  "worklet";
+  // A tap crosses intermediate slots without temporarily selecting them.
+  if (finger === undefined) return Number(index === target);
+  const distance = Math.min(1, Math.abs(finger - index));
+  return 1 - distance * distance * (3 - 2 * distance);
 }
 
 export function resolveDockFrame(
   width: number,
   expansion: DockExpansion,
-  minimized: number,
   rtl: boolean,
   socialEnabled = false,
   socialPlacement: DockSectionPlacement = "after",
@@ -203,8 +222,8 @@ export function resolveDockFrame(
   "worklet";
   const focus = expansion.profile;
   const socialFocus = socialEnabled ? expansion.social : 0;
-  const primaryFocus = Math.max(0, 1 - (focus + socialFocus));
-  const progress = 1 - primaryFocus * (1 - Math.min(Math.max(minimized, 0), 1));
+  // Only fold the tab strip when another section takes up the released width.
+  const progress = Math.min(1, focus + socialFocus);
   const height = EXPANDED_HEIGHT;
   const socialWidth = socialEnabled ? EXPANDED_HEIGHT : 0;
   const sectionCount = socialEnabled ? 3 : 2;

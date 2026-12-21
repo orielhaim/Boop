@@ -3,7 +3,6 @@ import { DownloadsIndicator } from "@/components/downloads/indicator";
 import { CountBadge } from "@/components/kinetik/count-badge";
 import { LoadingSkeleton } from "@/components/ui/loading-skeleton";
 import { ScreenHeader } from "@/components/navigation/screen-header";
-import { useMinimizeOnScroll } from "@/components/navigation/dock-motion";
 import {
   ChatList,
   ChatListCell,
@@ -168,7 +167,6 @@ export function MarmotInbox({
     conversations.revision,
   );
   const kit = useChatAppearance();
-  const onScroll = useMinimizeOnScroll();
   const dockClearance = useTabBarClearance();
   const [archived, setArchived] = useState(false);
   const [search, setSearch] = useState<string | null>(null);
@@ -587,7 +585,6 @@ export function MarmotInbox({
             ) : undefined,
           ListFooterComponentStyle:
             emptyInbox && chats.length > 0 ? styles.grow : undefined,
-          onScroll: invitations ? undefined : onScroll,
           onEndReached: () => page(),
           ListHeaderComponent:
             (requests.failed || (!invitations && pending.error)) &&

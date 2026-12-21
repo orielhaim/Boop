@@ -1,5 +1,4 @@
 import {
-  STRIP_INSET,
   resolveDockPrimaryIndex,
   resolveDockStripFrame,
   resolvePrimaryDockItem,
@@ -14,16 +13,12 @@ export function dockDestinationAt({
   x,
   y,
   frame,
-  stripWidth,
-  rtl,
   primary,
   previousPrimary,
 }: {
   x: number;
   y: number;
   frame: DockFrame;
-  stripWidth: number;
-  rtl: boolean;
   primary: readonly string[];
   previousPrimary: string | undefined;
 }): DockDestination | undefined {
@@ -50,13 +45,7 @@ export function dockDestinationAt({
     const name = resolvePrimaryDockItem(previousPrimary, primary);
     return name ? { section: "primary", name } : undefined;
   }
-  const strip = resolveDockStripFrame(
-    nav,
-    stripWidth,
-    1 - 0.45 * progress,
-    rtl,
-    STRIP_INSET,
-  );
+  const strip = resolveDockStripFrame(nav, progress);
   const index = resolveDockPrimaryIndex(x, 0, strip, primary.length);
   const name = primary[index];
   return name ? { section: "primary", name } : undefined;

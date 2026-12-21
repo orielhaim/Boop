@@ -28,7 +28,7 @@ import Animated, {
   withSpring,
   type SharedValue,
 } from "react-native-reanimated";
-import type { GlassScene } from "react-native-liquid-engine";
+import { glassResistance, type GlassScene } from "react-native-liquid-engine";
 import {
   useSafeAreaFrame,
   useSafeAreaInsets,
@@ -53,6 +53,7 @@ import {
   STRIP_INSET,
   dockExpansion,
   dockLensIntensity,
+  dockSelectionWeight,
   dockOutgoingSection,
   dockSectionsCanMerge,
   interpolateDockExpansion,
@@ -65,7 +66,7 @@ import {
 import {
   animateDockSelection,
   LENS_SPRING,
-  setMinimized,
+  TINT_SPRING,
   useDockMotion,
 } from "./dock-motion";
 import { DockMorph } from "./dock-morph";
@@ -78,9 +79,10 @@ const SOCIAL_LABEL_GAP = 6;
 const androidDock = Platform.OS === "android";
 const DockTabsContext = createContext<{
   rtl: boolean;
+  itemWidth: number;
   socialLayout: SharedValue<{ width: number; progress: number }> | null;
   select: (name: string) => void;
-}>({ rtl: false, socialLayout: null, select: () => {} });
+}>({ rtl: false, itemWidth: 0, socialLayout: null, select: () => {} });
 
 export type DockItem = {
   name: string;
@@ -159,7 +161,6 @@ export function ExpandableDock({
   const closedFrame = resolveDockFrame(
     width,
     dockExpansion("primary"),
-    0,
     rtl,
     socialEnabled,
     socialPlacement,
@@ -167,7 +168,6 @@ export function ExpandableDock({
   const openAccount = resolveDockFrame(
     width,
     dockExpansion("profile"),
-    0,
     rtl,
     socialEnabled,
     socialPlacement,
@@ -196,7 +196,6 @@ export function ExpandableDock({
     resolveDockFrame(
       width,
       expansion.get(),
-      motion.minimized.get(),
       rtl,
       socialEnabled,
       socialPlacement,
@@ -275,11 +274,12 @@ export function ExpandableDock({
       );
       const index = tabNames.indexOf(name ?? "");
       if (index < 0) return;
+      const initial = !motion.selectedName.get();
       motion.selectedName.set(name);
       motion.selectedIndex.set(index);
       const intent = motion.pageIntent.get()?.name;
       if (!motion.dragging.get() && (!intent || intent === route))
-        animateDockSelection(motion, index, reduceMotion);
+        animateDockSelection(motion, index, reduceMotion || initial);
     },
   );
   const setProfile = useCallback(
@@ -288,10 +288,9 @@ export function ExpandableDock({
       scheduleOnUI(() => {
         "worklet";
         motion.profileOpen.set(open);
-        if (open) setMinimized(motion, 0, reduceMotion);
       });
     },
-    [motion, reduceMotion],
+    [motion],
   );
   const closeProfile = useCallback(() => setProfile(false), [setProfile]);
   useEffect(() => {
@@ -310,7 +309,6 @@ export function ExpandableDock({
     return () => subscription.remove();
   }, [closeProfile, hidden, interactive, profileOpen]);
 
-  const press = useSharedValue(0);
   const commitSelection = useCallback(
     (name: string) => {
       setProfileOpen(false);
@@ -318,15 +316,13 @@ export function ExpandableDock({
     },
     [onTabSelect],
   );
-  const { gesture, select } = useDockGestures({
+  const { gesture, pointer, select, press, touchOrigin } = useDockGestures({
     frame,
     motion,
     primary: tabNames,
     socialEnabled,
     stripWidth,
-    rtl,
     reduceMotion,
-    press,
     onSelect: commitSelection,
   });
   const primaryFolded = profileOpen || socialIsActive;
@@ -369,9 +365,30 @@ export function ExpandableDock({
     });
     const coatingProgress =
       androidDock && socialEnabled ? socialPresence.get() : 0;
+    const power = reduceMotion
+      ? 0
+      : Math.max(0, press.get()) * (1 - frame.get().progress);
+    const touch =
+      power > 0.002
+        ? {
+            x: pointer.get().x + GLASS_BLEED,
+            y: pointer.get().y + GLASS_BLEED,
+            radius: 48,
+            intensity: power * 0.76,
+          }
+        : undefined;
     return {
-      isolated: { shapes: isolated, light, coatingProgress },
-      merging: { shapes: merging, mergeSmoothness, light, coatingProgress },
+      isolated: { shapes: isolated, light, coatingProgress, pointer: touch },
+      // For opposing tangent fields, Gaussian depth is sigma * sqrt(2/pi).
+      // Match the peak neck depth of the original 31-point polynomial union.
+      merging: {
+        shapes: merging,
+        fusionSigma: mergeSmoothness * 0.31333,
+        mergeSmoothness,
+        light,
+        coatingProgress,
+        pointer: touch,
+      },
     };
   });
   const isolatedGlass = useDerivedValue(() => glass.get().isolated);
@@ -379,34 +396,25 @@ export function ExpandableDock({
 
   const thumb = useDerivedValue(() => {
     const { nav, progress } = frame.get();
-    const scale = 1 - 0.45 * progress;
-    const dragStretch =
-      Math.min(13, Math.abs(motion.dragVelocity.get()) * 0.009) * press.get();
-    const stripFrame = resolveDockStripFrame(
-      nav,
-      stripWidth,
-      scale,
-      rtl,
-      STRIP_INSET,
-    );
+    const speed = reduceMotion ? 0 : motion.dragVelocity.get();
+    const lift = reduceMotion ? 0 : Math.max(0, press.get()) * (1 - progress);
+    const dragStretch = glassResistance(Math.abs(speed) * 0.011, 14) * lift;
     return resolveDockThumbFrame(
       nav,
-      stripFrame.x,
-      itemWidth,
-      motion.slideIndex.get(),
-      scale,
+      itemCount,
+      Math.min(itemCount - 1, Math.max(0, motion.slide.state.get().value)),
+      progress,
       dragStretch,
-      STRIP_INSET,
       THUMB_HEIGHT,
-      press.get(),
+      lift,
     );
   });
   const pressure = useDerivedValue(() => {
-    if (!showPrimaryHighlight || reduceMotion || stripClarity.get() <= 0.5)
+    if (!showPrimaryHighlight || reduceMotion || press.get() <= 0)
       return { surface: 0, content: 0 };
     return dockLensIntensity(
-      motion.slideIndex.get(),
-      motion.slideTarget.get(),
+      motion.slide.state.get().value,
+      touchOrigin.get(),
       press.get(),
     );
   });
@@ -430,23 +438,54 @@ export function ExpandableDock({
     if (contentLensIntensity.get() <= 0.01) return { shapes: [] };
     const shape = thumb.get();
     const { nav } = frame.get();
-    return { shapes: [{ ...shape, x: shape.x - nav.x, y: shape.y - nav.y }] };
+    const speed = motion.dragVelocity.get();
+    const center = shape.x - nav.x + shape.width / 2;
+    const stretch = glassResistance(Math.abs(speed) * 0.005, 5);
+    return {
+      lens: {
+        exposure: { x: glassResistance(speed / 32, 32), y: 0 },
+        reflection: lensIntensity.get() * (theme === "dark" ? 0.76 : 0.9),
+      },
+      lights: [
+        {
+          x: center - 28 + glassResistance(speed * 0.06, 38),
+          y: -12,
+          intensity: 1,
+        },
+        { x: center + 32, y: EXPANDED_HEIGHT + 15, intensity: 0.64 },
+      ],
+      shapes: [
+        {
+          ...shape,
+          x: shape.x - nav.x,
+          y: shape.y - nav.y,
+          cornerAxes: [shape.radius + stretch, shape.radius] as const,
+        },
+      ],
+    };
   });
   const lensAppearance = useAnimatedStyle(() => ({
     opacity: lensIntensity.get(),
+  }));
+  const shadowAppearance = useAnimatedStyle(() => ({
+    opacity: 0.54 + 0.46 * lensIntensity.get(),
+    borderRadius: thumb.get().radius,
   }));
   const thumbAppearance = useAnimatedStyle(() => {
     const t = thumb.get();
     const intensity = lensIntensity.get();
     return {
-      transform: [
-        { translateX: t.x },
-        { translateY: t.y },
-        { scaleX: t.width / Math.max(1, itemWidth) },
-        { scaleY: t.height / THUMB_HEIGHT },
-      ],
+      width: t.width,
+      height: t.height,
+      borderRadius: t.radius,
+      transform: [{ translateX: t.x }, { translateY: t.y }],
       opacity: stripClarity.get() * (androidDock ? 1 : 1 - intensity),
     };
+  });
+  const stripStyle = useAnimatedStyle(() => {
+    const { nav, progress } = frame.get();
+    const strip = resolveDockStripFrame(nav, progress);
+    return { left: strip.x - nav.x, width: strip.width };
   });
 
   const navStyle = useAnimatedStyle(() => {
@@ -482,7 +521,7 @@ export function ExpandableDock({
   });
 
   return (
-    <DockTabsContext.Provider value={{ rtl, socialLayout, select }}>
+    <DockTabsContext.Provider value={{ rtl, itemWidth, socialLayout, select }}>
       <View
         {...props}
         pointerEvents={interactive ? "box-none" : "none"}
@@ -523,7 +562,6 @@ export function ExpandableDock({
                 style={[
                   styles.thumb,
                   {
-                    width: itemWidth,
                     backgroundColor:
                       theme === "dark"
                         ? "rgba(255,255,255,0.13)"
@@ -532,18 +570,15 @@ export function ExpandableDock({
                   thumbAppearance,
                 ]}
               >
-                {/* Android refracts the tab artwork over the dock's existing backdrop. */}
-                {androidDock && (
-                  <Animated.View
-                    style={[
-                      styles.thumbRelief,
-                      theme === "dark"
-                        ? styles.thumbReliefDark
-                        : styles.thumbReliefLight,
-                      lensAppearance,
-                    ]}
-                  />
-                )}
+                <Animated.View
+                  style={[
+                    styles.thumbRelief,
+                    theme === "dark"
+                      ? styles.thumbReliefDark
+                      : styles.thumbReliefLight,
+                    shadowAppearance,
+                  ]}
+                />
               </Animated.View>
             )}
             {!androidDock && showPrimaryHighlight && (
@@ -569,28 +604,21 @@ export function ExpandableDock({
               >
                 <DockMorph
                   clarity={stripClarity}
-                  minScale={0.55}
+                  minScale={1}
                   reduceMotion={reduceMotion}
                   pointerEvents={primaryFolded ? "none" : "auto"}
                   accessibilityElementsHidden={primaryFolded}
                   importantForAccessibility={
                     primaryFolded ? "no-hide-descendants" : "auto"
                   }
-                  style={[
-                    styles.strip,
-                    {
-                      width: stripWidth,
-                      transformOrigin: rtl ? "right center" : "left center",
-                      ...(rtl ? { right: STRIP_INSET } : { left: STRIP_INSET }),
-                    },
-                  ]}
+                  style={[styles.strip, stripStyle]}
                 >
                   <View style={styles.tabRow}>{children}</View>
                 </DockMorph>
               </DockContentLens>
               <DockMorph
                 clarity={iconClarity}
-                minScale={0.5}
+                minScale={1}
                 reduceMotion={reduceMotion}
                 pointerEvents={primaryFolded ? "auto" : "none"}
                 accessibilityElementsHidden={!primaryFolded}
@@ -785,9 +813,9 @@ export const DockTabButton = forwardRef<
   ComponentRef<typeof View>,
   DockTabButtonProps
 >(function DockTabButton({ item, index, isFocused, ...props }, ref) {
-  const { colors } = useTheme();
+  const { colors, reduceMotion } = useTheme();
   const motion = useDockMotion();
-  const { rtl, socialLayout, select } = useContext(DockTabsContext);
+  const { rtl, itemWidth, socialLayout, select } = useContext(DockTabsContext);
   const isSocial = item.name === "social";
   const socialLabelWidth = useSharedValue(0);
   const measureSocialLabel = useCallback(
@@ -796,19 +824,42 @@ export const DockTabButton = forwardRef<
     },
     [socialLabelWidth],
   );
+  const tint = useSharedValue(Number(!!isFocused));
+  useAnimatedReaction(
+    () => {
+      if (isSocial || !motion.selectedName.get()) return null;
+      const direct = motion.dragging.get();
+      const weight = dockSelectionWeight(
+        index,
+        motion.slide.target.get(),
+        direct ? motion.slide.state.get().value : undefined,
+      );
+      return { direct, weight };
+    },
+    (next, previous) => {
+      if (
+        !next ||
+        (next.weight === previous?.weight && next.direct === previous.direct)
+      )
+        return;
+      tint.set(
+        next.direct || !previous || reduceMotion
+          ? next.weight
+          : withSpring(next.weight, TINT_SPRING),
+      );
+    },
+  );
   const selectedWeight = useDerivedValue(() => {
-    if (isSocial) return motion.socialSelected.get();
-    const distance = Math.min(1, Math.abs(motion.slideIndex.get() - index));
-    return (
-      (1 - distance * distance * (3 - 2 * distance)) *
-      (1 - motion.socialSelected.get())
-    );
+    const social = Math.min(1, Math.max(0, motion.socialSelected.get()));
+    return isSocial
+      ? social
+      : Math.min(1, Math.max(0, tint.get())) * (1 - social);
   });
   const idleIcon = useAnimatedStyle(() => ({
-    opacity: 1 - selectedWeight.get(),
+    opacity: 1 - selectedWeight.get() ** 2,
   }));
   const selectedIcon = useAnimatedStyle(() => ({
-    opacity: selectedWeight.get(),
+    opacity: 1 - (1 - selectedWeight.get()) ** 2,
   }));
   const labelAppearance = useAnimatedStyle(() => ({
     color: interpolateColor(
@@ -821,9 +872,8 @@ export const DockTabButton = forwardRef<
     const layout = socialLayout?.get();
     const progress = layout?.progress ?? 0;
     const sectionWidth = layout?.width ?? EXPANDED_HEIGHT;
-    const compactScale = 1.1;
-    const compactLeft = (EXPANDED_HEIGHT - TAB_ICON_SIZE * compactScale) / 2;
-    const scale = compactScale + (1.18 - compactScale) * progress;
+    const scale = 1.14;
+    const compactLeft = (EXPANDED_HEIGHT - TAB_ICON_SIZE * scale) / 2;
     const iconWidth = TAB_ICON_SIZE * scale;
     const expandedLeft = Math.max(
       8,
@@ -853,7 +903,6 @@ export const DockTabButton = forwardRef<
         {
           translateX: (left + iconWidth + SOCIAL_LABEL_GAP) * (rtl ? -1 : 1),
         },
-        { scale: 0.94 + 0.06 * progress },
       ],
     };
   });
@@ -914,7 +963,7 @@ export const DockTabButton = forwardRef<
           accessible={false}
           pointerEvents="none"
           numberOfLines={1}
-          style={[styles.label, labelAppearance]}
+          style={[styles.label, { width: itemWidth * 0.96 }, labelAppearance]}
         >
           {item.label}
         </Animated.Text>
@@ -951,23 +1000,19 @@ const styles = StyleSheet.create({
     position: "absolute",
     left: 0,
     top: 0,
-    height: THUMB_HEIGHT,
-    borderRadius: THUMB_HEIGHT / 2,
-    transformOrigin: "top left",
   },
   thumbRelief: {
     ...StyleSheet.absoluteFill,
-    borderRadius: THUMB_HEIGHT / 2,
     borderWidth: StyleSheet.hairlineWidth,
   },
   thumbReliefLight: {
-    borderColor: "rgba(65,73,87,0.22)",
+    borderColor: "rgba(255,255,255,0.68)",
     boxShadow:
-      "0px 2px 5px rgba(32,42,59,0.17), 0px 5px 12px rgba(32,42,59,0.09)",
+      "0px 1px 3px rgba(32,42,59,0.21), 0px 3px 9px rgba(32,42,59,0.13)",
   },
   thumbReliefDark: {
     borderColor: "rgba(255,255,255,0.18)",
-    boxShadow: "0px 2px 6px rgba(0,0,0,0.45), 0px 5px 12px rgba(0,0,0,0.18)",
+    boxShadow: "0px 1px 3px rgba(0,0,0,0.48), 0px 3px 10px rgba(0,0,0,0.26)",
   },
   tabButton: {
     flex: 1,
@@ -993,7 +1038,7 @@ const styles = StyleSheet.create({
     lineHeight: 15,
     includeFontPadding: false,
     fontWeight: "500",
-    maxWidth: "96%",
+    textAlign: "center",
   },
   socialLabel: {
     position: "absolute",

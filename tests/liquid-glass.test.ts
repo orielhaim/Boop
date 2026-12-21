@@ -1,4 +1,5 @@
 import "../packages/react-native-liquid-engine/tests/engine.test";
+import "../packages/react-native-liquid-engine/tests/motion.test";
 import { expect, test } from "bun:test";
 import CanvasKitInit from "canvaskit-wasm";
 import { absorptionShader } from "../packages/react-native-liquid-engine/src/absorption";

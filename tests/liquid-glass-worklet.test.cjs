@@ -58,6 +58,7 @@ test("Android glass recovers when Expo registers the native module after startup
     },
     "react-native-worklets": {},
     "./geometry": {},
+    "./morph": {},
     "./material": {},
   };
   const { getGlassCapabilities } = loadEngineFile(
@@ -71,4 +72,22 @@ test("Android glass recovers when Expo registers the native module after startup
   expect(getGlassCapabilities().backend).toBe("android-render-node");
   expect(getGlassCapabilities().backend).toBe("android-render-node");
   expect(registeredViews).toEqual(["GlassBackdropView", "GlassOpticsView"]);
+});
+
+test("Expo worklets can sample a reversed transfer without a JS animation driver", () => {
+  const motion = loadEngineFile("motion.ts");
+  const { morphGlass } = loadEngineFile("morph.ts", (name) =>
+    name === "./motion" ? motion : require(name),
+  );
+  const opening = motion.retargetGlassMotion(true, null, 0);
+  const closing = motion.retargetGlassMotion(false, opening, 0.12);
+  const returning = motion.retargetGlassMotion(true, closing, 0.3);
+  const output = morphGlass(
+    { x: 20, y: 650, width: 48, height: 48, radius: 24 },
+    { x: 18, y: 312, width: 260, height: 330, radius: 28 },
+    motion.sampleGlassMotion(returning, 1),
+  );
+  expect(output.absorbed).toBe(true);
+  expect(output.projection.opacity).toBe(1);
+  expect(output.projection.sourceOpacity).toBe(0);
 });

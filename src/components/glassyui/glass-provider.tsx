@@ -63,6 +63,27 @@ export function usePreferences() {
   return preferences;
 }
 
+/** Preview a palette without changing the account, system theme or capture policy. */
+export function GlassPreview({
+  children,
+  theme,
+  reduceMotion,
+  reduceTransparency,
+}: Preferences & { children: ReactNode }) {
+  const system = usePreferences();
+  return (
+    <PreferencesContext.Provider
+      value={{
+        theme,
+        reduceMotion: system.reduceMotion || reduceMotion,
+        reduceTransparency: system.reduceTransparency || reduceTransparency,
+      }}
+    >
+      {children}
+    </PreferencesContext.Provider>
+  );
+}
+
 export function useGlassTheme() {
   const preferences = usePreferences();
   return { colors: themes[preferences.theme].glass, preferences };

@@ -11,6 +11,8 @@ android {
 }
 
 dependencies {
+  // The renderer participates in RN and Gesture Handler's native hit testing.
+  implementation 'com.facebook.react:react-android'
   androidTestImplementation 'androidx.test:runner:1.7.0'
   androidTestImplementation 'junit:junit:4.13.2'
 }
@@ -32,6 +34,16 @@ abstract class GenerateGlassShader extends DefaultTask {
     def absorption = absorptionSource.get().asFile.getText('UTF-8')
     def optics = template(glass, 'glassShader')
     writeShader('dev.liquidglass.engine.agsl', optics, contours)
+    // Keep the uniform layout identical. These constants let Skia discard
+    // the other layer and six unused contour evaluations at compile time.
+    def pair = optics.replace('const int fieldCapacity = 8;', 'const int fieldCapacity = 2;')
+    writeShader('dev.liquidglass.transfer.agsl',
+      pair.replace('const int fixedLayer = -1;', 'const int fixedLayer = 0;'), contours)
+    writeShader('dev.liquidglass.foreground.agsl',
+      pair.replace('const int fixedLayer = -1;', 'const int fixedLayer = 2;'), contours)
+    writeShader('dev.liquidglass.lens.agsl', optics
+      .replace('const int fieldCapacity = 8;', 'const int fieldCapacity = 1;')
+      .replace('const int fixedLayer = -1;', 'const int fixedLayer = 1;'), contours)
     writeShader('dev.liquidglass.translucent.agsl', optics
       .replace('const bool translucent = false;', 'const bool translucent = true;')
       .replace('uniform shader backdrop;', 'half4 transparentInput(float2 p) { return half4(0.0); }')

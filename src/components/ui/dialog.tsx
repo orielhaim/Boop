@@ -31,10 +31,15 @@ import Animated, {
   withSpring,
   withTiming,
 } from "react-native-reanimated";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { StyleSheet } from "react-native-unistyles";
 import { scheduleOnRN } from "react-native-worklets";
 import { GlassSurface } from "@/components/glassyui/glass-surface";
+import {
+  createDropdownHost,
+  DropdownHostContext,
+} from "@/components/glassyui/dropdown/host";
 import {
   GlassBackdropProvider,
   GlassBackdropTarget,
@@ -116,6 +121,7 @@ export function DialogBoundary({
   const parent = useContext(DialogAccessContext);
   const guard = access ?? parent;
   const allowed = useSyncExternalStore(guard.subscribe, guard.read);
+  const dropdowns = useMemo(() => createDropdownHost(), []);
   const context = useMemo(() => {
     const windowOwner = createDialogOwner(() => true);
     const queue = createDialogQueue(
@@ -128,25 +134,36 @@ export function DialogBoundary({
   useLayoutEffect(() => {
     context.windowOwner.activate();
     const stop = guard.subscribe(() => {
-      if (!guard.read()) queue.revoke();
+      if (!guard.read()) {
+        dropdowns.revoke();
+        queue.revoke();
+      }
     });
-    onBack?.(queue.dismiss);
+    onBack?.(() => queue.dismiss() || dropdowns.back());
     return () => {
       stop();
       onBack?.(() => false);
       context.windowOwner.revoke();
       queue.revoke();
     };
-  }, [context, guard, onBack, queue]);
+  }, [context, dropdowns, guard, onBack, queue]);
 
   return (
     <DialogAccessContext.Provider value={guard}>
       <DialogQueueContext.Provider value={context}>
-        <GlassBackdropProvider>
-          <DialogLayer queue={queue} modal={modal} allowed={allowed}>
-            {children}
-          </DialogLayer>
-        </GlassBackdropProvider>
+        <DropdownHostContext.Provider value={dropdowns}>
+          <GlassBackdropProvider active={allowed}>
+            <DialogLayer
+              stage={dropdowns.stage}
+              queue={queue}
+              modal={modal}
+              allowed={allowed}
+              dropdowns={dropdowns}
+            >
+              {children}
+            </DialogLayer>
+          </GlassBackdropProvider>
+        </DropdownHostContext.Provider>
       </DialogQueueContext.Provider>
     </DialogAccessContext.Provider>
   );
@@ -169,21 +186,27 @@ export function DialogModal({
         if (!back.current()) onRequestClose?.(event);
       }}
     >
-      <SafeAreaProvider>
-        <DialogBoundary modal onBack={setBack}>
-          {children}
-        </DialogBoundary>
-      </SafeAreaProvider>
+      <GestureHandlerRootView style={styles.root}>
+        <SafeAreaProvider>
+          <DialogBoundary modal onBack={setBack}>
+            {children}
+          </DialogBoundary>
+        </SafeAreaProvider>
+      </GestureHandlerRootView>
     </Modal>
   );
 }
 
 function DialogLayer({
+  stage,
+  dropdowns,
   children,
   queue,
   modal,
   allowed,
 }: {
+  stage: ReturnType<typeof createDropdownHost>["stage"];
+  dropdowns: ReturnType<typeof createDropdownHost>;
   children: ReactNode;
   queue: DialogQueue;
   modal: boolean;
@@ -192,18 +215,27 @@ function DialogLayer({
   const snapshot = useSyncExternalStore(queue.subscribe, queue.read);
   const shown = allowed && snapshot;
   const visible = Boolean(shown);
+  const menu = useSyncExternalStore(dropdowns.subscribe, dropdowns.read);
+  const blocked = visible || !allowed;
+  // Android Gesture Handler can traverse past a transparent Pressable.
+  // Keep the captured subtree mounted and prevent new hits behind the menu.
+  const covered = visible || menu?.open;
 
   useLayoutEffect(() => {
-    if (!visible || modal) return;
+    if (blocked && menu) dropdowns.revoke();
+  }, [blocked, dropdowns, menu]);
+
+  useLayoutEffect(() => {
+    if ((!visible && !menu) || modal) return;
     const subscription = BackHandler.addEventListener(
       "hardwareBackPress",
-      queue.dismiss,
+      () => queue.dismiss() || dropdowns.back(),
     );
     return () => subscription.remove();
-  }, [modal, queue, visible]);
+  }, [dropdowns, menu, modal, queue, visible]);
 
   return (
-    <View style={styles.root}>
+    <View ref={stage} style={styles.root} collapsable={false}>
       <GlassBackdropTarget
         // Keep the content and Expo's Android target attached across dialogs.
         style={styles.root}
@@ -211,13 +243,16 @@ function DialogLayer({
         <View
           collapsable={false}
           style={styles.root}
-          pointerEvents={visible ? "none" : "auto"}
-          accessibilityElementsHidden={visible}
-          importantForAccessibility={visible ? "no-hide-descendants" : "auto"}
+          pointerEvents={covered ? "none" : "auto"}
+          accessibilityElementsHidden={visible || Boolean(menu)}
+          importantForAccessibility={
+            visible || menu ? "no-hide-descendants" : "auto"
+          }
         >
           {children}
         </View>
       </GlassBackdropTarget>
+      {!blocked && menu?.content}
       {shown && (
         <DialogCard key={shown.dialog.id} snapshot={shown} queue={queue} />
       )}

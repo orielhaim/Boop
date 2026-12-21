@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   dockPhysicalOrder,
   dockLensIntensity,
+  dockSelectionWeight,
   dockExpansion,
   dockOutgoingSection,
   dockSectionsCanMerge,
@@ -14,14 +15,32 @@ import {
   resolveDockWidth,
 } from "../src/components/navigation/dock-geometry";
 
-test("the lens fades into its spring target without waiting for navigation", () => {
-  expect(dockLensIntensity(1.5, 2, 0)).toEqual({ surface: 1, content: 0.98 });
-  expect(dockLensIntensity(1.875, 2, 0)).toEqual({
-    surface: 0.25,
-    content: 0.25,
-  });
-  expect(dockLensIntensity(2, 2, 0)).toEqual({ surface: 0, content: 0 });
+test("a tap starts without a flash and a held drag keeps full rim refraction", () => {
+  for (const source of [0, 1, 2])
+    for (let step = 0; step <= 200; ++step)
+      expect(dockLensIntensity(step / 100, source, 0)).toEqual({
+        surface: 0,
+        content: 0,
+      });
+  expect(dockLensIntensity(1.5, 2, 1)).toEqual({ surface: 1, content: 0.98 });
+  expect(dockLensIntensity(1, 0, 1)).toEqual({ surface: 1, content: 1 });
   expect(dockLensIntensity(2, 2, 0.5)).toEqual({ surface: 0.5, content: 0.28 });
+  expect(dockLensIntensity(2, 0, -0.01)).toEqual({ surface: 0, content: 0 });
+});
+
+test("tapping an outer slot never selects the crossed tab, dragging previews it continuously", () => {
+  for (const destination of [0, 2]) {
+    expect(dockSelectionWeight(1, destination)).toBe(0);
+    expect(dockSelectionWeight(destination, destination)).toBe(1);
+    expect(dockSelectionWeight(1, destination, 1)).toBe(1);
+    for (let step = 0; step <= 200; step++) {
+      const x = step / 100;
+      const weights = [0, 1, 2].map((i) =>
+        dockSelectionWeight(i, destination, x),
+      );
+      expect(weights[0] + weights[1] + weights[2]).toBeCloseTo(1, 8);
+    }
+  }
 });
 
 test("the profile expands in the same 62 point row and the gap stays constant", () => {
@@ -33,7 +52,6 @@ test("the profile expands in the same 62 point row and the gap stays constant", 
     const { nav, profile } = resolveDockFrame(
       360,
       { social: 0, profile: focus },
-      0,
       false,
     );
     expect(nav).toEqual({
@@ -57,7 +75,6 @@ test("right-to-left mirrors both segments without moving the row vertically", ()
   const { nav, profile } = resolveDockFrame(
     360,
     dockExpansion("profile"),
-    0,
     true,
   );
   expect(nav.x).toBe(298);
@@ -70,7 +87,6 @@ test("Social occupies an independent capsule before or after the primary section
   const after = resolveDockFrame(
     360,
     dockExpansion("primary"),
-    0,
     false,
     true,
     "after",
@@ -88,7 +104,6 @@ test("Social occupies an independent capsule before or after the primary section
   const before = resolveDockFrame(
     360,
     dockExpansion("primary"),
-    0,
     false,
     true,
     "before",
@@ -100,7 +115,6 @@ test("Social occupies an independent capsule before or after the primary section
   const mirrored = resolveDockFrame(
     360,
     dockExpansion("primary"),
-    0,
     true,
     true,
     "after",
@@ -114,7 +128,6 @@ test("Social remains independent while the profile capsule expands", () => {
   const { nav, social, profile } = resolveDockFrame(
     360,
     dockExpansion("profile"),
-    0,
     false,
     true,
     "after",
@@ -129,7 +142,6 @@ test("selected Social expands while the primary and profile capsules collapse", 
   const { nav, social, profile, socialFocus } = resolveDockFrame(
     360,
     dockExpansion("social"),
-    0,
     false,
     true,
     "after",
@@ -142,26 +154,22 @@ test("selected Social expands while the primary and profile capsules collapse", 
 
 test("the primary capsule stays anchored as middle Social hands off to Profile", () => {
   for (const rtl of [false, true]) {
-    for (const minimized of [0, 1]) {
-      for (const focus of [0, 0.15, 0.35, 0.5, 0.8, 1]) {
-        const { nav } = resolveDockFrame(
-          360,
-          interpolateDockExpansion(dockExpansion("social"), "profile", focus),
-          minimized,
-          rtl,
-          true,
-          "after",
-        );
-        expect(nav.x).toBeCloseTo(rtl ? 298 : 0);
-        expect(nav.width).toBeCloseTo(62);
-      }
+    for (const focus of [0, 0.15, 0.35, 0.5, 0.8, 1]) {
+      const { nav } = resolveDockFrame(
+        360,
+        interpolateDockExpansion(dockExpansion("social"), "profile", focus),
+        rtl,
+        true,
+        "after",
+      );
+      expect(nav.x).toBeCloseTo(rtl ? 298 : 0);
+      expect(nav.width).toBeCloseTo(62);
     }
   }
 
   const { nav, social, profile, socialFocus } = resolveDockFrame(
     360,
     dockExpansion("profile"),
-    0,
     false,
     true,
     "after",
@@ -182,13 +190,7 @@ test("interrupted handoffs resume from the current frame without squeezing the g
   expect(interrupted).toEqual(origin);
   for (const progress of [0, 0.25, 0.5, 0.75, 1]) {
     const next = interpolateDockExpansion(origin, "primary", progress);
-    const { nav, social, profile } = resolveDockFrame(
-      360,
-      next,
-      0,
-      false,
-      true,
-    );
+    const { nav, social, profile } = resolveDockFrame(360, next, false, true);
     if (!social) throw new Error("Social section is missing");
     expect(social.x - (nav.x + nav.width)).toBeCloseTo(10);
     expect(profile.x - (social.x + social.width)).toBeCloseTo(10);
@@ -222,7 +224,6 @@ test("Social expansion mirrors in RTL and supports placement before the primary"
   const before = resolveDockFrame(
     360,
     dockExpansion("social"),
-    0,
     false,
     true,
     "before",
@@ -232,7 +233,6 @@ test("Social expansion mirrors in RTL and supports placement before the primary"
   const rtl = resolveDockFrame(
     360,
     dockExpansion("social"),
-    0,
     true,
     true,
     "after",
@@ -265,23 +265,13 @@ test("a 320 point phone preserves 48 point primary targets with three sections",
 });
 
 test("primary tab highlights keep their icon centers at both strip edges", () => {
-  const nav = { x: 0, y: 0, width: 216, height: 62, radius: 31 };
   const itemWidth = 208 / 3;
   for (const rtl of [false, true]) {
-    const strip = resolveDockStripFrame(nav, 208, 1, rtl, 4);
+    const nav = resolveDockFrame(360, dockExpansion("primary"), rtl, true).nav;
+    const strip = resolveDockStripFrame(nav);
     for (const index of [0, 1, 2]) {
       const center = strip.x + (index + 0.5) * itemWidth;
-      const thumb = resolveDockThumbFrame(
-        nav,
-        strip.x,
-        itemWidth,
-        index,
-        1,
-        13,
-        4,
-        54,
-        1,
-      );
+      const thumb = resolveDockThumbFrame(nav, 3, index, 0, 13, 54, 1);
       expect(thumb.x + thumb.width / 2).toBeCloseTo(center);
       expect(thumb.x).toBeGreaterThanOrEqual(nav.x + 4);
       expect(thumb.x + thumb.width).toBeLessThanOrEqual(nav.x + nav.width - 4);
@@ -290,15 +280,38 @@ test("primary tab highlights keep their icon centers at both strip edges", () =>
   }
 });
 
-test("RTL strip scaling keeps its outside inset fixed", () => {
-  const strip = resolveDockStripFrame(
-    { x: 40, width: 216 },
-    208,
-    0.55,
-    true,
-    4,
-  );
-  expect(strip.x + strip.width).toBeCloseTo(252);
+test("closing a section narrows the selected cell without scaling it vertically", () => {
+  for (const rtl of [false, true]) {
+    for (const to of ["profile", "social"] as const) {
+      for (const placement of ["before", "after"] as const) {
+        for (let step = 0; step <= 100; step++) {
+          const { nav } = resolveDockFrame(
+            360,
+            interpolateDockExpansion(dockExpansion("primary"), to, step / 100),
+            rtl,
+            true,
+            placement,
+          );
+          const p = step / 100;
+          const strip = resolveDockStripFrame(nav, p);
+          for (const index of [0, 1, 2]) {
+            const thumb = resolveDockThumbFrame(nav, 3, index, p, 0, 54, 0);
+            expect(thumb.height).toBe(54);
+            expect(thumb.y).toBe(4);
+            expect(thumb.radius).toBeCloseTo(27);
+            expect(thumb.width).toBeCloseTo((208 / 3) * (1 - p) + 54 * p);
+            expect(thumb.x + thumb.width / 2).toBeCloseTo(
+              strip.x + ((index + 0.5) * strip.width) / 3,
+            );
+            if (p < 1)
+              expect(
+                resolveDockPrimaryIndex(thumb.x + thumb.width / 2, 0, strip, 3),
+              ).toBe(index);
+          }
+        }
+      }
+    }
+  }
 });
 
 test("primary selection follows its stable name after reorder and falls back when disabled", () => {
@@ -308,27 +321,43 @@ test("primary selection follows its stable name after reorder and falls back whe
   expect(resolvePrimaryDockItem("chats", withoutChats)).toBe("people");
 });
 
-test("scroll minimization keeps all glass sections at the same height", () => {
-  for (const scroll of [0, 0.25, 0.5, 1]) {
-    const { nav, profile, social } = resolveDockFrame(
-      360,
-      dockExpansion("social"),
-      scroll,
-      true,
-      true,
-      "before",
-    );
-    for (const section of [nav, profile, social]) {
-      expect(section?.height).toBe(62);
-      expect(section?.y).toBe(0);
+test("only an expanding section can take width from the primary strip", () => {
+  for (const width of [310, 360, 480, 560])
+    for (const rtl of [false, true]) {
+      for (const socialEnabled of [true, false])
+        for (const placement of ["before", "after"] as const) {
+          for (const progress of [0, 0.25, 0.5, 0.75, 1]) {
+            const expansion = interpolateDockExpansion(
+              dockExpansion("primary"),
+              "profile",
+              progress,
+            );
+            const frame = resolveDockFrame(
+              width,
+              expansion,
+              rtl,
+              socialEnabled,
+              placement,
+            );
+            const ordered = [
+              frame.nav,
+              frame.profile,
+              ...(frame.social ? [frame.social] : []),
+            ].sort((a, b) => a.x - b.x);
+            expect(ordered[0].x).toBeCloseTo(0);
+            const last = ordered[ordered.length - 1];
+            expect(last.x + last.width).toBeCloseTo(width);
+            if (progress === 0)
+              expect(frame.nav.width).toBe(width - (socialEnabled ? 144 : 72));
+            for (const [index, section] of ordered.entries()) {
+              expect(section.height).toBe(62);
+              expect(section.y).toBe(0);
+              if (index > 0)
+                expect(
+                  section.x - ordered[index - 1].x - ordered[index - 1].width,
+                ).toBeCloseTo(10);
+            }
+          }
+        }
     }
-  }
-  const scrolled = resolveDockFrame(360, dockExpansion("primary"), 1, false);
-  expect(scrolled.nav.width).toBeLessThan(
-    resolveDockFrame(360, dockExpansion("primary"), 0, false).nav.width,
-  );
-  const opened = resolveDockFrame(360, dockExpansion("profile"), 1, false);
-  expect(opened).toEqual(
-    resolveDockFrame(360, dockExpansion("profile"), 0, false),
-  );
 });

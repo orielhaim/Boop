@@ -1,12 +1,13 @@
 import { Image } from "expo-image";
 import type { ComponentProps } from "react";
 import { Easing } from "react-native-reanimated";
+import { themes } from "@/theme/tokens";
 
 export const openingMarkSize = 144;
 export const openingPalette = {
   light: {
-    base: "#EDF3FF",
-    low: "#F8FAFF",
+    base: themes.light.colors.background,
+    low: "#F8F9FB",
     ink: "#151C43",
     haze: "#C1CCFF",
     edge: "#7579E6",
@@ -15,8 +16,8 @@ export const openingPalette = {
     glint: "#FFFFFF",
   },
   dark: {
-    base: "#121828",
-    low: "#111626",
+    base: themes.dark.colors.background,
+    low: "#101216",
     ink: "#F2F4FF",
     haze: "#333A7C",
     edge: "#5E65D9",

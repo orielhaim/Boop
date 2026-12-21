@@ -4,6 +4,7 @@ import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { GlassAvatar } from "@/components/glassyui/glass-avatar";
 import { GlassEngineLab } from "@/components/glassyui/glass-engine-lab";
+import { GlassDropdownLab } from "@/components/glassyui/glass-dropdown-lab";
 import {
   ListGroup,
   ListRow,
@@ -41,6 +42,7 @@ export default function DesignLabEntry() {
 function DesignLab({ close }: { close: () => void }) {
   const { t, i18n } = useTranslation(["settings", "common"]);
   const [rtl, setRtl] = useState(i18n.dir() === "rtl");
+  const [menus, setMenus] = useState(false);
   return (
     <DialogModal onRequestClose={close} animationType="none">
       <Screen compact topInset>
@@ -60,6 +62,12 @@ function DesignLab({ close }: { close: () => void }) {
             />
           </ListGroup>
           <Section>{t("settings:designLabGlass")}</Section>
+          <Action onPress={() => setMenus(true)}>
+            {t("settings:dropdownLab.title")}
+          </Action>
+          {menus && (
+            <GlassDropdownLab close={() => setMenus(false)} initialRtl={rtl} />
+          )}
           <GlassEngineLab />
           <InteractionDemo rtl={rtl} />
           <CountBadgeDemo />

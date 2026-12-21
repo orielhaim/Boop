@@ -26,7 +26,6 @@ import {
   GlassSegmentedControl,
   GlassSegmentedControlItem,
 } from "@/components/glassyui/glass-segmented-control";
-import { useMinimizeOnScroll } from "@/components/navigation/dock-motion";
 import { ActionMenu } from "@/components/ui/action-menu";
 import {
   Icon,
@@ -53,7 +52,7 @@ import type {
 } from "@/core/social/wire";
 import { PrivateThreadReply, type PagePrivateReplies } from "./private-reply";
 import { threadRows, type ThreadLink } from "@/core/social/projection";
-import { space, useTheme } from "@/theme";
+import { space } from "@/theme";
 import { useDiscoveryShelf } from "./discovery";
 import { useSocialPersonalizationDwell } from "./use-personalization-dwell";
 import { SocialEmptyState } from "./empty-state";
@@ -400,9 +399,7 @@ export function SocialFeed({
     ({ url, read }) => read && (feed?.kind !== "relay" || feed.url === url),
   );
   const { t } = useTranslation("social");
-  const { reduceMotion } = useTheme();
   const nav = useSocialNavigation();
-  const dockScroll = useMinimizeOnScroll();
   const dockClearance = useTabBarClearance();
   const list = useRef<LegendListRef>(null);
   const { height: viewportHeight } = useWindowDimensions();
@@ -723,7 +720,6 @@ export function SocialFeed({
     },
   });
   const onScroll = useComposedEventHandler([
-    tab && !reduceMotion ? dockScroll : null,
     onAnimatedScroll ?? null,
     delayedPending ? pendingScroll : null,
     pagingScroll,

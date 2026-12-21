@@ -1,4 +1,10 @@
-import { requireNativeView, requireOptionalNativeModule } from "expo";
+import {
+  installOnUIRuntime,
+  requireNativeView,
+  requireOptionalNativeModule,
+  useReleasingSharedObject,
+  type SharedObject,
+} from "expo";
 import {
   GlassContainer as SystemContainer,
   GlassView,
@@ -25,38 +31,142 @@ import {
   type ViewProps,
 } from "react-native";
 import Animated, {
+  useAnimatedReaction,
   useAnimatedProps,
   useAnimatedStyle,
   useDerivedValue,
   type SharedValue,
 } from "react-native-reanimated";
+import { getUIRuntimeHolder, isUIRuntime } from "react-native-worklets";
 import {
   MAX_GLASS_SHAPES,
+  packGlassEffects,
   packScene,
   packSceneOptics,
   shapeCorners,
   type GlassScene,
 } from "./geometry";
+import { packProjection, type GlassProjection } from "./morph";
 import { resolveGlassMaterial, type GlassMaterialInput } from "./material";
 
 const moduleName = "LiquidGlassEngine";
 interface OpticsProps extends ViewProps {
+  frameChannel?: number;
   sourceId?: string;
   captureEnabled?: boolean;
   coatingProgress?: number;
   refractContent?: boolean;
+  clipContent?: boolean;
+  effects?: number[];
+  projectionSource?: string;
+  projectContent?: boolean;
+  projection?: number[];
   backdropBlurRadius?: number;
   opaqueColor?: number;
   geometry?: number[];
   optics?: number[];
 }
 
+type FrameWriter = {
+  write(
+    geometry: number[],
+    optics: number[],
+    effects: number[],
+    projection: number[],
+    blur: number,
+    coating: number,
+  ): void;
+};
+type ChannelClass = new () => InstanceType<SharedObject> & {
+  __expo_shared_object_id__: number;
+};
+let channelClass: ChannelClass | null | undefined;
+function getChannelClass() {
+  if (channelClass !== undefined) return channelClass;
+  const native = requireOptionalNativeModule<{
+    GlassFrameChannel?: ChannelClass;
+  }>(moduleName);
+  if (!native?.GlassFrameChannel) return null;
+  try {
+    installOnUIRuntime(getUIRuntimeHolder());
+    channelClass = native.GlassFrameChannel;
+  } catch {
+    channelClass = null;
+  }
+  return channelClass;
+}
+
+// Expo SDK 58 installs SharedObject proxies in the worklet runtime. Resolve
+// once per mounted renderer. A stock animated-props path remains available
+// to hosts that built Expo Modules without the optional worklet integration.
+function resolveFrameWriter(id: number): FrameWriter | null {
+  "worklet";
+  if (!id || !isUIRuntime()) return null;
+  const runtime = globalThis as unknown as {
+    expo?: {
+      SharedObject?: { __resolveInWorklet?: (key: number) => FrameWriter };
+    };
+  };
+  try {
+    const writer = runtime.expo?.SharedObject?.__resolveInWorklet?.(id);
+    return writer?.write ? writer : null;
+  } catch {
+    return null;
+  }
+}
+
+type FrameProps = {
+  geometry: number[];
+  optics: number[];
+  effects: number[];
+  projection?: number[];
+  coatingProgress: number;
+  backdropBlurRadius: number;
+};
+
+function ProjectingView({
+  Renderer,
+  Channel,
+  samples,
+  ...props
+}: OpticsProps & {
+  Renderer: ReturnType<typeof registerAndroidViews>["OpticsView"];
+  Channel: ChannelClass;
+  samples: Pick<SharedValue<FrameProps>, "get">;
+}) {
+  const channel = useReleasingSharedObject(() => new Channel(), [Channel]);
+  const id = channel.__expo_shared_object_id__;
+  const writer = useDerivedValue(() => resolveFrameWriter(id));
+  const fallback = useAnimatedProps(() => (writer.get() ? {} : samples.get()));
+  useAnimatedReaction(
+    () => (writer.get() ? samples.get() : null),
+    (frame) => {
+      if (!frame?.projection) return;
+      writer
+        .get()
+        ?.write(
+          frame.geometry,
+          frame.optics,
+          frame.effects,
+          frame.projection,
+          frame.backdropBlurRadius,
+          frame.coatingProgress,
+        );
+    },
+  );
+  return <Renderer {...props} frameChannel={id} animatedProps={fallback} />;
+}
+
 function registerAndroidViews() {
   return {
-    BackdropView: requireNativeView<ViewProps & { sourceId?: string }>(
-      moduleName,
-      "GlassBackdropView",
-    ),
+    BackdropView: requireNativeView<
+      ViewProps & {
+        sourceId?: string;
+        projectable?: boolean;
+        trackPosition?: boolean;
+        onAnchorChange?: (event: { nativeEvent: { visible: boolean } }) => void;
+      }
+    >(moduleName, "GlassBackdropView"),
     OpticsView: Animated.createAnimatedComponent(
       requireNativeView<OpticsProps>(moduleName, "GlassOpticsView"),
     ),
@@ -184,6 +294,33 @@ export function GlassBackdrop({
   );
 }
 
+/** Lend just this subtree to a projection in the same window. No recording at rest. */
+export function GlassAnchor({
+  sourceId,
+  tracking = false,
+  onPositionChange,
+  ...props
+}: ViewProps & {
+  sourceId: string;
+  tracking?: boolean;
+  onPositionChange?: (visible: boolean) => void;
+}) {
+  const Anchor = getAndroidViews()?.BackdropView;
+  const active = useGlassSceneEnabled(true);
+  if (!Anchor) return <View {...props} />;
+  return (
+    <Anchor
+      {...props}
+      sourceId={active ? sourceId : undefined}
+      projectable={active}
+      trackPosition={tracking}
+      onAnchorChange={
+        tracking ? (e) => onPositionChange?.(e.nativeEvent.visible) : undefined
+      }
+    />
+  );
+}
+
 export interface GlassRendererProps extends Pick<
   ViewProps,
   "style" | "testID"
@@ -203,6 +340,13 @@ export interface GlassRendererProps extends Pick<
   systemStyle?: "clear" | "regular";
   systemTint?: string;
   systemSpacing?: number;
+  /** Children are laid out in destination coordinates and projected through the first shape. */
+  projection?: {
+    /** Lend source artwork only when the new surface replaces that control. */
+    sourceId?: string;
+    frame: Readonly<Pick<SharedValue<GlassProjection>, "get">>;
+    children: ReactNode;
+  };
 }
 
 export type GlassRenderingMode = "optical" | "translucent";
@@ -213,6 +357,7 @@ export interface GlassContentLensProps extends ViewProps {
   /** Color behind the content, used to composite the separated color channels. */
   matteColor?: string;
   enabled?: boolean;
+  clipToScene?: boolean;
 }
 
 /** Refract the live pixels of a view subtree in place. Coordinates are local to this view. */
@@ -221,6 +366,7 @@ export function GlassContentLens({
   material = "lens",
   matteColor = "#ffffff",
   enabled = true,
+  clipToScene = false,
   ...props
 }: GlassContentLensProps) {
   const OpticsView = getAndroidViews()?.OpticsView;
@@ -232,6 +378,8 @@ export function GlassContentLens({
     return {
       geometry: packScene(frame),
       optics: packSceneOptics(frame, resolved),
+      effects: packGlassEffects(frame),
+      backdropBlurRadius: frame.foregroundBlurRadius ?? 0,
     };
   });
   if (!OpticsView) return <View {...props} />;
@@ -240,6 +388,7 @@ export function GlassContentLens({
       {...props}
       captureEnabled={active}
       refractContent
+      clipContent={clipToScene}
       opaqueColor={typeof color === "number" ? color : undefined}
       animatedProps={animatedProps}
     />
@@ -258,38 +407,73 @@ export function GlassRenderer({
   systemStyle = "regular",
   systemTint,
   systemSpacing,
+  projection,
   ...viewProps
 }: GlassRendererProps) {
   const OpticsView = getAndroidViews()?.OpticsView;
   const source = useContext(BackdropContext);
   const active = enabled && (source?.active ?? true);
   const material = useMemo(() => resolveGlassMaterial(input), [input]);
-  const animatedProps = useAnimatedProps(() => {
+  const projectionFrame = projection?.frame;
+  const canProject = !!(
+    projection &&
+    active &&
+    OpticsView &&
+    source &&
+    mode === "optical"
+  );
+  const Channel = canProject ? getChannelClass() : null;
+  const direct = !!Channel;
+  const samples = useDerivedValue<FrameProps>(() => {
     const frame = scene.get();
     return {
       coatingProgress:
         mode === "translucent" ? 1 : (frame.coatingProgress ?? 0),
       geometry: packScene(frame),
       optics: packSceneOptics(frame, material),
+      effects: packGlassEffects(frame),
+      backdropBlurRadius:
+        mode === "optical"
+          ? (frame.backdropBlurRadius ?? backdropBlurRadius ?? 0)
+          : 0,
+      ...(canProject && projectionFrame
+        ? { projection: packProjection(projectionFrame.get()) }
+        : {}),
     };
   });
+  const animatedProps = useAnimatedProps(() => (direct ? {} : samples.get()));
   const fallback = {
     ...viewProps,
     pointerEvents: "none",
     accessible: false,
     importantForAccessibility: "no-hide-descendants",
   } as const;
-  if (OpticsView && (source || mode === "translucent")) {
+  if (
+    OpticsView &&
+    (source || mode === "translucent") &&
+    (!projection || canProject)
+  ) {
     const color = processColor(opaqueColor);
-    return (
-      <OpticsView
-        {...fallback}
-        sourceId={mode === "optical" ? source?.id : undefined}
-        captureEnabled={active}
-        backdropBlurRadius={mode === "optical" ? backdropBlurRadius : 0}
-        opaqueColor={typeof color === "number" ? color : undefined}
-        animatedProps={animatedProps}
+    const props: OpticsProps = {
+      ...fallback,
+      sourceId: mode === "optical" ? source?.id : undefined,
+      projectContent: !!projection,
+      projectionSource: projection?.sourceId,
+      pointerEvents: projection ? "box-none" : "none",
+      importantForAccessibility: projection ? "auto" : "no-hide-descendants",
+      captureEnabled: active,
+      opaqueColor: typeof color === "number" ? color : undefined,
+      children: projection?.children,
+    };
+    return Channel ? (
+      <ProjectingView
+        {...props}
+        Renderer={OpticsView}
+        Channel={Channel}
+        samples={samples}
       />
+    ) : (
+      <OpticsView {...props} animatedProps={animatedProps} />
     );
   }
 
@@ -309,12 +493,80 @@ export function GlassRenderer({
       />
     ),
   );
-  return native && shapeCount > 1 ? (
-    <SystemContainer {...fallback} spacing={systemSpacing}>
-      {shapes}
-    </SystemContainer>
-  ) : (
-    <View {...fallback}>{shapes}</View>
+  const background =
+    native && shapeCount > 1 ? (
+      <SystemContainer {...fallback} spacing={systemSpacing}>
+        {shapes}
+      </SystemContainer>
+    ) : (
+      <View {...fallback}>{shapes}</View>
+    );
+  if (!projection) return background;
+  return (
+    <>
+      {background}
+      <ProjectedContent
+        scene={scene}
+        frame={projection.frame}
+        style={viewProps.style}
+      >
+        {projection.children}
+      </ProjectedContent>
+    </>
+  );
+}
+
+function ProjectedContent({
+  scene,
+  frame,
+  style,
+  children,
+}: {
+  scene: GlassRendererProps["scene"];
+  frame: NonNullable<GlassRendererProps["projection"]>["frame"];
+  style: ViewProps["style"];
+  children: ReactNode;
+}) {
+  const pose = useAnimatedStyle(() => {
+    const body = scene.get().shapes[0];
+    if (!body) return { opacity: 0 };
+    const { destination, opacity, zoom } = frame.get();
+    const sx = body.width / Math.max(1, destination.width);
+    const sy = body.height / Math.max(1, destination.height);
+    return {
+      opacity,
+      left: body.x,
+      top: body.y,
+      width: body.width,
+      height: body.height,
+      borderRadius: shapeCorners(body)[0],
+      transform: [{ scale: 1 + (zoom - 1) * Math.min(sx, sy) * 0.08 }],
+    };
+  });
+  const layout = useAnimatedStyle(() => {
+    const body = scene.get().shapes[0];
+    if (!body) return { opacity: 0 };
+    const { destination: d, zoom } = frame.get();
+    const sx = (body.width * zoom) / Math.max(1, d.width);
+    const sy = (body.height * zoom) / Math.max(1, d.height);
+    return {
+      opacity: 1,
+      transform: [
+        { translateX: body.width / 2 - (d.x + d.width / 2) * sx },
+        { translateY: body.height / 2 - (d.y + d.height / 2) * sy },
+        { scaleX: sx },
+        { scaleY: sy },
+      ],
+    };
+  });
+  return (
+    <View style={style} pointerEvents="box-none">
+      <Animated.View pointerEvents="box-none" style={[styles.shape, pose]}>
+        <Animated.View pointerEvents="box-none" style={[styles.plane, layout]}>
+          {children}
+        </Animated.View>
+      </Animated.View>
+    </View>
   );
 }
 
@@ -434,4 +686,9 @@ export function GlassSurface({
 
 const styles = StyleSheet.create({
   shape: { position: "absolute", overflow: "hidden" },
+  plane: {
+    ...StyleSheet.absoluteFill,
+    transformOrigin: "top left",
+    overflow: "visible",
+  },
 });

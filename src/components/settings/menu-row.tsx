@@ -1,4 +1,4 @@
-import type { ComponentProps } from "react";
+import { useRef, type ComponentProps, type ComponentRef } from "react";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { ActionMenu } from "@/components/ui/action-menu";
@@ -26,6 +26,7 @@ export function SettingsMenuRow<Value extends string | number>({
   menuLabel?: string;
 }) {
   const { colors } = useTheme();
+  const accessory = useRef<ComponentRef<typeof View>>(null);
   const label = options.find((option) => option.value === value)?.label;
   const row = (
     <ListRow
@@ -35,7 +36,7 @@ export function SettingsMenuRow<Value extends string | number>({
       icon={icon}
       disabled={disabled}
       trailing={
-        <View style={styles.trigger}>
+        <View ref={accessory} collapsable={false} style={styles.trigger}>
           <Ink kind="control" style={styles.label}>
             {label}
           </Ink>
@@ -47,6 +48,7 @@ export function SettingsMenuRow<Value extends string | number>({
   if (disabled) return row;
   return (
     <ActionMenu
+      anchorRef={accessory}
       label={detail ? `${menuLabel}, ${detail}` : menuLabel}
       value={label}
       actions={options.map((option) => ({

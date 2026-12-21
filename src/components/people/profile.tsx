@@ -418,7 +418,6 @@ function ProfileContent({
       menu.push({
         id: "settings",
         icon: "settings",
-        image: "gearshape",
         title: t("navigation:settings"),
         run: () => router.push("/settings"),
       });
@@ -427,7 +426,6 @@ function ProfileContent({
       menu.push({
         id: "loadImages",
         icon: "download",
-        image: "arrow.down.circle",
         title: t("messenger:loadImages"),
         run: () => avatars.requestProfileImages(publicKey),
       });
@@ -437,7 +435,6 @@ function ProfileContent({
         menu.push({
           id: "nickname",
           icon: "edit",
-          image: "pencil",
           title: t("contacts:changeNickname"),
           run: openContactEditor,
         });
@@ -446,7 +443,6 @@ function ProfileContent({
         menu.push({
           id: "changePhoto",
           icon: "photo",
-          image: "camera",
           title: t("settings:photoChange"),
           run: () => setPicking(true),
         });
@@ -454,7 +450,6 @@ function ProfileContent({
           menu.push({
             id: "removePhoto",
             icon: "trash",
-            image: "trash",
             title: t("settings:photoRemove"),
             run: () => write(() => avatars.saveOverride(publicKey, null)),
           });
@@ -465,7 +460,6 @@ function ProfileContent({
       menu.push({
         id: "block",
         icon: block.blocked ? "check" : "warning",
-        image: block.blocked ? "checkmark.shield" : "hand.raised",
         title: block.label,
         attributes: { destructive: !block.blocked },
         run: block.onPress,
@@ -484,7 +478,6 @@ function ProfileContent({
       menu.push({
         id: "removeContact",
         icon: "trash",
-        image: "person.crop.circle.badge.minus",
         title: t("messenger:removePerson"),
         attributes: { destructive: true },
         run: () => confirmRemoval(publicKey, name),

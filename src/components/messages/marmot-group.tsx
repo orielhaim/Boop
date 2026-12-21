@@ -37,7 +37,7 @@ import { GlassInput } from "@/components/glassyui/glass-input";
 import { GlassAvatar } from "@/components/glassyui/glass-avatar";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
 import { LoadingStatus } from "@/components/ui/loading-status";
-import { ActionMenu } from "@/components/ui/action-menu";
+import { ActionMenu, type MenuAction } from "@/components/ui/action-menu";
 import { SaveButton } from "@/components/ui/save-button";
 import {
   ChatProfileBackButton,
@@ -53,7 +53,6 @@ import {
   Screen,
   tapFeedback,
 } from "@/components/ui/kit";
-import type { MenuAction } from "@expo/ui/community/menu";
 
 import { toNpub } from "@/core/identity/keys";
 import { blossomServer } from "@/core/media/blossom";

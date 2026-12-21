@@ -17,8 +17,8 @@ $source = [IO.File]::ReadAllText($sourcePath)
 $diagnosticSource = $source
 switch ($Variant) {
   'OptimizedOptical' {
-    $from = 'mode={overSocial && Platform.OS === "android" ? "translucent" : "optical"}'
-    $to = 'mode="optical"'
+    $from = '...frame,'
+    $to = '...frame, coatingProgress: 0,'
   }
   'WithoutBackdrop' {
     $from = 'enabled={enabled && !preferences.reduceTransparency}'

@@ -2,12 +2,15 @@ package dev.liquidglass.engine
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.graphics.RenderNode
 import android.os.Build
 import android.os.Trace
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import expo.modules.kotlin.AppContext
+import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
@@ -36,6 +39,70 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
     private set
   private var childrenRecording: RenderNode? = null
   private val consumers = LinkedHashSet<GlassOpticsView>()
+  private val onAnchorChange by EventDispatcher()
+  private val visibleRect = Rect()
+  private val location = IntArray(2)
+  private val lastPosition = Rect()
+  private var observed: ViewTreeObserver? = null
+  private var projector: GlassOpticsView? = null
+  var projectable = false
+    set(value) {
+      field = value
+      if (!value) projector?.let { releaseProjection(it) }
+      if (value && isAttachedToWindow) GlassPrograms.Projection.prepare(this)
+    }
+  var trackPosition = false
+    set(value) {
+      field = value
+      observePosition()
+    }
+
+  private val positionCheck = ViewTreeObserver.OnPreDrawListener {
+    val visible = isShown && getGlobalVisibleRect(visibleRect)
+    getLocationInWindow(location)
+    val x = location[0]
+    val y = location[1]
+    val w = if (visible) width else 0
+    val h = if (visible) height else 0
+    if (x != lastPosition.left || y != lastPosition.top || w != lastPosition.width() || h != lastPosition.height()) {
+      lastPosition.set(x, y, x + w, y + h)
+      onAnchorChange(mapOf("visible" to visible))
+    }
+    true
+  }
+
+  private fun observePosition() {
+    val enabled = trackPosition && isAttachedToWindow
+    if (enabled == (observed != null)) return
+    if (enabled) {
+      lastPosition.setEmpty()
+      observed = viewTreeObserver
+      observed?.addOnPreDrawListener(positionCheck)
+    } else stopObserving()
+  }
+
+  private fun stopObserving() {
+    observed?.takeIf { it.isAlive }?.removeOnPreDrawListener(positionCheck)
+    observed = null
+  }
+
+  /** Only an explicit source may lend its live display list to a sibling. */
+  fun project(consumer: GlassOpticsView, needsInk: Boolean): Boolean {
+    if (!projectable || projector != null && projector !== consumer || !allowsGlass(modules)) return false
+    if (projector !== consumer) {
+      projector = consumer
+      invalidate()
+    }
+    if (needsInk) acquire(consumer) else release(consumer)
+    return true
+  }
+
+  fun releaseProjection(consumer: GlassOpticsView) {
+    if (projector !== consumer) return
+    projector = null
+    release(consumer)
+    invalidate()
+  }
 
   fun acquire(consumer: GlassOpticsView) {
     if (consumers.add(consumer) && consumers.size == 1) invalidate()
@@ -72,13 +139,21 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
     register()
+    observePosition()
+    if (projectable) GlassPrograms.Projection.prepare(this)
   }
 
   override fun dispatchDraw(canvas: Canvas) {
     if (Build.VERSION.SDK_INT < 33 || !canvas.isHardwareAccelerated || width <= 0 || height <= 0 ||
-        consumers.isEmpty() || !allowsGlass(modules)) {
+        !allowsGlass(modules)) {
       discardRecording()
       super.dispatchDraw(canvas)
+      return
+    }
+    if (consumers.isEmpty()) {
+      discardRecording()
+      if (projectable) GlassPrograms.Projection.warm(canvas, context)
+      if (projector == null) super.dispatchDraw(canvas)
       return
     }
 
@@ -114,7 +189,7 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
     } finally {
       Trace.endSection()
     }
-    canvas.drawRenderNode(children)
+    if (projector == null) canvas.drawRenderNode(children)
     val save = canvas.save()
     canvas.clipRect(0, 0, 0, 0)
     canvas.drawRenderNode(node)
@@ -125,6 +200,8 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
   }
 
   override fun onDetachedFromWindow() {
+    stopObserving()
+    projector = null
     unregister()
     discardRecording()
     consumers.clear()
@@ -141,11 +218,13 @@ internal class GlassBackdropView(context: Context, private val modules: AppConte
   }
 }
 
-internal fun View.backdropInWindow(id: String): GlassBackdropView? {
+internal fun View.backdropInWindow(id: String, artwork: Boolean = false): GlassBackdropView? {
   val candidates = sources[rootView]?.get(id) ?: return null
   var match: GlassBackdropView? = null
   for (entry in candidates) {
     val candidate = entry.get() ?: continue
+    if (candidate.projectable != artwork) continue
+    if (artwork && (candidate === this || isInside(candidate))) return null
     if (match != null) return null
     match = candidate
   }
@@ -163,10 +242,21 @@ internal fun View.backdropInWindow(id: String): GlassBackdropView? {
   return null
 }
 
+private fun View.isInside(view: View): Boolean {
+  var current = parent
+  while (current is View) {
+    if (current === view) return true
+    current = current.parent
+  }
+  return false
+}
+
 private fun View.closestBackdropAncestor(): GlassBackdropView? {
   var ancestor = parent
   while (ancestor is View) {
-    if (ancestor is GlassBackdropView) return ancestor
+    // Projectable artwork is never a source for an ordinary backdrop read.
+    // A glass control inside it must retain its previous capture scope.
+    if (ancestor is GlassBackdropView && !ancestor.projectable) return ancestor
     ancestor = ancestor.parent
   }
   return null

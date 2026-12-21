@@ -1,6 +1,5 @@
 import { CircularList } from "@/components/ui/molecules/circular-list";
 import Transition from "react-native-screen-transitions";
-import { useMinimizeOnScroll } from "@/components/navigation/dock-motion";
 import {
   router,
   useFocusEffect,
@@ -75,7 +74,6 @@ type SavedContact = ReturnType<typeof useContacts>[number];
 type DirectoryItem = PersonItem | { carousel: true };
 
 export function PeopleDirectory() {
-  const onScroll = useMinimizeOnScroll();
   const dockClearance = useTabBarClearance();
   const { t, i18n } = useTranslation(namespaces);
   const { colors } = useTheme();
@@ -265,8 +263,6 @@ export function PeopleDirectory() {
             }
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="on-drag"
-            onScroll={onScroll}
-            scrollEventThrottle={16}
             contentContainerStyle={[
               styles.list,
               items.length === 0 && !term && styles.emptyList,
@@ -328,7 +324,7 @@ export function PeopleDirectory() {
             }
           />
         </View>
-        {showCalls && <CallHistory onScroll={onScroll} />}
+        {showCalls && <CallHistory />}
       </View>
       <GlassSheet
         title={menuName ?? t("contacts:contactActions")}

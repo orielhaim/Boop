@@ -1,4 +1,5 @@
 import { requireNativeView, requireOptionalNativeModule } from "expo";
+import { useState } from "react";
 import { PixelRatio, Platform, StyleSheet, type ViewProps } from "react-native";
 import Animated, {
   useAnimatedProps,
@@ -52,6 +53,17 @@ export function supportsDirectLiquidAbsorption() {
   return getDirectAbsorption() !== undefined;
 }
 
+function ScrollAbsorption({
+  active,
+  ...props
+}: DirectProps & { active: SharedValue<boolean> }) {
+  const [NativeAbsorption] = useState(getDirectAbsorption);
+  const animatedProps = useAnimatedProps(() => ({ drawEnabled: active.get() }));
+  return NativeAbsorption ? (
+    <NativeAbsorption {...props} animatedProps={animatedProps} />
+  ) : null;
+}
+
 export type LiquidAbsorptionTexture =
   | { kind: "scroll"; png: string; scrollTag: number; travel: number }
   | { kind: "skia"; image: SkImage };
@@ -82,23 +94,19 @@ export function SkiaLiquidAbsorption({
   const frame = absorptionGeometry(source, target);
   const { left, top, width, height } = frame;
   const style = [styles.overlay, { start: left, top, width, height }];
-  const animatedProps = useAnimatedProps(() => ({ drawEnabled: active.get() }));
-  const DirectAbsorption =
-    texture.kind === "scroll" ? getDirectAbsorption() : undefined;
-  if (texture.kind === "scroll" && DirectAbsorption) {
+  if (texture.kind === "scroll") {
     return (
-      <DirectAbsorption
+      <ScrollAbsorption
         pointerEvents="none"
         importantForAccessibility="no-hide-descendants"
         scrollTag={texture.scrollTag}
         geometry={[...frame.source, ...frame.sink, texture.travel]}
         texture={texture.png}
-        animatedProps={animatedProps}
+        active={active}
         style={style}
       />
     );
   }
-  if (texture.kind !== "skia") return null;
   return (
     <SkiaAbsorptionCanvas
       {...{ frame, style, progress, active, effect, image: texture.image }}

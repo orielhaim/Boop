@@ -2,7 +2,9 @@
 
 Boop's dock adapts the layout proportions and spring configuration of [Expandable Bottom Tabs](https://github.com/rit3zh/expandable-bottom-tabs) under its MIT license. The Android source recorder was informed by [Expo Android Glass View](https://github.com/kagantemizkan/expo-android-glass-view) under Apache 2.0. It uses the display-list retention technique under an empty clip with independent source registration, window validation and rendering.
 
-## Expandable Bottom Tabs
+The spring response, staggered impulse and recovery timings, and reference for glass deformation are adapted from [expo-glass-custom-menu](https://github.com/rit3zh/expo-glass-custom-menu/tree/0021efd8ab0d068f155bbdac62c5f673ccc39a24/modules/glass-menu-android). Its module and repository use the following MIT notice, also used by Expandable Bottom Tabs.
+
+## Expandable Bottom Tabs and expo-glass-custom-menu
 
 The MIT License (MIT)
 
