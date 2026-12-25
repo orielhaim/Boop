@@ -16,6 +16,7 @@ import { ProfilePhotoPolicyRow } from "@/components/settings/profile-photo-polic
 import { Screen } from "@/components/ui/kit";
 import { usePrivacy } from "@/components/ui/privacy-actions";
 import { linkPreviewPolicies } from "@/core/messaging/link-previews";
+import { linkReviewModes } from "@/core/privacy";
 import { lockTimeouts } from "@/core/security/app-lock";
 import { namespaces } from "@/i18n";
 import { useChatsEnabled, useLocal } from "@/services/local-context";
@@ -155,6 +156,17 @@ export default function Privacy() {
         />
       </ListGroup>
       <ListGroup>
+        <SettingsMenuRow
+          icon="link"
+          title={t("settings:linkSecurity")}
+          detail={t("settings:linkReviewHelp")}
+          value={selected.linkReview}
+          options={linkReviewModes.map((value) => ({
+            value,
+            label: t(`settings:linkReview_${value}`),
+          }))}
+          onChange={(value) => save(() => privacy.set("linkReview", value))}
+        />
         <SettingsMenuRow
           icon="compass"
           title={t("settings:linkPreviews")}

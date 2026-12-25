@@ -79,7 +79,13 @@ const categories = {
   { icon: IconName; colors: readonly [string, string] }
 >;
 
-export function CategoryIcon({ category }: { category: SettingsCategory }) {
+export function CategoryIcon({
+  category,
+  icon,
+}: {
+  category: SettingsCategory;
+  icon?: IconName;
+}) {
   const item = categories[category];
   return (
     <View style={styles.frame}>
@@ -96,7 +102,12 @@ export function CategoryIcon({ category }: { category: SettingsCategory }) {
         end={{ x: 1, y: 1 }}
         style={StyleSheet.absoluteFill}
       />
-      <Icon name={item.icon} size={19} color="#FFFFFF" weight="duotone" />
+      <Icon
+        name={icon ?? item.icon}
+        size={19}
+        color="#FFFFFF"
+        weight="duotone"
+      />
     </View>
   );
 }

@@ -7,6 +7,7 @@ import {
   useContext,
   memo,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -24,6 +25,12 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import { Icon, Ink } from "@/components/ui/kit";
+import {
+  FileNotice,
+  useLeasedFile,
+  type Review,
+} from "@/components/media/file-review";
+import type { FileReader } from "@/core/plugins/assessments";
 import {
   openSocialMedia,
   type SocialAttachment,
@@ -148,7 +155,47 @@ function useSocialMediaLease(
     void acquire(controller);
   }, [acquire]);
 
-  return { lease, loading, failed, retry };
+  const read = useMemo<FileReader | undefined>(
+    () =>
+      lease
+        ? async (consume) => {
+            if (ownedLease.current !== lease) return;
+            const path = lease.path.startsWith("file://")
+              ? decodeURIComponent(lease.path.slice(7))
+              : lease.path;
+            if (path.startsWith("/")) await consume({ path });
+          }
+        : undefined,
+    [lease],
+  );
+  const name = useMemo(() => {
+    try {
+      return decodeURIComponent(
+        new URL(attachment.url).pathname.split("/").at(-1) || "media",
+      );
+    } catch {
+      return "media";
+    }
+  }, [attachment.url]);
+  const review = useLeasedFile(
+    { name, type: attachment.mime_type ?? lease?.mime ?? "" },
+    !!lease,
+    read,
+  );
+  const withheld = useMemo(
+    () =>
+      lease && !review.preview
+        ? { kind: "withheld" as const, review, open: review.reveal }
+        : undefined,
+    [lease, review],
+  );
+  return {
+    lease: withheld ? undefined : lease,
+    withheld,
+    loading,
+    failed,
+    retry,
+  };
 }
 
 function mediaUri(lease: NonNullable<Lease>) {
@@ -167,7 +214,7 @@ function ActiveSocialMedia({
   postId: string;
 }) {
   const { t } = useTranslation("social");
-  const { lease, loading, failed, retry } = useSocialMediaLease(
+  const { lease, withheld, loading, failed, retry } = useSocialMediaLease(
     attachment,
     session,
     postId,
@@ -178,6 +225,12 @@ function ActiveSocialMedia({
   const isAudio = lease?.mime.startsWith("audio/");
   const styles = mediaStyles;
 
+  if (withheld)
+    return (
+      <View style={styles.tile}>
+        <FileNotice {...withheld} />
+      </View>
+    );
   if (lease && localUri && isVideo) {
     return <LoadedVideo uri={localUri} alt={attachment.alt} />;
   }
@@ -308,6 +361,7 @@ function MediaLoadTile({
 
 export type GalleryMedia =
   | { kind: "ready"; uri: string; mime: string }
+  | { kind: "withheld"; review: Review; open(): void }
   | { kind: "loading" }
   | { kind: "failed"; retry: () => void };
 
@@ -439,7 +493,7 @@ function GalleryAcquisition({
   session: SocialSessionHandle;
   publish: (index: number, media: GalleryMedia) => void;
 }) {
-  const { lease, failed, retry } = useSocialMediaLease(
+  const { lease, withheld, failed, retry } = useSocialMediaLease(
     attachment,
     session,
     postId,
@@ -447,13 +501,14 @@ function GalleryAcquisition({
   useLayoutEffect(() => {
     publish(
       index,
-      lease
-        ? { kind: "ready", uri: mediaUri(lease), mime: lease.mime }
-        : failed
-          ? { kind: "failed", retry }
-          : { kind: "loading" },
+      withheld ??
+        (lease
+          ? { kind: "ready", uri: mediaUri(lease), mime: lease.mime }
+          : failed
+            ? { kind: "failed", retry }
+            : { kind: "loading" }),
     );
-  }, [lease, failed, retry, index, publish]);
+  }, [lease, withheld, failed, retry, index, publish]);
   return null;
 }
 
@@ -521,6 +576,12 @@ function GalleryTile({
   onOpen: () => void;
 }) {
   const { t } = useTranslation("social");
+  if (media?.kind === "withheld")
+    return (
+      <View style={mediaStyles.tile}>
+        <FileNotice {...media} />
+      </View>
+    );
   if (media?.kind !== "ready") {
     return (
       <MediaLoadTile
@@ -605,6 +666,12 @@ function GallerySlide({
 }) {
   const { t } = useTranslation("social");
   const { colors } = useTheme();
+  if (media?.kind === "withheld")
+    return (
+      <View style={mediaStyles.viewerPlaceholder}>
+        <FileNotice {...media} />
+      </View>
+    );
   if (media?.kind !== "ready") {
     const label = t(
       media?.kind === "loading"

@@ -19,6 +19,7 @@ import { playerPlayback } from "@/core/audio/controller";
 import { useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
 import { useAudioActions } from "./actions";
+import { useFileApproval } from "@/components/media/file-review";
 import { AudioTime, SeekControl, SpeedControl, TrackMark } from "./controls";
 import { QueueSheet } from "./queue-sheet";
 import { usePlayerPresentation } from "./presentation";
@@ -46,6 +47,7 @@ export function FullPlayer() {
   );
   const [artwork, setArtwork] = useState({ width: 0, height: 0 });
   const { pick, open } = useAudioActions();
+  const review = useFileApproval();
   const [queue, setQueue] = useState(false);
   const { incomingAudio } = useLocalSearchParams<{ incomingAudio?: string }>();
   const [importing, setImporting] = useState(false);
@@ -55,9 +57,9 @@ export function FullPlayer() {
     setImporting(true);
     setImportError(false);
     try {
-      const track = await audioSources.importContent(uri);
+      const track = await audioSources.importContent(uri, review);
       router.setParams({ incomingAudio: undefined });
-      await open(track, "internal");
+      if (track) await open(track, "internal");
     } catch {
       setImportError(true);
     } finally {

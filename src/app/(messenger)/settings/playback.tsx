@@ -14,6 +14,7 @@ import {
 import { SettingsMenuRow } from "@/components/settings/menu-row";
 import { Screen } from "@/components/ui/kit";
 import { openLocalVideo } from "@/core/video/open";
+import { useFileApproval } from "@/components/media/file-review";
 import { readSelectedSubtitles } from "@/core/video/subtitle-files";
 import { speeds } from "@/core/audio/types";
 import { pipModes, seekIntervals, videoFile } from "@/core/video/types";
@@ -25,6 +26,7 @@ export default function PlaybackSettings() {
   const dialog = useDialog();
   const { audio, video } = useLocal();
   const { pick } = useAudioActions();
+  const review = useFileApproval();
   const prefs = useStore(audio.store, (state) => state.preferences);
   const videoPrefs = useStore(video.store, (state) => state.preferences);
   const { t: videoT } = useTranslation("video");
@@ -66,6 +68,7 @@ export default function PlaybackSettings() {
           file.name,
           file.mimeType ?? undefined,
           {
+            review,
             relatedSubtitles:
               scopedSelection && result.assets.length > 1
                 ? (signal) =>
@@ -76,7 +79,7 @@ export default function PlaybackSettings() {
                 : undefined,
           },
         );
-        if (!opened)
+        if (opened === false)
           void dialog.show({
             title: videoT("settings.openFailed"),
             tone: "error",

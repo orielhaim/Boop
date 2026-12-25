@@ -20,45 +20,58 @@ const state = z.discriminatedUnion("kind", [
 
 export type DeliveryState = z.infer<typeof state>;
 
-const native = requireOptionalNativeModule<{
-  status(): Promise<unknown>;
-  install(): Promise<unknown>;
-  cancel(sessionId: number): Promise<void>;
-  confirm(sessionId: number): Promise<boolean>;
-  uninstall(): Promise<void>;
-  load(): Promise<number>;
-  execute(scope: string, request: string): Promise<string>;
-  openTorrentStream?(
+type NativeDelivery = {
+  status(module: string): Promise<unknown>;
+  install(module: string): Promise<unknown>;
+  cancel(module: string, session: number): Promise<void>;
+  confirm(module: string, session: number): Promise<boolean>;
+  uninstall(module: string): Promise<void>;
+  load(module: string): Promise<number>;
+  release(module: string, scope: string): Promise<void>;
+  execute(module: string, scope: string, request: string): Promise<string>;
+  openStream?(
+    module: string,
     scope: string,
-    requestId: string,
+    request: string,
     size: number,
   ): Promise<string | null>;
-  closeTorrentStream?(uri: string): Promise<void>;
+  closeStream?(module: string, scope: string, uri: string): Promise<void>;
   addListener(
     event: "onDeliveryChanged",
-    listener: () => void,
+    listener: (event: { module: string }) => void,
   ): EventSubscription;
-}>("BoopPluginDelivery");
-
-export const torrentDelivery = native && {
-  status: async () => state.parse(await native.status()),
-  install: async () => state.parse(await native.install()),
-  cancel: (sessionId: number) => native.cancel(sessionId),
-  confirm: (sessionId: number) => native.confirm(sessionId),
-  uninstall: () => native.uninstall(),
-  load: () => native.load(),
-  execute: (scope: string, request: string) => native.execute(scope, request),
-  ...(native.openTorrentStream && native.closeTorrentStream
-    ? {
-        openStream: (scope: string, requestId: string, size: number) =>
-          native.openTorrentStream?.(scope, requestId, size),
-        closeStream: (uri: string) => native.closeTorrentStream?.(uri),
-      }
-    : {}),
-  subscribe: (listener: () => void) => {
-    const subscription = native.addListener("onDeliveryChanged", listener);
-    return () => subscription.remove();
-  },
 };
 
-export type TorrentDelivery = NonNullable<typeof torrentDelivery>;
+const native =
+  requireOptionalNativeModule<NativeDelivery>("BoopPluginDelivery");
+
+// Only the composition root can select a feature or an account. A plugin receives
+// an already-scoped handle, never the native module or another plugin's events.
+export function pluginDelivery(module: string, scope: string) {
+  if (!native) return null;
+  return {
+    status: async () => state.parse(await native.status(module)),
+    install: async () => state.parse(await native.install(module)),
+    cancel: (session: number) => native.cancel(module, session),
+    confirm: (session: number) => native.confirm(module, session),
+    uninstall: () => native.uninstall(module),
+    load: () => native.load(module),
+    release: () => native.release(module, scope),
+    execute: (request: string) => native.execute(module, scope, request),
+    ...(native.openStream && native.closeStream
+      ? {
+          openStream: (request: string, size: number) =>
+            native.openStream?.(module, scope, request, size),
+          closeStream: (uri: string) =>
+            native.closeStream?.(module, scope, uri),
+        }
+      : {}),
+    subscribe(listener: () => void) {
+      const subscription = native.addListener("onDeliveryChanged", (event) => {
+        if (event.module === module) listener();
+      });
+      return () => subscription.remove();
+    },
+  };
+}
+export type PluginDelivery = NonNullable<ReturnType<typeof pluginDelivery>>;

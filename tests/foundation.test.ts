@@ -160,7 +160,7 @@ test("Expo Router discovers the feature tabs and the separate launch route", () 
     "language/voice-transcription/models",
     "playback",
     "plugins",
-    "plugins/torrents",
+    "plugins/[id]",
     "privacy",
     "privacy/blocked",
     "privacy/permissions",

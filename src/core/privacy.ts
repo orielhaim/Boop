@@ -12,6 +12,8 @@ import {
 
 export type IncomingCallPolicy = "everyone" | "contacts" | "nobody";
 export type IncomingMessagePolicy = "everyone" | "contacts" | "initiated";
+export const linkReviewModes = ["long-press", "always"] as const;
+export type LinkReviewMode = (typeof linkReviewModes)[number];
 export type PrivacyPreferences = {
   calls: IncomingCallPolicy;
   messages: IncomingMessagePolicy;
@@ -29,7 +31,12 @@ export function createPrivacy<Result>(
   let preferences: PrivacyPreferences & {
     profilePhotos: ProfilePhotoPolicy;
     linkPreviews: LinkPreviewPolicy;
+    linkReview: LinkReviewMode;
   } = {
+    linkReview:
+      preference(db, "privacy.linkReview") === "always"
+        ? "always"
+        : "long-press",
     linkPreviews: previewPolicy(preference(db, "privacy.linkPreviews")),
     profilePhotos:
       photos === "everyone" || photos === "nobody" ? photos : "contacts",

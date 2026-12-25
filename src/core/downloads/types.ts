@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { providerFormat } from "@/plugins/catalog";
 import { sourceSchema as voiceSourceSchema } from "../speech/types";
 
 const targetSchema = z.tuple([
@@ -10,6 +11,9 @@ const targetSchema = z.tuple([
 const metadata = z.object({
   name: z.string(),
   type: z.string(),
+  // Retain differences that would otherwise be erased by presentation sanitization.
+  declaredName: z.string().max(1024).optional(),
+  inferredType: z.boolean().optional(),
   total: z.number().nonnegative().nullable(),
   hash: z.string().nullish(),
   expiresAt: z.number().nullable(),
@@ -20,7 +24,7 @@ const marmotSource = metadata.extend({
   sender: z.string(),
   voice: voiceSourceSchema.optional(),
 });
-const providerSource = metadata
+export const providerSource = metadata
   .extend({
     kind: z.literal("provider"),
     provider: z.string().min(1).max(64),
@@ -28,14 +32,6 @@ const providerSource = metadata
     payload: z.unknown(),
   })
   .passthrough();
-export const torrentsSource = providerSource.extend({
-  provider: z.literal("torrents"),
-  version: z.literal(1),
-  payload: z.object({
-    torrentId: z.string().regex(/^[a-f0-9]{40}$/u),
-    fileIndex: z.number().int().nonnegative(),
-  }),
-});
 export const blossomSource = metadata.extend({
   kind: z.literal("http"),
   artifact: z.literal("blossom"),
@@ -92,7 +88,6 @@ export type DownloadSource = z.infer<typeof sourceSchema>;
 export type MarmotDownload = z.infer<typeof marmotSource>;
 export type BlossomDownload = z.infer<typeof blossomSource>;
 export type ProviderDownload = z.infer<typeof providerSource>;
-export type TorrentsDownload = z.infer<typeof torrentsSource>;
 export type DownloadJob = z.infer<typeof jobSchema>;
 export type DownloadItem = DownloadJob & {
   speed: number;
@@ -110,11 +105,9 @@ export const sourceId = (source: DownloadSource) =>
       : providerKey(source);
 
 export function providerKey(source: ProviderDownload) {
-  if (source.provider === "torrents" && source.version === 1) {
-    const payload = torrentsSource.parse(source).payload;
-    return `provider:torrents:1:${payload.torrentId}:${payload.fileIndex}`;
-  }
-  return `provider:${source.provider}:${source.version}:${stableJson(source.payload)}`;
+  const format = providerFormat(source);
+  const key = format ? format.key(source) : stableJson(source.payload);
+  return `provider:${source.provider}:${source.version}:${key}`;
 }
 
 function stableJson(value: unknown): string {

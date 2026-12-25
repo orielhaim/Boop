@@ -70,18 +70,36 @@ Treat a native unlink as an account retirement. Deny new admitted work, stop acc
 
 Run the controller and wire tests with `bun test ./tests/mdk-device-controller.test.ts ./tests/mdk-device-contract.test.ts`. For a controlled-relay pairing and unlink round trip, select `app.boop.marmot.MarmotRelayTest#linkedDeviceRemovalStopsReopenedDeviceAndWipesNativeAccount` using `android.testInstrumentationRunnerArguments.class`. The test creates new local stores and its own identity.
 
-For Torrents, run the following from the project root. Run `:boop-plugins:connectedDebugAndroidTest` from `android` on the selected device.
+### Optional plugins
+
+Register each first-party plugin once in [the catalog](src/plugins/catalog.ts). The [plugin contracts](src/core/plugins/contracts.ts) separate the descriptor, which remains available for download recovery and account erasure, from the capabilities bound to a live account. Keep IDs and source versions stable. Give each mechanism a toggle and group its dependent settings with `requires`. The same descriptor drives Settings, search and validated per-account preferences. Set the English and Hebrew labels together.
+
+A message provider matches bounded local text and renders its own card. Use `authorize` for work tied to the current accepted message and `renderFiles(sources)` to offer files. Boop handles selection, transfer, verification and opening. Implement a versioned download transport only when a new source needs one. A file assessor sees the filename, declared MIME type and, when available, a short-lived verified local path. It receives no transport payload or peer identity. Register existing media leases with `files.present` and use `files.mayPreview` for automatic consumers such as subtitle and speech processing. Never start a transfer to perform a check.
+
+Each link or file hook returns an assessment with localized reasons. The host combines independent providers and revokes stale results on policy or access changes. With file checks enabled, a local copy and a low assessment from every enabled provider are required for automatic preview. A warning leaves Download available. Bind links through `useLinkMenu` with their original destination, visible label and permitted opener. **Privacy & security → Link security** controls tap behavior independently of web preview requests. Long press always opens the menu.
+
+Native code is optional. For an Android feature, add its adapter and library to [the native registry](extensions/registry.json). The feature's `android/build.gradle` applies [the shared build](extensions/android-feature.gradle) to its Rust crate. The host collects that extension's `host/java`, optional manifest, resources and dependencies. Keep the native adapter small. The on-demand library loads on first use, checks its own ABI and releases work by account scope. Plugins run in the app process and share its privileges. Only ship reviewed first-party code.
+
+Run the following from the project root. Run `:boop-plugins:connectedDebugAndroidTest` from `android` on the selected device.
 
 ```sh
+bun test tests/plugin-interoperability.test.ts tests/plugins.test.ts tests/privacy.test.ts
+cargo fmt --manifest-path extensions/guardian_angel/rust/Cargo.toml --check
+cargo clippy --locked --manifest-path extensions/guardian_angel/rust/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path extensions/guardian_angel/rust/Cargo.toml
 cargo fmt --manifest-path extensions/torrents/rust/Cargo.toml --check
 cargo clippy --locked --manifest-path extensions/torrents/rust/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path extensions/torrents/rust/Cargo.toml
 cargo test --locked --manifest-path extensions/torrents/rust/Cargo.toml --lib --features torrent-test-fixture
 ```
 
-The native suite covers cancellable verified reads, Media3 seeking, and Android transfer jobs. Use legal fixture media and a controlled seeder. Codec support depends on the device.
+The native suite covers private-file and symlink checks, JNI lifecycle, Magika prediction modes, cancellable verified reads, Media3 seeking, in-memory subtitles and Android transfer jobs. Use legal fixture media and a controlled seeder. Codec support depends on the device.
+
+Use `cargo audit --file <path-to-Cargo.lock>` on both feature lockfiles and `packages/boop-social/Cargo.lock`. This is a development check. The app never consults RustSec. Guardian Angel packages Magika 2.0.0-rc.1 with its CPU model and native format resolvers. Rules and resolvers run before lazy model initialization. Lower thresholds may display a suggested type, but an uncertain prediction still withholds automatic previews. Identification cannot establish that a file is free of malware.
 
 ### Media
+
+Set the Android Media3 version once in [app.json](app.json) under `with-android-media`. Prebuild writes `boop.media3Version` for Expo Audio, Expo Video and plugin dependencies. When updating the Expo patches, check `media3-inspector-frame` for local scrub thumbnails and run the playback tests above. Each managed stream registers its own opaque `boop-media` URI with the player and removes the registration when the lease closes. Only that URI and the current in-memory subtitle can serve a managed source.
 
 Profiles and Chats → Media use the same library. Person profiles open on Posts when Social is available, including when opened from a chat. Selecting Media uses MDK's read-only direct conversation lookup. The Media tab appears for an eligible direct conversation even when its attachment history is empty.
 
@@ -99,7 +117,7 @@ Run `MarmotRelayTest#sharedMediaUsesIndependentNativeHistoryCollections` with th
 2. Run `bunx expo prebuild --clean --platform android --no-install` from the root.
 3. Set `BOOP_ANDROID_UPLOAD_STORE_FILE`, `BOOP_ANDROID_UPLOAD_KEY_ALIAS`, and `BOOP_ANDROID_UPLOAD_STORE_PASSWORD` in the build shell. Use the existing Play upload PKCS#12 key and load the password privately. All three variables are required for upload signing. With them unset, Gradle uses the debug key.
 4. From `android`, run `./gradlew :app:bundleRelease`. The output is `app/build/outputs/bundle/release/app-release.aab`.
-5. Run `jarsigner -verify` and compare `keytool -printcert -jarfile <bundle>` with the Play upload certificate. Run `bundletool validate` and inspect the package, version, SDKs, and on-demand feature manifest. Check `PAGE_ALIGNMENT_16K` in `bundletool dump config`, ELF load alignment with `llvm-readelf -lW`, and split APK alignment with `zipalign -c -P 16 -v 4`. Verify the Torrents JNI methods survive R8.
+5. Run `jarsigner -verify` and compare `keytool -printcert -jarfile <bundle>` with the Play upload certificate. Run `bundletool validate` and inspect the package, version, SDKs, and on-demand feature manifest. Check `PAGE_ALIGNMENT_16K` in `bundletool dump config`, ELF load alignment with `llvm-readelf -lW`, and split APK alignment with `zipalign -c -P 16 -v 4`. Verify the JNI methods of every feature in [the registry](extensions/registry.json) survive R8.
 
 [Android app signing](https://developer.android.com/studio/publish/app-signing) · [16 KiB page sizes](https://developer.android.com/guide/practices/page-sizes)
 
@@ -127,7 +145,7 @@ java -jar bundletool.jar build-apks --bundle=app/build/outputs/bundle/debug/app-
 java -jar bundletool.jar install-apks --apks=boop-local.apks
 ```
 
-Confirm `libboop_torrent.so` lives only in the feature ABI split. In **Settings → Plugins**, install Torrents and verify the JNI handshake allows activation in the same app process. Play eligibility, confirmation, and deferred removal require a Play-installed build.
+Confirm `libboop_torrent.so` and `libboop_guardian_angel.so` live only in their respective feature ABI splits. In **Settings → Plugins**, install each independently and exercise the first native operation without restarting the app. Check a link with both settings, disable each mechanism in turn, and offer files before and after downloading. Play eligibility, confirmation and deferred removal require a Play-installed build.
 
 ## Reset a development database
 

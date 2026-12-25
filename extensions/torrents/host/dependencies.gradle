@@ -1,0 +1,7 @@
+dependencies {
+  def media3Version = providers.gradleProperty('boop.media3Version').get()
+  implementation project(':expo-video')
+  implementation "androidx.media3:media3-datasource:$media3Version"
+  androidTestImplementation "androidx.media3:media3-exoplayer:$media3Version"
+  androidTestImplementation "androidx.media3:media3-inspector-frame:$media3Version"
+}

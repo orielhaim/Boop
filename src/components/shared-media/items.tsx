@@ -41,6 +41,11 @@ import { space, useTheme } from "@/theme";
 import { Icon, Ink, type IconName } from "@/components/ui/kit";
 import { SharedMediaPhotoPage } from "@/components/messages/marmot-attachments";
 import { VoiceMessageAttachment } from "@/components/audio/attachment";
+import {
+  FileNotice,
+  useAttachmentFile,
+  type Review,
+} from "@/components/media/file-review";
 import { useVoiceTranscript } from "@/components/messages/voice-transcript";
 import { mediaDownload } from "./use-library";
 import { DialogBoundary, useDialog } from "@/components/ui/dialog";
@@ -215,10 +220,18 @@ export function SharedMediaItem({
   const { t, i18n } = useTranslation(["messages", "common", "downloads"]);
   const { colors } = useTheme();
   const { key, state, download } = useMediaState(row, presentation, visible);
+  const review = useAttachmentFile(
+    presentation,
+    mediaTarget(row),
+    row.item,
+    state,
+    visible,
+  );
+  const thumbhash = review.state.preview ? row.item.thumbhash : undefined;
   const senderName = usePresentedName(row.sender);
   const locale = resolveLanguage(i18n.resolvedLanguage);
   const localPath =
-    visible && state.kind === "local"
+    visible && state.kind === "local" && review.state.preview
       ? localMediaUri(state.lease.path)
       : undefined;
   const image = isPhoto(row);
@@ -270,7 +283,14 @@ export function SharedMediaItem({
       onAccessibilityAction={({ nativeEvent }) => {
         if (nativeEvent.actionName === "menu") onMenu();
       }}
-      onPress={onPress}
+      onPress={
+        selection ||
+        !visible ||
+        (state.kind !== "cached" && state.kind !== "local") ||
+        image
+          ? onPress
+          : () => review.review(onPress)
+      }
       onLongPress={onLongPress}
       delayLongPress={320}
       style={[
@@ -287,14 +307,16 @@ export function SharedMediaItem({
             style={StyleSheet.absoluteFill}
             contentFit="cover"
             cachePolicy="none"
-            placeholder={
-              row.item.thumbhash ? { thumbhash: row.item.thumbhash } : undefined
-            }
+            placeholder={thumbhash ? { thumbhash } : undefined}
             placeholderContentFit="cover"
           />
-          {!posterSource && !row.item.thumbhash && (
+          {!posterSource && !thumbhash && (
             <View style={styles.filePreview}>
-              <Icon name={categoryIcon} size={30} color={colors.accent} />
+              <Icon
+                name={review.warning ? "warning" : categoryIcon}
+                size={30}
+                color={review.warning ? colors.danger : colors.accent}
+              />
             </View>
           )}
           {(categoryIcon === "camera" || gif) && (
@@ -321,11 +343,7 @@ export function SharedMediaItem({
                 style={StyleSheet.absoluteFill}
                 contentFit="cover"
                 cachePolicy="none"
-                placeholder={
-                  row.item.thumbhash
-                    ? { thumbhash: row.item.thumbhash }
-                    : undefined
-                }
+                placeholder={thumbhash ? { thumbhash } : undefined}
                 placeholderContentFit="cover"
               />
             ) : (
@@ -351,12 +369,16 @@ export function SharedMediaItem({
             {!selection && row.item.voice && visible && (
               <LibraryVoiceNote
                 row={row}
+                review={review}
                 name={senderName}
                 presentation={presentation}
                 state={state}
               />
             )}
           </View>
+          {visible && review.warning && !selection && (
+            <FileNotice review={review} compact />
+          )}
           <TransferBadge state={state} job={download} grid={false} />
           {selection ? (
             <SelectionMark selected={selected} />
@@ -382,11 +404,13 @@ export function SharedMediaItem({
 
 function LibraryVoiceNote({
   row,
+  review,
   name,
   presentation,
   state,
 }: {
   row: SharedMediaRow;
+  review: Review;
   name: string;
   presentation: AttachmentPresentation;
   state: MediaState;
@@ -397,9 +421,14 @@ function LibraryVoiceNote({
     [identity.publicKey, row],
   );
   const ready = state.kind === "cached" || state.kind === "local";
-  const transcript = useVoiceTranscript(source.voice, ready, true);
+  const transcript = useVoiceTranscript(
+    source.voice,
+    ready && review.state.preview,
+    true,
+  );
   return (
     <VoiceMessageAttachment
+      review={review}
       track={{
         kind: "attachment",
         source,
@@ -474,6 +503,13 @@ function ViewerPage({
   const dialog = useDialog();
   const { width, height } = useWindowDimensions();
   const { key, state, download } = useMediaState(row, presentation, true);
+  const review = useAttachmentFile(
+    presentation,
+    mediaTarget(row),
+    row.item,
+    state,
+    row.category !== "image",
+  );
   const canView =
     state.kind === "cached" ||
     state.kind === "local" ||
@@ -522,7 +558,7 @@ function ViewerPage({
         />
       ) : (
         <View style={styles.viewerPlaceholder}>
-          {row.item.thumbhash ? (
+          {review.state.preview && row.item.thumbhash ? (
             <Image
               style={StyleSheet.absoluteFill}
               placeholder={{ thumbhash: row.item.thumbhash }}
@@ -536,7 +572,7 @@ function ViewerPage({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("audio:play")}
-              onPress={() => onPlay(row)}
+              onPress={() => review.review(() => onPlay(row))}
               style={styles.viewerPlay}
             >
               <Icon name="play" size={27} color={colors.onMedia} />

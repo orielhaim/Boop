@@ -6,6 +6,7 @@ import Transition from "react-native-screen-transitions";
 import { StyleSheet } from "react-native-unistyles";
 import { ProfileElement } from "@/components/navigation/profile-elements";
 import { Icon, Ink, tapFeedback } from "@/components/ui/kit";
+import { useLinkMenu } from "@/components/ui/link-menu";
 import { useTheme } from "@/theme";
 import { PersonAvatar } from "./person-avatar";
 import { ProfileBannerArtwork } from "./profile-banner-artwork";
@@ -71,6 +72,10 @@ export function ProfileOverview({
   nameMotion: ComponentProps<typeof Animated.View>["style"];
   avatarMotion: ComponentProps<typeof Animated.View>["style"];
 }) {
+  const menu = useLinkMenu(website ?? undefined);
+  const openWebsite = () => {
+    if (website) void Linking.openURL(website).catch(onLinkError);
+  };
   const { t } = useTranslation(["contacts", "messenger"]);
   const { colors } = useTheme();
   const username = handle?.replace(/^@+/, "").trim();
@@ -197,7 +202,11 @@ export function ProfileOverview({
         {website && (
           <Pressable
             accessibilityRole="link"
-            onPress={() => void Linking.openURL(website).catch(onLinkError)}
+            {...menu.bind({
+              url: website,
+              label: new URL(website).hostname,
+              open: openWebsite,
+            })}
             style={styles.link}
           >
             <Icon name="language" size={15} />

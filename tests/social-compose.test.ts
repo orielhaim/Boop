@@ -10,8 +10,28 @@ import {
 import {
   postPreview,
   previewLink,
+  markedLinkLabel,
   socialWebURL,
 } from "../src/core/social/post-preview";
+
+test("a formatted link is assessed with one label, excluding surrounding text", () => {
+  expect(
+    markedLinkLabel(
+      [
+        { kind: "text", text: "surrounding" },
+        { kind: "start", mark: { kind: "link", url: "https://example.net" } },
+        { kind: "text", text: "https://pay" },
+        { kind: "start", mark: { kind: "strong" } },
+        { kind: "text", text: "pal" },
+        { kind: "end" },
+        { kind: "code", text: ".com" },
+        { kind: "end" },
+        { kind: "text", text: "other" },
+      ],
+      1,
+    ),
+  ).toBe("https://paypal.com");
+});
 
 test("reply to the stable address of an article or the exact event for a note", () => {
   const id = "a".repeat(64);

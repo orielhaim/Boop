@@ -13,12 +13,12 @@ torrent-test-fixture = ["librqbit/test-loopback"]
 
 [dependencies]
 base64 = "=0.22.1"
-getrandom = "=0.3.4"
-jni = "=0.22.4"
+getrandom = "=0.4.4"
+jni = "=0.22.5"
 librqbit = { git = "https://github.com/orielhaim/rqbit.git", rev = "eea2d28d1743a1b392c4b0ea3686d4c664d6c1f9", version = "=9.1.0", default-features = false, features = ["disable-upload", "rust-tls"] }
 librqbit-core = { git = "https://github.com/orielhaim/rqbit.git", rev = "eea2d28d1743a1b392c4b0ea3686d4c664d6c1f9", version = "=9.1.0", default-features = false }
-serde_json = "=1.0.149"
-tokio = { version = "=1.49.0", features = [
+serde_json = "=1.0.157"
+tokio = { version = "=1.55.0", features = [
   "fs",
   "io-util",
   "macros",
@@ -27,8 +27,12 @@ tokio = { version = "=1.49.0", features = [
   "sync",
   "time",
 ] }
-tokio-util = { version = "=0.7.17", features = ["rt"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
 url = "=2.5.9"
+
+# Upstream fixed RUSTSEC-2026-0293 after 0.7.0. Remove once the fix ships.
+[patch.crates-io]
+librqbit-utp = { git = "https://github.com/ikatson/librqbit-utp.git", rev = "06e1c53c8df6edb2830d6aab64a6d4bed8479908" }
 
 [profile.release]
 lto = "thin"

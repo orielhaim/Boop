@@ -18,7 +18,7 @@ import { useDialog } from "@/components/ui/dialog";
 import { StyleSheet } from "react-native-unistyles";
 import Animated, { useAnimatedRef } from "react-native-reanimated";
 import Sortable from "react-native-sortables";
-import { useStore } from "zustand";
+import { pluginRoute } from "@/components/plugins/route";
 import { useAppPreferences } from "@/stores/preferences";
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import {
@@ -43,8 +43,10 @@ import {
   openLocalAttachment,
   shareLocalAttachment,
 } from "@/core/media/open-local-attachment";
-import { openDownloadedVideo } from "@/core/video/open";
-import { videoFile } from "@/core/video/types";
+import { FileNotice, useOfferedFile } from "@/components/media/file-review";
+import { displayUntrusted } from "@/components/plugins/assessment-text";
+import { useOpenDownload } from "./use-open-download";
+
 import { formatBytes } from "@/i18n/format";
 import { useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
@@ -61,21 +63,19 @@ const DownloadRow = memo(function DownloadRow({
   offline: boolean;
 }) {
   const dialog = useDialog();
-  const { downloads, torrents } = useLocal();
+  const { downloads, plugins } = useLocal();
   const audio = useAudioActions();
   const { t: playback } = useTranslation("audio");
   const job = useSyncExternalStore(
     downloads.subscribe,
     () => downloads.get(initial.id) ?? initial,
   );
-  const torrent = job.kind === "provider" && job.provider === "torrents";
-  const pluginReady = useStore(
-    torrents.state,
-    (state) =>
-      !torrent ||
-      (state.delivery?.kind === "installed" &&
-        state.enabled &&
-        !state.loadFailed),
+  const provider =
+    job.kind === "provider" ? plugins.providerFor(job) : undefined;
+  const exportable = provider?.capabilities.downloads?.exportable;
+  const pluginReady = useSyncExternalStore(
+    plugins.subscribe,
+    () => job.kind !== "provider" || !!provider?.runtime.ready(),
   );
   const { t, i18n } = useTranslation("downloads");
   const { colors } = useTheme();
@@ -140,26 +140,8 @@ const DownloadRow = memo(function DownloadRow({
         voice: job.kind === "marmot" && !!job.voice,
       }
     : undefined;
-  function open() {
-    if (track) {
-      void audio.open(track);
-      return;
-    }
-    if (videoFile(job.name, job.type)) {
-      void openDownloadedVideo(job.id, { allowProgressive: true })
-        .then((opened) => {
-          if (!opened)
-            void dialog.show({ title: t("openFailed"), tone: "error" });
-        })
-        .catch(() => dialog.show({ title: t("openFailed"), tone: "error" }));
-      return;
-    }
-    void downloads.open(job.id, openLocalAttachment).catch(() => {
-      void downloads.reconcile();
-      void dialog.show({ title: t("openFailed"), tone: "error" });
-    });
-  }
-
+  const review = useOfferedFile(job);
+  const open = useOpenDownload(job, review);
   async function exportFile(action: "external" | "share" | "save") {
     const directory =
       action === "save"
@@ -257,7 +239,7 @@ const DownloadRow = memo(function DownloadRow({
       </View>
       <View style={styles.copy}>
         <Ink kind="label" numberOfLines={1}>
-          {job.name || t("open")}
+          {displayUntrusted(job.name || t("open"))}
         </Ink>
         {status && (
           <Ink
@@ -302,7 +284,8 @@ const DownloadRow = memo(function DownloadRow({
       ) : (
         <View style={styles.info}>{summary}</View>
       )}
-      {completed && (track || torrent) && (
+      <FileNotice review={review} compact />
+      {completed && (track || exportable) && (
         <ActionMenu
           label={playback("trackActions", { title: job.name })}
           actions={[
@@ -316,7 +299,7 @@ const DownloadRow = memo(function DownloadRow({
             ...(!track?.voice
               ? [{ id: "external", title: playback("external") }]
               : []),
-            ...(torrent
+            ...(exportable
               ? [
                   { id: "share", title: t("shareFile") },
                   { id: "save", title: t("saveFile") },
@@ -324,16 +307,20 @@ const DownloadRow = memo(function DownloadRow({
               : []),
           ]}
           onSelect={(id) => {
-            if (
-              torrent &&
-              (id === "share" || id === "save" || id === "external")
-            ) {
-              void exportFile(id).catch(() =>
-                dialog.show({ title: t("actionFailed"), tone: "error" }),
-              );
-            } else if (track && (id === "play" || id === "external"))
-              void audio.open(track, id === "play" ? "internal" : "external");
-            else if (track) audio.queue(track, id === "next");
+            const perform = () => {
+              if (
+                exportable &&
+                (id === "share" || id === "save" || id === "external")
+              ) {
+                void exportFile(id).catch(() =>
+                  dialog.show({ title: t("actionFailed"), tone: "error" }),
+                );
+              } else if (track && (id === "play" || id === "external"))
+                void audio.open(track, id === "play" ? "internal" : "external");
+              else if (track) audio.queue(track, id === "next");
+            };
+            if (id === "share" || id === "save") perform();
+            else review.review(perform);
           }}
         >
           <View style={styles.button}>
@@ -347,8 +334,8 @@ const DownloadRow = memo(function DownloadRow({
           label={t("pluginSettings")}
           onPress={() =>
             router.push(
-              torrents.state.getState().delivery?.kind === "installed"
-                ? torrents.descriptor.settingsRoute
+              provider?.runtime.state.getState().delivery?.kind === "installed"
+                ? pluginRoute(provider.runtime.descriptor.id)
                 : "/settings/plugins",
             )
           }

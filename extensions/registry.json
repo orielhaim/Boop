@@ -1,0 +1,13 @@
+{
+  "torrents": {
+    "title": "Torrents",
+    "library": "boop_torrent",
+    "adapter": "app.boop.plugins.TorrentAdapter",
+    "pendingRemovalKey": "pendingRemoval"
+  },
+  "guardian_angel": {
+    "title": "Guardian Angel",
+    "library": "boop_guardian_angel",
+    "adapter": "app.boop.plugins.GuardianAngelAdapter"
+  }
+}

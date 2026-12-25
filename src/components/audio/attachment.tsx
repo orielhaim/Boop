@@ -9,6 +9,7 @@ import { ActivityIndicator, Pressable, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useStore } from "zustand";
 import { Icon, Ink } from "@/components/ui/kit";
+import type { Review } from "@/components/media/file-review";
 import type { useVoiceTranscript } from "@/components/messages/voice-transcript";
 import { trackId, type Track } from "@/core/audio/types";
 import { useTheme } from "@/theme";
@@ -138,6 +139,7 @@ export function VoiceUploadAttachment({
 
 type TrackProps = {
   track: Track;
+  review?: Review;
   ready: boolean;
   checking: boolean;
   downloading: boolean;
@@ -148,6 +150,7 @@ type TrackProps = {
 
 function useAttachmentPlayback({
   track,
+  review,
   ready,
   checking,
   downloading,
@@ -176,7 +179,15 @@ function useAttachmentPlayback({
       (playing || (track.voice && current.phase !== "error"))
     )
       audio.toggle();
-    else void open(track, undefined, !ready);
+    else if (review && review.state.status !== "off") {
+      if (!ready && track.kind === "attachment") {
+        if (downloads.get(id)?.state === "paused") downloads.resume(id);
+        else downloads.enqueue(track.source);
+      } else
+        review.review(() => {
+          if (authorize()) void open(track);
+        });
+    } else void open(track, undefined, !ready);
   }
 
   return { audio, id, current, blocked, playing, waiting, press };

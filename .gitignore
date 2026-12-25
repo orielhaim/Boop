@@ -48,5 +48,5 @@ example
 /extensions/*/android/.gradle/
 /modules/boop-marmot/sdk/
 /modules/*/android/build/
-/extensions/torrents/android/build/
-/extensions/torrents/rust/target/
+/extensions/*/android/build/
+/extensions/*/rust/target/

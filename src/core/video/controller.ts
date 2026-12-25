@@ -634,8 +634,9 @@ export function createVideoController(deps: {
     revalidate() {
       if (current && !valid(current)) void close();
     },
-    retireProgressive() {
-      if (current?.view.progressive) return close();
+    retireProgressive(matches: (source: VideoSource) => boolean = () => true) {
+      if (current?.view.progressive && matches(current.view.source))
+        return close();
     },
   };
 }

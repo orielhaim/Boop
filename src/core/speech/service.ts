@@ -1,4 +1,5 @@
 import { acceptedAttachments } from "@/core/marmot/message-projection";
+import type { PreviewGate } from "@/core/media/file-registry";
 import { getNetworkStateAsync, NetworkStateType } from "expo-network";
 import { Linking, Platform } from "react-native";
 import {
@@ -58,6 +59,7 @@ export function speechSource(
 
 export function createVoiceTranscription({
   groupAccess,
+  mayPreview,
   marmotMedia,
   db,
   account,
@@ -69,6 +71,7 @@ export function createVoiceTranscription({
   hidden,
 }: {
   db: Database;
+  mayPreview: PreviewGate;
   marmotMedia: MarmotMedia;
   groupAccess: MarmotChats["groupAccess"];
   account: string;
@@ -170,6 +173,7 @@ export function createVoiceTranscription({
     canRun,
     valid,
     open: (source) => marmotMedia.openAttachment(...source.target),
+    mayPreview,
     duration: async (lease) =>
       (await marmot.inspectMediaFile(lease.path, false, false)).duration,
     async release(lease) {

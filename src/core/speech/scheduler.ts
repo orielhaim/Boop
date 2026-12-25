@@ -1,3 +1,4 @@
+import type { PreviewGate } from "@/core/media/file-registry";
 import {
   attachmentId,
   jobId,
@@ -17,7 +18,7 @@ export const priority = {
   retained: 1,
 };
 type JobStatus = SpeechJob["status"];
-type Lease = { lease: string; path: string; type: string };
+type Lease = { lease: string; path: string; type: string; name: string };
 type Backend = {
   authorized(config: SpeechConfig): Promise<boolean>;
   status(locale: string, mode: SpeechConfig["mode"]): Promise<string>;
@@ -65,6 +66,7 @@ export function createSpeechScheduler({
   canRun,
   valid,
   open,
+  mayPreview,
   duration,
   release,
   errorCode,
@@ -90,6 +92,7 @@ export function createSpeechScheduler({
   canRun(automatic: boolean): boolean;
   valid(source: SpeechSource): Promise<boolean>;
   open(source: SpeechSource): Promise<Lease | null | undefined>;
+  mayPreview: PreviewGate;
   duration?(lease: Lease): Promise<number | null | undefined>;
   release(lease: string): Promise<void>;
   errorCode(error: unknown): string;
@@ -305,6 +308,11 @@ export function createSpeechScheduler({
       }
       if (!lease.type.startsWith("audio/"))
         throw new Error("Invalid speech media type");
+      if (automatic && !(await mayPreview(lease, signal))) {
+        if (live()) update(job, "cancelled");
+        return;
+      }
+      if (!live()) return;
       const seconds = automatic && duration ? await duration(lease) : undefined;
       if (!live()) return;
       if (

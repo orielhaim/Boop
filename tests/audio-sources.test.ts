@@ -182,12 +182,39 @@ test("queue loss removes a formerly restored file once its last durable referenc
   expect(entries.has(`file:///sandbox/audio/account-a/${name}`)).toBe(false);
 });
 
+test("a declined import checks only the private copy and never invokes the audio decoder", async () => {
+  const { audio } = fixture();
+  const source = "content://provider/declined.mp3";
+  entries.set(source, { size: 8, name: "declined.mp3", type: "audio/mpeg" });
+  let inspected = false;
+  inspectMediaFileImpl = async () => {
+    inspected = true;
+    return undefined;
+  };
+  let checked = "";
+  try {
+    const track = await audio.importContent(source, async (file) => {
+      checked = file.path;
+      expect(file.name).toBe("declined.mp3");
+      expect(checked).toStartWith("/sandbox/audio/account-a/");
+      return false;
+    });
+    expect(track).toBeUndefined();
+    expect(inspected).toBe(false);
+    expect(checked).not.toBe("");
+    expect(entries.has("file://" + checked)).toBe(false);
+    expect(entries.has(source)).toBe(true);
+  } finally {
+    inspectMediaFileImpl = async () => undefined;
+  }
+});
+
 test("a newly copied import survives unrelated queue saves until it is durably queued", async () => {
   const { audio } = fixture();
   audio.reconcileDeviceFiles(initialPlayback);
   const source = "content://provider/imported.mp3";
   entries.set(source, { size: 8, name: "imported.mp3", type: "audio/mpeg" });
-  const imported = await audio.importContent(source);
+  const imported = await audio.importContent(source, async () => true);
   if (!imported || imported.kind !== "device")
     throw new Error("Expected a device track");
   const path = `file:///sandbox/audio/account-a/${imported.file}`;
@@ -212,7 +239,7 @@ test("a queue save during imported-file metadata inspection cannot delete the in
     });
   const source = "content://provider/pending.mp3";
   entries.set(source, { size: 8, name: "pending.mp3", type: "audio/mpeg" });
-  const importedPromise = audio.importContent(source);
+  const importedPromise = audio.importContent(source, async () => true);
   for (let index = 0; index < 5 && !inspectionStarted; index++)
     await Promise.resolve();
   expect(inspectionStarted).toBe(true);
@@ -223,6 +250,7 @@ test("a queue save during imported-file metadata inspection cannot delete the in
 
   finishInspection(undefined);
   const imported = await importedPromise;
+  if (!imported) throw new Error("Expected a device track");
   audio.reconcileDeviceFiles(savedWith([imported]));
   audio.reconcileDeviceFiles(initialPlayback);
   expect(entries.has(path)).toBe(false);

@@ -1,7 +1,11 @@
+import type { ReactElement } from "react";
+import type { IconName } from "./icon";
+
 type ActionTone = "primary" | "neutral" | "cancel" | "danger";
 
 export type DialogAction = {
   label: string;
+  icon?: IconName;
   tone?: ActionTone;
   disabled?: boolean;
 } & (
@@ -11,7 +15,8 @@ export type DialogAction = {
 
 export type DialogRequest = {
   title: string;
-  message?: string;
+  subject?: { icon: IconName; detail?: string };
+  message?: string | ReactElement;
   tone?: "info" | "error" | "danger";
   dismissible?: boolean;
   actions?: readonly [DialogAction, ...DialogAction[]];
@@ -32,7 +37,10 @@ type Entry = {
 type Presentation = {
   id: number;
   request: Omit<DialogRequest, "actions">;
-  actions?: readonly Pick<DialogAction, "label" | "tone" | "disabled">[];
+  actions?: readonly Pick<
+    DialogAction,
+    "label" | "icon" | "tone" | "disabled"
+  >[];
   pendingIndex?: number;
   failed: boolean;
 };
@@ -59,8 +67,9 @@ export function createDialogQueue(allowed: () => boolean) {
       dialog: {
         id: entry.id,
         request,
-        actions: actions?.map(({ label, tone, disabled }) => ({
+        actions: actions?.map(({ label, icon, tone, disabled }) => ({
           label,
+          icon,
           tone,
           disabled,
         })),

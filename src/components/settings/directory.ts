@@ -1,4 +1,5 @@
 import type { Href } from "expo-router";
+import { catalog } from "@/plugins/catalog";
 import type { SettingsCategory } from "@/components/ui/category-icon";
 
 export const categoryRows = [
@@ -71,7 +72,7 @@ export const categoryRows = [
   {
     category: "plugins",
     titleKey: "settings:plugins",
-    detailKey: "settings:torrentsDescription",
+    detailKey: "settings:categoryPluginsHelp",
     route: "/settings/plugins",
   },
   {
@@ -226,6 +227,9 @@ const controls = [
     "security:messageRequests",
     "security:whoCanMessage",
     "settings:profilePhotos",
+    "settings:linkSecurity",
+    "settings:linkReview_always",
+    "settings:linkReview_long-press",
     "settings:linkPreviews",
     "security:telemetry",
   ],
@@ -235,7 +239,15 @@ const controls = [
     "common:microphone",
     "security:nearby",
   ],
-  ["/settings/plugins", "settings:torrents"],
+  [
+    "/settings/plugins",
+    ...catalog.flatMap(({ descriptor }) => [
+      `settings:${descriptor.title}` as const,
+      ...Object.values(descriptor.settings).map(
+        (setting) => `settings:${setting.title}` as const,
+      ),
+    ]),
+  ],
   [
     "/settings/social",
     "social:settings.personalizedFeed",

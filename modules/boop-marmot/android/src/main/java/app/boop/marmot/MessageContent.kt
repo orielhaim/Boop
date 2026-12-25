@@ -51,9 +51,10 @@ private fun MarkdownInlineFfi.document(): Document = when (this) {
 
 private fun link(url: String, classification: MarkdownLinkDestinationKindFfi, children: List<Document>): Document =
   node("link", children = children) + when {
-    url.length <= 4096 && url.startsWith("magnet:?", ignoreCase = true) -> mapOf("pluginDestination" to url)
     classification == MarkdownLinkDestinationKindFfi.WEB ||
       classification == MarkdownLinkDestinationKindFfi.CONTACT -> mapOf("destination" to url)
+    // Unrecognized destinations remain inert data for local menu checks and embeds.
+    url.length <= 4096 -> mapOf("pluginDestination" to url)
     else -> emptyMap()
   }
 

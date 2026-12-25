@@ -113,6 +113,7 @@ import { ClockIcon } from "phosphor-react-native/src/icons/Clock";
 import { FootballIcon } from "phosphor-react-native/src/icons/Football";
 import { KeyboardIcon } from "phosphor-react-native/src/icons/Keyboard";
 import { LightbulbIcon } from "phosphor-react-native/src/icons/Lightbulb";
+import { LinkSimpleIcon } from "phosphor-react-native/src/icons/LinkSimple";
 import { MapPinIcon } from "phosphor-react-native/src/icons/MapPin";
 import { PaperclipIcon } from "phosphor-react-native/src/icons/Paperclip";
 import { PizzaIcon } from "phosphor-react-native/src/icons/Pizza";
@@ -165,6 +166,7 @@ const icons = {
   settings: GearIcon,
   filters: SlidersHorizontalIcon,
   plugins: PuzzlePieceIcon,
+  link: LinkSimpleIcon,
   star: StarIcon,
   favorite: StarIcon,
   outgoing: ArrowUpRightIcon,

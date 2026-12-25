@@ -81,9 +81,11 @@ export function useSocialNavigation() {
       notifications: () =>
         router.push({ pathname, params: { view: "notifications" } }),
       library: () => router.push({ pathname, params: { view: "library" } }),
-      openLink: (value: string) => {
+      openLink: (value: string, reviewed = false) => {
         const url = socialWebURL(value);
         if (!url) return;
+        const open = () => void Linking.openURL(url.href).catch(() => {});
+        if (reviewed) return open();
         void dialog.show({
           title: t("openLink"),
           message: url.host,
@@ -91,9 +93,7 @@ export function useSocialNavigation() {
             { label: t("cancel"), tone: "cancel" },
             {
               label: t("openLink"),
-              onSelect: () => {
-                void Linking.openURL(url.href).catch(() => {});
-              },
+              onSelect: open,
             },
           ],
         });

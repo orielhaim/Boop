@@ -103,6 +103,7 @@ mock.module("@/services/local", () => ({
   initializeLocal: async () => ({
     status: "ready",
     isCurrent: () => current,
+    files: { mayPreview: async () => true },
     lock: { getState: () => ({ active: true, locked: false }) },
     video: {
       async open(source: unknown, options: { dispose?: () => void }) {
@@ -154,6 +155,30 @@ test("account construction gets the cache directory without deleting it; first i
   });
   expect(prepareVideoImportDirectory()).toBe(directory);
   expect(files.has("file:///cache/video-imports/active.mp4")).toBe(true);
+});
+
+test("declining a video review removes its private copy before decoding or playback", async () => {
+  reset();
+  let inspected = false;
+  inspect = async () => {
+    inspected = true;
+    return { dimensions: { width: 640, height: 360 } };
+  };
+  let checked = "";
+  expect(
+    await openLocalVideo(inputUri, "movie.mp4", "video/mp4", {
+      review: async (file) => {
+        checked = file.path;
+        expect(file).toMatchObject({ name: "movie.mp4", type: "video/mp4" });
+        return false;
+      },
+    }),
+  ).toBeNull();
+  expect(checked).toStartWith("/cache/video-imports/");
+  expect(inspected).toBe(false);
+  expect(opened).toHaveLength(0);
+  expect(files.has(inputUri)).toBe(true);
+  expect(files.has("file://" + checked)).toBe(false);
 });
 
 test("imports with the same resume hints keep device-local identity but use different private session paths", async () => {

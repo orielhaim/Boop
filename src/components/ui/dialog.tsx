@@ -58,8 +58,8 @@ import {
   type DialogQueue,
   type DialogRequest,
 } from "./dialog-queue";
-import { Icon } from "./icon";
-import { Ink, tapFeedback } from "./kit";
+import { Icon, type IconName } from "./icon";
+import { IconButton, Ink, tapFeedback } from "./kit";
 
 export type { DialogAction, DialogRequest } from "./dialog-queue";
 
@@ -278,6 +278,7 @@ function DialogCard({
   const progress = useSharedValue(0);
   const active = phase === "active";
   const pending = dialog.pendingIndex !== undefined;
+  const { subject, message } = dialog.request;
   const tone =
     dialog.request.tone ??
     (dialog.actions?.some((action) => action.tone === "danger")
@@ -368,40 +369,78 @@ function DialogCard({
               keyboardShouldPersistTaps="handled"
               bounces={false}
             >
-              <View
-                style={variant.badge}
-                accessible={false}
-                importantForAccessibility="no"
-              >
-                <Icon
-                  name={
-                    tone === "danger"
-                      ? "trash"
-                      : tone === "error"
-                        ? "warning"
-                        : "info"
-                  }
-                  color={tone === "info" ? colors.accent : colors.danger}
-                  size={22}
-                  weight="bold"
-                />
-              </View>
-              <View style={styles.copy}>
+              {!subject && (
                 <View
-                  ref={title}
-                  accessible
-                  accessibilityRole="header"
-                  accessibilityLabel={dialog.request.title}
+                  style={variant.badge}
+                  accessible={false}
+                  importantForAccessibility="no"
                 >
-                  <Ink kind="heading" style={styles.title}>
-                    {dialog.request.title}
-                  </Ink>
+                  <Icon
+                    name={
+                      tone === "danger"
+                        ? "trash"
+                        : tone === "error"
+                          ? "warning"
+                          : "info"
+                    }
+                    color={tone === "info" ? colors.accent : colors.danger}
+                    size={22}
+                    weight="bold"
+                  />
                 </View>
-                {dialog.request.message ? (
+              )}
+              <View style={styles.copy}>
+                <View style={subject && styles.subject}>
+                  {subject && (
+                    <View style={styles.symbol}>
+                      <Icon
+                        name={subject.icon}
+                        size={21}
+                        color={colors.accent}
+                        weight="bold"
+                      />
+                    </View>
+                  )}
+                  <View
+                    ref={title}
+                    accessible
+                    accessibilityRole="header"
+                    accessibilityLabel={[dialog.request.title, subject?.detail]
+                      .filter(Boolean)
+                      .join(", ")}
+                    style={subject && styles.subjectLabel}
+                  >
+                    <Ink
+                      kind={subject ? "rowTitle" : "heading"}
+                      style={!subject && styles.title}
+                    >
+                      {dialog.request.title}
+                    </Ink>
+                    {subject?.detail && (
+                      <Ink kind="caption" muted selectable>
+                        {subject.detail}
+                      </Ink>
+                    )}
+                  </View>
+                  {subject && dialog.request.dismissible !== false && (
+                    <IconButton
+                      icon="close"
+                      label={t("close")}
+                      tone="plain"
+                      disabled={pending}
+                      onPress={queue.dismiss}
+                      iconSize={18}
+                      style={styles.close}
+                    />
+                  )}
+                </View>
+                {typeof message === "string" ? (
                   <Ink kind="body" muted selectable>
-                    {dialog.request.message}
+                    {message}
                   </Ink>
-                ) : null}
+                ) : (
+                  message
+                )}
                 {dialog.failed && (
                   <Ink
                     accessibilityLiveRegion="assertive"
@@ -418,6 +457,7 @@ function DialogCard({
                   <DialogButton
                     key={index}
                     label={action.label}
+                    icon={action.icon}
                     tone={
                       action.tone ??
                       (index === actions.length - 1 ? "primary" : "neutral")
@@ -446,6 +486,7 @@ function DialogCard({
 
 function DialogButton({
   label,
+  icon,
   tone,
   disabled,
   loading,
@@ -453,6 +494,7 @@ function DialogButton({
   onPress,
 }: {
   label: string;
+  icon?: IconName;
   tone: "neutral" | "cancel" | "primary" | "danger";
   disabled?: boolean;
   loading: boolean;
@@ -461,6 +503,12 @@ function DialogButton({
 }) {
   const { colors } = useTheme();
   const variant = buttonStyles.useVariants({ tone });
+  const foreground =
+    tone === "danger"
+      ? colors.onDanger
+      : tone === "primary"
+        ? colors.onAccent
+        : colors.text;
   return (
     <Pressable
       accessibilityRole="button"
@@ -475,16 +523,10 @@ function DialogButton({
       ]}
     >
       {loading ? (
-        <ActivityIndicator
-          color={
-            tone === "danger"
-              ? colors.onDanger
-              : tone === "primary"
-                ? colors.onAccent
-                : colors.text
-          }
-        />
-      ) : null}
+        <ActivityIndicator color={foreground} />
+      ) : (
+        icon && <Icon name={icon} color={foreground} size={18} />
+      )}
       <Ink kind="control" style={variant.label}>
         {label}
       </Ink>
@@ -528,6 +570,17 @@ const styles = StyleSheet.create(({ colors, glass, radius, space }) => ({
     },
   },
   copy: { gap: space.sm },
+  subject: { flexDirection: "row", alignItems: "center", gap: space.md },
+  subjectLabel: { flex: 1, gap: space.xs },
+  close: { marginEnd: -space.sm },
+  symbol: {
+    height: 38,
+    width: 38,
+    borderRadius: space.md,
+    backgroundColor: colors.selected,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   title: { textAlign: "center" },
   actionsInline: { flexDirection: "row", gap: space.sm },
   actionsStacked: { gap: space.sm },

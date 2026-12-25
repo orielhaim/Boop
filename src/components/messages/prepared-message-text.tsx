@@ -15,6 +15,7 @@ import {
 } from "@/core/marmot/message-content";
 import { decodeNostrReference } from "@/core/social/references";
 import { useSocialNavigation } from "@/components/social/navigation";
+import { useLinkMenu } from "@/components/ui/link-menu";
 
 export function PreparedMessageText<TMessage extends IMessage>({
   content,
@@ -27,8 +28,9 @@ export function PreparedMessageText<TMessage extends IMessage>({
   const { position = "left", currentMessage, trailing } = props;
   const { colors, typography, spacing } = useTheme();
   const navigation = useSocialNavigation();
+  const menu = useLinkMenu(currentMessage._id);
   if (!content?.blocks.length || content.truncated)
-    return <MessageText {...props} />;
+    return <MessageText {...props} linkProps={menu.bind} />;
 
   const outgoing = position === "right";
   const color = outgoing ? colors.outgoingText : colors.incomingText;
@@ -40,16 +42,20 @@ export function PreparedMessageText<TMessage extends IMessage>({
     if (node.kind === "nostr") {
       const reference = decodeNostrReference(node.text);
       if (!reference) return mentionLabel(node.text, names);
+      const open = () => {
+        if (reference.kind === "profile")
+          navigation.onProfile(reference.publicKey);
+        else navigation.onTarget(reference.target);
+      };
       return (
         <Text
           key={key}
           accessibilityRole="link"
           style={[styles.link, { color: linkColor }]}
-          onPress={() => {
-            if (reference.kind === "profile")
-              navigation.onProfile(reference.publicKey);
-            else navigation.onTarget(reference.target);
-          }}
+          {...menu.bind({
+            url: "nostr:" + node.text.replace(/^nostr:/iu, ""),
+            open,
+          })}
         >
           {mentionLabel(node.text, names)}
         </Text>
@@ -67,22 +73,31 @@ export function PreparedMessageText<TMessage extends IMessage>({
     const children = node.children.map(render);
     switch (node.kind) {
       case "link": {
+        const destination = node.destination ?? node.pluginDestination;
+        if (!destination) return <Text key={key}>{children}</Text>;
         const url = node.destination?.replace(/[\t\n\r]/g, "").trim();
-        if (!isSafeLinkUrl(url)) return <Text key={key}>{children}</Text>;
-        const kind = url.startsWith("mailto:")
-          ? "email"
-          : url.startsWith("tel:")
-            ? "phone"
-            : "url";
+        const open = isSafeLinkUrl(url)
+          ? () => {
+              const kind = /^mailto:/iu.test(url)
+                ? "email"
+                : /^tel:/iu.test(url)
+                  ? "phone"
+                  : "url";
+              if (props.onPress) props.onPress(currentMessage, url, kind);
+              else void Linking.openURL(url).catch(() => undefined);
+            }
+          : undefined;
+        const target = {
+          url: destination,
+          label: linkText(node.children),
+          open,
+        };
         return (
           <Text
             key={key}
             accessibilityRole="link"
             style={[styles.link, { color: linkColor }]}
-            onPress={() => {
-              if (props.onPress) props.onPress(currentMessage, url, kind);
-              else void Linking.openURL(url).catch(() => undefined);
-            }}
+            {...menu.bind(target)}
           >
             {children}
           </Text>
@@ -162,6 +177,19 @@ export function PreparedMessageText<TMessage extends IMessage>({
       </Text>
     </View>
   );
+}
+
+function linkText(nodes: ContentNode[]): string {
+  return nodes
+    .map((node) => {
+      if (node.kind === "text" || node.kind === "code" || node.kind === "math")
+        return node.text;
+      if (node.kind === "break") return "\n";
+      if (node.kind === "timestamp") return node.text;
+      if ("children" in node) return linkText(node.children);
+      return "";
+    })
+    .join("");
 }
 
 function join(nodes: ReactNode[], separator: string): ReactNode[] {

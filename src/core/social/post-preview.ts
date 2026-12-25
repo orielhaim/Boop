@@ -1,5 +1,28 @@
+import type { SocialDocument } from "./wire";
+
 export const postPreviewLength = 320;
 export const lineBreakCost = 32;
+
+// A single Markdown destination can cover several independently styled spans.
+// Stop at its closing mark so adjacent text cannot affect the assessment.
+export function markedLinkLabel(nodes: SocialDocument["nodes"], start: number) {
+  let label = "";
+  let depth = 1;
+  for (
+    let i = start + 1;
+    i < nodes.length && i <= start + 256 && label.length <= 8192;
+    i++
+  ) {
+    const node = nodes[i];
+    if (node.kind === "start") depth++;
+    else if (node.kind === "end") {
+      if (!--depth) break;
+    } else if (node.kind === "text" || node.kind === "code") label += node.text;
+    else if (node.kind === "soft_break" || node.kind === "hard_break")
+      label += " ";
+  }
+  return label.slice(0, 8193);
+}
 
 // Count Unicode code points against one budget across both plain and rich spans.
 // The cut index stays in UTF-16 units for String.slice.

@@ -1,24 +1,10 @@
+import { suggestedMediaType } from "../media/file-type";
 import { parseBlossomURI } from "blossom-client-sdk/helpers/blossom-uri";
 import { blossomServer } from "../media/blossom";
 import { publicMediaUrl } from "../media/url";
 import { blossomSource, type BlossomDownload } from "./types";
 
 const hashPattern = /^[a-f0-9]{64}$/u;
-const types: Readonly<Record<string, string>> = {
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  png: "image/png",
-  webp: "image/webp",
-  gif: "image/gif",
-  mp4: "video/mp4",
-  webm: "video/webm",
-  mp3: "audio/mpeg",
-  m4a: "audio/mp4",
-  ogg: "audio/ogg",
-  pdf: "application/pdf",
-  txt: "text/plain",
-  zip: "application/zip",
-};
 
 function address(input: string) {
   const url = publicMediaUrl(input);
@@ -70,11 +56,16 @@ export function blossomDownload(
     urls = [resource.url];
   }
   if (hints.hash && hints.hash.toLowerCase() !== hash) return;
-  const name = hints.name
-    ?.replace(/[\\/:\p{Cc}\p{Cf}]/gu, "_")
-    .trim()
-    .slice(0, 128);
-  const type = hints.type?.toLowerCase();
+  const display = hints.name?.replace(/[\\/:\p{Cc}\p{Cf}]/gu, "_").trim();
+  // A long prefix must not push an executable suffix out of view.
+  const name =
+    display && display.length > 128
+      ? display.slice(0, 63) + "…" + display.slice(-64)
+      : display;
+  const type = hints.type?.split(";", 1)[0].trim().toLowerCase();
+  const declared =
+    type && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/u.test(type) ? type : undefined;
+  const original = hints.name?.split(/[\\/]/u).at(-1)?.slice(-1024);
   const parsed = blossomSource.safeParse({
     kind: "http",
     artifact: "blossom",
@@ -82,10 +73,9 @@ export function blossomDownload(
     total,
     expectedSize: total,
     name: name && name !== "." && name !== ".." ? name : `${hash}.${ext}`,
-    type:
-      type && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/u.test(type)
-        ? type
-        : (types[ext] ?? "application/octet-stream"),
+    type: declared ?? suggestedMediaType(ext) ?? "application/octet-stream",
+    ...(!declared && { inferredType: true }),
+    ...(original && original !== name && { declaredName: original }),
     urls,
     authors: [
       ...new Set(authors.filter((author) => hashPattern.test(author))),

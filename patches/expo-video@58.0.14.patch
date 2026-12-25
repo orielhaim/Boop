@@ -2,11 +2,18 @@ diff --git a/android/build.gradle b/android/build.gradle
 index dcbcd7a..c44f546 100644
 --- a/android/build.gradle
 +++ b/android/build.gradle
-@@ -26,6 +26,10 @@ dependencies {
+@@ -20,12 +20,15 @@ dependencies {
+-  // Remember to keep this in sync with the version in `expo-audio`
+-  def androidxMedia3Version = "1.9.1"
++  def androidxMedia3Version = providers.gradleProperty('boop.media3Version').get()
+   implementation "androidx.media3:media3-session:${androidxMedia3Version}"
+   implementation "androidx.media3:media3-exoplayer:${androidxMedia3Version}"
+   implementation "androidx.media3:media3-exoplayer-dash:${androidxMedia3Version}"
+   implementation "androidx.media3:media3-exoplayer-hls:${androidxMedia3Version}"
    implementation "androidx.media3:media3-ui:${androidxMedia3Version}"
    implementation "androidx.media3:media3-datasource-okhttp:${androidxMedia3Version}"
  
-+  implementation "androidx.media3:media3-inspector:${androidxMedia3Version}"
++  implementation "androidx.media3:media3-inspector-frame:${androidxMedia3Version}"
 +  implementation "androidx.media3:media3-effect:${androidxMedia3Version}"
 +  implementation "org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.10.2"
 +
@@ -335,15 +342,12 @@ index e32598a..862ccda 100644
  import androidx.media3.common.C
  import android.webkit.URLUtil
  import androidx.annotation.OptIn
-@@ -18,17 +20,23 @@
+@@ -18,17 +20,21 @@
  import androidx.media3.common.util.UnstableApi
  import androidx.media3.exoplayer.DecoderReuseEvaluation
  import androidx.media3.exoplayer.DefaultRenderersFactory
-+import androidx.media3.effect.Presentation
  import androidx.media3.exoplayer.ExoPlayer
-+import androidx.media3.exoplayer.SeekParameters
-+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
-+import androidx.media3.inspector.FrameExtractor
++import androidx.media3.inspector.frame.FrameExtractor
  import androidx.media3.exoplayer.analytics.AnalyticsListener
  import androidx.media3.exoplayer.hls.HlsManifest
  import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
@@ -356,10 +360,11 @@ index e32598a..862ccda 100644
  import expo.modules.video.IntervalUpdateClock
  import expo.modules.video.IntervalUpdateEmitter
 +import expo.modules.video.VideoThumbnail
++import expo.modules.video.buildScrubExtractor
  import expo.modules.video.VideoView
  import expo.modules.video.managers.VideoManager
  import expo.modules.video.delegates.IgnoreSameSet
-@@ -52,9 +60,15 @@
+@@ -52,9 +58,15 @@
  import kotlinx.coroutines.DelicateCoroutinesApi
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.GlobalScope
@@ -375,7 +380,7 @@ index e32598a..862ccda 100644
  import kotlin.time.DurationUnit
  
  // https://developer.android.com/guide/topics/media/media3/getting-started/migration-guide#improvements_in_media3
-@@ -78,6 +92,7 @@
+@@ -78,6 +90,7 @@
      .Builder(context, renderersFactory)
      .apply {
        setLooper(context.mainLooper)
@@ -383,7 +388,7 @@ index e32598a..862ccda 100644
        setLoadControl(loadControl)
        playerBuilderOptions?.seekBackwardIncrement?.let {
          setSeekBackIncrementMs((it).toLong(DurationUnit.MILLISECONDS).coerceIn(1, 999_000))
-@@ -217,6 +232,194 @@
+@@ -217,6 +230,188 @@
  
    var isLoadingNewSource = false
      private set
@@ -535,14 +540,8 @@ index e32598a..862ccda 100644
 +    val timeMs = (seconds * 1_000).toLong()
 +    val (extractor, future) = withContext(Dispatchers.Main.immediate) {
 +      check(allowsPlayback())
-+      val source = uncommittedSource ?: commitedSource
-+      check(source?.drm == null && source?.uri?.scheme in listOf("file", "content"))
-+      val extractor = scrubExtractor ?: FrameExtractor.Builder(context, requireNotNull(source).toMediaItem(context))
-+        .setSeekParameters(SeekParameters.EXACT)
-+        .setMediaCodecSelector(MediaCodecSelector.DEFAULT)
-+        .setEffects(listOf(Presentation.createForWidthAndHeight(184, 104, Presentation.LAYOUT_SCALE_TO_FIT)))
-+        .build()
-+        .also { scrubExtractor = it }
++      val source = requireNotNull(uncommittedSource ?: commitedSource)
++      val extractor = scrubExtractor ?: buildScrubExtractor(context, source).also { scrubExtractor = it }
 +      deadlineHandler.removeCallbacks(releaseScrubExtractor)
 +      extractor to extractor.getFrame(timeMs).also { scrubFrame = it }
 +    }
@@ -578,7 +577,7 @@ index e32598a..862ccda 100644
  
    var currentVideoTrack: VideoTrack? = null
      private set(value) {
-@@ -393,6 +596,11 @@
+@@ -393,6 +588,11 @@
  
    @kotlin.OptIn(DelicateCoroutinesApi::class)
    override fun close() {
@@ -590,7 +589,7 @@ index e32598a..862ccda 100644
      // Releases the listeners from VideoPlayerKeepAwake
      keepScreenOnWhilePlaying = false
  
-@@ -413,6 +621,7 @@
+@@ -413,6 +613,7 @@
      // Run on global scope (not appContext.mainQueue) so that reloading doesn't cancel the release process
      // https://github.com/expo/expo/blob/cdf592a7fea56fc01b0149e9b2e5dbd294bcdc4c/packages/expo-modules-core/android/src/main/java/expo/modules/kotlin/AppContext.kt#L277-L279
      GlobalScope.launch(Dispatchers.Main) {
@@ -598,7 +597,7 @@ index e32598a..862ccda 100644
        firstFrameEventGenerator.release()
        player.removeListener(playerListener)
        player.removeAnalyticsListener(analyticsListener)
-@@ -443,11 +652,20 @@
+@@ -443,11 +644,20 @@
    }
  
    fun prepare() {
@@ -620,7 +619,7 @@ index e32598a..862ccda 100644
  
      mediaSource?.let {
        player.setMediaSource(it)
-@@ -460,6 +678,19 @@
+@@ -460,6 +670,19 @@
        player.prepare()
        isLoadingNewSource = false
      }
@@ -1237,7 +1236,7 @@ diff --git a/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt b
 index 0f1207c76c98b17ad835843f9ae5d15951206a81..feaa06ec10b70da36afe50be50499f60672f0854 100644
 --- a/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
 +++ b/android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt
-@@ -2,11 +2,16 @@ package expo.modules.video
+@@ -2,13 +2,25 @@ package expo.modules.video
  
  import android.content.Context
  import android.content.pm.ApplicationInfo
@@ -1247,14 +1246,23 @@ index 0f1207c76c98b17ad835843f9ae5d15951206a81..feaa06ec10b70da36afe50be50499f60
  import androidx.media3.common.util.UnstableApi
  import androidx.media3.common.util.Util
 +import androidx.media3.datasource.ByteArrayDataSource
++import androidx.media3.datasource.ContentDataSource
  import androidx.media3.datasource.DataSource
 +import androidx.media3.datasource.DataSpec
  import androidx.media3.datasource.DefaultDataSource
++import androidx.media3.datasource.FileDataSource
++import androidx.media3.datasource.PlaceholderDataSource
 +import androidx.media3.datasource.TransferListener
  import androidx.media3.datasource.cache.CacheDataSource
  import androidx.media3.datasource.okhttp.OkHttpDataSource
++import androidx.media3.effect.Presentation
++import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
  import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-@@ -23,6 +28,7 @@ import okhttp3.ResponseBody.Companion.asResponseBody
+ import androidx.media3.exoplayer.source.MediaSource
++import androidx.media3.exoplayer.source.ProgressiveMediaSource
++import androidx.media3.inspector.frame.FrameExtractor
+ import expo.modules.video.cache.CachePolicy
+@@ -23,6 +35,7 @@ import okhttp3.ResponseBody.Companion.asResponseBody
  import okio.ForwardingSource
  import okio.buffer
  import java.util.concurrent.ConcurrentHashMap
@@ -1262,7 +1270,17 @@ index 0f1207c76c98b17ad835843f9ae5d15951206a81..feaa06ec10b70da36afe50be50499f60
  
  @OptIn(UnstableApi::class)
  fun buildBaseDataSourceFactory(
-@@ -189,13 +195,23 @@ fun buildMediaSourceFactory(
+@@ -177,8 +190,7 @@
+ fun buildMediaSourceFactory(
+-  context: Context,
+   dataSourceFactory: DataSource.Factory,
+   fallbackOnTransportError: Boolean = false
+ ): MediaSource.Factory {
+-  val factory = DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory)
++  val factory = DefaultMediaSourceFactory(dataSourceFactory)
+   if (fallbackOnTransportError) {
+     factory.setLoadErrorHandlingPolicy(TransportFallbackLoadErrorHandlingPolicy())
+@@ -189,20 +201,34 @@ fun buildMediaSourceFactory(
  @OptIn(UnstableApi::class)
  fun buildExpoVideoMediaSource(
    context: Context,
@@ -1271,122 +1289,103 @@ index 0f1207c76c98b17ad835843f9ae5d15951206a81..feaa06ec10b70da36afe50be50499f60
 +  externalSubtitleVtt: String? = null
  ): MediaSource {
 -  val dataSourceFactory = if (videoSource.useCaching) {
-+  val ordinaryDataSourceFactory = if (videoSource.useCaching) {
-     buildCacheDataSourceFactory(context, videoSource)
-   } else {
-     buildBaseDataSourceFactory(context, videoSource)
-   }
-+  val baseDataSourceFactory = ManagedDataSourceRoutingFactory(ordinaryDataSourceFactory)
-+  val externalSubtitleUri = externalSubtitleVtt?.let {
-+    Uri.Builder().scheme("boop-in-memory-subtitle").authority(UUID.randomUUID().toString()).build()
+-    buildCacheDataSourceFactory(context, videoSource)
+-  } else {
+-    buildBaseDataSourceFactory(context, videoSource)
+-  }
++  val managedUri = videoSource.uri?.takeIf { it.scheme == ManagedDataSourceRegistry.SCHEME }
++  val ordinary = when {
++    managedUri != null -> PlaceholderDataSource.FACTORY
++    videoSource.useCaching -> buildCacheDataSourceFactory(context, videoSource)
++    else -> buildBaseDataSourceFactory(context, videoSource)
 +  }
-+  val dataSourceFactory = if (externalSubtitleUri != null && externalSubtitleVtt != null) {
-+    InMemorySubtitleDataSourceFactory(baseDataSourceFactory, externalSubtitleUri, externalSubtitleVtt.toByteArray(Charsets.UTF_8))
-+  } else {
-+    baseDataSourceFactory
++  val subtitle = externalSubtitleVtt?.takeIf { it.isNotEmpty() }?.let {
++    val uri = Uri.Builder().scheme("boop-in-memory-subtitle").authority(UUID.randomUUID().toString()).build()
++    uri to it.toByteArray(Charsets.UTF_8)
++  }
++  val dataSourceFactory = if (managedUri == null && subtitle == null) ordinary else DataSource.Factory {
++    RoutingDataSource { uri ->
++      when {
++        subtitle != null && uri == subtitle.first -> ByteArrayDataSource(subtitle.second)
++        uri == managedUri -> ManagedDataSourceRegistry.source(uri)
++        else -> ordinary.createDataSource()
++      }
++    }
 +  }
    // With caching on, some renditions may be servable from the cache while the network is gone.
    // Let a rendition that cannot be reached fall back to another one instead of failing playback.
    val mediaSourceFactory = buildMediaSourceFactory(
-@@ -203,6 +219,6 @@ fun buildExpoVideoMediaSource(
+-    context,
      dataSourceFactory,
      fallbackOnTransportError = videoSource.useCaching
    )
 -  val mediaItem = videoSource.toMediaItem(context)
-+  val mediaItem = videoSource.toMediaItem(context, externalSubtitleUri)
++  val mediaItem = videoSource.toMediaItem(context, subtitle?.first)
    return mediaSourceFactory.createMediaSource(mediaItem)
  }
-@@ -210,3 +226,96 @@ fun buildExpoVideoMediaSource(
-+/**
-+ * Host-owned registration point for optional modules that provide seekable managed media.
-+ * Expo Video only knows this generic factory contract and never depends on a provider.
-+ */
+@@ -210,3 +236,68 @@ fun buildExpoVideoMediaSource(
++/** Scrubbing must not follow playlists, start another transfer or use a DRM session. */
++@OptIn(UnstableApi::class)
++fun buildScrubExtractor(context: Context, source: VideoSource): FrameExtractor {
++  check(source.drm == null)
++  val local = when (source.uri?.scheme) {
++    "file" -> FileDataSource.Factory()
++    "content" -> DataSource.Factory { ContentDataSource(context) }
++    else -> error("Scrub previews require a local video")
++  }
++  return FrameExtractor.Builder(context, source.toMediaItem(context))
++    .setMediaSourceFactory(ProgressiveMediaSource.Factory(local))
++    .setMediaCodecSelector(MediaCodecSelector.DEFAULT)
++    .setEffects(listOf(Presentation.createForWidthAndHeight(184, 104, Presentation.LAYOUT_SCALE_TO_FIT)))
++    .build()
++}
++
++/** A lease owns one opaque URI. Different providers can share the same scheme. */
 +object ManagedDataSourceRegistry {
-+  private val factories = ConcurrentHashMap<String, DataSource.Factory>()
++  const val SCHEME = "boop-media"
++  private class Registration(val factory: DataSource.Factory)
++  private val registrations = ConcurrentHashMap<Uri, Registration>()
 +
-+  fun register(scheme: String, factory: DataSource.Factory): AutoCloseable {
-+    require(scheme.matches(Regex("[a-z][a-z0-9+.-]*")))
-+    factories[scheme] = factory
-+    return AutoCloseable { factories.remove(scheme, factory) }
++  fun register(uri: Uri, factory: DataSource.Factory): AutoCloseable {
++    require(uri.scheme == SCHEME && !uri.host.isNullOrBlank())
++    val lease = Registration(factory)
++    check(registrations.putIfAbsent(uri, lease) == null) { "Managed URI already in use" }
++    return AutoCloseable { registrations.remove(uri, lease) }
 +  }
 +
-+  internal fun factory(uri: Uri): DataSource.Factory? = factories[uri.scheme]
++  internal fun source(uri: Uri): DataSource =
++    registrations[uri]?.factory?.createDataSource() ?: PlaceholderDataSource.INSTANCE
 +}
 +
-+private class ManagedDataSourceRoutingFactory(
-+  private val ordinaryFactory: DataSource.Factory
-+) : DataSource.Factory {
-+  override fun createDataSource(): DataSource = object : DataSource {
-+    private val listeners = mutableListOf<TransferListener>()
-+    private var active: DataSource? = null
++/** Resolve each range on open so a seek cannot reuse a revoked lease. */
++private class RoutingDataSource(private val resolve: (Uri) -> DataSource) : DataSource {
++  private val listeners = mutableSetOf<TransferListener>()
++  private var active: DataSource? = null
 +
-+    override fun addTransferListener(transferListener: TransferListener) {
-+      listeners.add(transferListener)
-+      active?.addTransferListener(transferListener)
-+    }
-+
-+    override fun open(dataSpec: DataSpec): Long {
-+      val source = ManagedDataSourceRegistry.factory(dataSpec.uri)?.createDataSource()
-+        ?: ordinaryFactory.createDataSource()
-+      active = source
-+      listeners.forEach(source::addTransferListener)
-+      return source.open(dataSpec)
-+    }
-+
-+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-+      active?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
-+
-+    override fun getUri(): Uri? = active?.uri
-+
-+    override fun getResponseHeaders(): Map<String, List<String>> =
-+      active?.responseHeaders ?: emptyMap()
-+
-+    override fun close() {
-+      val source = active
-+      active = null
-+      source?.close()
-+    }
++  override fun addTransferListener(transferListener: TransferListener) {
++    if (listeners.add(transferListener)) active?.addTransferListener(transferListener)
 +  }
-+}
 +
-+private class InMemorySubtitleDataSourceFactory(
-+  private val upstreamFactory: DataSource.Factory,
-+  private val subtitleUri: Uri,
-+  private val subtitleBytes: ByteArray
-+) : DataSource.Factory {
-+  override fun createDataSource(): DataSource = object : DataSource {
-+    private val transferListeners = mutableListOf<TransferListener>()
-+    private var activeDataSource: DataSource? = null
++  override fun open(dataSpec: DataSpec): Long {
++    check(active == null)
++    val source = resolve(dataSpec.uri)
++    active = source
++    listeners.forEach(source::addTransferListener)
++    return source.open(dataSpec)
++  }
 +
-+    override fun addTransferListener(transferListener: TransferListener) {
-+      transferListeners.add(transferListener)
-+      activeDataSource?.addTransferListener(transferListener)
-+    }
++  override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
++    active?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
 +
-+    override fun open(dataSpec: DataSpec): Long {
-+      val dataSource = if (dataSpec.uri == subtitleUri) {
-+        ByteArrayDataSource(subtitleBytes)
-+      } else {
-+        upstreamFactory.createDataSource()
-+      }
-+      activeDataSource = dataSource
-+      transferListeners.forEach(dataSource::addTransferListener)
-+      return dataSource.open(dataSpec)
-+    }
++  override fun getUri(): Uri? = active?.uri
 +
-+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-+      activeDataSource?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
++  override fun getResponseHeaders(): Map<String, List<String>> =
++    active?.responseHeaders ?: emptyMap()
 +
-+    override fun getUri(): Uri? = activeDataSource?.uri
-+
-+    override fun getResponseHeaders(): Map<String, List<String>> =
-+      activeDataSource?.responseHeaders ?: emptyMap()
-+
-+    override fun close() {
-+      val dataSource = activeDataSource
-+      activeDataSource = null
-+      dataSource?.close()
-+    }
++  override fun close() {
++    val source = active
++    active = null
++    source?.close()
 +  }
 +}
 +

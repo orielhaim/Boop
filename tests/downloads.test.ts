@@ -9,8 +9,8 @@ import {
   type BlossomDownload,
   type MarmotDownload,
   type ProviderDownload,
-  type TorrentsDownload,
 } from "../src/core/downloads/types";
+import type { TorrentsDownload } from "../src/plugins/torrents/source";
 import { downloadTransports } from "../src/core/downloads/transport";
 import { createAttachmentPresentation } from "../src/core/marmot/attachment-presentation";
 import { downloadStore } from "../src/db/downloads";

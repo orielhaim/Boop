@@ -1,184 +1,119 @@
 import { router } from "expo-router";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { ActivityIndicator, View } from "react-native";
-import { DownloadProgressRing } from "@/components/downloads/progress-ring";
-import { FileStackArtwork } from "@/components/ui/file-stack-artwork";
-import { IllustratedEmptyState } from "@/components/ui/illustrated-empty-state";
-import { StyleSheet } from "react-native-unistyles";
+import { ActivityIndicator } from "react-native";
 import { useStore } from "zustand";
 import { ScreenHeader } from "@/components/navigation/screen-header";
+import { pluginRoute } from "@/components/plugins/route";
 import { usePluginAction } from "@/components/plugins/settings-action";
-import {
-  Action,
-  Card,
-  Icon,
-  Ink,
-  Screen,
-  type IconName,
-} from "@/components/ui/kit";
+import { CategoryIcon } from "@/components/ui/category-icon";
+import { Screen } from "@/components/ui/kit";
 import { ListGroup, ListRow } from "@/components/ui/list-group";
+import { SaveButtonControl } from "@/components/ui/save-button";
+import type { PluginRuntime } from "@/core/plugins/runtime";
+import { pluginBadge } from "@/plugins/catalog";
 import { useLocal } from "@/services/local-context";
-import { useTheme } from "@/theme";
 
 export default function Plugins() {
   const { t } = useTranslation("settings");
-  const { torrents } = useLocal();
-  const { delivery, initialized, loadFailed } = useStore(torrents.state);
-  const { busy, run } = usePluginAction();
-  const { colors } = useTheme();
-  const installed = delivery?.kind === "installed";
-
-  useEffect(() => {
-    void torrents.refresh();
-  }, [torrents]);
-  useEffect(() => {
-    if (installed && !initialized && !loadFailed) void torrents.retryLoad();
-  }, [initialized, installed, loadFailed, torrents]);
-
-  const installing = delivery?.kind === "installing";
-  const progress =
-    installing && delivery.total > 0
-      ? Math.max(0, Math.min(1, delivery.received / delivery.total))
-      : undefined;
-  let action: { title: string; icon: IconName; run: () => void } | undefined;
-  switch (delivery?.kind) {
-    case "notInstalled":
-    case "failed":
-      action = {
-        title: t(delivery.kind === "failed" ? "pluginRetry" : "pluginInstall"),
-        icon: delivery.kind === "failed" ? "refresh" : "download",
-        run: () => void run(torrents.install),
-      };
-      break;
-    case "installing":
-      action = {
-        title: t("pluginCancel"),
-        icon: "close",
-        run: () => void run(() => torrents.cancelInstall(delivery.sessionId)),
-      };
-      break;
-    case "confirmation":
-      action = {
-        title: t("pluginConfirm"),
-        icon: "check",
-        run: () =>
-          void run(async () => {
-            if (!(await torrents.confirmInstall(delivery.sessionId)))
-              throw new Error("ConfirmationUnavailable");
-          }),
-      };
-      break;
-    case "installed":
-    case "pendingRemoval":
-      action = {
-        title: t("torrentPluginSettings"),
-        icon: "settings",
-        run: () => router.push(torrents.descriptor.settingsRoute),
-      };
-      break;
-  }
-
-  const status = !torrents.supported
-    ? t("pluginUnsupported")
-    : delivery?.kind === "failed"
-      ? delivery.errorCode === -10
-        ? t("pluginStorage")
-        : delivery.errorCode === -6
-          ? t("pluginNetwork")
-          : [-2, -5, -14, -15].includes(delivery.errorCode)
-            ? t("pluginPlayUnavailable")
-            : t("pluginState.failed")
-      : delivery?.kind === "pendingRemoval"
-        ? t("pluginState.pendingRemoval")
-        : undefined;
-
+  const { plugins } = useLocal();
   return (
     <Screen navigationHeader={<ScreenHeader title={t("plugins")} />}>
-      <Card>
-        <IllustratedEmptyState
-          artwork={<FileStackArtwork icon="plugins" />}
-          title={t("torrents")}
-          detail={t("torrentsDescription")}
-        >
-          {installing && (
-            <View
-              style={styles.progress}
-              accessible
-              accessibilityRole="progressbar"
-              accessibilityState={{ busy: progress === undefined }}
-              accessibilityValue={
-                progress === undefined
-                  ? undefined
-                  : { min: 0, max: 100, now: Math.floor(progress * 100) }
-              }
-            >
-              <DownloadProgressRing
-                fraction={progress}
-                indeterminate={progress === undefined}
-              >
-                <Icon name="download" size={19} />
-              </DownloadProgressRing>
-              {progress !== undefined && (
-                <Ink kind="control" style={styles.label}>
-                  {t("pluginPercent", { progress: Math.floor(progress * 100) })}
-                </Ink>
-              )}
-            </View>
-          )}
-          {status && (
-            <Ink
-              muted
-              kind="description"
-              accessibilityLiveRegion="polite"
-              style={styles.status}
-            >
-              {status}
-            </Ink>
-          )}
-          {torrents.supported &&
-            (action ? (
-              <Action
-                variant={installing ? "soft" : "prominent"}
-                onPress={action.run}
-                accessibilityState={{ busy, disabled: busy }}
-                disabled={busy}
-                style={styles.action}
-              >
-                {busy ? (
-                  <ActivityIndicator
-                    color={installing ? colors.accent : colors.outgoingInk}
-                    size="small"
-                  />
-                ) : (
-                  <Icon
-                    name={action.icon}
-                    size={20}
-                    color={installing ? colors.accent : colors.outgoingInk}
-                  />
-                )}
-                {action.title}
-              </Action>
-            ) : (
-              <ActivityIndicator color={colors.accent} />
-            ))}
-        </IllustratedEmptyState>
-      </Card>
       <ListGroup>
-        <ListRow
-          icon="connection"
-          title={t("torrentPublicTransfer")}
-          detail={t("torrentPrivacyNotice")}
-          detailLines={0}
-        />
+        {plugins.entries.map(({ runtime }) => (
+          <PluginRow key={runtime.descriptor.id} plugin={runtime} />
+        ))}
       </ListGroup>
     </Screen>
   );
 }
 
-const styles = StyleSheet.create(({ space }) => ({
-  action: { alignSelf: "center" },
-  progress: { flexDirection: "row", alignItems: "center", gap: space.md },
-  label: { fontVariant: ["tabular-nums"] },
-  status: { textAlign: "center", paddingHorizontal: space.lg },
-}));
+function PluginRow({ plugin }: { plugin: PluginRuntime }) {
+  const { t } = useTranslation("settings");
+  const { descriptor, supported } = plugin;
+  const { delivery, loadFailed } = useStore(plugin.state);
+  const { busy, run } = usePluginAction();
+  useEffect(() => {
+    void plugin.refresh();
+  }, [plugin]);
+  const title = t(descriptor.title);
+  const installed =
+    delivery?.kind === "installed" || delivery?.kind === "pendingRemoval";
+  const installing = delivery?.kind === "installing";
+  const status = !supported
+    ? t(loadFailed ? "pluginUnavailable" : "pluginUnsupported")
+    : delivery?.kind === "failed"
+      ? t(
+          delivery.errorCode === -10
+            ? "pluginStorage"
+            : delivery.errorCode === -6
+              ? "pluginNetwork"
+              : [-2, -5, -14, -15].includes(delivery.errorCode)
+                ? "pluginPlayUnavailable"
+                : "pluginState.failed",
+        )
+      : delivery?.kind === "pendingRemoval"
+        ? t("pluginState.pendingRemoval")
+        : loadFailed
+          ? t("pluginLoadFailed")
+          : undefined;
+  const action = t(
+    delivery?.kind === "confirmation"
+      ? "pluginConfirm"
+      : delivery?.kind === "failed"
+        ? "pluginRetry"
+        : "pluginInstall",
+  );
+  const progress =
+    installing && delivery.total > 0
+      ? t("pluginPercent", {
+          progress: Math.min(
+            100,
+            Math.max(0, Math.floor((delivery.received * 100) / delivery.total)),
+          ),
+        })
+      : undefined;
+
+  function act() {
+    if (!delivery) return;
+    switch (delivery.kind) {
+      case "notInstalled":
+      case "failed":
+        return void run(plugin.install);
+      case "installing":
+        return void run(() => plugin.cancelInstall(delivery.sessionId));
+      case "confirmation":
+        return void run(() => plugin.confirmInstall(delivery.sessionId));
+    }
+  }
+  return (
+    <ListRow
+      leading={<CategoryIcon {...pluginBadge(descriptor.id)} />}
+      title={title}
+      detail={status ?? t(descriptor.description)}
+      detailLines={0}
+      onPress={
+        installed ? () => router.push(pluginRoute(descriptor.id)) : undefined
+      }
+      trailing={
+        !supported || installed ? undefined : !delivery ? (
+          <ActivityIndicator />
+        ) : (
+          <SaveButtonControl
+            label={action}
+            accessibilityLabel={[
+              installing ? t("pluginCancel") : action,
+              title,
+              progress,
+            ]
+              .filter(Boolean)
+              .join(", ")}
+            phase={installing || busy ? "loading" : "idle"}
+            disabled={busy}
+            onPress={act}
+          />
+        )
+      }
+    />
+  );
+}

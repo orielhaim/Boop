@@ -9,6 +9,7 @@ import {
 } from "@/core/media/sources";
 import { marmot } from "@/core/marmot/native";
 import { openLocalAttachment } from "@/core/media/open-local-attachment";
+import type { PreviewGate } from "@/core/media/file-registry";
 
 export function createAudioSources(
   sources: ReturnType<typeof createMediaSources<Track>>,
@@ -136,7 +137,8 @@ export function createAudioSources(
     imported: File,
     name: string,
     type: string,
-  ): Promise<Track> {
+    review: PreviewGate,
+  ): Promise<Track | undefined> {
     if (!canImport() || !audioFile(name, type))
       throw new Error("AudioUnavailable");
     const size = imported.size;
@@ -154,28 +156,28 @@ export function createAudioSources(
     const destination = deviceFile(track.file);
     ownedFiles.add(track.file);
     pendingImports.add(track.file);
+    let retained = false;
     try {
       await imported.copy(destination);
       if (!canImport() || destination.size !== size)
         throw new Error("AudioUnavailable");
+      const path = decodeURIComponent(destination.uri.slice(7));
+      if (
+        !(await review({ name, type, path }, new AbortController().signal)) ||
+        !canImport()
+      )
+        return;
       const metadata = await marmot
-        .inspectMediaFile(
-          decodeURIComponent(destination.uri.slice(7)),
-          false,
-          false,
-        )
+        .inspectMediaFile(path, false, false)
         .catch(() => undefined);
       if (!canImport()) throw new Error("AudioUnavailable");
+      retained = true;
       return { ...track, duration: metadata?.duration ?? undefined };
-    } catch (error) {
-      pendingImports.delete(track.file);
-      try {
-        if (destination.exists) destination.delete();
-      } catch {
-        // Retain ownership so a later queue reconciliation can retry cleanup.
+    } finally {
+      if (!retained) {
+        pendingImports.delete(track.file);
+        pruneOwnedFiles();
       }
-      if (!destination.exists) ownedFiles.delete(track.file);
-      throw error;
     }
   }
 
@@ -201,13 +203,13 @@ export function createAudioSources(
         await source?.release();
       }
     },
-    importContent(uri: string) {
+    importContent(uri: string, review: PreviewGate) {
       if (!/^content:\/\/[^/?#]+\/.+/iu.test(uri) || uri.length > 4096)
         throw new Error("AudioUnavailable");
       const file = new File(uri);
-      return importFile(file, file.name, file.type);
+      return importFile(file, file.name, file.type, review);
     },
-    async pick(): Promise<Track | undefined> {
+    async pick(review: PreviewGate): Promise<Track | undefined> {
       const result = await getDocumentAsync({
         type: ["audio/*", "application/ogg"],
         copyToCacheDirectory: true,
@@ -220,6 +222,7 @@ export function createAudioSources(
           imported,
           asset.name,
           asset.mimeType ?? "application/octet-stream",
+          review,
         );
       } finally {
         if (imported.uri.startsWith(Paths.cache.uri) && imported.exists)

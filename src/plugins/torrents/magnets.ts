@@ -8,7 +8,7 @@ export type Magnet = {
   uri: string;
 };
 
-export type TorrentEmbed = Embed<"torrent", Magnet>;
+export type TorrentEmbed = Embed<Magnet>;
 
 function btih(value: string) {
   if (/^[a-f0-9]{40}$/iu.test(value)) return value.toLowerCase();
@@ -115,7 +115,6 @@ export function matchTorrents(content: string): TorrentEmbed[] {
       if (!magnet || matches.has(magnet.infoHash)) continue;
       matches.set(magnet.infoHash, {
         id: magnet.infoHash,
-        renderer: "torrent",
         payload: magnet,
       });
       if (matches.size === 6) return [...matches.values()];

@@ -1,0 +1,62 @@
+import groovy.json.JsonSlurper
+
+apply plugin: 'com.android.dynamic-feature'
+
+def featureId = project.name
+def repositoryRoot = rootProject.projectDir.parentFile
+def registryFile = new File(repositoryRoot, 'extensions/registry.json')
+def registry = new JsonSlurper().parse(registryFile)
+def feature = registry[featureId]
+if (feature == null) throw new GradleException("Missing Android feature registry entry: ${featureId}")
+
+android {
+  namespace "app.boop.feature.${featureId.replace('_', '')}"
+  compileSdk rootProject.ext.compileSdkVersion
+  ndkVersion rootProject.ext.ndkVersion
+  defaultConfig {
+    minSdk rootProject.ext.minSdkVersion
+  }
+}
+
+dependencies {
+  implementation project(':app')
+}
+
+def rustDir = new File(repositoryRoot, "extensions/${featureId}/rust")
+def abis = (findProperty('reactNativeArchitectures') ?: 'armeabi-v7a,arm64-v8a,x86,x86_64')
+  .split(',').collect { it.trim() }.findAll { it }
+def cargoJniLibs = layout.buildDirectory.dir("generated/${featureId}JniLibs")
+
+abstract class CompileFeatureRust extends Exec {
+  @OutputDirectory
+  abstract DirectoryProperty getJniLibs()
+}
+
+def compileFeatureRust = tasks.register('compilePluginRust', CompileFeatureRust) {
+  workingDir rustDir
+  inputs.files(fileTree(rustDir) { include 'Cargo.toml', 'Cargo.lock', 'src/**', 'build.rs' })
+  inputs.property('abis', abis.join(','))
+  inputs.property('ndkVersion', android.ndkVersion)
+  inputs.property('api', rootProject.ext.minSdkVersion)
+  inputs.property('library', feature.library)
+  jniLibs.set(cargoJniLibs)
+  def ndk = new File(android.sdkDirectory, "ndk/${android.ndkVersion}")
+  environment 'ANDROID_NDK_HOME', ndk.absolutePath
+  environment 'CARGO_TARGET_DIR', layout.buildDirectory.dir('cargo').get().asFile.absolutePath
+  doFirst { delete cargoJniLibs }
+  doLast {
+    abis.each { abi ->
+      def output = new File(cargoJniLibs.get().asFile, "${abi}/lib${feature.library}.so")
+      if (!output.isFile()) throw new GradleException("Missing plugin library: ${output}")
+    }
+  }
+  commandLine(['cargo', 'ndk', '--platform', rootProject.ext.minSdkVersion.toString()] +
+    abis.collectMany { ['-t', it] } +
+    ['-o', cargoJniLibs.get().asFile.absolutePath, 'build', '--locked', '--release'])
+}
+
+androidComponents {
+  onVariants(selector().all()) { variant ->
+    variant.sources.jniLibs.addGeneratedSourceDirectory(compileFeatureRust) { it.jniLibs }
+  }
+}

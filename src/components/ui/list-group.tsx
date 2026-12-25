@@ -4,7 +4,12 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
-import { Pressable, View } from "react-native";
+import {
+  Pressable,
+  View,
+  type GestureResponderEvent,
+  type AccessibilityProps,
+} from "react-native";
 import Animated, {
   interpolateColor,
   useAnimatedStyle,
@@ -110,6 +115,9 @@ export function ListRow({
   value,
   icon,
   onPress,
+  onLongPress,
+  accessibilityActions,
+  onAccessibilityAction,
   onTitlePress,
   selected,
   selectionRole = "radio",
@@ -129,6 +137,11 @@ export function ListRow({
   value?: string;
   icon?: ComponentProps<typeof Icon>["name"];
   onPress?: () => void;
+  onLongPress?: (event: GestureResponderEvent) => void;
+  accessibilityActions?: AccessibilityProps["accessibilityActions"];
+  onAccessibilityAction?: ComponentProps<
+    typeof Pressable
+  >["onAccessibilityAction"];
   onTitlePress?: () => void;
   selected?: boolean;
   selectionRole?: "radio" | "checkbox";
@@ -216,6 +229,9 @@ export function ListRow({
         tapFeedback();
         onPress();
       }}
+      onLongPress={onLongPress}
+      accessibilityActions={accessibilityActions}
+      onAccessibilityAction={onAccessibilityAction}
       style={({ pressed }) => [
         styles.row,
         !!detail && styles.detailed,

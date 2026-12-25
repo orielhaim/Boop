@@ -1,37 +1,14 @@
+import { suggestedMediaType } from "@/core/media/file-type";
 import { randomUUID } from "expo-crypto";
 import { Directory, File, Paths } from "expo-file-system";
 import { audioFile } from "@/core/audio/types";
 import type { DownloadTransport } from "@/core/downloads/transport";
-import {
-  sourceId,
-  torrentsSource,
-  type ProviderDownload,
-  type TorrentsDownload,
-} from "@/core/downloads/types";
+import { sourceId, type ProviderDownload } from "@/core/downloads/types";
 import { videoFile } from "@/core/video/types";
 import type { TorrentFile } from "./contracts";
 import type { Torrents } from "./service";
 import { torrents as registration } from "./descriptor";
-
-const mediaTypes: Record<string, string> = {
-  mp4: "video/mp4",
-  mkv: "video/x-matroska",
-  webm: "video/webm",
-  mov: "video/quicktime",
-  mp3: "audio/mpeg",
-  m4a: "audio/mp4",
-  flac: "audio/flac",
-  opus: "audio/ogg",
-  wav: "audio/wav",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  png: "image/png",
-  pdf: "application/pdf",
-  srt: "application/x-subrip",
-  vtt: "text/vtt",
-  ass: "text/x-ssa",
-  ssa: "text/x-ssa",
-};
+import { torrentsSource, type TorrentsDownload } from "./source";
 
 export function torrentDownload(
   torrentId: string,
@@ -40,7 +17,7 @@ export function torrentDownload(
   const name = file.path.at(-1) ?? String(file.index);
   const extension = /\.([a-z0-9]{1,12})$/iu.exec(name)?.[1].toLowerCase();
   const type =
-    (extension && mediaTypes[extension]) ||
+    (extension && suggestedMediaType(extension)) ||
     (videoFile(name, "")
       ? "video/*"
       : audioFile(name, "")
@@ -48,11 +25,12 @@ export function torrentDownload(
         : "application/octet-stream");
   return {
     kind: "provider",
-    provider: "torrents",
+    provider: registration.id,
     version: 1,
     payload: { torrentId, fileIndex: file.index },
     name,
     total: file.size,
+    inferredType: true,
     type,
     expiresAt: null,
   };
@@ -60,7 +38,7 @@ export function torrentDownload(
 
 export function torrentDirectory(scope: string) {
   if (!/^[a-f0-9]{64}$/u.test(scope)) throw new Error("InvalidTorrentScope");
-  return new Directory(Paths.document, "torrent-downloads", scope);
+  return new Directory(Paths.document, registration.provider.directory, scope);
 }
 
 export function createTorrentDownloads(
@@ -96,7 +74,6 @@ export function createTorrentDownloads(
   }
 
   return {
-    supportedVersions: registration.descriptor.downloadProvider.versions,
     available(source) {
       return torrentsSource.safeParse(source).success;
     },

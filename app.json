@@ -131,6 +131,7 @@
       "react-native-quick-crypto",
       "./plugins/with-call-tones.js",
       "./plugins/with-android-release.js",
+      ["./plugins/with-android-media.js", { "version": "1.11.2" }],
       "./plugins/with-system-calling.js",
       "./plugins/with-plugin-delivery.js",
       "./plugins/with-android-back-navigation.js",

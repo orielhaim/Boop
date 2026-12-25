@@ -1,4 +1,5 @@
 import { NDKUser, type NDKSigner } from "@nostr-dev-kit/ndk";
+import { catalog } from "@/plugins/catalog";
 import { getRandomBytesAsync } from "expo-crypto";
 import { Directory, Paths } from "expo-file-system";
 import * as SecureStore from "expo-secure-store";
@@ -124,7 +125,13 @@ export async function removeBoopAccountData(account: string) {
     const key = hexToBytes(stored);
     try {
       const scope = bytesToHex(sha256(key));
-      for (const kind of ["torrent-downloads", "blossom-downloads", "audio"]) {
+      for (const kind of [
+        ...catalog.flatMap(
+          ({ descriptor }) => descriptor.provider?.directory ?? [],
+        ),
+        "blossom-downloads",
+        "audio",
+      ]) {
         const files = new Directory(Paths.document, kind, scope);
         if (files.exists) files.delete();
       }

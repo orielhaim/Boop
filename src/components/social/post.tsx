@@ -13,6 +13,7 @@ import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import { GlassSheet } from "@/components/glassyui/glass-sheet";
 import { Avatar, Icon, Ink } from "@/components/ui/kit";
+import { useLinkMenu } from "@/components/ui/link-menu";
 import type {
   SocialAttachment,
   SocialContentReference,
@@ -27,6 +28,8 @@ import {
   postPreviewLength,
   lineBreakCost,
   previewLink,
+  markedLinkLabel,
+  socialWebURL,
 } from "@/core/social/post-preview";
 import type { ThreadLink } from "@/core/social/projection";
 import { isolateText } from "@/i18n/format";
@@ -60,7 +63,7 @@ export type SocialPostRowProps = {
   onTarget(target: SocialTarget): void;
   onProfile(key: string, profile?: SocialProfile): void;
   onHashtag(hashtag: string): void;
-  openLink(value: string): void;
+  openLink(value: string, reviewed?: boolean): void;
   allowHideRecommendation?: boolean;
 };
 
@@ -372,6 +375,7 @@ const PostContent = memo(function PostContent({
   onEmoji: (emoji: CustomEmoji) => void;
 }) {
   const { t } = useTranslation("social");
+  const menu = useLinkMenu(post.id);
   const [expanded, setExpanded] = useRecyclingState(false);
   const expandPreview = () => setExpanded(true);
   // Native gives plain-text posts the same immutable wire document as rich
@@ -423,7 +427,7 @@ const PostContent = memo(function PostContent({
   let truncated = false;
   const blocks: ReactNode[] = [];
   let spans: ReactNode[] = [];
-  const marks: { mark: ContentMark; next?: number }[] = [];
+  const marks: { mark: ContentMark; next?: number; label?: string }[] = [];
   const authorNames = new Map(
     post.mentions.map((profile) => [
       profile.public_key,
@@ -457,17 +461,30 @@ const PostContent = memo(function PostContent({
   const link = (
     key: number,
     label: string,
-    action: () => void,
+    action: (reviewed?: boolean) => void,
     destination?: string,
+    sourceLabel?: string,
   ) => (
     <Text
       key={key}
-      accessibilityRole="link"
-      accessibilityLabel={destination}
-      onPress={(event) => {
-        event.stopPropagation();
-        action();
-      }}
+      accessibilityRole={destination ? "link" : "button"}
+      accessibilityLabel={
+        sourceLabel !== undefined && sourceLabel !== destination
+          ? destination
+          : undefined
+      }
+      {...(destination
+        ? menu.bind({
+            url: destination,
+            label: sourceLabel,
+            open: socialWebURL(destination) ? action : undefined,
+          })
+        : {
+            onPress(event) {
+              event.stopPropagation();
+              action();
+            },
+          })}
       style={styles.link}
     >
       {label}
@@ -493,6 +510,10 @@ const PostContent = memo(function PostContent({
         if (blockMarks.has(mark.kind) || mark.kind === "image") flush();
         const entry = {
           mark,
+          label:
+            mark.kind === "link" && post.content
+              ? markedLinkLabel(post.content.nodes, index)
+              : undefined,
           next: mark.kind === "list" ? (mark.start ?? undefined) : undefined,
         };
         if (mark.kind === "list_item") {
@@ -522,12 +543,17 @@ const PostContent = memo(function PostContent({
       case "text":
       case "code": {
         if (marks.some(({ mark }) => mark.kind === "image")) break;
-        const enclosing = marks.findLast(
-          ({ mark }) => mark.kind === "link",
-        )?.mark;
+        const owner = marks.findLast(({ mark }) => mark.kind === "link");
+        const enclosing = owner?.mark;
         append(node.text, (part) =>
           enclosing?.kind === "link" ? (
-            link(index, part, () => openLink(enclosing.url))
+            link(
+              index,
+              part,
+              (reviewed) => openLink(enclosing.url, reviewed),
+              enclosing.url,
+              owner?.label ?? node.text,
+            )
           ) : (
             <Text
               key={index}
@@ -590,8 +616,9 @@ const PostContent = memo(function PostContent({
           link(
             index,
             isolateText(part),
-            () => openLink(node.url),
-            label === node.label ? undefined : node.url,
+            (reviewed) => openLink(node.url, reviewed),
+            node.url,
+            node.label,
           ),
         );
         break;

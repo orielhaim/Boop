@@ -72,7 +72,7 @@ export type ContentNode = Content["blocks"][number];
 // Chat Kit can lay out the timestamp inside an ordinary line. Only bypass
 // Boop's renderer if this is the exact visible text and no preview can attach.
 export function plainMessageText(text: string, content?: Content | null) {
-  if (!text || /(?:nostr|https?|blossom|magnet):/iu.test(text)) return false;
+  if (!text || /(?:^|[\s(<])[a-z][a-z0-9+.-]*:/iu.test(text)) return false;
   if (!content) return true;
   if (content.truncated || content.blocks.length !== 1) return false;
   const block = content.blocks[0];

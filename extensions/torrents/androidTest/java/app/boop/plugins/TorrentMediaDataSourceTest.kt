@@ -3,8 +3,10 @@ package app.boop.plugins
 import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -14,6 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -70,6 +73,80 @@ class TorrentMediaDataSourceTest {
     } catch (error: DataSourceException) {
       assertEquals(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE, error.reason)
     } finally {
+      source.close()
+    }
+  }
+
+  @Test
+  fun aFailedOpenAndAReusedSourceReportBalancedLocalTransfers() {
+    val source = TorrentManagedMediaDataSource(FixtureReader(byteArrayOf(7, 8, 9)))
+    val events = mutableListOf<String>()
+    val listener = object : TransferListener {
+      override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+        assertTrue(!isNetwork)
+        events.add("init")
+      }
+      override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+        assertEquals(dataSpec.uri, source.uri)
+        events.add("start")
+      }
+      override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, count: Int) {
+        events.add("bytes=$count")
+      }
+      override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+        events.add("end")
+      }
+    }
+    source.addTransferListener(listener)
+    source.addTransferListener(listener)
+    val failed = assertThrows(IOException::class.java) { source.open(spec(4, 1)) }
+    assertTrue(DataSourceException.isCausedByPositionOutOfRange(failed))
+    source.close()
+    assertEquals(null, source.uri)
+    assertEquals(2L, source.open(spec(1, C.LENGTH_UNSET.toLong())))
+    assertEquals(0, source.read(ByteArray(0), 0, 0))
+    assertEquals(2, source.read(ByteArray(8), 0, 8))
+    source.close()
+    source.close()
+    assertEquals(10L, source.open(spec(3, 10)))
+    assertEquals(C.RESULT_END_OF_INPUT, source.read(ByteArray(1), 0, 1))
+    source.close()
+    assertEquals(null, source.uri)
+    assertEquals(listOf("init", "init", "start", "bytes=2", "end", "init", "start", "end"), events)
+  }
+
+  @Test
+  fun aLateReadCannotWriteIntoANewRangeAfterClose() {
+    val started = CountDownLatch(1)
+    val finish = CountDownLatch(1)
+    val reader = object : FixtureReader(byteArrayOf(14, 15)) {
+      override fun read(readerId: Long, destination: ByteArray, offset: Int, length: Int): Int {
+        started.countDown()
+        check(finish.await(3, TimeUnit.SECONDS))
+        destination[offset] = 80
+        return 1
+      }
+    }
+    val source = TorrentManagedMediaDataSource(reader)
+    val buffer = byteArrayOf(42)
+    source.open(spec(0, 1))
+    val failure = AtomicReference<Throwable?>()
+    val loader = Thread {
+      failure.set(runCatching { source.read(buffer, 0, 1) }.exceptionOrNull())
+    }
+    loader.start()
+    try {
+      assertTrue(started.await(2, TimeUnit.SECONDS))
+      source.close()
+      source.open(spec(1, 1))
+      finish.countDown()
+      loader.join(2_000)
+      assertTrue(failure.get() is InterruptedIOException)
+      assertArrayEquals(byteArrayOf(42), buffer)
+      assertEquals(1, source.read(buffer, 0, 1))
+      assertArrayEquals(byteArrayOf(80), buffer)
+    } finally {
+      finish.countDown()
       source.close()
     }
   }
@@ -186,6 +263,7 @@ class TorrentMediaDataSourceTest {
     override fun cancel(readerId: Long) = Unit
 
     override fun close(readerId: Long) {
+      cancel(readerId)
       closed.set(true)
     }
   }

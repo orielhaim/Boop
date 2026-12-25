@@ -1,9 +1,11 @@
-import { canReorder, torrentsSource, type DownloadItem } from "./types";
+import { providerFormat } from "@/plugins/catalog";
+import { canReorder, type DownloadItem } from "./types";
 
 export function contentKey(job: DownloadItem) {
   if (job.kind === "provider") {
-    const torrent = torrentsSource.safeParse(job);
-    if (torrent.success) return `torrent:${torrent.data.payload.torrentId}`;
+    const group = providerFormat(job)?.group?.(job);
+    if (group !== undefined)
+      return `provider:${job.provider}:${job.version}:${group}`;
   }
   if (!job.hash) return undefined;
   return job.kind === "marmot"

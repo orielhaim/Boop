@@ -30,6 +30,32 @@ function fixture(keys: string[] = []) {
   return blocks;
 }
 
+test("link review persists per account independently of fetching page previews", () => {
+  using first = new Database(":memory:");
+  using second = new Database(":memory:");
+  initializeTestDatabase(first);
+  initializeTestDatabase(second);
+  const db = drizzle(first, { schema });
+  const privacy = createPrivacy(db, fixture());
+  expect(privacy.preferences().linkReview).toBe("long-press");
+  privacy.set("linkPreviews", "off");
+  privacy.set("linkReview", "always");
+  expect(createPrivacy(db, fixture()).preferences()).toMatchObject({
+    linkReview: "always",
+    linkPreviews: "off",
+  });
+  expect(
+    createPrivacy(drizzle(second, { schema }), fixture()).preferences()
+      .linkReview,
+  ).toBe("long-press");
+  privacy.set("linkPreviews", "always");
+  privacy.set("linkReview", "long-press");
+  expect(createPrivacy(db, fixture()).preferences()).toMatchObject({
+    linkReview: "long-press",
+    linkPreviews: "always",
+  });
+});
+
 test("contacts, direct Welcome approvals and successful initiation are distinct permissions", async () => {
   using sqlite = new Database(":memory:");
   initializeTestDatabase(sqlite);

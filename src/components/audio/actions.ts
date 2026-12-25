@@ -4,11 +4,13 @@ import { AccessibilityInfo, Platform, ToastAndroid } from "react-native";
 import { useStore } from "zustand";
 import { tapFeedback } from "@/components/ui/kit";
 import { useDialog } from "@/components/ui/dialog";
+import { useFileApproval } from "@/components/media/file-review";
 import { useLocal } from "@/services/local-context";
 import { opensExternally, trackId, type Track } from "@/core/audio/types";
 
 export function useAudioActions() {
   const dialog = useDialog();
+  const review = useFileApproval();
   const { audio, audioSources, lock } = useLocal();
   const { t } = useTranslation("audio");
   const report = useCallback(
@@ -69,7 +71,7 @@ export function useAudioActions() {
   const pick = useCallback(
     async (append = false) => {
       try {
-        const track = await audioSources.pick();
+        const track = await audioSources.pick(review);
         if (!track) return;
         if (append) queue(track);
         else await open(track, "internal");
@@ -77,7 +79,7 @@ export function useAudioActions() {
         report(error);
       }
     },
-    [audioSources, open, queue, report],
+    [audioSources, open, queue, report, review],
   );
   return { open, pick, queue };
 }

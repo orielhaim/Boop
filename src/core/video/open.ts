@@ -3,8 +3,8 @@ import { File, Paths } from "expo-file-system";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { marmot } from "@/core/marmot/native";
-import { torrentsSource } from "@/core/downloads/types";
 import { localMediaUri } from "@/core/media/open-local-attachment";
+import type { PreviewGate } from "@/core/media/file-registry";
 import { initializeLocal } from "@/services/local";
 import type { AppLock } from "@/core/security/app-lock";
 import { prepareVideoImportDirectory } from "./import-cache";
@@ -93,23 +93,21 @@ export async function openDownloadedVideo(
     !videoFile(source.name, source.type)
   )
     return false;
-  const torrent = torrentsSource.safeParse(source);
+  const provider =
+    source.kind === "provider"
+      ? local.plugins.providerFor(source)?.capabilities.downloads
+      : undefined;
   const progressive = source.state !== "completed";
   return local.video.open(
     { kind: "attachment", source, title: source.name },
-    torrent.success
+    source.kind === "provider" && provider
       ? {
           progressive,
           replace,
           download: progressive,
           relatedSubtitles: async (signal) => {
-            const { torrentId, fileIndex } = torrent.data.payload;
-            const files = local.torrents.cached(torrentId)?.files;
-            const directory = files
-              ?.find((file) => file.index === fileIndex)
-              ?.path.slice(0, -1)
-              .join("/");
-            if (directory === undefined) return [];
+            const related = provider.relatedTo?.(source);
+            if (!related) return [];
             const session = new AbortController();
             const abort = () => session.abort();
             if (signal.aborted) abort();
@@ -126,16 +124,11 @@ export async function openDownloadedVideo(
                   !relatedSubtitle(source.name, sibling.name)
                 )
                   continue;
-                const match = torrentsSource.safeParse(sibling);
                 if (
-                  !match.success ||
-                  match.data.payload.torrentId !== torrentId ||
-                  files
-                    ?.find(
-                      (file) => file.index === match.data.payload.fileIndex,
-                    )
-                    ?.path.slice(0, -1)
-                    .join("/") !== directory
+                  sibling.kind !== "provider" ||
+                  source.provider !== sibling.provider ||
+                  sibling.version !== source.version ||
+                  !related(sibling)
                 )
                   continue;
                 const release = local.downloads.holdForPlayback(sibling, () => {
@@ -145,6 +138,17 @@ export async function openDownloadedVideo(
                 if (!release) continue;
                 releases.push(release);
                 await local.downloads.open(sibling.id, async (file) => {
+                  if (
+                    !(await local.files.mayPreview(
+                      {
+                        name: sibling.declaredName ?? file.name,
+                        type: sibling.inferredType ? "" : file.type,
+                        path: file.path,
+                      },
+                      session.signal,
+                    ))
+                  )
+                    return;
                   selected.push({
                     name: file.name,
                     uri: localMediaUri(file.path),
@@ -175,10 +179,12 @@ export async function openLocalVideo(
     relatedSubtitles,
     signal,
     openInBoop,
+    review,
   }: {
     relatedSubtitles?: (signal: AbortSignal) => Promise<SubtitleInput[]>;
     signal?: AbortSignal;
     openInBoop?: true;
+    review?: PreviewGate;
   } = {},
 ) {
   const local = await initializeLocal();
@@ -221,6 +227,16 @@ export async function openLocalVideo(
     )
       return false;
     const path = decodeURIComponent(file.uri.slice("file://".length));
+    const approve = review ?? local.files.mayPreview;
+    if (
+      !(await approve(
+        { path, name: name ?? title, type: mimeType ?? type },
+        signal ?? new AbortController().signal,
+      ))
+    )
+      return null;
+    if (signal?.aborted || !local.isCurrent() || local.lock.getState().locked)
+      return false;
     const info = await marmot
       .inspectMediaFile(path, false, false)
       .catch(() => undefined);

@@ -157,6 +157,7 @@ import { MarmotLocked } from "./marmot-locked";
 import { useOpenLater } from "./use-open-later";
 import { MarmotLink } from "./marmot-link";
 import { PluginEmbeds } from "@/components/plugins/embeds";
+import { useLinkMenu } from "@/components/ui/link-menu";
 import {
   ConversationSearch,
   ForwardMessage,
@@ -418,6 +419,7 @@ function MarmotConversationContent({
   const { t } = useTranslation(namespaces);
   const callsEnabled = useFeatureEnabled("calls");
   const dialog = useDialog();
+  const { bind: linkProps } = useLinkMenu(id);
   const navigation = useNavigation();
   const {
     identity,
@@ -433,6 +435,7 @@ function MarmotConversationContent({
     marmotSession,
     conversations,
     outgoingMessages,
+    plugins,
     speech,
     audio,
     calling,
@@ -2471,6 +2474,7 @@ function MarmotConversationContent({
                   : undefined;
                 const plain =
                   message?.plainText &&
+                  !plugins.mayMatch(message.text) &&
                   !kit.rtl &&
                   !/[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(message.text) &&
                   !message.originalText &&
@@ -2490,16 +2494,13 @@ function MarmotConversationContent({
                     renderCustomView={
                       plain ? undefined : props.renderCustomView
                     }
-                    messageTextProps={
-                      plain && row?.content
-                        ? {
-                            ...props.messageTextProps,
-                            url: false,
-                            email: false,
-                            phone: false,
-                          }
-                        : props.messageTextProps
-                    }
+                    messageTextProps={{
+                      ...props.messageTextProps,
+                      ...(plain && row?.content
+                        ? { url: false, email: false, phone: false }
+                        : {}),
+                      linkProps,
+                    }}
                     isCustomViewBottom={
                       message?.singleVisual
                         ? overlayTime
@@ -2602,7 +2603,6 @@ function MarmotConversationContent({
                 const row = currentMessage.row;
                 const pluginEmbeds =
                   row?.sourceId &&
-                  row.text.toLowerCase().includes("nostr:") &&
                   !currentMessage.isViewOnce &&
                   !row.deleted &&
                   !row.invalidationStatus &&
@@ -2613,8 +2613,7 @@ function MarmotConversationContent({
                   !privacy.isBlocked(row.sender) &&
                   (row.expiresAt == null ||
                     row.expiresAt * 1000 > Date.now()) &&
-                  row.text.length <= 16_384 &&
-                  row.text.toLowerCase().includes("magnet:?") ? (
+                  plugins.mayMatch(row.text) ? (
                     <PluginEmbeds
                       key={`${row.id}:${row.sourceId}`}
                       group={id}

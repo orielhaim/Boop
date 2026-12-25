@@ -2,38 +2,65 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { randomBytes } from "node:crypto";
-import {
-  createPluginHost,
-  type Embed,
-  type Plugin,
-} from "../src/core/plugins/host";
+import { createPluginHost, type Plugin } from "../src/core/plugins/host";
 import { torrents } from "../src/plugins/torrents/descriptor";
-import { parseMagnet } from "../src/plugins/torrents/magnets";
+import { matchTorrents, parseMagnet } from "../src/plugins/torrents/magnets";
 import { pluginMessageText } from "../src/core/plugins/message-content";
 import { torrentMetadataCache } from "../src/db/torrents";
 import * as schema from "../src/db/schema";
 import { initializeTestDatabase } from "./db-fixture";
 import { createTorrents } from "../src/plugins/torrents/service";
-import type { TorrentDelivery } from "../src/core/plugins/delivery";
-import type { TorrentMetadata } from "../src/plugins/torrents/contracts";
+import type { PluginEnvironment } from "../src/core/plugins/runtime";
+import type { PluginDelivery } from "../src/core/plugins/delivery";
+import {
+  siblings,
+  type TorrentMetadata,
+} from "../src/plugins/torrents/contracts";
 
 const hash = "0123456789abcdef0123456789abcdef01234567";
 const magnet = `magnet:?xt=urn:btih:${hash}`;
 
+test("sibling files share the complete directory, independent of their order and filenames", () => {
+  const files = [
+    { index: 9, path: ["series", "one", "episode.srt"], size: 15 },
+    { index: 2, path: ["series", "episode.srt"], size: 15 },
+    { index: 5, path: ["series", "two", "episode.srt"], size: 15 },
+    { index: 0, path: ["series", "one", "episode.mp4"], size: 152 },
+  ];
+  expect(siblings(files, 0)).toEqual(new Set([9]));
+  expect(siblings(files, 42)).toBeUndefined();
+});
+
+const environment: PluginEnvironment = {
+  delivery: () => null,
+  canAccess: () => true,
+  canRunInBackground: () => false,
+  readPreference: () => null,
+  writePreference: () => undefined,
+  pauseDownloads: async () => undefined,
+  changed: () => undefined,
+};
+const matchPlugin = (match = matchTorrents): Plugin => ({
+  descriptor: { ...torrents, provider: undefined, native: undefined },
+  register: () => ({
+    messages: { prefix: "magnet:?", match, render: () => null },
+  }),
+});
+
 describe("official plugin host", () => {
   test("skips unauthorized, unrelated, and oversized content", () => {
     let calls = 0;
-    const extension: Plugin<Embed> = {
-      ...torrents,
-      content: {
-        prefix: "magnet:?",
-        match() {
+    const host = createPluginHost(
+      [
+        matchPlugin(() => {
           calls++;
           return [];
-        },
-      },
-    };
-    const host = createPluginHost([extension]);
+        }),
+      ],
+      environment,
+    );
+    expect(host.mayMatch(magnet.toUpperCase())).toBe(true);
+    expect(host.mayMatch("ordinary message")).toBe(false);
     expect(host.match({ text: magnet, eligible: false })).toEqual([]);
     expect(host.match({ text: "ordinary message", eligible: true })).toEqual(
       [],
@@ -46,33 +73,46 @@ describe("official plugin host", () => {
     expect(calls).toBe(1);
   });
 
-  test("aborts pending activation and drains the returned cleanup exactly once", async () => {
-    const started = Promise.withResolvers();
-    const settle = Promise.withResolvers();
+  test("aborts a pending activation and drains cleanup exactly once", async () => {
+    const started = Promise.withResolvers<void>();
+    const settle = Promise.withResolvers<void>();
     const events: string[] = [];
-    const host = createPluginHost([
-      {
-        ...torrents,
-        async activate(signal) {
-          signal.addEventListener("abort", () => events.push("abort"));
-          started.resolve();
-          await settle.promise;
-          return async () => {
-            events.push("close");
-          };
+    const host = createPluginHost(
+      [
+        {
+          ...matchPlugin(),
+          register: () => ({
+            onDispose: () => {
+              events.push("close");
+            },
+          }),
         },
+      ],
+      environment,
+    );
+    const { runtime } = host.entries[0];
+    await runtime.enable(true);
+    const opening = runtime.run(
+      new AbortController().signal,
+      async (signal) => {
+        signal.addEventListener("abort", () => events.push("abort"));
+        started.resolve();
+        await settle.promise;
       },
-    ]);
-    const opening = host.activate("torrents");
+    );
     await started.promise;
     const closing = host.dispose();
     settle.resolve();
-    await Promise.all([opening, closing, host.dispose()]);
+    await Promise.all([
+      expect(opening).rejects.toThrow(),
+      closing,
+      host.dispose(),
+    ]);
     expect(events).toEqual(["abort", "close"]);
   });
 
   test("finds independent magnet destinations and excludes code and quotes", () => {
-    const host = createPluginHost([torrents]);
+    const host = createPluginHost([matchPlugin()], environment);
     const second = "b".repeat(40);
     const quoted = `magnet:?xt=urn:btih:${"c".repeat(40)}`;
     const text = [
@@ -107,7 +147,7 @@ test("canonicalizes hex and Base32 v1 identities, strips unsupported URI fields"
 });
 
 test("filters SDK quote and code nodes before plugin matching", () => {
-  const host = createPluginHost([torrents]);
+  const host = createPluginHost([matchPlugin()], environment);
   const kept = "d".repeat(40);
   const text = pluginMessageText(magnet, {
     truncated: false,
@@ -158,48 +198,63 @@ test("cache retains pinned metadata and encrypts identity, metadata, and filenam
   expect(restarted.get(hash)).toBeUndefined();
 });
 
-function pluginFixture(execute: TorrentDelivery["execute"]) {
+function pluginFixture(execute: PluginDelivery["execute"]) {
   const cache = new Map<string, TorrentMetadata>();
   const loaded: number[] = [];
-  const plugin = createTorrents({
-    delivery: {
-      status: async () => ({ kind: "installed" }),
-      install: async () => ({ kind: "installed" }),
-      cancel: async () => undefined,
-      confirm: async () => false,
-      uninstall: async () => undefined,
-      subscribe: () => () => undefined,
-      load: async () => {
-        loaded.push(1);
-        return 1;
+  let plugin!: ReturnType<typeof createTorrents>;
+  const host = createPluginHost(
+    [
+      {
+        descriptor: { ...torrents, provider: undefined },
+        register(runtime) {
+          plugin = createTorrents(runtime, {
+            newId: () => "request-id",
+            cache: {
+              get: (id) => cache.get(id),
+              put: (metadata) => {
+                cache.set(metadata.torrentId, metadata);
+              },
+              clear: () => cache.clear(),
+              bytes: () => cache.size,
+            },
+            pinned: () => [],
+          });
+          return {
+            onAccessLost: plugin.onAccessLost,
+            onSuspend: plugin.onSuspend,
+            onDispose: plugin.onDispose,
+          };
+        },
       },
-      execute,
+    ],
+    {
+      ...environment,
+      delivery: () => ({
+        status: async () => ({ kind: "installed" }),
+        install: async () => ({ kind: "installed" }),
+        cancel: async () => undefined,
+        confirm: async () => false,
+        uninstall: async () => undefined,
+        release: async () => {
+          await execute('{"kind":"shutdown"}');
+        },
+        subscribe: () => () => undefined,
+        load: async () => {
+          loaded.push(1);
+          return 1;
+        },
+        execute,
+      }),
     },
-    newId: () => "request-id",
-    scope: "fixture-scope",
-    cache: {
-      get: (id) => cache.get(id),
-      put: (metadata) => {
-        cache.set(metadata.torrentId, metadata);
-      },
-      clear: () => cache.clear(),
-      bytes: () => cache.size,
-    },
-    canAccess: () => true,
-    readPreference: () => null,
-    writePreference: () => undefined,
-    pinned: () => [],
-    pauseDownloads: async () => undefined,
-    onEligibilityChange: () => undefined,
-  });
-  return { plugin, loaded };
+  );
+  return { plugin, loaded, host };
 }
 
 test("enabling Torrents starts no native work and equal magnets share a resolution", async () => {
   const entered = Promise.withResolvers<void>();
   const response = Promise.withResolvers<string>();
   const calls: string[] = [];
-  const { plugin, loaded } = pluginFixture(async (_, request) => {
+  const { plugin, loaded, host } = pluginFixture(async (request) => {
     const { kind } = JSON.parse(request);
     calls.push(kind);
     if (kind === "resolve") {
@@ -208,9 +263,9 @@ test("enabling Torrents starts no native work and equal magnets share a resoluti
     }
     return '{"kind":"stopped"}';
   });
-  await plugin.refresh();
-  await plugin.enable(true);
-  expect(plugin.state.getState().policy).toBe("onTap");
+  await plugin.runtime.refresh();
+  await plugin.runtime.enable(true);
+  expect(plugin.runtime.state.getState().settings.resolution).toBe("onTap");
   expect(loaded).toEqual([]);
   expect(calls).toEqual([]);
   const vanished = new AbortController();
@@ -242,7 +297,7 @@ test("enabling Torrents starts no native work and equal magnets share a resoluti
   ).toEqual(result);
   expect(loaded).toEqual([1]);
   expect(calls).toEqual(["resolve", "cancel"]);
-  await plugin.enable(false);
+  await plugin.runtime.enable(false);
   expect(calls).toEqual(["resolve", "cancel", "shutdown"]);
   await expect(
     plugin.resolve(
@@ -250,5 +305,5 @@ test("enabling Torrents starts no native work and equal magnets share a resoluti
       new AbortController().signal,
     ),
   ).rejects.toThrow("Unavailable");
-  await plugin.dispose();
+  await host.dispose();
 });

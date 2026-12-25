@@ -1,6 +1,4 @@
 import {
-  Children,
-  Fragment,
   isValidElement,
   useCallback,
   useContext,
@@ -49,6 +47,14 @@ import { useControllableState } from "./lib/use-controllable-state";
 import { useLayerPresence } from "./lib/modal-layer";
 import { DropdownHostContext, type WindowView } from "./dropdown/host";
 import { useDropdownGesture, useDropdownInput } from "./dropdown/input";
+import {
+  Trigger,
+  Content,
+  Separator,
+  Item,
+  Submenu,
+  dropdownParts,
+} from "./dropdown/parts";
 import { DropdownSurface } from "./dropdown/surface";
 import type { DropdownAlignment, DropdownPlacement } from "./dropdown/layout";
 
@@ -125,58 +131,6 @@ export type MenuEntry =
     })
   | { key: string; separator: true };
 
-function Trigger(_props: DropdownTriggerProps) {
-  return null;
-}
-function Content(_props: DropdownContentProps) {
-  return null;
-}
-function Item(_props: DropdownItemProps) {
-  return null;
-}
-function Submenu(_props: DropdownSubmenuProps) {
-  return null;
-}
-function Separator() {
-  return null;
-}
-
-function elements(children: ReactNode): ReactElement[] {
-  return Children.toArray(children).flatMap((child) => {
-    if (!isValidElement(child)) return [];
-    if (
-      child.type === Fragment &&
-      isValidElement<{ children: ReactNode }>(child)
-    )
-      return elements(child.props.children);
-    return [child];
-  });
-}
-
-function entries(children: ReactNode): MenuEntry[] {
-  return elements(children).map((child, i) => {
-    const key = String(child.key ?? i);
-    if (child.type === Separator) return { key, separator: true };
-    if (child.type === Submenu && isValidElement<DropdownSubmenuProps>(child)) {
-      const { children, ...props } = child.props;
-      const submenu = entries(children);
-      return {
-        ...props,
-        key,
-        submenu,
-        disabled: props.disabled || submenu.length === 0,
-      };
-    }
-    if (child.type === Item && isValidElement<DropdownItemProps>(child)) {
-      const { children: label, ...props } = child.props;
-      return { ...props, key, label };
-    }
-    throw new Error(
-      "GlassDropdown.Content accepts Item, Submenu and Separator children.",
-    );
-  });
-}
-
 function pageRows(
   items: MenuEntry[],
   path: string[],
@@ -205,23 +159,7 @@ function Root({
   reduceMotion,
   reduceTransparency,
 }: GlassDropdownProps) {
-  const parts = useMemo(() => {
-    const nodes = elements(children);
-    const trigger = nodes.find((node) => node.type === Trigger);
-    const content = nodes.find((node) => node.type === Content);
-    if (
-      nodes.length !== 2 ||
-      !isValidElement<DropdownTriggerProps>(trigger) ||
-      !isValidElement<DropdownContentProps>(content)
-    ) {
-      throw new Error("GlassDropdown requires one Trigger and one Content.");
-    }
-    return {
-      trigger: trigger.props,
-      content: content.props,
-      items: entries(content.props.children),
-    };
-  }, [children]);
+  const parts = useMemo(() => dropdownParts(children), [children]);
   const { trigger, content, items } = parts;
   const host = useContext(DropdownHostContext);
   if (!host) throw new Error("GlassDropdown requires a window DialogBoundary.");

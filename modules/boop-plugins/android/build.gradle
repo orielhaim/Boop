@@ -14,14 +14,67 @@ android {
   }
 }
 
+def repositoryRoot = rootProject.projectDir.parentFile
+def registryFile = new File(repositoryRoot, 'extensions/registry.json')
+def featureRegistrySource = layout.buildDirectory.dir('generated/source/featureRegistry/main')
+
+android.sourceSets.main.java.srcDir(featureRegistrySource.get().asFile)
+def featureRegistry = new groovy.json.JsonSlurper().parse(registryFile)
+featureRegistry.keySet().each { id ->
+  def extension = new File(repositoryRoot, "extensions/${id}")
+  android.sourceSets.main.java.srcDir(new File(extension, 'host/java'))
+  android.sourceSets.main.res.srcDir(new File(extension, 'host/res'))
+  def dependenciesFile = new File(extension, 'host/dependencies.gradle')
+  if (dependenciesFile.isFile()) apply from: dependenciesFile
+  def manifest = new File(extension, 'host/AndroidManifest.xml')
+  def testManifest = new File(extension, 'androidTest/AndroidManifest.xml')
+  androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    if (manifest.isFile()) variant.sources.manifests.addStaticManifestFile(project.relativePath(manifest))
+    if (testManifest.isFile()) variant.androidTest?.sources?.manifests?.addStaticManifestFile(project.relativePath(testManifest))
+  }
+  // Tests run against the real split library, without putting it in the app.
+  def tests = new File(extension, 'androidTest')
+  if (tests.isDirectory()) {
+    android.sourceSets.androidTest.java.srcDir(new File(tests, 'java'))
+    android.sourceSets.androidTest.assets.srcDir(new File(tests, 'assets'))
+    android.sourceSets.androidTest.jniLibs.srcDir(new File(extension, "android/build/generated/${id}JniLibs"))
+    tasks.configureEach { task ->
+      if (task.name == 'preDebugAndroidTestBuild') task.dependsOn(":${id}:compilePluginRust")
+    }
+  }
+}
+
+def generateFeatureRegistry = tasks.register('generateFeatureRegistry') {
+  inputs.file(registryFile)
+  outputs.dir(featureRegistrySource)
+  doLast {
+    def entries = new groovy.json.JsonSlurper().parse(registryFile)
+    def rows = entries.collect { id, value ->
+      def removalKey = value.pendingRemovalKey == null ? 'null' : "\"${value.pendingRemovalKey}\""
+      "\"${id}\" to FeatureDescriptor(\"${value.library}\", ${removalKey}) { ${value.adapter}() }"
+    }.join(',\n      ')
+    def output = new File(featureRegistrySource.get().asFile, 'app/boop/plugins/GeneratedFeatureRegistry.kt')
+    output.parentFile.mkdirs()
+    output.text = """package app.boop.plugins
+
+internal object GeneratedFeatureRegistry {
+  val features: Map<String, FeatureDescriptor> = mapOf(
+      ${rows}
+  )
+}
+"""
+  }
+}
+
+tasks.configureEach { task ->
+  if (task.name.startsWith('compile') && task.name.endsWith('Kotlin')) task.dependsOn(generateFeatureRegistry)
+}
+
 dependencies {
   implementation 'com.facebook.react:react-android'
-  implementation project(':expo-video')
-  implementation 'androidx.media3:media3-datasource:1.9.1'
   api 'com.google.android.play:feature-delivery:2.1.0'
   implementation 'com.getkeepsafe.relinker:relinker:1.4.5'
   androidTestImplementation 'androidx.test.ext:junit:1.2.1'
   androidTestImplementation 'androidx.test:runner:1.7.0'
   androidTestImplementation 'androidx.test:core:1.6.1'
-  androidTestImplementation 'androidx.media3:media3-exoplayer:1.9.1'
 }

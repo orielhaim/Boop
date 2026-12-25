@@ -439,3 +439,78 @@ index 64ff43d..7ad47b4 100644
 -  return total + reaction.userIds.length;
 +  return total + (reaction.count ?? reaction.userIds.length);
  }
+diff --git a/lib/MessageText.d.ts b/lib/MessageText.d.ts
+--- a/lib/MessageText.d.ts
++++ b/lib/MessageText.d.ts
+@@ -11,5 +11,6 @@
+     customTextStyle?: StyleProp<TextStyle>;
+     onPress?: (message: TMessage, url: string, type: LinkType) => void;
+-    matchers?: LinkMatcher[];
++    linkProps?: (link: { url: string; label: string; open: () => void }) => Pick<import('react-native').TextProps, 'onPress' | 'onLongPress' | 'accessibilityActions' | 'onAccessibilityAction'>;
++    matchers?: LinkMatcher[];
+     email?: boolean;
+     phone?: boolean;
+diff --git a/lib/MessageText.js b/lib/MessageText.js
+--- a/lib/MessageText.js
++++ b/lib/MessageText.js
+@@ -11,5 +11,5 @@
+ import { openLinkUrl } from './safeUrl';
+ export function MessageText(t0) {
+-  const $ = _c(79);
++  const $ = _c(80);
+   const {
+     currentMessage,
+@@ -196,6 +196,7 @@
+   const t16 = onPressProp ? handlePress : undefined;
+   let t17;
+-  if ($[52] !== currentMessage.text || $[53] !== email || $[54] !== hashtag || $[55] !== hashtagUrl || $[56] !== linkStyle || $[57] !== matchers || $[58] !== mention || $[59] !== mentionUrl || $[60] !== phone || $[61] !== stripPrefix || $[62] !== style || $[63] !== t14 || $[64] !== t15 || $[65] !== t16 || $[66] !== url) {
++  if ($[79] !== t0.linkProps || $[52] !== currentMessage.text || $[53] !== email || $[54] !== hashtag || $[55] !== hashtagUrl || $[56] !== linkStyle || $[57] !== matchers || $[58] !== mention || $[59] !== mentionUrl || $[60] !== phone || $[61] !== stripPrefix || $[62] !== style || $[63] !== t14 || $[64] !== t15 || $[65] !== t16 || $[66] !== url) {
+-    t17 = <LinkParser text={currentMessage.text} matchers={matchers} email={email} phone={phone} url={url} hashtag={hashtag} mention={mention} hashtagUrl={hashtagUrl} mentionUrl={mentionUrl} stripPrefix={stripPrefix} linkStyle={linkStyle} textStyle={style} highlight={t14} highlightStyle={t15} onPress={t16} TextComponent={Text} />;
++    $[79] = t0.linkProps;
++    t17 = <LinkParser linkProps={t0.linkProps} text={currentMessage.text} matchers={matchers} email={email} phone={phone} url={url} hashtag={hashtag} mention={mention} hashtagUrl={hashtagUrl} mentionUrl={mentionUrl} stripPrefix={stripPrefix} linkStyle={linkStyle} textStyle={style} highlight={t14} highlightStyle={t15} onPress={t16} TextComponent={Text} />;
+     $[52] = currentMessage.text;
+     $[53] = email;
+diff --git a/lib/linkParser.d.ts b/lib/linkParser.d.ts
+--- a/lib/linkParser.d.ts
++++ b/lib/linkParser.d.ts
+@@ -33,5 +33,6 @@
+     onPress?: (url: string, type: LinkType) => void;
+ }
+-interface LinkParserProps {
++interface LinkParserProps {
++    linkProps?: (link: { url: string; label: string; open: () => void }) => Pick<import('react-native').TextProps, 'onPress' | 'onLongPress' | 'accessibilityActions' | 'onAccessibilityAction'>;
+     text: string;
+     matchers?: LinkMatcher[];
+diff --git a/lib/linkParser.js b/lib/linkParser.js
+--- a/lib/linkParser.js
++++ b/lib/linkParser.js
+@@ -182,5 +182,5 @@
+ }
+ function LinkParserComponent(t0) {
+-  const $ = _c(43);
++  const $ = _c(44);
+   const {
+     text,
+@@ -341,5 +341,5 @@
+   }
+   let elements;
+-  if ($[29] !== TextComponent || $[30] !== activeMatchers_0 || $[31] !== linkStyle || $[32] !== links || $[33] !== marked || $[34] !== onPress || $[35] !== stripPrefix || $[36] !== text || $[37] !== textStyle) {
++  if ($[43] !== t0.linkProps || $[29] !== TextComponent || $[30] !== activeMatchers_0 || $[31] !== linkStyle || $[32] !== links || $[33] !== marked || $[34] !== onPress || $[35] !== stripPrefix || $[36] !== text || $[37] !== textStyle) {
+     elements = [];
+     let lastIndex = 0;
+@@ -367,5 +367,6 @@
+           displayText = displayText.replace(/^https?:\/\//i, "");
+         }
+-        elements.push(<TextComponent key={`link-${index_0}`} style={[linkStyle, matcher?.style]} onPress={handlePress}>{marked(displayText, `link-${index_0}`)}</TextComponent>);
++        const handlers = t0.linkProps?.({ url: link.url, label: displayText, open: handlePress });
++        elements.push(<TextComponent key={`link-${index_0}`} accessibilityRole="link" style={[linkStyle, matcher?.style]} onPress={handlePress} {...handlers}>{marked(displayText, `link-${index_0}`)}</TextComponent>);
+       }
+       lastIndex = link.index + link.length;
+@@ -374,5 +375,6 @@
+       elements.push(<TextComponent key="text-end" style={textStyle}>{marked(text.substring(lastIndex), "text-end")}</TextComponent>);
+     }
+-    $[29] = TextComponent;
++    $[43] = t0.linkProps;
++    $[29] = TextComponent;
+     $[30] = activeMatchers_0;
+     $[31] = linkStyle;

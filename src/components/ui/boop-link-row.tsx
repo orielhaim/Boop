@@ -4,6 +4,7 @@ import { namespaces } from "@/i18n";
 import { useDialog } from "./dialog";
 import { Icon } from "./icon";
 import { ListRow } from "./list-group";
+import { useLinkMenu } from "./link-menu";
 
 const links = {
   website: {
@@ -29,17 +30,20 @@ const links = {
 export function BoopLinkRow({ page }: { page: keyof typeof links }) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
+  const menu = useLinkMenu(page);
   const { path, label, icon, error } = links[page];
+  const url = "https://boop.orielhaim.com" + path;
+  const open = () => {
+    void Linking.openURL(url).catch(() =>
+      dialog.show({ title: t(error), tone: "error" }),
+    );
+  };
   return (
     <ListRow
       title={t(label)}
       icon={icon}
       trailing={<Icon name="openExternal" size={18} />}
-      onPress={() => {
-        void Linking.openURL("https://boop.orielhaim.com" + path).catch(() =>
-          dialog.show({ title: t(error), tone: "error" }),
-        );
-      }}
+      {...menu.bind({ url, open })}
     />
   );
 }

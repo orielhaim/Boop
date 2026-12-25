@@ -1,16 +1,34 @@
-import type { Plugin } from "@/core/plugins/host";
-import { matchTorrents, type TorrentEmbed } from "./magnets";
+import type { PluginDescriptor } from "@/core/plugins/contracts";
+import { torrentPayload } from "./contracts";
 
 export const torrents = {
-  descriptor: {
-    id: "torrents",
-    version: "1.0.0",
-    contractVersion: 1,
-    platforms: ["android"],
-    deliveryModule: "torrents",
-    settingsRoute: "/settings/plugins/torrents",
-    downloadProvider: { id: "torrents", versions: [1] },
-    capabilities: ["messageEmbed", "downloadTransport", "progressiveRead"],
+  id: "torrents",
+  native: { module: "torrents", abi: 1 },
+  enabledPreference: "torrentsEnabled",
+  title: "torrents",
+  description: "torrentsDescription",
+  notice: "torrentPrivacyNotice",
+  settings: {
+    resolution: {
+      kind: "choice",
+      title: "torrentResolutionPolicy",
+      preference: "torrentResolution",
+      default: "onTap",
+      options: [
+        { value: "onTap", label: "torrentOnTap" },
+        { value: "automatic", label: "torrentAutomatic" },
+      ],
+    },
   },
-  content: { prefix: "magnet:?", match: matchTorrents },
-} satisfies Plugin<TorrentEmbed>;
+  provider: {
+    directory: "torrent-downloads",
+    versions: [1],
+    key({ payload }) {
+      const { torrentId, fileIndex } = torrentPayload.parse(payload);
+      return `${torrentId}:${fileIndex}`;
+    },
+    group({ payload }) {
+      return torrentPayload.safeParse(payload).data?.torrentId;
+    },
+  },
+} as const satisfies PluginDescriptor;

@@ -1,3 +1,11 @@
+diff --git a/android/build.gradle b/android/build.gradle
+--- a/android/build.gradle
++++ b/android/build.gradle
+@@ -29,3 +29,3 @@ dependencies {
+-  def androidxMedia3Version = "1.9.1"
++  def androidxMedia3Version = providers.gradleProperty('boop.media3Version').get()
+   implementation "androidx.media3:media3-session:$androidxMedia3Version"
+   implementation "androidx.media3:media3-exoplayer:$androidxMedia3Version"
 diff --git a/android/src/main/java/expo/modules/audio/AudioModule.kt b/android/src/main/java/expo/modules/audio/AudioModule.kt
 index 6c81fce3dd518d3b82e3280940a001c7be84dd0a..236b561f5685ba6a9bd7bfd20a4e2341a2478d95 100644
 --- a/android/src/main/java/expo/modules/audio/AudioModule.kt

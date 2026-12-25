@@ -30,10 +30,8 @@ export function SaveButton({
   size?: "sm" | "md";
 }) {
   const { t } = useTranslation("common");
-  const { colors, reduceMotion } = useTheme();
   const saved = savedLabel ?? t("saved");
   const failed = t("saveFailed");
-  const height = size === "sm" ? 44 : 52;
   const [phase, setPhase] = useState<SavePhase>("idle");
   const mounted = useRef(false);
   const pending = useRef(false);
@@ -54,7 +52,6 @@ export function SaveButton({
   async function save() {
     if (disabled || pending.current) return;
     pending.current = true;
-    tapFeedback();
     setPhase("loading");
     const started = Date.now();
     let success = false;
@@ -78,20 +75,60 @@ export function SaveButton({
   }
 
   if (!visible && phase === "idle") return null;
-  const busy = phase === "loading";
-  const unavailable = disabled && phase === "idle";
+  const unavailable = disabled || phase !== "idle";
   const text = phase === "saved" ? saved : phase === "failed" ? failed : label;
   const reservedText = [label, saved, failed].reduce((a, b) =>
     a.length >= b.length ? a : b,
   );
   return (
+    <SaveButtonControl
+      label={text}
+      phase={phase}
+      size={size}
+      reservedText={reservedText}
+      accessibilityLabel={phase === "loading" ? t("saving") : text}
+      disabled={unavailable}
+      savedDecoration={savedDecoration}
+      onPress={() => void save()}
+    />
+  );
+}
+
+// For operations whose lifecycle outlives the button (e.g. native delivery),
+// let the owner drive the same animation, label and accessible busy state.
+export function SaveButtonControl({
+  label,
+  phase,
+  accessibilityLabel,
+  onPress,
+  disabled = false,
+  size = "sm",
+  reservedText,
+  savedDecoration,
+}: {
+  label: string;
+  phase: SavePhase;
+  accessibilityLabel: string;
+  onPress: () => void;
+  disabled?: boolean;
+  size?: "sm" | "md";
+  reservedText?: string;
+  savedDecoration?: ReactNode;
+}) {
+  const { colors, reduceMotion } = useTheme();
+  const height = size === "sm" ? 44 : 52;
+  const busy = phase === "loading";
+  return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={busy ? t("saving") : text}
+      accessibilityLabel={accessibilityLabel}
       accessibilityLiveRegion="polite"
-      accessibilityState={{ busy, disabled: unavailable || phase !== "idle" }}
-      disabled={unavailable || phase !== "idle"}
-      onPress={() => void save()}
+      accessibilityState={{ busy, disabled }}
+      disabled={disabled}
+      onPress={() => {
+        tapFeedback();
+        onPress();
+      }}
       style={[
         styles.button,
         {
@@ -99,15 +136,15 @@ export function SaveButton({
           minWidth: size === "sm" ? 80 : 96,
           backgroundColor: colors.selected,
         },
-        unavailable && styles.disabled,
+        disabled && phase === "idle" && styles.disabled,
       ]}
     >
       <Text
         accessibilityElementsHidden
         importantForAccessibility="no-hide-descendants"
-        style={[styles.label, styles.measure]}
+        style={[styles.label, styles.measure, !!reservedText && styles.extra]}
       >
-        {reservedText}
+        {reservedText ?? label}
       </Text>
       {phase === "saved" && !reduceMotion && savedDecoration && (
         <View pointerEvents="none" style={styles.decoration}>
@@ -139,7 +176,7 @@ export function SaveButton({
                   },
                 ]}
               >
-                {text}
+                {label}
               </Text>
             </>
           )}
@@ -164,10 +201,10 @@ const styles = StyleSheet.create({
   },
   measure: {
     opacity: 0,
-    paddingStart: space.md,
-    paddingEnd: space.md + 19 + space.xs,
+    paddingHorizontal: space.md,
     paddingVertical: space.xs,
   },
+  extra: { paddingEnd: space.md + 19 + space.xs },
   content: {
     ...StyleSheet.absoluteFill,
     flexDirection: "row",

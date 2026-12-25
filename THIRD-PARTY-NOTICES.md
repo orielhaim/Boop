@@ -25,6 +25,12 @@ Boop adapts source from [Reacticx](https://reacticx.com/docs/license) and [Kinet
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
+## Guardian Angel
+
+The optional Guardian Angel feature bundles [Google Magika 2.0.0-rc.1](https://github.com/google/magika), copyright 2024 Google LLC, its model and the Tract CPU runtime under the [Apache License 2.0](extensions/guardian_angel/rust/LICENSE.magika).
+
+Its link checks use [RapidFuzz](extensions/guardian_angel/rust/LICENSE.rapidfuzz), [psl](extensions/guardian_angel/rust/LICENSE.psl) with the [Public Suffix List](https://publicsuffix.org/list/), URL, IDNA and Unicode security data. [ICU4X](extensions/guardian_angel/rust/LICENSE.icu4x) supplies Unicode properties for both link and filename checks. The [feature lockfile](extensions/guardian_angel/rust/Cargo.lock) records the exact dependency versions.
+
 ## librqbit
 
 Boop's optional Torrents feature uses modified [rqbit 9.1.0](https://github.com/ikatson/rqbit), copyright 2021 Igor Katson. See the [Apache License 2.0](extensions/torrents/rust/LICENSE.librqbit).

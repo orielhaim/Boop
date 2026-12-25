@@ -10,6 +10,7 @@ import { LoadingStatus } from "@/components/ui/loading-status";
 import { audioFile } from "@/core/audio/types";
 import { isIncomingMediaIntentUri } from "@/core/video/intent";
 import { openLocalVideo } from "@/core/video/open";
+import { useFileApproval } from "@/components/media/file-review";
 import { videoFile } from "@/core/video/types";
 import { useLocal } from "@/services/local-context";
 
@@ -25,6 +26,7 @@ export default function IncomingFileRoute() {
       ? parameter
       : undefined;
   const { lock, isCurrent } = useLocal();
+  const review = useFileApproval();
   const state = useSyncExternalStore(lock.subscribe, lock.getState);
   const focused = useIsFocused();
   const { t } = useTranslation(["video", "common"]);
@@ -52,10 +54,12 @@ export default function IncomingFileRoute() {
         const opened =
           videoFile(name, type) &&
           (await openLocalVideo(value, name, type, {
+            review,
             signal,
             openInBoop: true,
           }));
         if (signal.aborted || !isCurrent()) return;
+        if (opened === null) return leave();
         if (!opened) setFailure(value);
       } catch {
         if (!signal.aborted && isCurrent()) setFailure(value);
@@ -63,7 +67,7 @@ export default function IncomingFileRoute() {
     }
     void open(uri);
     return () => controller.abort();
-  }, [failed, focused, isCurrent, state.active, state.locked, uri]);
+  }, [failed, focused, isCurrent, review, state.active, state.locked, uri]);
 
   return (
     <Screen

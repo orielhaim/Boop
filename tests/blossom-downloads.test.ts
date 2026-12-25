@@ -23,6 +23,7 @@ test("parses a public HTTPS blob URL and derives its filename and MIME type", ()
     expectedSize: null,
     name: `${hash}.jpg`,
     type: "image/jpeg",
+    inferredType: true,
     urls: [`https://cdn.example.com/${hash.toUpperCase()}.JPG`],
     authors: [],
     expiresAt: null,
@@ -48,12 +49,35 @@ test("parses Blossom hints, sanitizes metadata, and rejects conflicting sizes", 
     total: 23,
     expectedSize: 23,
     name: "_family_clip?.mp4",
+    declaredName: "clip?.mp4 ",
     type: "video/mp4",
+    inferredType: true,
     urls: [`https://cdn.example.com/${hash}`],
     authors: [hash, otherHash],
     expiresAt: null,
   });
   expect(blossomDownload(uri, { total: 24 })).toBeUndefined();
+});
+
+test("preserves hidden filename evidence and the final extension separately from MIME hints", () => {
+  const address = `https://cdn.example.com/${hash}.jpg`;
+  const hidden = "report\u202ejpg.exe";
+  const renamed = blossomDownload(address, {
+    name: hidden,
+    type: "Image/JPEG; charset=utf-8",
+  });
+  expect(renamed?.name).toBe("report_jpg.exe");
+  expect(renamed?.declaredName).toBe(hidden);
+  expect(renamed?.type).toBe("image/jpeg");
+  expect(renamed?.inferredType).toBeUndefined();
+  const long = blossomDownload(address, {
+    name: "prefix".repeat(200) + ".jpg.exe",
+  });
+  expect(long?.name).toEndWith(".jpg.exe");
+  expect(long?.name).toHaveLength(128);
+  expect(long?.declaredName).toEndWith(".jpg.exe");
+  expect(long?.declaredName).toHaveLength(1024);
+  expect(long?.inferredType).toBe(true);
 });
 
 test("rejects unsafe blob addresses and malformed references", () => {

@@ -38,6 +38,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useDialog } from "@/components/ui/dialog";
+import { FileNotice, useAttachmentFile } from "@/components/media/file-review";
 import {
   ActivityIndicator,
   Pressable,
@@ -171,7 +172,8 @@ function useAttachment({
   asset,
   message,
   presentation,
-}: Omit<AttachmentProps, "asset"> & { asset?: Asset }) {
+  active,
+}: Omit<AttachmentProps, "asset"> & { asset?: Asset; active: boolean }) {
   const [group, id, source, index] = asset?.target ?? [];
   const item = asset?.item;
   const key = asset ? attachmentKey(asset.target) : "";
@@ -186,7 +188,17 @@ function useAttachment({
     [group, id, index, presentation, source],
   );
   const state = useSyncExternalStore(subscribe, () => presentation.state(key));
-  const uri = state.kind === "local" ? localUri(state.lease.path) : undefined;
+  const review = useAttachmentFile(
+    presentation,
+    asset?.target,
+    item ?? { name: "", type: "" },
+    state,
+    active,
+  );
+  const uri =
+    state.kind === "local" && review.preview
+      ? localUri(state.lease.path)
+      : undefined;
   const shown: IMessage = {
     _id: key || message._id,
     rowKey: message.rowKey,
@@ -211,7 +223,7 @@ function useAttachment({
           }
         : undefined,
   };
-  return { key, state, uri, shown };
+  return { key, state, uri, shown, review };
 }
 
 function posterSize(item: Pick<Item, "dimensions">, max: number) {
@@ -420,6 +432,7 @@ export function MarmotAttachments({
           return (
             <PhotoAttachment
               key={item.index}
+              visible={visible}
               asset={asset}
               metadata={metadata}
               frame={frame}
@@ -570,8 +583,9 @@ function GalleryPage({
 }) {
   const { t } = useTranslation(["messages", "common"]);
   const isVideo = videoFile(asset.item.name, asset.item.type);
-  const { key, state, uri, shown } = useAttachment({
+  const { key, state, uri, shown, review } = useAttachment({
     asset: isVideo ? undefined : asset,
+    active: foreground,
     presentation,
     message: page.message,
   });
@@ -598,7 +612,10 @@ function GalleryPage({
     <View
       style={[styles.placeholder, { width: page.width, height: page.height }]}
     >
-      <Poster item={asset.item} />
+      {review.state.preview && <Poster item={asset.item} />}
+      {state.kind === "local" && (
+        <FileNotice review={review} open={review.reveal} />
+      )}
       <VideoTransferOverlay
         message={shown}
         accessibilityLabel={t(
@@ -645,6 +662,7 @@ export function SharedMediaPhotoPage({
 
 function PhotoAttachment({
   asset,
+  visible,
   metadata,
   message,
   presentation,
@@ -656,6 +674,7 @@ function PhotoAttachment({
   openPhoto,
 }: Omit<AttachmentProps, "asset"> & {
   asset?: Asset;
+  visible: boolean;
   metadata: Item | PendingMediaFile["file"];
   foreground: boolean;
   timestampBackdrop: boolean;
@@ -668,8 +687,9 @@ function PhotoAttachment({
   const { width } = useWindowDimensions();
   const backdrop = useGlassBackdropTarget();
   const { preferences } = useGlassTheme();
-  const { state, key, uri, shown } = useAttachment({
+  const { state, key, uri, shown, review } = useAttachment({
     asset,
+    active: foreground && visible,
     message,
     presentation,
   });
@@ -693,15 +713,19 @@ function PhotoAttachment({
       ? preview
       : undefined);
   useEffect(() => {
-    if (foreground && state.kind === "cached") presentation.prepare(key);
-  }, [foreground, key, presentation, state.kind]);
-  const photo = (
+    if (foreground && visible && state.kind === "cached")
+      presentation.prepare(key);
+  }, [foreground, visible, key, presentation, state.kind]);
+  const photo = (review.preview || !!upload) && (
     <Image
       source={local}
+      recyclingKey={key}
       style={StyleSheet.absoluteFill}
       contentFit="cover"
       placeholder={
-        metadata.thumbhash ? { thumbhash: metadata.thumbhash } : undefined
+        review.state.preview && metadata.thumbhash
+          ? { thumbhash: metadata.thumbhash }
+          : undefined
       }
       placeholderContentFit="cover"
       onDisplay={() => {
@@ -744,6 +768,10 @@ function PhotoAttachment({
               </View>
             </View>
           )
+        ) : state.kind === "local" && !review.preview && asset ? (
+          <View style={styles.heldPreview}>
+            <FileNotice review={review} open={review.reveal} />
+          </View>
         ) : uri ? (
           <Pressable
             style={StyleSheet.absoluteFill}
@@ -758,6 +786,11 @@ function PhotoAttachment({
               shown.transfer ? "common:cancel" : "messages:mediaDownload",
             )}
           />
+        )}
+        {!upload && shown.isDownloadRequired && review.warning && (
+          <View style={styles.offerWarning}>
+            <FileNotice review={review} compact />
+          </View>
         )}
         {metadata.duration != null && (
           <Ink kind="caption" style={styles.duration}>
@@ -786,11 +819,14 @@ function Attachment({
     asset: { item, target, speech: source },
     presentation,
   } = props;
-  const { state, uri, shown } = useAttachment(props);
+  const { state, uri, shown, review } = useAttachment({
+    ...props,
+    active: visible && props.foreground,
+  });
   const { identity } = useLocal();
   const transcript = useVoiceTranscript(
     source,
-    state.kind === "cached" || state.kind === "local",
+    (state.kind === "cached" || state.kind === "local") && review.state.preview,
     visible,
   );
   const position =
@@ -816,6 +852,7 @@ function Attachment({
       progress: shown.transfer?.progress,
       outgoing: position === "right",
       authorize: () => Boolean(presentation.authorize(target)),
+      review,
     };
     body = item.voice ? (
       <VoiceMessageAttachment
@@ -840,11 +877,14 @@ function Attachment({
         }}
         position={position}
         onPress={() =>
-          void presentation
-            .useLocalFile(target, openLocalAttachment)
-            .catch(() =>
-              dialog.show({ title: t("mediaOpenFailed"), tone: "error" }),
-            )
+          review.review(
+            () =>
+              void presentation
+                .useLocalFile(target, openLocalAttachment)
+                .catch(() =>
+                  dialog.show({ title: t("mediaOpenFailed"), tone: "error" }),
+                ),
+          )
         }
       />
     );
@@ -853,6 +893,7 @@ function Attachment({
   return (
     <View style={styles.item}>
       {body}
+      {visible && review.warning && <FileNotice review={review} />}
       {notice && <Ink kind="caption">{t(notice)}</Ink>}
     </View>
   );
@@ -886,7 +927,13 @@ function VideoAttachment({
   const { video, roundNotes } = useLocal();
   const { t, i18n } = useTranslation(["video", "messages", "common"]);
   const { reduceMotion } = useTheme();
-  const { state, shown } = useAttachment({ asset, message, presentation });
+  const visible = useIsMessageViewable(message._id, message.rowKey);
+  const { state, shown, review } = useAttachment({
+    asset,
+    message,
+    presentation,
+    active: foreground && (visible === true || (!!frame && !!onOpen)),
+  });
   const target = asset?.target;
   const [group, id, event, index] = target ?? [];
   const [opening, setOpening] = useState(false);
@@ -938,17 +985,21 @@ function VideoAttachment({
     [event, group, id, index, presentation, roundNotes],
   );
 
-  const visible = useIsMessageViewable(message._id, message.rowKey);
   const loaded = useRoundPlayer(
-    round && foreground && ready && visible === true ? acquire : undefined,
+    round && foreground && ready && visible === true && review.preview
+      ? acquire
+      : undefined,
   );
-  const thumbnail = (
-    <Poster
-      item={metadata}
-      source={preview}
-      timestampBackdrop={timestampBackdrop}
-    />
-  );
+  const thumbnail =
+    review.preview || !!upload ? (
+      <Poster
+        item={metadata}
+        source={preview}
+        timestampBackdrop={timestampBackdrop}
+      />
+    ) : (
+      <View style={StyleSheet.absoluteFill} />
+    );
   const videoMessage: IMessage = {
     ...shown,
     video: undefined,
@@ -975,7 +1026,7 @@ function VideoAttachment({
         duration:
           Number.isFinite(duration) && duration > 0 ? duration : undefined,
         dimensions: metadata.dimensions,
-        thumbhash: metadata.thumbhash,
+        thumbhash: review.state.preview ? metadata.thumbhash : undefined,
       });
       if (!opened && presentation.authorize(target))
         void dialog.show({
@@ -1015,7 +1066,11 @@ function VideoAttachment({
             position={position}
             poster={thumbnail}
             videoStyle={round ? undefined : [videoStyle, frame]}
-            onOpen={!round && target && ready ? () => void play() : undefined}
+            onOpen={
+              !round && target && ready
+                ? () => review.review(() => void play())
+                : undefined
+            }
             renderPosterControls={({ playControl, transferControl }) => {
               if (upload?.retry)
                 return (
@@ -1056,6 +1111,15 @@ function VideoAttachment({
           />
         )}
       </Transition.Boundary>
+      {shown.isDownloadRequired && review.warning && (
+        <FileNotice review={review} />
+      )}
+      {target && ready && !review.preview && (
+        <FileNotice
+          review={review}
+          open={round ? review.reveal : () => void play()}
+        />
+      )}
       {notice && <Ink kind="caption">{t(`messages:${notice}`)}</Ink>}
     </View>
   );
@@ -1070,6 +1134,8 @@ const styles = StyleSheet.create({
     gap: albumGap,
   },
   item: { gap: space.xs },
+  offerWarning: { position: "absolute", top: space.xs, start: space.xs },
+  heldPreview: { flex: 1, alignItems: "center", justifyContent: "center" },
   placeholder: { backgroundColor: "#333438", overflow: "hidden" },
   photoControl: {
     position: "absolute",

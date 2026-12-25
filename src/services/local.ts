@@ -6,6 +6,7 @@ import { speeds, voiceOrigin } from "@/core/audio/types";
 import { audioPersistence } from "@/db/audio";
 import { captionPersistence, videoPersistence } from "@/db/video";
 import { createMediaSources } from "@/core/media/sources";
+import { createFileRegistry } from "@/core/media/file-registry";
 import type { MediaSource } from "@/core/media/source";
 import type { AcquireOptions } from "@/core/media/sources";
 import type { MarmotDownload } from "@/core/downloads/types";
@@ -36,11 +37,14 @@ import { createDownloadManager } from "@/core/downloads/manager";
 import { createBlossomDownloads } from "@/core/downloads/blossom-transfer";
 import { marmotDownloads } from "@/core/downloads/marmot";
 import { downloadTransports } from "@/core/downloads/transport";
-import { torrentsSource } from "@/core/downloads/types";
-import { createTorrents } from "@/plugins/torrents/service";
-import { torrentDelivery } from "@/core/plugins/delivery";
-import { createTorrentDownloads } from "@/plugins/torrents/downloads";
-import { torrentMetadataCache } from "@/db/torrents";
+import { accountPlugins } from "@/plugins/catalog";
+import { pluginDelivery } from "@/core/plugins/delivery";
+import {
+  createPluginHost,
+  type MatchedEmbed,
+  type PluginHost,
+} from "@/core/plugins/host";
+import type { EmbedProps, MessageTarget } from "@/core/plugins/contracts";
 import { pluginMessageText } from "@/core/plugins/message-content";
 import { waitForMediaAuthority } from "@/core/media/authorization";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -426,7 +430,7 @@ async function start() {
           retireRoundNotes(),
           speech.beforeAccountClose(),
           downloads.drain(),
-          torrents.dispose(),
+          plugins.dispose(),
           retiredOutgoing,
         ]);
         await marmotSession.stop().catch(() => undefined);
@@ -865,6 +869,7 @@ async function start() {
       Boolean(call && call.phase !== "ended");
     const speech = createVoiceTranscription({
       groupAccess: marmotChats.groupAccess,
+      mayPreview: (file, signal) => files.mayPreview(file, signal),
       marmotMedia,
       db,
       account: identity.publicKey,
@@ -890,53 +895,43 @@ async function start() {
     const read = (key: string) => preference(db, key);
     const write = (key: string, value: string) => setPreference(db, key, value);
     const random = (size: number) => getRandomValues(new Uint8Array(size));
-    function retainedTorrentJobs() {
-      return downloads.snapshot().flatMap((source) => {
-        const result = torrentsSource.safeParse(source);
-        return result.success ? [{ ...result.data, id: source.id }] : [];
-      });
-    }
     let pluginSessionLive = false;
-    const torrents: ReturnType<typeof createTorrents> = createTorrents({
-      delivery: torrentDelivery,
-      newId: randomUUID,
-      scope: downloadScope,
-      cache: torrentMetadataCache(db, downloadKey, random),
-      canAccess: () => pluginSessionLive && active(),
-      canRunInBackground: () =>
-        pluginSessionLive &&
-        isCurrent() &&
-        !lock.getState().enabled &&
-        !lock.getState().locked,
-      readPreference: read,
-      writePreference: write,
-      pinned: () => retainedTorrentJobs().map((job) => job.payload.torrentId),
-      async pauseDownloads() {
-        await Promise.allSettled(
-          downloads
-            .snapshot()
-            .flatMap((job) =>
-              job.kind === "provider" &&
-              job.provider === "torrents" &&
-              (job.state === "active" ||
-                job.state === "queued" ||
-                job.state === "waiting")
-                ? [downloads.pause(job.id)]
-                : [],
-            ),
-        );
+    const plugins: PluginHost = createPluginHost(
+      await accountPlugins({
+        db,
+        scope: downloadScope,
+        downloadKey,
+        random,
+        newId: randomUUID,
+        downloads: () => downloads,
+      }),
+      {
+        delivery: (module) => pluginDelivery(module, downloadScope),
+        canAccess: () => pluginSessionLive && active(),
+        canRunInBackground: () =>
+          pluginSessionLive &&
+          isCurrent() &&
+          !lock.getState().enabled &&
+          !lock.getState().locked,
+        readPreference: read,
+        writePreference: write,
+        async pauseDownloads(provider) {
+          await Promise.allSettled(
+            downloads
+              .snapshot()
+              .flatMap((job) =>
+                job.kind === "provider" &&
+                job.provider === provider &&
+                (job.state === "active" ||
+                  job.state === "queued" ||
+                  job.state === "waiting")
+                  ? [downloads.pause(job.id)]
+                  : [],
+              ),
+          );
+        },
+        changed: () => downloads.sync(),
       },
-      onEligibilityChange: () => downloads.sync(),
-    });
-    const torrentDownloads = createTorrentDownloads(
-      downloadScope,
-      torrents,
-      (source) =>
-        retainedTorrentJobs().some(
-          (job) =>
-            job.payload.torrentId === source.payload.torrentId &&
-            job.payload.fileIndex !== source.payload.fileIndex,
-        ),
     );
     const downloads = createDownloadManager({
       store: downloadStore(db, identity.publicKey, downloadKey, random),
@@ -947,14 +942,14 @@ async function start() {
           () => mediaSdk.configured("attachment").map(({ origin }) => origin),
           blossomLists.discoverBlossomServers,
         ),
-        { [torrents.descriptor.downloadProvider.id]: torrentDownloads },
+        plugins.transports,
       ),
       eligible: active,
       available: (source) => source.kind !== "marmot" || messagingAvailable(),
       transferAvailable: (source) =>
-        source.kind !== "provider" || torrents.canTransfer(),
+        source.kind !== "provider" || plugins.canTransfer(source),
       continueInBackground: (source) =>
-        torrentsSource.safeParse(source).success && torrents.canContinue(),
+        source.kind === "provider" && plugins.canContinue(source),
       authorized: (source) =>
         source.kind !== "marmot" ||
         (!blocks.has(source.sender) &&
@@ -966,116 +961,118 @@ async function start() {
         admitDownloadedVoice();
       },
     });
-    let torrentAuthorityWindows = 0;
-    async function authorizeTorrent<T>(
-      target: {
-        group: string;
-        message: string;
-        sourceId: string;
-        hash: string;
-      },
-      signal: AbortSignal,
-      perform: (
-        magnet: import("@/plugins/torrents/magnets").Magnet,
-        signal: AbortSignal,
-      ) => Promise<T>,
-    ) {
-      const { group, message, sourceId, hash } = target;
-      signal.throwIfAborted();
-      if (
-        torrentAuthorityWindows >= 4 ||
-        !canReadConversations() ||
-        !active() ||
-        !torrents.canTransfer()
-      )
-        throw new Error("TorrentUnavailable");
-      torrentAuthorityWindows++;
-      const window = await marmotChats
-        .openConversation(group, { target: message })
-        .catch((error: unknown) => {
-          torrentAuthorityWindows--;
-          throw error;
-        });
-      const authority = new AbortController();
-      const abort = () => authority.abort();
-      signal.addEventListener("abort", abort, { once: true });
-      if (signal.aborted) abort();
-      let deadline: ReturnType<typeof setTimeout> | undefined;
-      function current() {
-        const state = window.getState();
+    const files = createFileRegistry(plugins.assessments, downloads);
+    let authorityWindows = 0;
+    function authorizeEmbed(
+      target: MessageTarget,
+      match: MatchedEmbed,
+    ): EmbedProps["authorize"] {
+      const { group, message, sourceId } = target;
+      const runtime = plugins.get(match.plugin)?.runtime;
+      const payload = JSON.stringify(match.embed.payload);
+      return async (signal, perform) => {
+        signal.throwIfAborted();
         if (
-          authority.signal.aborted ||
-          !active() ||
+          authorityWindows >= 4 ||
           !canReadConversations() ||
-          state.status !== "ready" ||
-          !state.snapshot.authorityReady ||
-          state.snapshot.invited ||
-          !state.snapshot.canSend ||
-          (state.snapshot.peer && blocks.has(state.snapshot.peer))
+          !active() ||
+          !runtime?.allowed()
         )
-          return;
-        const row = state.snapshot.messages.find((item) => item.id === message);
-        if (
-          !row ||
-          row.sourceId !== sourceId ||
-          row.deleted ||
-          row.invalidationStatus ||
-          (row.eventKind !== 9 && row.eventKind !== 1111) ||
-          blocks.has(row.sender) ||
-          chatPreferences.hidden(group).includes(message) ||
-          (row.expiresAt != null && row.expiresAt * 1000 <= Date.now())
-        )
-          return;
-        const text = pluginMessageText(row.text, row.content);
-        const embed = torrents
-          .match({ text, eligible: true })
-          .find(({ payload }) => payload.infoHash === hash);
-        if (!embed) return;
-        return { magnet: embed.payload, expiresAt: row.expiresAt };
-      }
-      let unwatch: (() => void) | undefined;
-      let unblock: (() => void) | undefined;
-      let unhide: (() => void) | undefined;
-      let unfeature: (() => void) | undefined;
-      try {
-        await waitForMediaAuthority(window, authority.signal);
-        const accepted = current();
-        if (!accepted) throw new Error("TorrentUnavailable");
-        const verify = () => {
-          clearTimeout(deadline);
-          const live = current();
-          if (!live || live.magnet.uri !== accepted.magnet.uri) abort();
-          if (live?.expiresAt != null)
-            deadline = setTimeout(
-              verify,
-              Math.max(
-                1,
-                Math.min(2_147_483_647, live.expiresAt * 1000 - Date.now()),
-              ),
-            );
-        };
-        unwatch = window.subscribe(verify);
-        unblock = blocks.subscribe(verify);
-        unhide = chatPreferences.subscribe(verify);
-        unfeature = features.subscribe(verify);
-        verify();
-        authority.signal.throwIfAborted();
-        const result = await perform(accepted.magnet, authority.signal);
-        authority.signal.throwIfAborted();
-        return result;
-      } finally {
-        clearTimeout(deadline);
-        signal.removeEventListener("abort", abort);
-        unwatch?.();
-        unblock?.();
-        unhide?.();
-        unfeature?.();
-        try {
-          await window.close();
-        } finally {
-          torrentAuthorityWindows--;
+          throw new Error("PluginUnavailable");
+        authorityWindows++;
+        const window = await marmotChats
+          .openConversation(group, { target: message })
+          .catch((error: unknown) => {
+            authorityWindows--;
+            throw error;
+          });
+        const authority = new AbortController();
+        const abort = () => authority.abort();
+        signal.addEventListener("abort", abort, { once: true });
+        if (signal.aborted) abort();
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        function current() {
+          const state = window.getState();
+          if (
+            authority.signal.aborted ||
+            !runtime?.allowed() ||
+            !active() ||
+            !canReadConversations() ||
+            state.status !== "ready" ||
+            !state.snapshot.authorityReady ||
+            state.snapshot.invited ||
+            !state.snapshot.canSend ||
+            (state.snapshot.peer && blocks.has(state.snapshot.peer))
+          )
+            return;
+          const row = state.snapshot.messages.find(
+            (item) => item.id === message,
+          );
+          if (
+            !row ||
+            row.sourceId !== sourceId ||
+            row.deleted ||
+            row.invalidationStatus ||
+            (row.eventKind !== 9 && row.eventKind !== 1111) ||
+            blocks.has(row.sender) ||
+            chatPreferences.hidden(group).includes(message) ||
+            (row.expiresAt != null && row.expiresAt * 1000 <= Date.now())
+          )
+            return;
+          const text = pluginMessageText(row.text, row.content);
+          const found = plugins
+            .match({ text, eligible: true })
+            .find((item) => item.id === match.id);
+          if (!found || JSON.stringify(found.embed.payload) !== payload) return;
+          return { payload: found.embed.payload, expiresAt: row.expiresAt };
         }
-      }
+        let unwatch: (() => void) | undefined;
+        let unblock: (() => void) | undefined;
+        let unhide: (() => void) | undefined;
+        let unfeature: (() => void) | undefined;
+        let unplugin: (() => void) | undefined;
+        try {
+          await waitForMediaAuthority(window, authority.signal);
+          const accepted = current();
+          if (!accepted) throw new Error("PluginUnavailable");
+          const verify = () => {
+            clearTimeout(deadline);
+            const live = current();
+            if (!live) abort();
+            if (live?.expiresAt != null)
+              deadline = setTimeout(
+                verify,
+                Math.max(
+                  1,
+                  Math.min(2_147_483_647, live.expiresAt * 1000 - Date.now()),
+                ),
+              );
+          };
+          unwatch = window.subscribe(verify);
+          unblock = blocks.subscribe(verify);
+          unhide = chatPreferences.subscribe(verify);
+          unfeature = features.subscribe(verify);
+          unplugin = plugins.subscribe(verify);
+          verify();
+          authority.signal.throwIfAborted();
+          const result = await perform(accepted.payload, authority.signal);
+          authority.signal.throwIfAborted();
+          return result;
+        } finally {
+          clearTimeout(deadline);
+          signal.removeEventListener("abort", abort);
+          unwatch?.();
+          unblock?.();
+          unhide?.();
+          unfeature?.();
+          unplugin?.();
+          try {
+            await window.close();
+          } finally {
+            authorityWindows--;
+          }
+        }
+      };
     }
     const allowed = (track: MediaSource) =>
       track.kind !== "attachment" ||
@@ -1265,9 +1262,13 @@ async function start() {
     });
     ownership.register("audio", audio.suspendPlayback);
     ownership.register("video", () => void video.close());
-    torrents.state.subscribe(({ enabled, delivery, loadFailed }) => {
-      if (!enabled || delivery?.kind !== "installed" || loadFailed)
-        void video.retireProgressive();
+    plugins.subscribe(() => {
+      void video.retireProgressive(
+        (track) =>
+          track.kind === "attachment" &&
+          track.source.kind === "provider" &&
+          !plugins.providerFor(track.source)?.runtime.ready(),
+      );
     });
     audio.store.subscribe((next, previous) => {
       if (next.blocked === previous.blocked) return;
@@ -1518,7 +1519,7 @@ async function start() {
         messagingCatchUp.request(true);
       }
       function syncPrivacyAndRouting() {
-        torrents.sync();
+        plugins.sync();
         downloads.sync();
         speech.sync();
         admitDownloadedVoice();
@@ -1629,7 +1630,7 @@ async function start() {
         setBackupConditions(undefined);
         messagingCatchUp.pause();
         pluginSessionLive = false;
-        torrents.sync();
+        plugins.sync();
         conversations.setAvailable(false);
         conversations.setForeground(false);
         stopObserving = undefined;
@@ -2089,8 +2090,9 @@ async function start() {
       callHistory,
       speech,
       downloads,
-      torrents,
-      authorizeTorrent,
+      files,
+      plugins,
+      authorizeEmbed,
       audio,
       audioSources,
       video,

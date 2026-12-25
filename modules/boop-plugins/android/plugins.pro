@@ -1,3 +1,3 @@
--keep class app.boop.plugins.TorrentNative {
+-keepclasseswithmembers class app.boop.plugins.** {
     native <methods>;
 }

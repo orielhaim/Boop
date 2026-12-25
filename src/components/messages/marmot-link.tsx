@@ -1,8 +1,21 @@
 import { Image } from "expo-image";
+import {
+  FileNotice,
+  useLeasedFile,
+  useOfferedFile,
+} from "@/components/media/file-review";
+import type { DownloadSource } from "@/core/downloads/types";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import { ActivityIndicator, AppState, View } from "react-native";
+import {
+  ActivityIndicator,
+  AppState,
+  Linking,
+  Pressable,
+  View,
+} from "react-native";
 import { useDialog } from "@/components/ui/dialog";
+import { useLinkMenu } from "@/components/ui/link-menu";
 import { StyleSheet } from "react-native-unistyles";
 import { router } from "expo-router";
 import { Action, Ink } from "@/components/ui/kit";
@@ -30,6 +43,7 @@ export function MarmotLink({
   const { t } = useTranslation(namespaces);
   const { colors } = useTheme();
   const dialog = useDialog();
+  const menu = useLinkMenu(id, eligible);
   const { previews, lock, downloads } = useLocal();
   const { blob, url } = useMemo(() => {
     const blob = firstBlossomDownload(body, author);
@@ -66,9 +80,10 @@ export function MarmotLink({
   }, [policy, request, state]);
   if (blob)
     return (
-      <Action
-        size="sm"
-        onPress={() => {
+      <DownloadOffer
+        source={blob}
+        eligible={eligible}
+        onDownload={() => {
           if (!canInteract()) return;
           try {
             downloads.enqueue(blob);
@@ -80,14 +95,25 @@ export function MarmotLink({
             });
           }
         }}
-      >
-        {t("messages:mediaDownload")}
-      </Action>
+      />
     );
   if (!url || policy === "off") return null;
+  const target = {
+    url,
+    allowed: canInteract,
+    open: () =>
+      void Linking.openURL(url).catch(() =>
+        dialog.show({ title: t("common:dialogActionFailed"), tone: "error" }),
+      ),
+  };
   if (typeof state !== "object") {
     return (
-      <View style={[styles.card, styles.tile]}>
+      <Pressable
+        accessibilityRole="link"
+        accessibilityLabel={url}
+        {...menu.bind(target)}
+        style={[styles.card, styles.tile]}
+      >
         {state === "loading" ? (
           <View
             accessible
@@ -114,15 +140,18 @@ export function MarmotLink({
             )}
           </Action>
         )}
-      </View>
+      </Pressable>
     );
   }
   const thumbnail = previews.imageUri(state.image);
   return (
-    <View style={styles.card}>
-      {thumbnail && (
-        <Image source={thumbnail} style={styles.tile} contentFit="cover" />
-      )}
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={url}
+      {...menu.bind(target)}
+      style={styles.card}
+    >
+      {thumbnail && <PreviewImage uri={thumbnail} active={eligible} />}
       <Ink kind="caption">{state.siteName}</Ink>
       {state.title && <Ink numberOfLines={2}>{state.title}</Ink>}
       {state.description && (
@@ -130,11 +159,58 @@ export function MarmotLink({
           {state.description}
         </Ink>
       )}
+    </Pressable>
+  );
+}
+
+function DownloadOffer({
+  source,
+  eligible,
+  onDownload,
+}: {
+  source: DownloadSource;
+  eligible: boolean;
+  onDownload: () => void;
+}) {
+  const { t } = useTranslation("messages");
+  const review = useOfferedFile(source, eligible);
+  return (
+    <View style={styles.offer}>
+      <Action size="sm" onPress={onDownload}>
+        {t("mediaDownload")}
+      </Action>
+      {eligible && <FileNotice review={review} compact />}
     </View>
   );
 }
 
+function PreviewImage({ uri, active }: { uri: string; active: boolean }) {
+  const read = useCallback(
+    async (consume: (file: { path: string }) => Promise<void>) => {
+      if (uri.startsWith("file://"))
+        await consume({ path: decodeURIComponent(uri.slice(7)) });
+    },
+    [uri],
+  );
+  const review = useLeasedFile(
+    { name: "preview.jpg", type: "image/jpeg" },
+    active,
+    read,
+  );
+  return review.state.preview ? (
+    <Image
+      source={uri}
+      style={styles.tile}
+      contentFit="cover"
+      cachePolicy="none"
+    />
+  ) : active ? (
+    <FileNotice review={review} />
+  ) : null;
+}
+
 const styles = StyleSheet.create(({ colors }) => ({
+  offer: { flexDirection: "row", alignItems: "center", gap: space.xs },
   card: { margin: space.sm, gap: space.xs },
   tile: {
     width: 216,

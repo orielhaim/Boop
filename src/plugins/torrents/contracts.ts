@@ -1,6 +1,10 @@
 import { z } from "zod";
 
 export const torrentId = z.string().regex(/^[a-f0-9]{40}$/u);
+export const torrentPayload = z.object({
+  torrentId,
+  fileIndex: z.number().int().nonnegative(),
+});
 const size = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 export const torrentFile = z.object({
   index: z.number().int().min(0).max(1023),
@@ -48,6 +52,22 @@ export type TorrentFile = z.infer<typeof torrentFile>;
 export type EngineResult = z.infer<typeof engineResponse>;
 export type TorrentSummary = Omit<TorrentMetadata, "metadata">;
 
+export function siblings(files: readonly TorrentFile[], index: number) {
+  const path = files.find((file) => file.index === index)?.path;
+  if (!path) return;
+  const directory = path.slice(0, -1);
+  return new Set(
+    files
+      .filter(
+        (file) =>
+          file.index !== index &&
+          file.path.length === path.length &&
+          directory.every((part, i) => file.path[i] === part),
+      )
+      .map((file) => file.index),
+  );
+}
+
 export type EngineCommand =
   | { kind: "resolve"; requestId: string; magnet: string; torrentId: string }
   | {
@@ -60,5 +80,4 @@ export type EngineCommand =
       allowBackground?: boolean;
     }
   | { kind: "cancel" | "poll" | "stop"; requestId: string }
-  | { kind: "forget"; torrentId: string }
-  | { kind: "shutdown" };
+  | { kind: "forget"; torrentId: string };

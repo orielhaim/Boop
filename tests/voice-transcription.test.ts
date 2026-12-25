@@ -85,8 +85,14 @@ function setup(sqlite: Database) {
       },
       async open(item) {
         const id = item.target[1];
-        return { lease: id, path: `/verified/${id}`, type: "audio/mp4" };
+        return {
+          lease: id,
+          path: `/verified/${id}`,
+          type: "audio/mp4",
+          name: id + ".m4a",
+        };
       },
+      mayPreview: async (file) => file.name !== "withheld.m4a",
       async release(lease) {
         releases.push(lease);
       },
@@ -177,6 +183,22 @@ async function until(check: () => boolean) {
   }
   throw new Error("Speech worker did not settle");
 }
+
+test("automatic speech releases withheld files before starting a decoder", async () => {
+  using sqlite = new Database(":memory:");
+  const fixture = setup(sqlite);
+  const worker = fixture.make();
+  const voice = source("withheld");
+  worker.sync();
+  worker.enqueue(voice, config, priority.download);
+  await worker.drained();
+  expect(fixture.releases).toEqual(["withheld"]);
+  expect(fixture.starts).toEqual([]);
+  expect(worker.view(voice).job?.status).toBe("cancelled");
+  worker.enqueue(voice, config, priority.request);
+  await worker.drained();
+  expect(fixture.starts).toEqual(["withheld"]);
+});
 
 test("starts one verified lease at a time, deduplicates work, and promotes foreground requests", async () => {
   using sqlite = new Database(":memory:");

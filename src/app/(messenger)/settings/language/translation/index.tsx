@@ -14,11 +14,15 @@ import {
 import { TranslationAttribution } from "@/components/settings/translation-attribution";
 import { useTranslationLanguages } from "@/components/settings/translation-languages";
 import { Action, Icon, Ink, Screen } from "@/components/ui/kit";
+import { useLinkMenu } from "@/components/ui/link-menu";
 import { namespaces } from "@/i18n";
 import { useLocal, useTranslationPreferences } from "@/services/local-context";
 import { space } from "@/theme";
 
 export default function TranslationSettings() {
+  const menu = useLinkMenu();
+  const docs = "https://developers.google.com/ml-kit/language/translation";
+  const openDocs = () => void Linking.openURL(docs).catch(() => undefined);
   const { i18n, t } = useTranslation(namespaces);
   const dialog = useDialog();
   const { translationPreferences, translation } = useLocal();
@@ -116,11 +120,7 @@ export default function TranslationSettings() {
       <Action
         size="sm"
         variant="ghost"
-        onPress={() => {
-          void Linking.openURL(
-            "https://developers.google.com/ml-kit/language/translation",
-          ).catch(() => undefined);
-        }}
+        {...menu.bind({ url: docs, open: openDocs })}
       >
         {t("translation:learnMore")}
       </Action>
