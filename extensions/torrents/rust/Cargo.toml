@@ -12,7 +12,7 @@ default = []
 torrent-test-fixture = ["librqbit/test-loopback"]
 
 [dependencies]
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 getrandom = "=0.4.4"
 jni = "=0.22.5"
 librqbit = { git = "https://github.com/orielhaim/rqbit.git", rev = "eea2d28d1743a1b392c4b0ea3686d4c664d6c1f9", version = "=9.1.0", default-features = false, features = ["disable-upload", "rust-tls"] }

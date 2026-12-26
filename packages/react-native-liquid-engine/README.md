@@ -118,7 +118,7 @@ For Skia texture sharing, use the device returned by `importDevice(Skia.getNativ
 
 ## Implementation references
 
-Boop uses [React Native Skia 3.15.0](https://github.com/wcandillon/react-native-skia/compare/v3.14.0...v3.15.0) and [React Native WebGPU 0.30.0](https://github.com/wcandillon/react-native-webgpu/tree/v0.30.0). Their native binary manifests agree on release 158.1.0 and the same Dawn commit. The [upstream Android color-space header](https://github.com/wcandillon/react-native-webgpu/blob/v0.30.0/packages/webgpu/android/cpp/AndroidColorSpace.h) now handles both the NDK 28 data-space names and the older aliases. No Boop color-space patch is needed. Rebuild the development client after upgrading either package.
+Boop uses [React Native Skia 3.15.1](https://github.com/wcandillon/react-native-skia/compare/v3.15.0...v3.15.1) and [React Native WebGPU 0.30.0](https://github.com/wcandillon/react-native-webgpu/tree/v0.30.0). Their native binary manifests agree on release 158.1.0 and the same Dawn commit. The [upstream Android color-space header](https://github.com/wcandillon/react-native-webgpu/blob/v0.30.0/packages/webgpu/android/cpp/AndroidColorSpace.h) now handles both the NDK 28 data-space names and the older aliases. No Boop color-space patch is needed. Rebuild the development client after upgrading either package.
 
 Native menus and the dock use scoped HWUI display lists. Routing each live view through a WebGPU texture would add rasterization, queue submission and synchronization, and some import paths read pixels. Use `SkiaGlass` with an explicitly supplied image or shared-device texture. Its `layer` selects backdrop, foreground mask, or in-place lens behavior.
 

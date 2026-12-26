@@ -101,5 +101,12 @@ export function useLinkMenu(owner?: string | number, eligible = true) {
     }),
     [activate, t],
   );
-  return { bind };
+  const linkProps = useCallback(
+    (target: LinkTarget) => ({
+      accessibilityRole: "link" as const,
+      ...bind(target),
+    }),
+    [bind],
+  );
+  return { bind, linkProps };
 }

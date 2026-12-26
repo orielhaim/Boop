@@ -1,0 +1,62 @@
+diff --git a/keyboard.js b/keyboard.js
+index d810cff..0c376ad 100644
+--- a/keyboard.js
++++ b/keyboard.js
+@@ -63,7 +63,7 @@ function ReanimatedContentExtent({
+       setOnUI(extent, committedSize);
+     }
+   }, [extent, holdShrink, committedSize]);
+-  const style = Reanimated.useAnimatedStyle(() => ({ minHeight: holdShrink ? extent.value : 0 }), [holdShrink]);
++  const style = Reanimated.useAnimatedStyle(() => ({ minHeight: holdShrink ? extent.value : 0 }), reactNative$1.Platform.OS === "web" ? [holdShrink] : undefined);
+   const wrapperStyle = React.useMemo(
+     () => contentRowGap || contentAlignItems ? [{ alignItems: contentAlignItems, rowGap: contentRowGap }, style] : style,
+     [contentAlignItems, contentRowGap, style]
+@@ -229,7 +229,7 @@ var KeyboardAwareLegendList = typedForwardRef(function KeyboardAwareLegendList2(
+         Reanimated.runOnJS(reportViewabilityInset)(current);
+       }
+     },
+-    [contentInsetEndAdjustment, isHorizontal, keyboard, keyboardOffset, reportViewabilityInset]
++    reactNative$1.Platform.OS === "web" ? [contentInsetEndAdjustment, isHorizontal, keyboard, keyboardOffset, reportViewabilityInset] : undefined
+   );
+   React.useEffect(() => {
+     if (!anchoredEndSpace) {
+@@ -325,7 +325,7 @@ var KeyboardAwareLegendList = typedForwardRef(function KeyboardAwareLegendList2(
+       const end = Math.max(0, contentEnd + inset);
+       if (current.scroll > end) Reanimated.scrollTo(scrollRef, 0, end, false);
+     },
+-    [freeze, getEndInset, isHorizontal, keyboardOffset, reportClosingInset]
++    reactNative$1.Platform.OS === "web" ? [freeze, getEndInset, isHorizontal, keyboardOffset, reportClosingInset] : undefined
+   );
+   const memoList = React.useCallback(
+     (scrollProps) => {
+diff --git a/keyboard.mjs b/keyboard.mjs
+index c7d63f8..86f5a9b 100644
+--- a/keyboard.mjs
++++ b/keyboard.mjs
+@@ -39,7 +39,7 @@ function ReanimatedContentExtent({
+       setOnUI(extent, committedSize);
+     }
+   }, [extent, holdShrink, committedSize]);
+-  const style = useAnimatedStyle(() => ({ minHeight: holdShrink ? extent.value : 0 }), [holdShrink]);
++  const style = useAnimatedStyle(() => ({ minHeight: holdShrink ? extent.value : 0 }), Platform.OS === "web" ? [holdShrink] : undefined);
+   const wrapperStyle = useMemo(
+     () => contentRowGap || contentAlignItems ? [{ alignItems: contentAlignItems, rowGap: contentRowGap }, style] : style,
+     [contentAlignItems, contentRowGap, style]
+@@ -205,7 +205,7 @@ var KeyboardAwareLegendList = typedForwardRef(function KeyboardAwareLegendList2(
+         runOnJS(reportViewabilityInset)(current);
+       }
+     },
+-    [contentInsetEndAdjustment, isHorizontal, keyboard, keyboardOffset, reportViewabilityInset]
++    Platform.OS === "web" ? [contentInsetEndAdjustment, isHorizontal, keyboard, keyboardOffset, reportViewabilityInset] : undefined
+   );
+   useEffect(() => {
+     if (!anchoredEndSpace) {
+@@ -301,7 +301,7 @@ var KeyboardAwareLegendList = typedForwardRef(function KeyboardAwareLegendList2(
+       const end = Math.max(0, contentEnd + inset);
+       if (current.scroll > end) scrollTo(scrollRef, 0, end, false);
+     },
+-    [freeze, getEndInset, isHorizontal, keyboardOffset, reportClosingInset]
++    Platform.OS === "web" ? [freeze, getEndInset, isHorizontal, keyboardOffset, reportClosingInset] : undefined
+   );
+   const memoList = useCallback(
+     (scrollProps) => {

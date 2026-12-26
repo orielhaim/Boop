@@ -586,9 +586,9 @@ export function DownloadsScreen() {
                 hapticsEnabled={haptics}
                 activeItemScale={reduceMotion ? 1 : 1.025}
                 onDragStart={() => downloads.setReordering(true)}
-                onDragEnd={({ fromIndex, toIndex }) => {
+                onDragEnd={({ order, toIndex }) => {
                   try {
-                    const job = queue[fromIndex];
+                    const job = order(queue)[toIndex];
                     if (job) drop(job.id, toIndex);
                   } finally {
                     release();

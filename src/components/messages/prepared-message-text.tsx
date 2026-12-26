@@ -30,7 +30,7 @@ export function PreparedMessageText<TMessage extends IMessage>({
   const navigation = useSocialNavigation();
   const menu = useLinkMenu(currentMessage._id);
   if (!content?.blocks.length || content.truncated)
-    return <MessageText {...props} linkProps={menu.bind} />;
+    return <MessageText {...props} linkProps={menu.linkProps} />;
 
   const outgoing = position === "right";
   const color = outgoing ? colors.outgoingText : colors.incomingText;

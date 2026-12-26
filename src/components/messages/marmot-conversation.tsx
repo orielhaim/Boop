@@ -191,6 +191,8 @@ function subscribeForeground(listener: () => void) {
 }
 const isForeground = () => AppState.currentState === "active";
 const noVisibleMessages: ReadonlySet<string> = new Set();
+// Keep counts consistent whether Marmot supplies all reactors or a sample.
+const noReactionAvatar = () => undefined;
 
 export function OpenMarmotDirect({ peer }: { peer: string }) {
   const { t } = useTranslation(namespaces);
@@ -419,7 +421,7 @@ function MarmotConversationContent({
   const { t } = useTranslation(namespaces);
   const callsEnabled = useFeatureEnabled("calls");
   const dialog = useDialog();
-  const { bind: linkProps } = useLinkMenu(id);
+  const { linkProps } = useLinkMenu(id);
   const navigation = useNavigation();
   const {
     identity,
@@ -622,24 +624,6 @@ function MarmotConversationContent({
   const chatRef = useRef<ChatHandle | null>(null);
   const listRef = useRef<LegendListRef>(null);
   const topClearance = chromeHeight + chromeOffset;
-  const lastClearance = useRef(topClearance);
-  useLayoutEffect(() => {
-    const previous = lastClearance.current;
-    lastClearance.current = topClearance;
-    const list = listRef.current;
-    // LegendList compensates for padding changes itself on iOS. On Android
-    // move its native scroll anchor by the same amount as the floating header.
-    // At the start of history let the oldest message clear the header instead.
-    if (
-      Platform.OS === "android" &&
-      list &&
-      previous !== topClearance &&
-      list.getState().scroll >= previous
-    )
-      list.setVisibleContentAnchorOffset(
-        (offset) => offset + topClearance - previous,
-      );
-  }, [topClearance]);
   const lastRead = useRef<string | undefined>(undefined);
   const draftWrites = useRef(Promise.resolve());
   const draftWriteRevision = useRef(0);
@@ -654,6 +638,9 @@ function MarmotConversationContent({
     : undefined;
   const requestVisible =
     invitationPermission === "allow" || invitationPermission === "request";
+  const canLoadEarlier = Boolean(
+    snapshot?.hasMoreBefore && (!invited || requestVisible),
+  );
   const peer = snapshot?.peer;
   const openingName = usePresentedName(
     !snapshot && !locked && openingPeer && !privacy.isBlocked(openingPeer)
@@ -2764,7 +2751,18 @@ function MarmotConversationContent({
                     ms: performance.now() - opening.at,
                   });
                 },
-                contentContainerStyle: { paddingTop: topClearance },
+                // A measured header lets Legend List preserve the visible rows
+                // as the floating controls change height, including during paging.
+                estimatedHeaderSize: topClearance,
+                ListHeaderComponent: (
+                  <View style={{ paddingTop: topClearance }}>
+                    {canLoadEarlier && historyFailed && (
+                      <Action size="sm" onPress={() => void page("older")}>
+                        {t("common:retry")}
+                      </Action>
+                    )}
+                  </View>
+                ),
                 // The send queue inserts a measured outgoing bubble before
                 // native delivery. Follow its final size in the same layout
                 // pass instead of animating a second scroll on receipt.
@@ -2854,21 +2852,13 @@ function MarmotConversationContent({
                 },
               }}
               loadEarlierMessagesProps={{
-                isAvailable:
-                  snapshot.hasMoreBefore && (!invited || requestVisible),
+                isAvailable: canLoadEarlier,
                 isLoading: paging,
                 isInfiniteScrollEnabled: Boolean(
                   window && focused && foreground && !locked && !historyFailed,
                 ),
                 onPress: () => void page("older"),
               }}
-              renderLoadEarlier={({ onPress }) =>
-                historyFailed ? (
-                  <Action size="sm" onPress={onPress}>
-                    {t("common:retry")}
-                  </Action>
-                ) : null
-              }
               onSend={
                 canEditText
                   ? (batch) => {
@@ -3181,6 +3171,7 @@ function MarmotConversationContent({
               }}
               reactions={{
                 isEnabled: canSend,
+                getUser: noReactionAvatar,
                 onReactionPress: reactToMessage,
               }}
               renderCustomView={({ currentMessage, mediaOverlay }) => {

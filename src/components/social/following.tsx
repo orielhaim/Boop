@@ -242,7 +242,6 @@ type FeedProps = {
 
 type FeedRow =
   | { kind: "outgoing"; reply: OutgoingReply; depth: number }
-  | { kind: "header"; content: ReactNode }
   | {
       kind: "private";
       reply: PrivateReply;
@@ -258,15 +257,12 @@ type FeedRow =
       showReplyReference: boolean;
     };
 const noPosts: SocialPost[] = [];
-const noRows: FeedRow[] = [];
 const rowKey = (item: FeedRow) =>
-  item.kind === "header"
-    ? item.kind
-    : item.kind === "private"
-      ? "private-" + item.reply.id
-      : item.kind === "outgoing"
-        ? item.reply.id
-        : item.post.id;
+  item.kind === "private"
+    ? "private-" + item.reply.id
+    : item.kind === "outgoing"
+      ? item.reply.id
+      : item.post.id;
 const rowType = (item: FeedRow) =>
   item.kind !== "post"
     ? item.kind
@@ -285,13 +281,12 @@ const sameRow = (previous: FeedRow, item: FeedRow) =>
 const anchorConfig = {
   data: true,
   size: true,
-  shouldRestorePosition: (item: FeedRow) => item.kind !== "header",
+  anchor: "start" as const,
 };
 type ScrollRequest = { target: string; revision: SocialRevision };
 const pendingButtonDelay = 10_000;
 
 function renderFeedRow({ item }: LegendListRenderItemProps<FeedRow>) {
-  if (item.kind === "header") return <View>{item.content}</View>;
   return (
     <View
       style={
@@ -458,9 +453,7 @@ export function SocialFeed({
           ? item.post.id
           : item.kind === "outgoing"
             ? item.reply.post_id
-            : item.kind === "private"
-              ? item.reply.target.post_id
-              : undefined;
+            : item.reply.target.post_id;
     },
     [],
   );
@@ -837,7 +830,6 @@ export function SocialFeed({
       ? t("offline")
       : undefined;
   const headerContent = useMemo(() => {
-    if (!header && !statusText) return undefined;
     return (
       <>
         {header}
@@ -849,17 +841,6 @@ export function SocialFeed({
       </>
     );
   }, [header, statusText]);
-  const stableHeader = profileFeed || feed?.kind === "discover";
-  const rows = useMemo(
-    (): FeedRow[] =>
-      !postRows.length
-        ? noRows
-        : !stableHeader && headerContent
-          ? [{ kind: "header", content: headerContent }, ...postRows]
-          : postRows,
-    [headerContent, postRows, stableHeader],
-  );
-
   return (
     <View style={styles.body}>
       {session && !hasReadRelay && (!homeFeed || posts.length > 0) ? (
@@ -870,9 +851,8 @@ export function SocialFeed({
       <SocialListPostScope value={postScope}>
         <AnimatedLegendList
           ref={list}
-          key={profileFeed ? undefined : sessionKey}
-          dataKey={profileFeed ? sessionKey : undefined}
-          data={rows}
+          dataKey={sessionKey}
+          data={postRows}
           keyExtractor={rowKey}
           getItemType={rowType}
           drawDistance={drawDistance}
@@ -891,9 +871,7 @@ export function SocialFeed({
             styles.list,
             { paddingBottom: space.xl + (tab ? dockClearance : 0) },
           ]}
-          ListHeaderComponent={
-            stableHeader || !posts.length ? headerContent : undefined
-          }
+          ListHeaderComponent={headerContent}
           ListEmptyComponent={
             homeLoading ? (
               <LoadingSkeleton

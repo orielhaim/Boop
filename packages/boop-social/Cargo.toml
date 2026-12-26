@@ -23,7 +23,7 @@ bindgen = ["uniffi/cli"]
 aho-corasick = "=1.1.5"
 async-wsocket = { version = "=0.17.0", default-features = false }
 async-trait = "0.1.89"
-base64 = "0.22.1"
+base64 = "0.23.1"
 bitcoin_hashes = "1.1"
 caseless = "=0.2.2"
 faster-hex = { version = "0.10", default-features = false, features = ["std"] }

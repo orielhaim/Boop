@@ -77,8 +77,8 @@ export const QueueSheet = memo(function QueueSheet({
               hapticsEnabled={haptics}
               activeItemScale={reduceMotion ? 1 : 1.025}
               gap={space.xs}
-              onDragEnd={({ fromIndex, toIndex }) => {
-                const track = upcoming[fromIndex];
+              onDragEnd={({ order, toIndex }) => {
+                const track = order(upcoming)[toIndex];
                 if (track) audio.reorder(trackId(track), toIndex);
               }}
             >
