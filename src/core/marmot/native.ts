@@ -508,7 +508,7 @@ export type MarmotUpload = {
   thumbhash?: string;
   duration?: string;
   waveform?: string;
-  presentation?: "voice" | "round";
+  presentation?: "voice" | "round" | "spoiler";
 };
 const handoff = z.object({
   lease: z.string(),

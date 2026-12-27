@@ -8,6 +8,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.ConcurrentHashMap
@@ -27,7 +28,13 @@ class AttachmentHandoffProvider : ContentProvider() {
 
     internal fun register(account: String, generation: String, lease: String, path: String, name: String, type: String): Boolean = synchronized(lock) {
       if (activeGenerations[account] != generation) return@synchronized false
-      entries[lease] = Entry(account, generation, File(path), name, type)
+      // A generic picker MIME cannot select an installed document viewer.
+      // This hint is used only for ACTION_VIEW after the file has been reviewed.
+      val mime = type.substringBefore(';').trim().lowercase()
+      val displayType = mime.takeUnless { it.isEmpty() || it == "*/*" || it == "application/octet-stream" }
+        ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+        ?: "application/octet-stream"
+      entries[lease] = Entry(account, generation, File(path), name, displayType)
       true
     }
 

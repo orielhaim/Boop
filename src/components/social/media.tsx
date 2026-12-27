@@ -17,13 +17,20 @@ import {
   ActivityIndicator,
   Modal,
   Pressable,
-  ScrollView,
+  FlatList,
+  type FlatListProps,
   useWindowDimensions,
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
+import {
+  ImageSpoiler,
+  SpoilerPlaceholder,
+  useSpoilerFrame,
+} from "@/components/media/image-spoiler";
+import { automaticSocialMedia } from "@/core/social/media";
 import { Icon, Ink } from "@/components/ui/kit";
 import {
   FileNotice,
@@ -41,11 +48,16 @@ import { useTheme } from "@/theme";
 import { SocialMediaViewer } from "./media-viewer";
 
 type Lease = Awaited<ReturnType<typeof openSocialMedia>>;
+type ImageEvents = Pick<
+  ReturnType<typeof useSpoilerFrame>,
+  "onDisplay" | "onError"
+> & { concealed: boolean };
 type VideoPositions = RefObject<Map<string, number>>;
 
 export const SocialMediaOwner = createContext<{
   id: string;
   visible: boolean;
+  automatic: boolean;
   session: SocialSessionHandle | null;
 } | null>(null);
 
@@ -69,26 +81,23 @@ export const SocialMedia = memo(function SocialMedia({
     attachment.size,
     attachment.fallbacks,
     attachment.blossom_author,
+    attachment.spoiler,
   ]);
-  const [acquisition, setAcquisition] = useState<string>();
-  if (acquisition && (!active || acquisition !== ownership))
-    setAcquisition(undefined);
   return (
     <View style={attachmentFrame(attachment, compact)}>
-      {active && owner && session && acquisition === ownership ? (
+      {active && owner && session ? (
         <ActiveSocialMedia
           key={ownership}
           attachment={attachment}
           session={session}
           compact={compact}
           postId={owner.id}
+          automatic={owner.automatic}
         />
+      ) : attachment.spoiler ? (
+        <SpoilerPlaceholder />
       ) : (
-        <MediaLoadTile
-          attachment={attachment}
-          compact={compact}
-          onLoad={active ? () => setAcquisition(ownership) : undefined}
-        />
+        <MediaLoadTile attachment={attachment} compact={compact} />
       )}
     </View>
   );
@@ -98,9 +107,9 @@ function useSocialMediaLease(
   attachment: SocialAttachment,
   session: SocialSessionHandle,
   postId: string,
+  enabled = true,
 ) {
   const [lease, setLease] = useState<Lease>();
-  const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const request = useRef<AbortController | undefined>(undefined);
   const ownedLease = useRef<Lease>(undefined);
@@ -124,13 +133,13 @@ function useSocialMediaLease(
         if (!controller.signal.aborted) setFailed(true);
       } finally {
         if (request.current === controller) request.current = undefined;
-        if (!controller.signal.aborted) setLoading(false);
       }
     },
     [acquiredAttachment, postId, session],
   );
 
   useLayoutEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     request.current = controller;
     void Promise.resolve().then(() => {
@@ -144,13 +153,12 @@ function useSocialMediaLease(
       ownedLease.current = undefined;
       void owned?.close().catch(() => {});
     };
-  }, [acquire]);
+  }, [acquire, enabled]);
 
   const retry = useCallback(() => {
     if (request.current || ownedLease.current) return;
     const controller = new AbortController();
     request.current = controller;
-    setLoading(true);
     setFailed(false);
     void acquire(controller);
   }, [acquire]);
@@ -182,20 +190,14 @@ function useSocialMediaLease(
     !!lease,
     read,
   );
-  const withheld = useMemo(
-    () =>
-      lease && !review.preview
-        ? { kind: "withheld" as const, review, open: review.reveal }
-        : undefined,
-    [lease, review],
-  );
-  return {
-    lease: withheld ? undefined : lease,
-    withheld,
-    loading,
-    failed,
-    retry,
-  };
+  return useMemo<GalleryMedia | undefined>(() => {
+    if (!enabled) return;
+    if (failed) return { kind: "failed", retry };
+    if (!lease) return { kind: "loading" };
+    if (!review.preview)
+      return { kind: "withheld", review, open: review.reveal };
+    return { kind: "ready", uri: mediaUri(lease), mime: lease.mime };
+  }, [enabled, failed, lease, retry, review]);
 }
 
 function mediaUri(lease: NonNullable<Lease>) {
@@ -207,98 +209,76 @@ function ActiveSocialMedia({
   compact,
   session,
   postId,
+  automatic,
 }: {
   attachment: SocialAttachment;
   compact: boolean;
   session: SocialSessionHandle;
   postId: string;
+  automatic: boolean;
 }) {
-  const { t } = useTranslation("social");
-  const { lease, withheld, loading, failed, retry } = useSocialMediaLease(
-    attachment,
-    session,
-    postId,
-  );
-  const [fullscreen, setFullscreen] = useState(false);
-  const localUri = lease ? mediaUri(lease) : null;
-  const isVideo = lease?.mime.startsWith("video/");
-  const isAudio = lease?.mime.startsWith("audio/");
-  const styles = mediaStyles;
-
-  if (withheld)
-    return (
-      <View style={styles.tile}>
-        <FileNotice {...withheld} />
-      </View>
-    );
-  if (lease && localUri && isVideo) {
-    return <LoadedVideo uri={localUri} alt={attachment.alt} />;
-  }
-
-  if (lease && localUri && isAudio) {
-    return (
-      <LoadedAudio uri={localUri} alt={attachment.alt} compact={compact} />
-    );
-  }
-
-  if (lease && localUri && lease.mime.startsWith("image/")) {
-    return (
-      <View style={styles.loaded}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("media.openImage")}
-          onPress={() => setFullscreen(true)}
-          style={styles.loaded}
-        >
-          <Image
-            source={{ uri: localUri }}
-            recyclingKey={localUri}
-            allowDownscaling
-            cachePolicy="none"
-            contentFit="contain"
-            accessibilityLabel={attachment.alt ?? t("media.image")}
-            style={styles.fill}
-          />
-        </Pressable>
-        {attachment.alt ? (
-          <Ink kind="caption" numberOfLines={2} style={styles.caption}>
-            {attachment.alt}
-          </Ink>
-        ) : null}
-        {fullscreen ? (
-          <MediaFullscreen
-            alt={attachment.alt}
-            onClose={() => setFullscreen(false)}
-          >
-            <Image
-              source={{ uri: localUri }}
-              cachePolicy="none"
-              contentFit="contain"
-              accessibilityLabel={attachment.alt ?? t("media.image")}
-              style={styles.fullImage}
-            />
-          </MediaFullscreen>
-        ) : null}
-      </View>
-    );
-  }
-
-  if (lease) {
-    return (
-      <View style={[styles.tile, compact && styles.compactTile]}>
-        <Icon name="file" size={24} />
-        <Ink kind="label">{lease.mime}</Ink>
-      </View>
-    );
-  }
-
-  return (
-    <MediaLoadTile
+  const [requested, request] = useState(false);
+  const [revealed, reveal] = useState(false);
+  const enabled = requested || (automatic && automaticSocialMedia(attachment));
+  const media = useSocialMediaLease(attachment, session, postId, enabled);
+  const load = () => request(true);
+  const render = (imageEvents?: ImageEvents) => (
+    <GalleryTile
       attachment={attachment}
       compact={compact}
-      loading={loading}
-      failed={failed}
-      onLoad={retry}
+      media={media}
+      viewerOpen={false}
+      imageEvents={imageEvents}
+      onLoad={load}
+    />
+  );
+  return attachment.spoiler ? (
+    <SpoilerSurface
+      media={media}
+      hidden={!revealed}
+      onLoad={load}
+      onReveal={() => reveal(true)}
+      render={render}
+    />
+  ) : (
+    render()
+  );
+}
+
+function SocialImage({
+  uri,
+  alt,
+  imageEvents,
+}: {
+  uri: string;
+  alt?: string | null;
+  imageEvents?: ImageEvents;
+}) {
+  const { t } = useTranslation("social");
+  const [failed, setFailed] = useState<string>();
+  if (failed === uri)
+    return (
+      <View style={mediaStyles.tile}>
+        <Ink kind="caption">{t("media.decodeFailed")}</Ink>
+      </View>
+    );
+  return (
+    <Image
+      source={{ uri }}
+      recyclingKey={uri}
+      allowDownscaling
+      cachePolicy="none"
+      contentFit="contain"
+      accessible={!imageEvents?.concealed}
+      accessibilityLabel={
+        imageEvents?.concealed ? undefined : (alt ?? t("media.image"))
+      }
+      style={mediaStyles.fill}
+      onDisplay={imageEvents?.onDisplay}
+      onError={() => {
+        setFailed(uri);
+        imageEvents?.onError();
+      }}
     />
   );
 }
@@ -381,9 +361,13 @@ export const SocialMediaGallery = memo(function SocialMediaGallery(
   if (!owner?.visible || !owner.session) {
     return (
       <GalleryLayout key={props.post.id} attachments={props.post.attachments}>
-        {(attachment, compact) => (
-          <MediaLoadTile attachment={attachment} compact={compact} />
-        )}
+        {(attachment, compact) =>
+          attachment.spoiler ? (
+            <SpoilerPlaceholder />
+          ) : (
+            <MediaLoadTile attachment={attachment} compact={compact} loading />
+          )
+        }
       </GalleryLayout>
     );
   }
@@ -412,38 +396,70 @@ function ActiveGallery({
   const [opened, setOpened] = useState<number>();
   const videoPositions = useRef(new Map<string, number>());
   const audioPositions = useRef(new Map<number, number>());
-  const publish = useCallback((index: number, item: GalleryMedia) => {
-    setMedia((current) =>
-      item.kind === "loading" && current.get(index)?.kind === "loading"
-        ? current
-        : new Map(current).set(index, item),
+  const [visible, setVisible] = useState<readonly number[]>([0]);
+  const [requested, setRequested] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
+  const [revealed, setRevealed] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
+  const load = useCallback((index: number) => {
+    setRequested((current) =>
+      current.has(index) ? current : new Set(current).add(index),
     );
   }, []);
-  const load = (index: number) => {
-    setMedia((current) =>
-      current.has(index)
-        ? current
-        : new Map(current).set(index, { kind: "loading" }),
+  const publish = useCallback((index: number, item?: GalleryMedia) => {
+    setMedia((current) => {
+      if (item?.kind === "loading" && current.get(index)?.kind === "loading")
+        return current;
+      const next = new Map(current);
+      if (item) next.set(index, item);
+      else next.delete(index);
+      return next;
+    });
+  }, []);
+  const indices = opened === undefined ? visible : [opened];
+  const surface = (
+    attachment: SocialAttachment,
+    index: number,
+    render: (imageEvents?: ImageEvents) => ReactNode,
+  ) =>
+    attachment.spoiler ? (
+      <SpoilerSurface
+        hidden={!revealed.has(index)}
+        media={media.get(index)}
+        onLoad={() => load(index)}
+        onReveal={() => setRevealed((current) => new Set(current).add(index))}
+        render={render}
+      />
+    ) : (
+      render()
     );
-  };
-  const open = (index: number) => {
-    if (media.get(index)?.kind === "ready") setOpened(index);
-  };
   return (
     <>
-      <GalleryLayout attachments={post.attachments}>
-        {(attachment, compact, index) => (
-          <>
-            {media.has(index) ? (
-              <GalleryAcquisition
-                attachment={attachment}
-                index={index}
-                postId={post.id}
-                session={session}
-                publish={publish}
-              />
-            ) : null}
+      {indices.map((index) => {
+        const attachment = post.attachments[index];
+        if (
+          !attachment ||
+          (!requested.has(index) && !automaticSocialMedia(attachment))
+        )
+          return null;
+        return (
+          <GalleryAcquisition
+            key={index}
+            attachment={attachment}
+            index={index}
+            postId={post.id}
+            session={session}
+            publish={publish}
+          />
+        );
+      })}
+      <GalleryLayout attachments={post.attachments} onVisible={setVisible}>
+        {(attachment, compact, index) =>
+          surface(attachment, index, (imageEvents) => (
             <GalleryTile
+              imageEvents={imageEvents}
               attachment={attachment}
               compact={compact}
               media={media.get(index)}
@@ -451,10 +467,12 @@ function ActiveGallery({
               videoPositions={videoPositions}
               audioPosition={{ positions: audioPositions, index }}
               onLoad={() => load(index)}
-              onOpen={() => open(index)}
+              onOpen={() => {
+                if (media.get(index)?.kind === "ready") setOpened(index);
+              }}
             />
-          </>
-        )}
+          ))
+        }
       </GalleryLayout>
       {opened !== undefined ? (
         <SocialMediaViewer
@@ -462,20 +480,113 @@ function ActiveGallery({
           post={post}
           session={session}
           initialIndex={opened}
+          onSelect={setOpened}
           media={media}
-          renderSlide={(attachment, index, selected) => (
-            <GallerySlide
-              attachment={attachment}
-              media={media.get(index)}
-              selected={selected}
-              load={() => load(index)}
-              videoPositions={videoPositions}
-              audioPosition={{ positions: audioPositions, index }}
-            />
-          )}
+          revealed={revealed}
+          renderSlide={(attachment, index, selected) =>
+            surface(attachment, index, (imageEvents) => (
+              <GallerySlide
+                imageEvents={imageEvents}
+                attachment={attachment}
+                media={media.get(index)}
+                selected={selected}
+                load={() => load(index)}
+                videoPositions={videoPositions}
+                audioPosition={{ positions: audioPositions, index }}
+              />
+            ))
+          }
           onClose={() => setOpened(undefined)}
         />
       ) : null}
+    </>
+  );
+}
+
+// Permission to fetch an image and permission to display it are separate.
+// Keep the cover mounted over the transfer and the first decoded frame.
+function SpoilerSurface({
+  hidden,
+  media,
+  onLoad,
+  onReveal,
+  render,
+}: {
+  hidden: boolean;
+  media?: GalleryMedia;
+  onLoad: () => void;
+  onReveal: () => void;
+  render: (imageEvents?: ImageEvents) => ReactNode;
+}) {
+  const { t } = useTranslation("social");
+  const { colors } = useTheme();
+  const available = media?.kind === "ready";
+  const uri =
+    available && media.mime.startsWith("image/") ? media.uri : undefined;
+  const frame = useSpoilerFrame(uri);
+  const waiting = media?.kind === "loading";
+  const failed = media?.kind === "failed";
+  return (
+    <>
+      {available && (!hidden || uri) && (
+        <View
+          style={mediaStyles.fill}
+          pointerEvents={hidden ? "none" : "auto"}
+          importantForAccessibility={hidden ? "no-hide-descendants" : "auto"}
+          accessibilityElementsHidden={hidden}
+        >
+          {render({ ...frame, concealed: hidden })}
+        </View>
+      )}
+      <ImageSpoiler
+        hidden={hidden || !available || frame.failed}
+        canReveal={available && !frame.failed}
+        ready={!uri || frame.ready}
+        onReveal={onReveal}
+      />
+      {frame.failed && (
+        <View style={mediaStyles.spoilerTransfer}>
+          <Ink kind="caption" style={mediaStyles.decodeError}>
+            {t("media.decodeFailed")}
+          </Ink>
+        </View>
+      )}
+      {!available && (
+        <View style={mediaStyles.spoilerTransfer}>
+          {media?.kind === "withheld" ? (
+            <FileNotice {...media} />
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t(
+                waiting
+                  ? "media.loading"
+                  : failed
+                    ? "media.failed"
+                    : "media.load",
+              )}
+              accessibilityState={{ busy: waiting }}
+              disabled={waiting}
+              onPress={(event) => {
+                event.stopPropagation();
+                if (failed) media.retry();
+                else onLoad();
+              }}
+              style={mediaStyles.spoilerButton}
+            >
+              {waiting ? (
+                <ActivityIndicator color={colors.onMedia} />
+              ) : (
+                <Icon
+                  name={failed ? "refresh" : "download"}
+                  size={25}
+                  color={colors.onMedia}
+                />
+              )}
+            </Pressable>
+          )}
+        </View>
+      )}
     </>
   );
 }
@@ -491,32 +602,23 @@ function GalleryAcquisition({
   index: number;
   postId: string;
   session: SocialSessionHandle;
-  publish: (index: number, media: GalleryMedia) => void;
+  publish: (index: number, media?: GalleryMedia) => void;
 }) {
-  const { lease, withheld, failed, retry } = useSocialMediaLease(
-    attachment,
-    session,
-    postId,
-  );
+  const media = useSocialMediaLease(attachment, session, postId);
+  useLayoutEffect(() => () => publish(index), [index, publish]);
   useLayoutEffect(() => {
-    publish(
-      index,
-      withheld ??
-        (lease
-          ? { kind: "ready", uri: mediaUri(lease), mime: lease.mime }
-          : failed
-            ? { kind: "failed", retry }
-            : { kind: "loading" }),
-    );
-  }, [lease, withheld, failed, retry, index, publish]);
+    publish(index, media);
+  }, [index, media, publish]);
   return null;
 }
 
 function GalleryLayout({
   attachments,
+  onVisible,
   children,
 }: {
   attachments: SocialAttachment[];
+  onVisible?: (indices: number[]) => void;
   children: (
     attachment: SocialAttachment,
     compact: boolean,
@@ -524,6 +626,16 @@ function GalleryLayout({
   ) => ReactNode;
 }) {
   const { width } = useWindowDimensions();
+  const viewable = useCallback<
+    NonNullable<FlatListProps<SocialAttachment>["onViewableItemsChanged"]>
+  >(
+    ({ viewableItems }) => {
+      onVisible?.(
+        viewableItems.flatMap(({ index }) => (index == null ? [] : [index])),
+      );
+    },
+    [onVisible],
+  );
   const compact = attachments.length > 1;
   const [first] = attachments;
   if (!first) return null;
@@ -534,14 +646,17 @@ function GalleryLayout({
       </View>
     );
   return (
-    <ScrollView
+    <FlatList
+      data={attachments}
+      initialNumToRender={3}
+      onViewableItemsChanged={viewable}
+      keyExtractor={(item, index) => item.url + ":" + index}
       horizontal
       nestedScrollEnabled
       showsHorizontalScrollIndicator={false}
       style={mediaStyles.gallery}
       contentContainerStyle={mediaStyles.galleryTrack}
-    >
-      {attachments.map((attachment, index) => (
+      renderItem={({ item: attachment, index }) => (
         <View
           key={`${attachment.url}:${index}`}
           style={[
@@ -551,12 +666,13 @@ function GalleryLayout({
         >
           {children(attachment, true, index)}
         </View>
-      ))}
-    </ScrollView>
+      )}
+    />
   );
 }
 
 function GalleryTile({
+  imageEvents,
   attachment,
   compact,
   media,
@@ -566,16 +682,18 @@ function GalleryTile({
   onLoad,
   onOpen,
 }: {
+  imageEvents?: ImageEvents;
   attachment: SocialAttachment;
   compact: boolean;
   media: GalleryMedia | undefined;
   viewerOpen: boolean;
-  videoPositions: VideoPositions;
-  audioPosition: AudioPosition;
+  videoPositions?: VideoPositions;
+  audioPosition?: AudioPosition;
   onLoad: () => void;
-  onOpen: () => void;
+  onOpen?: () => void;
 }) {
   const { t } = useTranslation("social");
+  const [fullscreen, setFullscreen] = useState(false);
   if (media?.kind === "withheld")
     return (
       <View style={mediaStyles.tile}>
@@ -587,7 +705,10 @@ function GalleryTile({
       <MediaLoadTile
         attachment={attachment}
         compact={compact}
-        loading={media?.kind === "loading"}
+        loading={
+          media?.kind === "loading" ||
+          (!media && !!onOpen && automaticSocialMedia(attachment))
+        }
         failed={media?.kind === "failed"}
         onLoad={media?.kind === "failed" ? media.retry : onLoad}
       />
@@ -612,44 +733,67 @@ function GalleryTile({
           compact={compact}
           position={audioPosition}
         />
-        <MediaExpandButton onPress={onOpen} label={t("media.openGallery")} />
+        {onOpen && (
+          <MediaExpandButton onPress={onOpen} label={t("media.openGallery")} />
+        )}
       </View>
     );
   }
+  if (!isImage && !onOpen)
+    return (
+      <View style={mediaStyles.tile}>
+        <Icon name="file" size={24} />
+        <Ink kind="label">{media.mime}</Ink>
+      </View>
+    );
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={t(isImage ? "media.openImage" : "media.openGallery")}
-      onPress={onOpen}
-      style={mediaStyles.loaded}
-    >
-      {isImage ? (
-        <Image
-          source={{ uri: media.uri }}
-          recyclingKey={media.uri}
-          allowDownscaling
-          cachePolicy="none"
-          contentFit="contain"
-          style={mediaStyles.fill}
-        />
-      ) : (
-        <View style={mediaStyles.tile}>
-          <Icon
-            name={media.mime.startsWith("audio/") ? "audio" : "play"}
-            size={24}
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessible={!imageEvents?.concealed}
+        disabled={imageEvents?.concealed}
+        accessibilityLabel={
+          imageEvents?.concealed
+            ? undefined
+            : t(isImage ? "media.openImage" : "media.openGallery")
+        }
+        onPress={onOpen ?? (() => setFullscreen(true))}
+        style={mediaStyles.loaded}
+      >
+        {isImage ? (
+          <SocialImage
+            uri={media.uri}
+            alt={attachment.alt}
+            imageEvents={imageEvents}
           />
-        </View>
+        ) : (
+          <View style={mediaStyles.tile}>
+            <Icon
+              name={media.mime.startsWith("audio/") ? "audio" : "play"}
+              size={24}
+            />
+          </View>
+        )}
+        {attachment.alt && !imageEvents?.concealed ? (
+          <Ink kind="caption" numberOfLines={2} style={mediaStyles.caption}>
+            {attachment.alt}
+          </Ink>
+        ) : null}
+      </Pressable>
+      {fullscreen && isImage && (
+        <MediaFullscreen
+          alt={attachment.alt}
+          onClose={() => setFullscreen(false)}
+        >
+          <SocialImage uri={media.uri} alt={attachment.alt} />
+        </MediaFullscreen>
       )}
-      {attachment.alt ? (
-        <Ink kind="caption" numberOfLines={2} style={mediaStyles.caption}>
-          {attachment.alt}
-        </Ink>
-      ) : null}
-    </Pressable>
+    </>
   );
 }
 
 function GallerySlide({
+  imageEvents,
   attachment,
   media,
   selected,
@@ -657,6 +801,7 @@ function GallerySlide({
   videoPositions,
   audioPosition,
 }: {
+  imageEvents?: ImageEvents;
   attachment: SocialAttachment;
   media: GalleryMedia | undefined;
   selected: boolean;
@@ -674,7 +819,7 @@ function GallerySlide({
     );
   if (media?.kind !== "ready") {
     const label = t(
-      media?.kind === "loading"
+      media?.kind === "loading" || (!media && automaticSocialMedia(attachment))
         ? "media.loading"
         : media?.kind === "failed"
           ? "media.failed"
@@ -682,7 +827,8 @@ function GallerySlide({
     );
     return (
       <View style={mediaStyles.viewerPlaceholder}>
-        {media?.kind === "loading" ? (
+        {media?.kind === "loading" ||
+        (!media && automaticSocialMedia(attachment)) ? (
           <ActivityIndicator
             accessibilityLabel={label}
             color={colors.onMedia}
@@ -704,14 +850,10 @@ function GallerySlide({
   }
   if (media.mime.startsWith("image/")) {
     return (
-      <Image
-        source={{ uri: media.uri }}
-        recyclingKey={media.uri}
-        allowDownscaling
-        cachePolicy="none"
-        contentFit="contain"
-        accessibilityLabel={attachment.alt ?? t("media.image")}
-        style={mediaStyles.fill}
+      <SocialImage
+        uri={media.uri}
+        alt={attachment.alt}
+        imageEvents={imageEvents}
       />
     );
   }
@@ -831,7 +973,25 @@ const mediaStyles = StyleSheet.create(({ colors, space }) => ({
     justifyContent: "center",
     alignItems: "center",
   },
-  fullImage: { width: "100%", height: "100%" },
+  spoilerTransfer: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  decodeError: {
+    color: colors.onMedia,
+    backgroundColor: "rgba(0,0,0,0.6)",
+    padding: space.sm,
+    borderRadius: 12,
+  },
+  spoilerButton: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.45)",
+  },
   fullCaption: {
     position: "absolute",
     bottom: 40,

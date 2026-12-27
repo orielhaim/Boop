@@ -1,4 +1,6 @@
 mod common;
+#[path = "network/liked_posts.rs"]
+mod liked_posts;
 #[path = "network/private_replies.rs"]
 mod private_replies;
 
@@ -545,6 +547,7 @@ async fn typed_draft_survives_cache_compaction_and_cannot_republish_its_token(
                     width: Some(1),
                     height: Some(1),
                     alt: Some("Draft image".into()),
+                    spoiler: true,
                 }],
             },
             parent: ContentTarget::Event {
@@ -1176,8 +1179,13 @@ async fn private_follow_set_stays_local_and_revokes_posts_when_head_changes(
         .unwrap();
 
     let private_post = EventBuilder::new(Kind::TextNote, "private follow member")
-        .tag(Tag::event(missing_parent.id))
+        .tag(Tag::parse(["q", &missing_parent.id.to_hex()]).unwrap())
         .custom_created_at(Timestamp::from(now - 2))
+        .finalize(&first_author)
+        .unwrap();
+    let private_reply = EventBuilder::new(Kind::TextNote, "private reply")
+        .tag(Tag::event(missing_parent.id))
+        .custom_created_at(Timestamp::from(now - 1))
         .finalize(&first_author)
         .unwrap();
     let poll = Poll {
@@ -1200,7 +1208,7 @@ async fn private_follow_set_stays_local_and_revokes_posts_when_head_changes(
     unsigned_poll.tags.push(Tag::event(missing_parent.id));
     unsigned_poll.ensure_id();
     let private_poll = first_author.sign_event(unsigned_poll).unwrap();
-    for event in [&private_post, &private_poll] {
+    for event in [&private_post, &private_poll, &private_reply] {
         session
             .clone()
             .ingest_event(event.as_json(), SocialCancellation::new())
@@ -1233,6 +1241,12 @@ async fn private_follow_set_stays_local_and_revokes_posts_when_head_changes(
     })
     .await;
     assert_eq!(first.info.sync, WindowSync::Local);
+    assert!(
+        !first
+            .posts
+            .iter()
+            .any(|post| post.id == private_reply.id.to_hex())
+    );
     assert!(
         first
             .posts
@@ -3326,8 +3340,23 @@ async fn editor_publishes_a_restored_poll_and_article_using_draft_revisions(
             .clone()
             .action_json(request.to_string(), SocialCancellation::new())
     };
+    session
+        .clone()
+        .set_moderation_settings(boop_social::ModerationSettings {
+            sensitive_media: boop_social::SensitiveMediaPolicy::Warn,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let image = json!({
+        "url": "https://images.example.org/route.jpg", "mime_type": "image/jpeg",
+        "sha256": "a".repeat(64), "size": 2432, "width": 320, "height": 240, "alt": "Map", "spoiler": true
+    });
     let poll = json!({ "Poll": { "poll": {
         "question": "Which route?",
+        "title": "A day outside", "summary": "The first walk",
+        "attachments": [image], "sensitive": true,
+        "hashtags": ["outdoors"],
         "choices": [{"id":"one","label":"First"},{"id":"two","label":"Second"}],
         "multiple": false,
         "ends_at": Timestamp::now().as_secs() + 120,
@@ -3337,6 +3366,8 @@ async fn editor_publishes_a_restored_poll_and_article_using_draft_revisions(
         "title":"A day outside",
         "summary":"The first walk",
         "text":"# The trail",
+        "attachments": [image], "sensitive": true,
+        "hashtags": ["outdoors"],
     }}});
     let mut ids = Vec::new();
     for (content, kind) in [(poll, 1068), (article, 30023)] {
@@ -3362,12 +3393,49 @@ async fn editor_publishes_a_restored_poll_and_article_using_draft_revisions(
         .unwrap();
         let published = relay.next_published().await;
         assert_eq!(published.kind.as_u16(), kind);
+        assert!(
+            published
+                .content
+                .contains("https://images.example.org/route.jpg")
+        );
+        assert!(
+            published.tags.iter().any(|tag| tag.kind() == "imeta"
+                && tag.as_slice().iter().any(|value| value == "spoiler 1"))
+        );
+        for key in ["title", "summary", "imeta", "t", "content-warning"] {
+            assert!(published.tags.iter().any(|tag| tag.kind() == key), "{key}");
+        }
         let token = queued["token"].as_str().unwrap();
         let receipt = await_publication(&session, token, Duration::from_secs(10), |status| {
             status.state == PublicationState::Acknowledged && !status.local_cache_pending
         })
         .await;
         assert_eq!(receipt.event_id.unwrap(), published.id.to_hex());
+        let window = session
+            .clone()
+            .open_thread(
+                boop_social::ContentTarget::Event {
+                    id: published.id.to_hex(),
+                },
+                5,
+                SocialCancellation::new(),
+            )
+            .await
+            .unwrap();
+        let snapshot = window.snapshot().unwrap();
+        let post = snapshot
+            .posts
+            .iter()
+            .find(|post| post.id == published.id.to_hex())
+            .unwrap();
+        assert_eq!(post.visibility, boop_social::PostVisibility::Sensitive);
+        assert_eq!(post.title.as_deref(), Some("A day outside"));
+        assert_eq!(post.summary.as_deref(), Some("The first walk"));
+        assert_eq!(post.topics, ["outdoors"]);
+        assert_eq!(post.attachments.len(), 1);
+        assert!(post.attachments[0].spoiler);
+        assert_eq!(post.poll.is_some(), kind == 1068);
+        window.close_window();
     }
     let drafts: Vec<Value> =
         serde_json::from_str(&action(json!({"kind":"drafts"})).await.unwrap()).unwrap();
@@ -5308,6 +5376,101 @@ async fn thread_live_and_gap_recovery_use_the_targets_read_relays(
 
 #[rstest]
 #[tokio::test]
+async fn profile_and_following_page_past_article_comments_but_keep_quotes_and_thread(
+    #[future(awt)] account: TestAccount,
+) {
+    use boop_social::ContentTarget;
+
+    let TestAccount {
+        engine,
+        session,
+        signer,
+        ..
+    } = account;
+    let now = Timestamp::now().as_secs();
+    let article = EventBuilder::new(Kind::from(30023), "A trail")
+        .tag(Tag::identifier("trail"))
+        .tag(Tag::parse(["title", "A trail"]).unwrap())
+        .custom_created_at(Timestamp::from_secs(now - 30))
+        .finalize(&signer.0)
+        .unwrap();
+    let address = article.coordinate().unwrap().to_string();
+    let quote = EventBuilder::new(Kind::TextNote, "A separate post")
+        .tag(Tag::parse(["q", &article.id.to_hex()]).unwrap())
+        .custom_created_at(Timestamp::from_secs(now - 20))
+        .finalize(&signer.0)
+        .unwrap();
+    let mut events = vec![article.clone(), quote.clone()];
+    for i in 0..6 {
+        let comment = EventBuilder::new(Kind::Comment, format!("Comment {i}"))
+            .tags([
+                Tag::parse(["A", &address]).unwrap(),
+                Tag::parse(["K", "30023"]).unwrap(),
+                Tag::parse(["a", &address]).unwrap(),
+                Tag::parse(["k", "30023"]).unwrap(),
+                Tag::public_key(signer.0.public_key()),
+            ])
+            .custom_created_at(Timestamp::from_secs(now - i))
+            .finalize(&signer.0)
+            .unwrap();
+        events.push(comment);
+    }
+    for event in &events {
+        session
+            .clone()
+            .ingest_event(event.as_json(), SocialCancellation::new())
+            .await
+            .unwrap();
+    }
+    for source in [
+        FeedSource::Profile {
+            public_key: signer.0.public_key().to_hex(),
+        },
+        FeedSource::Following,
+    ] {
+        let feed = session
+            .clone()
+            .open_feed(source, 2, SocialCancellation::new())
+            .await
+            .unwrap();
+        let snapshot = feed.snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .posts
+                .iter()
+                .map(|post| post.id.clone())
+                .collect::<Vec<_>>(),
+            [quote.id.to_hex(), article.id.to_hex()]
+        );
+        assert!(!snapshot.info.next_cached);
+        feed.close_window();
+    }
+    let thread = session
+        .clone()
+        .open_thread(
+            ContentTarget::Address {
+                coordinate: address,
+            },
+            10,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap();
+    let snapshot = thread.snapshot().unwrap();
+    for comment in &events[2..] {
+        assert!(
+            snapshot
+                .posts
+                .iter()
+                .any(|post| post.id == comment.id.to_hex() && post.reply_to.is_some())
+        );
+    }
+    thread.close_window();
+    engine.shutdown().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn sampled_reply_remains_pending_after_unrelated_ingestion(
     #[future(awt)] account: TestAccount,
 ) {
@@ -5440,7 +5603,7 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
     assert_eq!(quiet.snapshot().unwrap().info.pending, Default::default());
     assert_eq!(
         author_feed.snapshot().unwrap().info.pending,
-        pending.info.pending
+        Default::default()
     );
     let shown = thread
         .clone()
@@ -5448,7 +5611,28 @@ async fn sampled_reply_remains_pending_after_unrelated_ingestion(
         .await
         .unwrap();
     assert_eq!(shown.target, early_target);
-    assert_eq!(author_feed.snapshot().unwrap().info.pending.count, 2);
+    assert_eq!(author_feed.snapshot().unwrap().info.pending.count, 0);
+    let fresh = session
+        .clone()
+        .open_feed(
+            FeedSource::Profile {
+                public_key: replier.public_key().to_hex(),
+            },
+            5,
+            SocialCancellation::new(),
+        )
+        .await
+        .unwrap()
+        .snapshot()
+        .unwrap();
+    assert_eq!(
+        fresh
+            .posts
+            .iter()
+            .map(|post| post.id.clone())
+            .collect::<Vec<_>>(),
+        vec![previous.id.to_hex()]
+    );
     engine.shutdown().await.unwrap();
     relay.shutdown().await;
 }

@@ -39,6 +39,7 @@ import {
 } from "@/components/social/composer-tools";
 import { usePersonIdentity } from "@/components/people/use-person";
 import { useDialog } from "@/components/ui/dialog";
+import { attachmentLimit } from "@/core/social/media";
 
 import { useLocal } from "@/services/local-context";
 import { radius, space, useTheme } from "@/theme";
@@ -177,8 +178,8 @@ function SocialComposer({
     draftStatus,
     postTextBytes,
     postTextTooLong,
-    canToggleArticle,
-    canTogglePoll,
+    textLimit,
+    topicsValid,
     canAttach,
     formatLocked,
     canPublish,
@@ -235,9 +236,11 @@ function SocialComposer({
             numberOfLines={1}
           >
             {t(
-              fields.mode === "post"
-                ? "composer.title"
-                : `composer.${fields.mode}`,
+              fields.poll
+                ? "composer.poll"
+                : fields.mode === "post"
+                  ? "composer.title"
+                  : `composer.${fields.mode}`,
             )}
           </Ink>
           <View style={styles.headerActions}>
@@ -301,21 +304,50 @@ function SocialComposer({
                   autoLoad={false}
                 />
                 <View style={styles.writingColumn}>
-                  {fields.mode === "poll" ? (
+                  {fields.mode === "article" ? (
+                    <>
+                      <TextInput
+                        ref={titleInput}
+                        onLayout={editor.onInputLayout}
+                        accessibilityLabel={t("composer.articleTitle")}
+                        editable={!editorLocked}
+                        value={fields.title}
+                        onChangeText={(title) =>
+                          setFields((current) => ({ ...current, title }))
+                        }
+                        placeholder={t("composer.articleTitle")}
+                        placeholderTextColor={colors.muted}
+                        style={[styles.writingInput, styles.articleTitle]}
+                        maxLength={125}
+                      />
+                      <TextInput
+                        accessibilityLabel={t("composer.articleSummary")}
+                        editable={!editorLocked}
+                        value={fields.summary}
+                        onChangeText={(summary) =>
+                          setFields((current) => ({ ...current, summary }))
+                        }
+                        placeholder={t("composer.articleSummary")}
+                        placeholderTextColor={colors.muted}
+                        style={styles.articleSummary}
+                        maxLength={250}
+                        multiline
+                      />
+                    </>
+                  ) : null}
+                  {fields.poll ? (
                     <>
                       <TextInput
                         ref={mainInput}
                         onLayout={editor.onInputLayout}
                         accessibilityLabel={t("composer.pollQuestion")}
                         editable={!editorLocked}
-                        value={fields.question}
-                        onChangeText={(question) =>
-                          setFields((current) => ({ ...current, question }))
-                        }
+                        value={fields.text}
+                        onChangeText={setText}
                         placeholder={t("composer.pollQuestion")}
                         placeholderTextColor={colors.muted}
                         style={[styles.writingInput, styles.question]}
-                        maxLength={500}
+                        maxLength={textLimit}
                         multiline
                       />
                       <PollChoices
@@ -358,37 +390,6 @@ function SocialComposer({
                     </>
                   ) : (
                     <>
-                      {fields.mode === "article" ? (
-                        <>
-                          <TextInput
-                            ref={titleInput}
-                            onLayout={editor.onInputLayout}
-                            accessibilityLabel={t("composer.articleTitle")}
-                            editable={!editorLocked}
-                            value={fields.title}
-                            onChangeText={(title) =>
-                              setFields((current) => ({ ...current, title }))
-                            }
-                            placeholder={t("composer.articleTitle")}
-                            placeholderTextColor={colors.muted}
-                            style={[styles.writingInput, styles.articleTitle]}
-                            maxLength={125}
-                          />
-                          <TextInput
-                            accessibilityLabel={t("composer.articleSummary")}
-                            editable={!editorLocked}
-                            value={fields.summary}
-                            onChangeText={(summary) =>
-                              setFields((current) => ({ ...current, summary }))
-                            }
-                            placeholder={t("composer.articleSummary")}
-                            placeholderTextColor={colors.muted}
-                            style={styles.articleSummary}
-                            maxLength={250}
-                            multiline
-                          />
-                        </>
-                      ) : null}
                       <TextInput
                         ref={mainInput}
                         onLayout={editor.onInputLayout}
@@ -411,6 +412,33 @@ function SocialComposer({
                         style={[styles.writingInput, styles.bodyInput]}
                         maxLength={postByteLimit}
                       />
+                    </>
+                  )}
+                  {!formatLocked && (
+                    <>
+                      <TextInput
+                        editable={!editorLocked}
+                        accessibilityLabel={t("composer.topics")}
+                        placeholder={t("composer.topics")}
+                        placeholderTextColor={colors.muted}
+                        value={fields.topics}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        onChangeText={(topics) =>
+                          setFields((current) => ({ ...current, topics }))
+                        }
+                        style={styles.articleSummary}
+                        maxLength={1024}
+                      />
+                      {!topicsValid && (
+                        <Ink
+                          accessibilityRole="alert"
+                          kind="caption"
+                          style={styles.feedback}
+                        >
+                          {t("composer.invalidTopics")}
+                        </Ink>
+                      )}
                     </>
                   )}
                 </View>
@@ -469,7 +497,7 @@ function SocialComposer({
                     !active ||
                     editorLocked ||
                     Boolean(pendingAsset) ||
-                    fields.attachments.length >= 8
+                    fields.attachments.length >= attachmentLimit
                   }
                   onPress={() => void selectMedia()}
                 />
@@ -479,12 +507,12 @@ function SocialComposer({
                   <ComposerTool
                     icon="poll"
                     label={
-                      fields.mode === "poll"
+                      fields.poll
                         ? t("composer.removePollFormat")
                         : t("composer.poll")
                     }
-                    selected={fields.mode === "poll"}
-                    disabled={editorLocked || !canTogglePoll}
+                    selected={fields.poll}
+                    disabled={editorLocked}
                     onPress={() => toggleFormat("poll")}
                   />
                   <ComposerTool
@@ -492,10 +520,10 @@ function SocialComposer({
                     label={
                       fields.mode === "article"
                         ? t("composer.removeArticleFormat")
-                        : t("composer.article")
+                        : t("composer.addHeading")
                     }
                     selected={fields.mode === "article"}
-                    disabled={editorLocked || !canToggleArticle}
+                    disabled={editorLocked}
                     onPress={() => toggleFormat("article")}
                   />
                 </>
@@ -516,18 +544,18 @@ function SocialComposer({
               ) : null}
             </View>
             <View style={styles.tools}>
-              {fields.mode !== "poll" && postTextBytes > 0 ? (
+              {postTextBytes > 0 ? (
                 <Ink
                   kind="caption"
                   accessibilityLabel={t("composer.byteCount", {
                     count: postTextBytes,
-                    limit: postByteLimit,
+                    limit: textLimit,
                   })}
                   style={[styles.count, postTextTooLong && styles.feedback]}
                 >
                   {t("composer.byteFraction", {
                     count: postTextBytes,
-                    limit: postByteLimit,
+                    limit: textLimit,
                   })}
                 </Ink>
               ) : null}

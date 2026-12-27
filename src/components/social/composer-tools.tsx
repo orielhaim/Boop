@@ -21,53 +21,125 @@ function hostLabel(origin: string) {
   }
 }
 
+type AttachmentRowProps = {
+  label: string;
+  position: number;
+  imageUri?: string;
+  image: boolean;
+  spoiler?: boolean;
+  disabled: boolean;
+  onSpoiler(): void;
+  onRemove(): void;
+};
+
+function AttachmentRow({
+  label,
+  position,
+  imageUri,
+  image,
+  spoiler,
+  disabled,
+  onSpoiler,
+  onRemove,
+}: AttachmentRowProps) {
+  const { t } = useTranslation("social");
+  const { colors } = useTheme();
+  return (
+    <View style={styles.attachmentRow}>
+      {image && imageUri ? (
+        <Image
+          source={{ uri: imageUri }}
+          style={styles.preview}
+          contentFit="cover"
+          cachePolicy="none"
+          blurRadius={spoiler ? 12 : 0}
+          recyclingKey={imageUri}
+        />
+      ) : (
+        <View style={styles.preview}>
+          <Icon
+            name={image ? "media" : "play"}
+            color={colors.accent}
+            size={20}
+          />
+        </View>
+      )}
+      <Ink kind="caption" numberOfLines={2} style={styles.attachmentLabel}>
+        {label}
+      </Ink>
+      {image && (
+        <ComposerTool
+          icon="eyeOff"
+          selected={spoiler}
+          disabled={disabled}
+          label={t(spoiler ? "composer.removeSpoiler" : "composer.addSpoiler", {
+            position,
+          })}
+          onPress={onSpoiler}
+        />
+      )}
+      <IconButton
+        icon="trash"
+        tone="plain"
+        disabled={disabled}
+        label={t("composer.removeMedia") + " · " + position}
+        onPress={onRemove}
+      />
+    </View>
+  );
+}
+
 export function ComposerMedia({ editor }: { editor: SocialComposer }) {
   const {
     fields,
     editorLocked,
     setFields,
     pendingAsset,
-    setPendingAsset,
+    pendingAssets,
+    previews,
+    removeAttachment,
+    removePending,
+    togglePendingSpoiler,
+    cancelSelection,
     uploading,
-    attachmentServer,
+    attachmentServers,
     active,
     confirmMedia,
   } = editor;
-  const { colors } = useTheme();
   const { t } = useTranslation("social");
   return (
     <>
       {fields.attachments.length ? (
         <View style={styles.attachments}>
-          {fields.attachments.map((attachment, index) => (
-            <View
-              key={`${attachment.url}-${index}`}
-              style={styles.attachmentRow}
-            >
-              <Icon name="media" color={colors.accent} size={20} />
-              <Ink
-                kind="caption"
-                numberOfLines={1}
-                style={styles.attachmentLabel}
-              >
-                {attachment.alt || hostLabel(attachment.url)}
-              </Ink>
-              <IconButton
-                icon="trash"
-                tone="plain"
+          {fields.attachments.map((attachment, index) => {
+            const preview = previews.get(attachment.url);
+            return (
+              <AttachmentRow
+                key={attachment.url}
+                position={index + 1}
+                label={
+                  attachment.alt ||
+                  preview?.fileName ||
+                  index + 1 + " · " + hostLabel(attachment.url)
+                }
+                image={attachment.mime_type.startsWith("image/")}
+                imageUri={preview?.uri}
+                spoiler={attachment.spoiler}
                 disabled={editorLocked}
-                label={t("composer.removeMedia")}
-                onPress={() =>
+                onSpoiler={() =>
                   setFields((current) => ({
                     ...current,
-                    attachments: current.attachments.filter(
-                      (_, i) => i !== index,
+                    attachments: current.attachments.map((file) =>
+                      file.url === attachment.url
+                        ? { ...file, spoiler: !file.spoiler }
+                        : file,
                     ),
                   }))
                 }
+                onRemove={() => removeAttachment(attachment.url)}
               />
-            </View>
-          ))}
+            );
+          })}
           <Ink kind="caption" muted>
             {t("composer.mediaMayRemain")}
           </Ink>
@@ -75,42 +147,44 @@ export function ComposerMedia({ editor }: { editor: SocialComposer }) {
       ) : null}
       {pendingAsset ? (
         <Card style={styles.pendingCard}>
-          <View style={styles.pendingInfo}>
-            {pendingAsset.mimeType?.startsWith("image/") ? (
-              <Image
-                source={{ uri: pendingAsset.uri }}
-                style={styles.preview}
-                contentFit="cover"
+          {pendingAssets.length > 1 && (
+            <Ink kind="label">
+              {t("composer.filesSelected", { count: pendingAssets.length })}
+            </Ink>
+          )}
+          <View style={styles.attachments}>
+            {pendingAssets.map((file, index) => (
+              <AttachmentRow
+                key={file.uri}
+                position={index + 1 + fields.attachments.length}
+                label={file.fileName || file.mimeType}
+                image={file.mimeType.startsWith("image/")}
+                imageUri={file.uri}
+                spoiler={file.spoiler}
+                disabled={editorLocked}
+                onSpoiler={() => togglePendingSpoiler(file.uri)}
+                onRemove={() => removePending(file.uri)}
               />
-            ) : (
-              <View style={styles.preview}>
-                <Icon name="media" size={28} color={colors.accent} />
-              </View>
-            )}
-            <View style={styles.pendingCopy}>
-              <Ink kind="label" numberOfLines={2}>
-                {pendingAsset.fileName ?? t("composer.addMedia")}
-              </Ink>
-              <Ink kind="caption" muted>
-                {attachmentServer
-                  ? t("composer.uploadHost", {
-                      host: hostLabel(attachmentServer),
-                    })
-                  : t("composer.uploadNoHost")}
-              </Ink>
-            </View>
+            ))}
           </View>
+          <Ink kind="caption" muted>
+            {attachmentServers.length
+              ? t("composer.uploadHost", {
+                  host: attachmentServers.map(hostLabel).join(", "),
+                })
+              : t("composer.uploadNoHost")}
+          </Ink>
           <View style={styles.pendingActions}>
             <Action
               variant="soft"
-              disabled={uploading}
-              onPress={() => setPendingAsset(undefined)}
+              disabled={editorLocked}
+              onPress={cancelSelection}
             >
               {t("composer.cancelAttachment")}
             </Action>
             <Action
               variant="prominent"
-              disabled={uploading || !active || !attachmentServer}
+              disabled={editorLocked || !active || !attachmentServers.length}
               onPress={() => void confirmMedia()}
             >
               {uploading ? t("composer.uploading") : t("composer.addToPost")}
@@ -121,6 +195,7 @@ export function ComposerMedia({ editor }: { editor: SocialComposer }) {
     </>
   );
 }
+
 export function ComposerFeedback({ editor }: { editor: SocialComposer }) {
   const {
     attachmentError,
@@ -141,19 +216,28 @@ export function ComposerFeedback({ editor }: { editor: SocialComposer }) {
       alreadySubmitted ||
       (active && !hasWriteRelay) ? (
         <Ink kind="caption" accessibilityRole="alert" style={styles.feedback}>
-          {attachmentError === "uncertain"
-            ? t("composer.uploadUncertain")
-            : attachmentError
-              ? t("composer.attachmentFailed")
-              : receiptCheckFailed
-                ? t("composer.receiptCheckFailed")
-                : alreadySubmitted
-                  ? t("composer.alreadySubmitted")
-                  : draftError
-                    ? t("composer.saveFailed")
-                    : !hasWriteRelay
-                      ? t("composer.noWriteRelays")
-                      : t("composer.publishFailed")}
+          {attachmentError
+            ? t(
+                (
+                  {
+                    uncertain: "composer.uploadUncertain",
+                    failed: "composer.attachmentFailed",
+                    large: "composer.attachmentLarge",
+                    unsupported: "composer.unsupportedMedia",
+                    rejected: "composer.uploadRejected",
+                    duplicate: "composer.duplicateMedia",
+                  } as const
+                )[attachmentError],
+              )
+            : receiptCheckFailed
+              ? t("composer.receiptCheckFailed")
+              : alreadySubmitted
+                ? t("composer.alreadySubmitted")
+                : draftError
+                  ? t("composer.saveFailed")
+                  : !hasWriteRelay
+                    ? t("composer.noWriteRelays")
+                    : t("composer.publishFailed")}
         </Ink>
       ) : null}
     </>
@@ -206,14 +290,13 @@ const styles = StyleSheet.create(({ colors }) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: space.sm,
-    paddingStart: space.md,
+    paddingStart: space.xs,
+    paddingVertical: space.xs,
     backgroundColor: colors.recessed,
     borderRadius: radius.control,
   },
   attachmentLabel: { flex: 1 },
   pendingCard: { padding: space.md, gap: space.md },
-  pendingInfo: { flexDirection: "row", alignItems: "center", gap: space.md },
-  pendingCopy: { flex: 1, gap: space.xs },
   pendingActions: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -221,8 +304,8 @@ const styles = StyleSheet.create(({ colors }) => ({
     gap: space.xs,
   },
   preview: {
-    width: 58,
-    height: 58,
+    width: 44,
+    height: 44,
     borderRadius: radius.input,
     backgroundColor: colors.recessed,
     alignItems: "center",

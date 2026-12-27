@@ -3,6 +3,7 @@ import Foundation
 typealias Document = [String: Any]
 
 func mediaPresentation(_ kind: String?, _ mime: String) -> String {
+  if kind == "spoiler", mime.lowercased().hasPrefix("image/") { return "spoiler" }
   if kind == "round", mime.lowercased().hasPrefix("video/") { return "round" }
   if kind == "voice", mime.lowercased().hasPrefix("audio/") { return "voice" }
   return "file"

@@ -3,6 +3,60 @@ import type { SocialDocument } from "./wire";
 export const postPreviewLength = 320;
 export const lineBreakCost = 32;
 
+// Public attachments are also written as literal URLs for other clients.
+// Strip those duplicates before charging the preview's line and text budget.
+// Keep authored captions, links and the original signed document intact.
+export function postDisplayNodes(
+  nodes: SocialDocument["nodes"],
+  attachments: readonly { url: string }[],
+) {
+  if (!attachments.length) return nodes;
+  const gallery = new Set(attachments.map(({ url }) => url));
+  const result: SocialDocument["nodes"] = [];
+  let afterMedia = false;
+  for (const node of nodes) {
+    if (
+      node.kind === "link" &&
+      gallery.has(node.url) &&
+      (node.label === node.url || socialWebURL(node.label)?.href === node.url)
+    ) {
+      afterMedia = true;
+      continue;
+    }
+    if (afterMedia) {
+      if (node.kind === "soft_break" || node.kind === "hard_break") continue;
+      if (node.kind === "text") {
+        const previous = result.at(-1);
+        const trim =
+          !previous ||
+          previous.kind === "hard_break" ||
+          previous.kind === "soft_break" ||
+          (previous.kind === "text" && /\s$/u.test(previous.text));
+        const text = trim ? node.text.trimStart() : node.text;
+        if (!text) continue;
+        result.push(text === node.text ? node : { ...node, text });
+        afterMedia = false;
+        continue;
+      }
+    }
+    afterMedia = false;
+    result.push(node);
+  }
+  if (afterMedia) {
+    while (result.length) {
+      const last = result.pop();
+      if (!last || last.kind === "soft_break" || last.kind === "hard_break")
+        continue;
+      if (last.kind !== "text") result.push(last);
+      else if (last.text.trimEnd())
+        result.push({ ...last, text: last.text.trimEnd() });
+      else continue;
+      break;
+    }
+  }
+  return result;
+}
+
 // A single Markdown destination can cover several independently styled spans.
 // Stop at its closing mark so adjacent text cannot affect the assessment.
 export function markedLinkLabel(nodes: SocialDocument["nodes"], start: number) {

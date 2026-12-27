@@ -6,6 +6,7 @@ import {
 } from "../src/core/marmot/message-content";
 import {
   acceptedAttachments,
+  canForwardMessage,
   delivery,
   message,
   messageReactions,
@@ -93,6 +94,54 @@ const publicKey =
   "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 const body = contactText(publicKey);
 const share = { ...wireMessage, eventKind: 9, text: body };
+
+test("forwarding refuses polls even when projected on an ordinary message or selected in a batch", () => {
+  const poll = {
+    question: "Pick one",
+    multiple: false,
+    open: true,
+    participants: 1,
+    selected: ["b"],
+    options: [
+      { id: "a", name: "No", votes: 0 },
+      { id: "b", name: "Yes", votes: 1 },
+    ],
+  };
+  const text = message.parse(wireMessage);
+  expect(canForwardMessage(text)).toBe(true);
+  expect(canForwardMessage(message.parse(share))).toBe(true);
+  for (const change of [
+    { poll },
+    { eventKind: 1068 },
+    { eventKind: 1068, poll },
+    { deleted: true },
+    { invalidationStatus: "unavailable" },
+    { expiresAt: 1 },
+  ])
+    expect(
+      [text, message.parse({ ...wireMessage, ...change })].every(
+        canForwardMessage,
+      ),
+    ).toBe(false);
+});
+
+test("a spoiler only covers its own authenticated image slot", () => {
+  const projected = message.parse({
+    ...wireMessage,
+    attachments: ["image/jpeg", "application/pdf", "image/png"].map(
+      (type, index) => ({
+        type,
+        index,
+        outcome: "accepted",
+        name: "upload",
+        metadata: ["200", "", "", index === 2 ? "file" : "spoiler"],
+      }),
+    ),
+  });
+  expect(
+    acceptedAttachments(projected).map((item) => Boolean(item.spoiler)),
+  ).toEqual([true, false, false]);
+});
 
 test("only an exact, valid public contact reference is eligible for a card", () => {
   expect(body).toBe(

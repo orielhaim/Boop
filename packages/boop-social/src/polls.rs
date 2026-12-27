@@ -68,6 +68,12 @@ pub struct PollDraft {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct PollComposition {
+    #[serde(flatten)]
+    pub extras: crate::PostExtras,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     pub question: String,
     pub choices: Vec<PollChoice>,
     pub multiple: bool,
@@ -94,7 +100,13 @@ impl PollComposition {
         relays: Vec<String>,
         allow_loopback: bool,
     ) -> Result<(Poll, BTreeSet<String>), SocialError> {
-        if !crate::lists::safe_text(&self.question, 2048)
+        if self.question.trim().is_empty()
+            || self.question.len() > 2048
+            || self
+                .question
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            || crate::content::contains_secret_identifier(&self.question)
             || !(2..=32).contains(&self.choices.len())
             || !(1..=MAX_RELAYS).contains(&relays.len())
             || self
@@ -304,6 +316,9 @@ impl SocialSession {
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Publication, SocialError> {
         let (poll, urls) = PollComposition {
+            extras: crate::PostExtras::default(),
+            title: None,
+            summary: None,
             question: draft.question,
             choices: draft.choices,
             multiple: draft.multiple,

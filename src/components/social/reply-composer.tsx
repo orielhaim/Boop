@@ -33,6 +33,7 @@ import {
 } from "@/components/ui/kit";
 import type { PrivateReplyTarget } from "@/core/social/wire";
 import { useDialog } from "@/components/ui/dialog";
+import { attachmentLimit } from "@/core/social/media";
 import {
   cachedSocialReference,
   browseSocial,
@@ -608,7 +609,7 @@ export function ReplyComposer({
                 disabled={
                   editorLocked ||
                   Boolean(pendingAsset) ||
-                  fields.attachments.length >= 8
+                  fields.attachments.length >= attachmentLimit
                 }
                 onPress={() => void pick()}
               />

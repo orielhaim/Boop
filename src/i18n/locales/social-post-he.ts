@@ -120,6 +120,7 @@ export const socialPostHe = {
     load: "טעינת מדיה",
     loading: "המדיה נטענת…",
     failed: "טעינת המדיה נכשלה. הקשה תנסה שוב.",
+    decodeFailed: "לא ניתן להציג את התמונה הזו.",
     unavailable: "המדיה אינה זמינה כש־Social אינו פעיל.",
     close: "סגירת מדיה",
     image: "תמונה בפוסט",

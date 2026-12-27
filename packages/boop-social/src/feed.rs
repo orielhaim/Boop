@@ -7,7 +7,9 @@ use nostr::prelude::{
 use nostrdb::Note;
 
 use crate::host::parse_account;
-use crate::presentation::{POST_KINDS, ReadView, resolution_filters};
+use crate::presentation::{
+    POST_KINDS, ReadView, Target, reaction_label, reaction_target, resolution_filters,
+};
 use crate::protocol;
 use crate::recommend;
 use crate::runtime::Operation;
@@ -15,12 +17,13 @@ use crate::storage::{event_from_note, native_filter, public_error};
 use crate::{SocialError, relay};
 
 const LOCAL_AUTHORS: usize = 12;
-const BOOKMARK_BATCH: usize = 48;
+const REFERENCE_BATCH: usize = 48;
 
 #[derive(Clone, Debug, uniffi::Enum, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FeedSource {
     Following,
+    Liked,
     Profile { public_key: String },
     Discover,
     FollowSet { coordinate: String },
@@ -33,6 +36,7 @@ pub enum FeedSource {
 
 pub(crate) enum Source {
     Following,
+    Liked,
     Profile(PublicKey),
     Discover,
     FollowSet(Coordinate),
@@ -46,6 +50,8 @@ pub(crate) enum Source {
 pub(crate) struct FeedQuery {
     pub(crate) filters: Vec<Filter>,
     pub(crate) network_filters: Vec<Filter>,
+    pub(crate) revalidate_cached_rows: bool,
+    top_level_only: bool,
     pub(crate) has_private_members: bool,
     pub(crate) authority: Option<Filter>,
     pub(crate) graph_inputs: Vec<Filter>,
@@ -81,6 +87,7 @@ impl Source {
         };
         Ok(match source {
             FeedSource::Following => Self::Following,
+            FeedSource::Liked => Self::Liked,
             FeedSource::Profile { public_key } => Self::Profile(parse_account(&public_key)?),
             FeedSource::Discover => Self::Discover,
             FeedSource::FollowSet { coordinate } => {
@@ -130,6 +137,7 @@ impl Source {
         read: &ReadView<'_>,
         viewer: PublicKey,
         discover: Option<&crate::graph::Discover>,
+        operation: &Operation,
     ) -> Result<FeedQuery, SocialError> {
         let base = || Filter::new().kinds(POST_KINDS.iter().copied().map(Kind::from));
         let mut authority = None;
@@ -195,6 +203,19 @@ impl Source {
                 all_filters
             }
             Self::Profile(key) => vec![base().author(*key)],
+            Self::Liked => {
+                let targets = liked_targets(read, viewer, operation, now, &mut next_expiration)?;
+                resolution_filters(&targets)
+                    .into_iter()
+                    .map(|filter| {
+                        if filter.ids.is_some() {
+                            filter.kinds(POST_KINDS.iter().copied().map(Kind::from))
+                        } else {
+                            filter
+                        }
+                    })
+                    .collect()
+            }
             Self::Discover => {
                 let discover = discover.ok_or(SocialError::Runtime)?;
                 graph_inputs.clone_from(&discover.inputs);
@@ -236,7 +257,15 @@ impl Source {
                 vec![base()]
             }
         };
-        let network_filters = network_filters.unwrap_or_else(|| filters.clone());
+        let mut network_filters = network_filters.unwrap_or_else(|| filters.clone());
+        if matches!(self, Self::Liked) {
+            // A fresh device must learn about unlikes together with reactions.
+            network_filters.push(
+                Filter::new()
+                    .author(viewer)
+                    .kinds([Kind::Reaction, Kind::EventDeletion]),
+            );
+        }
         if matches!(self, Self::Following | Self::FollowSet(_)) {
             network = if network_filters.is_empty() && authority.is_none() {
                 FeedNetwork::Local
@@ -247,6 +276,18 @@ impl Source {
         Ok(FeedQuery {
             filters,
             network_filters,
+            revalidate_cached_rows: matches!(self, Self::Liked),
+            // Explicitly saved/liked replies must still be reachable. Ordinary timelines
+            // count only top-level events, including posts addressed to a community.
+            top_level_only: matches!(
+                self,
+                Self::Following
+                    | Self::FollowSet(_)
+                    | Self::Profile(_)
+                    | Self::Hashtag(_)
+                    | Self::Community(_)
+                    | Self::Relay(_)
+            ),
             has_private_members,
             authority,
             graph_inputs,
@@ -254,6 +295,75 @@ impl Source {
             next_expiration,
         })
     }
+}
+
+fn liked_targets(
+    read: &ReadView<'_>,
+    viewer: PublicKey,
+    operation: &Operation,
+    now: Timestamp,
+    next_expiration: &mut Option<jiff::Timestamp>,
+) -> Result<BTreeSet<Target>, SocialError> {
+    let native = native_filter(&Filter::new().kind(Kind::Reaction).author(viewer))?;
+    let mut targets = BTreeSet::new();
+    // Keep only the target IDs across batches. Resolve deletions in the same
+    // read transaction as reactions, without retaining all signed events.
+    let mut collect = |batch: &mut Vec<Event>| -> Result<(), SocialError> {
+        operation.check()?;
+        let withdrawn = read.withdrawals(&batch.iter().collect::<Vec<_>>())?;
+        for event in batch.drain(..) {
+            if withdrawn.contains(&event.id) {
+                continue;
+            }
+            let Some(target) = reaction_target(&event) else {
+                continue;
+            };
+            match &target {
+                Target::Event(_) => {}
+                Target::Address(address) if POST_KINDS.contains(&address.kind.as_u16()) => {}
+                _ => continue,
+            }
+            targets.insert(target);
+            if let Some(expiration) = crate::time::expiration_cutoff(event.tags.expiration(), now) {
+                *next_expiration =
+                    Some(next_expiration.map_or(expiration, |old| old.min(expiration)));
+            }
+        }
+        Ok(())
+    };
+    let mut batch = Vec::with_capacity(REFERENCE_BATCH);
+    let mut scanned = 0usize;
+    read.db
+        .try_fold(&read.transaction, &[native], Ok(()), |_, note| {
+            scanned += 1;
+            if scanned.is_multiple_of(64)
+                && let Err(error) = operation.check()
+            {
+                return ControlFlow::Break(Err(error));
+            }
+            let event = match event_from_note(&note) {
+                Ok(event) => event,
+                Err(error) => return ControlFlow::Break(Err(error)),
+            };
+            if event.pubkey == viewer
+                && event.kind == Kind::Reaction
+                && !event.is_expired_at(now)
+                && reaction_label(&event).is_some_and(|label| label.text == "❤️")
+            {
+                batch.push(event);
+                if batch.len() == REFERENCE_BATCH
+                    && let Err(error) = collect(&mut batch)
+                {
+                    return ControlFlow::Break(Err(error));
+                }
+            }
+            ControlFlow::Continue(Ok(()))
+        })
+        .map_err(public_error)??;
+    if !batch.is_empty() {
+        collect(&mut batch)?;
+    }
+    Ok(targets)
 }
 
 fn follow_set_authors(
@@ -340,6 +450,8 @@ mod tests {
         let query = FeedQuery {
             filters: vec![recommend::post_filter()],
             network_filters: Vec::new(),
+            revalidate_cached_rows: false,
+            top_level_only: false,
             has_private_members: false,
             authority: None,
             graph_inputs: Vec::new(),
@@ -456,7 +568,7 @@ fn bookmark_filters<'a>(
     filters.extend(
         ids.into_iter()
             .collect::<Vec<_>>()
-            .chunks(BOOKMARK_BATCH)
+            .chunks(REFERENCE_BATCH)
             .map(|ids| base().ids(ids.iter().copied())),
     );
     Ok(filters)
@@ -550,6 +662,7 @@ impl FeedQuery {
             let event = event_from_note(note)?;
             if event.is_expired()
                 || !read.permits_post(&event)
+                || (self.top_level_only && !recommend::top_level(&event))
                 || (self.network == FeedNetwork::Discovery && !crate::recommend::candidate(&event))
                 || !self
                     .filters
@@ -796,9 +909,20 @@ impl FeedQuery {
                         Ok(event) => event,
                         Err(error) => return ControlFlow::Break(Err(error)),
                     };
+                    let withdrawn = if self.revalidate_cached_rows {
+                        match read.withdrawals(&[&event]) {
+                            Ok(withdrawn) => withdrawn.contains(&event.id),
+                            Err(error) => return ControlFlow::Break(Err(error)),
+                        }
+                    } else {
+                        false
+                    };
                     if !read.permits_post(&event)
+                        || (self.top_level_only && !recommend::top_level(&event))
                         || (self.network == FeedNetwork::Discovery
                             && (event.is_expired() || !crate::recommend::candidate(&event)))
+                        || withdrawn
+                        || (self.revalidate_cached_rows && event.is_expired())
                     {
                         return ControlFlow::Continue(Ok(()));
                     }

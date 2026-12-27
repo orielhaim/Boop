@@ -115,6 +115,7 @@ export const socialPostEn = {
     load: "Load media",
     loading: "Loading media…",
     failed: "Media could not be loaded. Tap to retry.",
+    decodeFailed: "This image couldn’t be displayed.",
     unavailable: "Media is unavailable while Social is inactive.",
     close: "Close media",
     image: "Post image",

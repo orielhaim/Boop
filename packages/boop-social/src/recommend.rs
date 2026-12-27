@@ -199,16 +199,19 @@ pub(crate) fn interest_features(event: &Event) -> Vec<String> {
     features
 }
 
-pub(crate) fn candidate(event: &Event) -> bool {
+pub(crate) fn top_level(event: &Event) -> bool {
     let parent = crate::presentation::reply_references(event).parent;
-    let root = match event.kind {
+    match event.kind {
         Kind::Comment => {
             matches!(parent.map(|reference| reference.target), Some(crate::presentation::Target::Address(address))
                 if community_coordinate(&address.to_string()).is_some())
         }
         _ => parent.is_none(),
-    };
-    if !ROOT_KINDS.contains(&event.kind.as_u16()) || !root {
+    }
+}
+
+pub(crate) fn candidate(event: &Event) -> bool {
+    if !ROOT_KINDS.contains(&event.kind.as_u16()) || !top_level(event) {
         return false;
     }
     let words = event.content.split_whitespace().take(128);

@@ -17,6 +17,14 @@ The host authorizes each callback against the active account and generation. Kee
 - Interpret coverage per relay, filter, and time range. A successful historical read confirms committed local results for that scope. An interrupted, truncated, or uncommitted response leaves a gap.
 - Reuse the original operation token for a publication retry. A missing acknowledgment after dispatch leaves the outcome uncertain. Cancellation cannot retract an event already sent to a relay.
 
+### Timelines, likes and media
+
+Profile, following, list, hashtag, community and relay timelines page through top-level posts. Open the conversation window to read replies. A community root or a quote can appear as a post. Bookmarks and `FeedSource::Liked` can also contain an explicitly saved reply. The liked window uses the active account's heart reactions and their withdrawals. Its coverage depends on the local cache and configured read relays.
+
+Poll and article drafts accept the same attachments, hashtags and sensitive flag as notes. A poll can carry a title and summary alongside its question and choices. Publishing produces one event. Set `spoiler` on an individual image to add `spoiler 1` to its `imeta` tag. This presentation hint does not make a public image private.
+
+Keep ordinary public media requests scoped to visible, active rows. Release the handle on exit. For a spoiler, keep download and reveal separate, including in full-screen mode. Hide thumbnails and descriptions until reveal. A filename on a transcoding CDN can describe the original upload. Verify any explicit delivered digest and use mirrors only when the delivered bytes have a known digest.
+
 ### Conversation windows
 
 Open the event the reader selected, including when the event is itself a reply. The window returns the verified ancestors in display order, followed by the selected post and its descendants. Use `ThreadContext.replies` for parent relationships and branch order. The surrounding conversation root still supplies the NIP-10 or NIP-22 context. A sibling of the selected post stays outside this window.

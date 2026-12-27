@@ -211,6 +211,8 @@ pub struct PostView {
     pub created_at: u64,
     pub expires_at: Option<u64>,
     pub title: Option<String>,
+    pub summary: Option<String>,
+    pub topics: Vec<String>,
     pub content_warning: Option<String>,
     pub content: Option<ContentDocument>,
     pub attachments: Vec<MediaAttachment>,
@@ -1370,13 +1372,29 @@ impl<'a> ReadView<'a> {
                 created_at: event.created_at.as_secs(),
                 expires_at: event.tags.expiration().map(|timestamp| timestamp.as_secs()),
                 title: is_public_content.then(|| title(event)).flatten(),
+                summary: if is_public_content {
+                    tag_value(event, "summary").and_then(|value| bounded_text(value, 1024))
+                } else {
+                    None
+                },
+                topics: if is_public_content {
+                    event
+                        .tags
+                        .iter()
+                        .filter(|tag| tag.kind() == "t")
+                        .filter_map(|tag| content::normalize_hashtag(tag.as_slice().get(1)?))
+                        .take(32)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 content_warning: if state == PostVisibility::Sensitive {
                     tag_value(event, "content-warning").and_then(|value| bounded_text(value, 160))
                 } else {
                     None
                 },
                 content: is_public_content.then_some(input.document).flatten(),
-                attachments: if state == PostVisibility::Visible {
+                attachments: if is_public_content {
                     media::attachments(event)
                 } else {
                     Vec::new()

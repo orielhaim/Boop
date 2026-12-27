@@ -3,6 +3,7 @@ import { Directory, File } from "expo-file-system";
 import { useRef, useState } from "react";
 import { AppState, Platform } from "react-native";
 import { useTranslation } from "react-i18next";
+import { useOpenDocument } from "@/components/media/file-review";
 import { useAudioActions } from "@/components/audio/actions";
 import { exportMarmotAttachment } from "@/components/messages/marmot-attachments";
 import { useDialog } from "@/components/ui/dialog";
@@ -14,10 +15,7 @@ import {
   authorizedMarmotAttachment,
   waitForMediaAuthority,
 } from "@/core/media/authorization";
-import {
-  localMediaUri,
-  openLocalAttachment,
-} from "@/core/media/open-local-attachment";
+import { localMediaUri } from "@/core/media/open-local-attachment";
 import { useLocal } from "@/services/local-context";
 import { videoFile } from "@/core/video/types";
 import { mediaDownload } from "./use-library";
@@ -57,6 +55,7 @@ export function useLibraryActions({
   } = useLocal();
   const navigation = useNavigation();
   const playback = useAudioActions();
+  const openDocument = useOpenDocument(presentation);
   const dialog = useDialog();
   const [batchBusy, setBatchBusy] = useState(false);
   const batchInProgress = useRef(false);
@@ -249,9 +248,7 @@ export function useLibraryActions({
       showInChat(row);
       return;
     }
-    void withAuthority(row, () =>
-      presentation.useLocalFile(mediaTarget(row), openLocalAttachment),
-    ).catch(fail);
+    void withAuthority(row, () => openDocument(mediaTarget(row))).catch(fail);
   }
   function showInChat(row: SharedMediaRow) {
     void withAuthority(row, () => {

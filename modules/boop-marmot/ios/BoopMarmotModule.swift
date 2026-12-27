@@ -321,7 +321,7 @@ public final class BoopMarmotModule: Module {
         }
         let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? input.close() }
-        guard metadata.st_size <= 32 * 1024 * 1024 else { throw problem("SocialMediaTooLarge") }
+        guard metadata.st_size <= 256 * 1024 * 1024 else { throw problem("SocialMediaTooLarge") }
         try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
         let source = try await session.beginPublicMediaUpload(cancellation: token)
         defer { source.release() }
@@ -332,7 +332,7 @@ public final class BoopMarmotModule: Module {
           let chunk = try input.read(upToCount: 1024 * 1024) ?? Data()
           if chunk.isEmpty { break }
           uploaded += chunk.count
-          guard uploaded <= 32 * 1024 * 1024 else { throw problem("SocialMediaTooLarge") }
+          guard uploaded <= 256 * 1024 * 1024 else { throw problem("SocialMediaTooLarge") }
           try await self.socialBridge.validate(generation, epoch: accessEpoch, cancellationId: cancellationId, token: token)
           let nextOffset = try await session.appendPublicMedia(
             source: source, offset: offset, bytes: Array(chunk), cancellation: token

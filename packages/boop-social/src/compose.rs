@@ -62,10 +62,52 @@ pub enum DraftContent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ArticleComposition {
+    #[serde(flatten)]
+    pub extras: PostExtras,
     pub identifier: String,
     pub title: String,
     pub summary: Option<String>,
     pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct PostExtras {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hashtags: Vec<String>,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::PostAttachment>,
+}
+
+impl PostExtras {
+    fn compose(
+        &self,
+        text: &str,
+        title: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<(String, Vec<Tag>), SocialError> {
+        let (body, mut tags) = compose_body(
+            text,
+            &self.hashtags,
+            &[],
+            self.sensitive,
+            &self.attachments,
+            crate::config::MAX_NOTE_BYTES,
+        )?;
+        for (key, value, limit) in [("title", title, 512), ("summary", summary, 1024)] {
+            if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                if value.len() > limit
+                    || value.contains('\0')
+                    || content::contains_secret_identifier(value)
+                {
+                    return Err(SocialError::InvalidEvent);
+                }
+                tags.push(Tag::parse([key, value]).map_err(|_| SocialError::InvalidEvent)?);
+            }
+        }
+        Ok((body, tags))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, uniffi::Record)]
@@ -183,9 +225,9 @@ fn editor_draft_index(db: &Connection) -> Result<Vec<EditorDraft>, SocialError> 
                 } else {
                     article.title
                 },
-                0,
+                article.extras.attachments.len(),
             ),
-            DraftContent::Poll { poll } => ("poll", poll.question, 0),
+            DraftContent::Poll { poll } => ("poll", poll.question, poll.extras.attachments.len()),
         };
         drafts.push(EditorDraft {
             id,
@@ -248,26 +290,44 @@ fn text_and_tags(
     post: &PostComposition,
     byte_limit: usize,
 ) -> Result<(String, Vec<Tag>), SocialError> {
-    if post.text.len() > byte_limit
-        || post.text.contains('\0')
-        || content::contains_secret_identifier(&post.text)
-        || post.hashtags.len() > 32
-        || post.mentioned_authors.len() > 32
+    compose_body(
+        &post.text,
+        &post.hashtags,
+        &post.mentioned_authors,
+        post.sensitive,
+        &post.attachments,
+        byte_limit,
+    )
+}
+
+fn compose_body(
+    text: &str,
+    hashtags: &[String],
+    mentioned_authors: &[String],
+    sensitive: bool,
+    attachments: &[crate::PostAttachment],
+    byte_limit: usize,
+) -> Result<(String, Vec<Tag>), SocialError> {
+    if text.len() > byte_limit
+        || text.contains('\0')
+        || content::contains_secret_identifier(text)
+        || hashtags.len() > 32
+        || mentioned_authors.len() > 32
     {
         return Err(SocialError::InvalidEvent);
     }
     let mut tags = Vec::new();
-    for hashtag in &post.hashtags {
+    for hashtag in hashtags {
         let hashtag = content::normalize_hashtag(hashtag).ok_or(SocialError::InvalidEvent)?;
         tags.push(Tag::hashtag(hashtag));
     }
-    for mention in &post.mentioned_authors {
+    for mention in mentioned_authors {
         tags.push(Tag::public_key(crate::host::parse_account(mention)?));
     }
-    if post.sensitive {
+    if sensitive {
         tags.push(Tag::parse(["content-warning"]).map_err(|_| SocialError::InvalidEvent)?);
     }
-    let text = crate::media::compose_attachments(post.text.clone(), &post.attachments, &mut tags)?;
+    let text = crate::media::compose_attachments(text.to_owned(), attachments, &mut tags)?;
     if text.len() > byte_limit {
         return Err(SocialError::InvalidEvent);
     }
@@ -298,18 +358,23 @@ impl DraftContent {
                 text_and_tags(post, self.body_budget())?;
             }
             Self::PrivateReply { text, target } => target.check(text)?,
-            Self::Poll { poll } => poll.check_draft()?,
+            Self::Poll { poll } => {
+                poll.check_draft()?;
+                poll.extras.compose(
+                    &poll.question,
+                    poll.title.as_deref(),
+                    poll.summary.as_deref(),
+                )?;
+            }
             Self::Article { article } => {
-                if article.identifier.len() > 180
-                    || article.title.len() > 512
-                    || article
-                        .summary
-                        .as_ref()
-                        .is_some_and(|summary| summary.len() > 1024)
-                    || article.text.len() > crate::config::MAX_NOTE_BYTES
-                {
+                if article.identifier.len() > 180 {
                     return Err(SocialError::InvalidEvent);
                 }
+                article.extras.compose(
+                    &article.text,
+                    Some(&article.title),
+                    article.summary.as_deref(),
+                )?;
             }
         };
         serde_json::to_string(self).map_err(|_| SocialError::InvalidEvent)
@@ -373,25 +438,21 @@ pub(crate) fn build_reply(
 
 fn compose(read: &ReadView<'_>, content: DraftContent) -> Result<EventBuilder, SocialError> {
     if let DraftContent::Article { article } = content {
+        let (body, tags) = article.extras.compose(
+            &article.text,
+            Some(&article.title),
+            article.summary.as_deref(),
+        )?;
         if !crate::lists::safe_text(&article.identifier, 180)
             || !crate::lists::safe_text(&article.title, 512)
-            || article.text.trim().is_empty()
+            || article.title.trim().is_empty()
+            || body.trim().is_empty()
         {
             return Err(SocialError::InvalidEvent);
         }
-        let mut article_builder = EventBuilder::new(Kind::from(30023u16), article.text)
+        return Ok(EventBuilder::new(Kind::from(30023u16), body)
             .tag(Tag::identifier(article.identifier))
-            .tag(
-                Tag::parse(["title".to_owned(), article.title])
-                    .map_err(|_| SocialError::InvalidEvent)?,
-            );
-        if let Some(summary) = article.summary.filter(|value| !value.trim().is_empty()) {
-            article_builder = article_builder.tag(
-                Tag::parse(["summary".to_owned(), summary])
-                    .map_err(|_| SocialError::InvalidEvent)?,
-            );
-        }
-        return Ok(article_builder);
+            .tags(tags));
     }
     let post = match &content {
         DraftContent::Post { post }
@@ -688,12 +749,23 @@ impl SocialSession {
                                 if relays.is_empty() {
                                     return Err(SocialError::InvalidConfiguration);
                                 }
-                                let (poll, destinations) =
+                                let (question, tags) = poll.extras.compose(
+                                    &poll.question,
+                                    poll.title.as_deref(),
+                                    poll.summary.as_deref(),
+                                )?;
+                                let (mut poll, destinations) =
                                     poll.build(relays, session.options.allow_loopback_relay)?;
                                 if poll.ends_at.is_some_and(|ends| ends <= Timestamp::now()) {
                                     return Err(SocialError::InvalidEvent);
                                 }
-                                (poll.finalize_unsigned(account), Some(destinations))
+                                poll.title = question;
+                                (
+                                    poll.into_event_builder()
+                                        .tags(tags)
+                                        .finalize_unsigned(account),
+                                    Some(destinations),
+                                )
                             } else {
                                 (
                                     build(&interaction_view(store, account, &operation)?, action)?

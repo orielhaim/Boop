@@ -91,6 +91,7 @@ const attachment = z.object({
   width: unsignedMetadata.nullable(),
   height: unsignedMetadata.nullable(),
   alt: optionalText,
+  spoiler: z.boolean().optional(),
   blurhash: optionalText,
   preview_url: optionalText,
   preview_sha256: hexId.nullable(),
@@ -211,6 +212,8 @@ const post = z.object({
   created_at: unsignedMetadata,
   expires_at: unsignedMetadata.nullable(),
   title: optionalText,
+  summary: optionalText.optional(),
+  topics: z.array(text).optional(),
   content_warning: optionalText,
   content: document.nullable(),
   attachments: z.array(attachment),
@@ -318,6 +321,7 @@ export const commandSchema = z.object({
 
 export const feedSourceSchema = z.discriminatedUnion("kind", [
   node("following"),
+  node("liked"),
   node("discover"),
   node("profile").extend({ public_key: hexId }),
   node("follow_set").extend({ coordinate: text }),

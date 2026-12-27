@@ -78,6 +78,7 @@ const feeds = [
 
 const feedArtwork = {
   following: "following",
+  liked: "liked",
   discover: "discover",
   community: "community",
   bookmarks: "bookmarks",
@@ -151,6 +152,12 @@ export default function SocialHome() {
                   t("bookmarks"),
                 )
               }
+            />
+            <IconButton
+              icon="heart"
+              tone="plain"
+              label={t("likedPosts")}
+              onPress={() => nav.openFeed({ kind: "liked" }, t("likedPosts"))}
             />
             <ActionMenu
               label={t("composer.socialActions")}

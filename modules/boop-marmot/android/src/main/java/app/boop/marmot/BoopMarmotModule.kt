@@ -380,7 +380,7 @@ class BoopMarmotModule : Module() {
           channel.use { input ->
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || input.size() == 0L)
               throw problem("SocialInvalidMedia")
-            if (input.size() > 32L * 1024 * 1024) throw problem("SocialMediaTooLarge")
+            if (input.size() > 256L * 1024 * 1024) throw problem("SocialMediaTooLarge")
             socialSession(generation)
             if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
               throw problem("SocialCancelled")
@@ -395,7 +395,7 @@ class BoopMarmotModule : Module() {
               if (count < 0) break
               if (count == 0) continue
               uploaded += count
-              if (uploaded > 32L * 1024 * 1024) throw problem("SocialMediaTooLarge")
+              if (uploaded > 256L * 1024 * 1024) throw problem("SocialMediaTooLarge")
               socialSession(generation)
               if (socialCancellations[cancellationId] !== token || !socialMedia.isCurrent(active.generation(), accessEpoch))
                 throw problem("SocialCancelled")

@@ -25,6 +25,12 @@ Review [the release notes](https://github.com/marmot-protocol/mdk/tree/v0.23.0/d
 - An inbox check is an authenticated probe. Only probe enabled chat-read destinations. Re-read local health while a check runs because an unchanged verdict does not emit a completion event. Keep missing relay-list publication and dismissing a possible device notice behind the onboarding choices.
 - Recovery words belong to one confirmation flow. Show them once, clear the display before asking for the two one-based positions, and cancel pending setup on lock, blur or background. MDK owns the backup format and writer election. Report runtime conditions before worker startup and when Wi-Fi, charging or session eligibility changes. Keep admission closed until fresh device facts are available. NIP-49 protects a different secret, the identity key.
 
+## Attachment presentation
+
+Use the attachment index in the encrypted message's `boop-media` tag. The final field can be `spoiler` for an image. Preserve it when forwarding that image, including from an album. Chat polls stay with the original message and cannot be forwarded.
+
+Render an opaque cover in place of the thumbnail. A remote image needs an explicit Download action on the live, accepted attachment. Show normal transfer progress above the cover through verification. A local preview can decode under the cover after file review. Reveal only on a separate tap, once the decoder has displayed that exact file. Removing the local copy restores the download step.
+
 ## Sharing a contact
 
 Send a kind 9 chat with the exact body `👤 nostr:<npub>`, using the existing tagged text or tagged reply submission. Include `["boop-contact","1"]` and the usual submission nonce. The address is a [NIP-21 URI](https://github.com/nostr-protocol/nips/blob/master/21.md). Other clients can display the address. No relay hints, local names, photos or contact preferences belong in the event.

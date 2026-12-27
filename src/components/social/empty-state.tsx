@@ -10,6 +10,7 @@ type Scene =
   | "following"
   | "discover"
   | "bookmarks"
+  | "liked"
   | "privateBookmarks"
   | "search"
   | "noResults"
@@ -265,6 +266,7 @@ function SocialArtwork({ scene }: { scene: Scene }) {
     case "list":
     case "library":
     case "manageLists":
+    case "liked":
       composition = (
         <>
           <Tile x={57} y={20} w={93} h={104} tilt="14deg">
@@ -278,11 +280,13 @@ function SocialArtwork({ scene }: { scene: Scene }) {
           <Tile x={124} y={69} w={47} h={47} round raised>
             <Mark
               name={
-                scene === "library"
-                  ? "archive"
-                  : scene === "manageLists"
-                    ? "add"
-                    : "people"
+                scene === "liked"
+                  ? "heart"
+                  : scene === "library"
+                    ? "archive"
+                    : scene === "manageLists"
+                      ? "add"
+                      : "people"
               }
               size={26}
             />

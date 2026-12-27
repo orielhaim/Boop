@@ -1071,8 +1071,12 @@ impl SocialSession {
                         .with_state(&store.moderation, &store.lists)
                         .with_neighborhood(Some(&discover.neighborhood))
                         .with_discover_engagement(store.discover_engagement.borrow().level);
-                    let query =
-                        crate::feed::Source::Discover.query(&read, viewer, Some(discover))?;
+                    let query = crate::feed::Source::Discover.query(
+                        &read,
+                        viewer,
+                        Some(discover),
+                        &operation,
+                    )?;
                     let interests = crate::personalization::Personalization::load(
                         &store.private,
                         store

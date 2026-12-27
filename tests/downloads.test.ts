@@ -941,11 +941,14 @@ test("removing retained content waits for an active export and blocks new opens"
     () => true,
   );
   try {
-    const use = presentation.useLocalFile(attachment.target, async () => {
-      consuming.resolve();
-      await exported.promise;
-      order.push("consumed");
-    });
+    const use = presentation.useLocalFile(
+      attachment.target,
+      async (_, signal) => {
+        consuming.resolve();
+        await exported.promise;
+        order.push(signal.aborted ? "revoked" : "consumed");
+      },
+    );
     await consuming.promise;
     const removing = manager.removeRetainedMarmot(attachment);
     await tick();
@@ -955,10 +958,67 @@ test("removing retained content waits for an active export and blocks new opens"
     ).rejects.toThrow("MediaUnavailable");
     exported.resolve();
     await Promise.all([use, removing]);
-    expect(order).toEqual(["opened", "consumed", "released"]);
+    expect(order).toEqual(["opened", "revoked", "released"]);
     expect(f.controls).toEqual(["export:remove"]);
   } finally {
     exported.resolve();
+    stop();
+  }
+});
+
+test("losing one file during review cancels only its handoff, even if it becomes visible again", async () => {
+  using sqlite = new Database(":memory:");
+  const f = fixture(sqlite);
+  const manager = f.create();
+  const stop = manager.start();
+  const first = source("documents");
+  const second: MarmotDownload = {
+    ...first,
+    target: ["group", "documents", "verified-source", 1],
+  };
+  const released: string[] = [];
+  const opened: string[] = [];
+  let firstAvailable = true;
+  const presentation = createAttachmentPresentation(
+    {
+      retainedAttachmentBytes: async () => 400,
+      openAttachment: async (_group, _message, _source, index) => ({
+        path: "/verified/" + index,
+        lease: String(index),
+        name: index === 0 ? "sheet.xlsx" : "map.pdf",
+        type: "application/octet-stream",
+      }),
+      releaseAttachment: async (lease) => {
+        released.push(lease);
+      },
+    },
+    manager,
+    (target) => (target[3] === 1 ? second : firstAvailable ? first : undefined),
+    () => true,
+  );
+  const approval = Promise.withResolvers<void>();
+  const reviewing = Promise.withResolvers<void>();
+  let active = 0;
+  const tasks = [first, second].map(({ target }) =>
+    presentation.useLocalFile(target, async (file, signal) => {
+      if (++active === 2) reviewing.resolve();
+      await approval.promise;
+      if (!signal.aborted) opened.push(file.name);
+    }),
+  );
+  try {
+    await reviewing.promise;
+    firstAvailable = false;
+    presentation.reconcile();
+    firstAvailable = true;
+    approval.resolve();
+    await Promise.all(tasks);
+    expect(opened).toEqual(["map.pdf"]);
+    expect(released.sort()).toEqual(["0", "1"]);
+    expect(f.calls).toEqual([]);
+  } finally {
+    approval.resolve();
+    presentation.stop();
     stop();
   }
 });
@@ -970,10 +1030,14 @@ test("an observed download completion is immediately available while retained ch
   const stop = manager.start();
   const { target } = source("one");
   const lookup = Promise.withResolvers<number | null>();
+  let opens = 0;
   const presentation = createAttachmentPresentation(
     {
       retainedAttachmentBytes: () => lookup.promise,
-      openAttachment: async () => null,
+      openAttachment: async () => {
+        opens++;
+        return null;
+      },
       releaseAttachment: async () => {},
     },
     manager,
@@ -982,15 +1046,21 @@ test("an observed download completion is immediately available while retained ch
   );
   const unsubscribe = presentation.subscribe(target, () => {});
   try {
+    expect(presentation.hasLocalFile(target)).toBe(false);
     presentation.download(id("one"), false);
     await tick();
     expect(presentation.state(id("one"))).toMatchObject({
       kind: "downloading",
     });
+    expect(presentation.hasLocalFile(target)).toBe(false);
+    presentation.prepare(id("one"));
+    expect(opens).toBe(0);
     f.finish("one");
     await tick();
     expect(manager.get(id("one"))?.state).toBe("completed");
     expect(presentation.state(id("one"))).toEqual({ kind: "cached" });
+    expect(presentation.hasLocalFile(target)).toBe(true);
+    expect(opens).toBe(0);
   } finally {
     unsubscribe();
     lookup.resolve(null);

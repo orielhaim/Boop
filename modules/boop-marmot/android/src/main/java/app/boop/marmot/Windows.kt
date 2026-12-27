@@ -49,6 +49,7 @@ internal fun attachmentDocument(row: TimelineMessageRecordFfi, media: MediaAttac
   }
 
 internal fun mediaPresentation(kind: String?, mime: String) = when {
+  kind == "spoiler" && mime.startsWith("image/", ignoreCase = true) -> "spoiler"
   kind == "round" && mime.startsWith("video/", ignoreCase = true) -> "round"
   kind == "voice" && mime.startsWith("audio/", ignoreCase = true) -> "voice"
   else -> "file"

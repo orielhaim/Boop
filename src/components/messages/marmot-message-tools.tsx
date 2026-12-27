@@ -1,6 +1,9 @@
 import { locationKind } from "@/core/messaging/special-messages/kinds";
 import { recipientAccounts } from "@/core/marmot/outgoing-types";
-import { acceptedAttachments } from "@/core/marmot/message-projection";
+import {
+  acceptedAttachments,
+  canForwardMessage,
+} from "@/core/marmot/message-projection";
 import {
   useCallback,
   useEffect,
@@ -369,12 +372,14 @@ export function ForwardMessage({
   group,
   row,
   onlyAttachment,
+  inline = false,
   canDispatch,
   onClose,
 }: {
   group: string;
   row: MarmotMessage;
   onlyAttachment?: number;
+  inline?: boolean;
   canDispatch(): boolean;
   onClose(): void;
 }) {
@@ -405,9 +410,7 @@ export function ForwardMessage({
       (!peer || !privacy.isBlocked(peer)) &&
       (recipient.group != null || !!contacts.get(recipient.peer)) &&
       (!row.sharedContact || !privacy.isBlocked(row.sharedContact)) &&
-      !row.deleted &&
-      !row.invalidationStatus &&
-      (row.expiresAt == null || row.expiresAt * 1000 > Date.now());
+      canForwardMessage(row);
     if (attempt.current || busy || !valid()) return;
     const abort = new AbortController();
     attempt.current = abort;
@@ -453,10 +456,12 @@ export function ForwardMessage({
             duration: item.duration == null ? undefined : String(item.duration),
             waveform: item.waveform?.join(","),
             presentation: item.round
-              ? ("round" as const)
+              ? "round"
               : item.voice
-                ? ("voice" as const)
-                : undefined,
+                ? "voice"
+                : item.spoiler
+                  ? "spoiler"
+                  : undefined,
           });
         }
         if (allowed())
@@ -468,19 +473,6 @@ export function ForwardMessage({
           });
       } else if (onlyAttachment != null || row.attachments.length) {
         throw new Error("MediaUnavailable");
-      } else if (row.poll) {
-        // Votes and voter identities belong to the original conversation.
-        await outgoingMessages.enqueue(destination, {
-          kind: "poll",
-          question: row.poll.question,
-          multiple: row.poll.multiple,
-          options: row.poll.options.map(({ name }) => name),
-          expiresAt:
-            row.poll.expiresAt && row.poll.expiresAt * 1000 > Date.now()
-              ? row.poll.expiresAt
-              : null,
-          ...context,
-        });
       } else if (row.sharedContact) {
         await outgoingMessages.enqueue(destination, {
           kind: "contact",
@@ -520,19 +512,13 @@ export function ForwardMessage({
     busy,
     onPick: (recipient: ConversationRecipient) => void send(recipient),
   };
-  if (onlyAttachment != null) return <ConversationRecipientList {...props} />;
+  if (inline) return <ConversationRecipientList {...props} />;
   return (
     <ConversationRecipientSheet
       {...props}
       open
       title={t("messages:marmot.forwardTo")}
       onClose={onClose}
-    >
-      {row.poll && (
-        <Ink kind="caption" muted>
-          {t("messages:forwardPollHint")}
-        </Ink>
-      )}
-    </ConversationRecipientSheet>
+    />
   );
 }

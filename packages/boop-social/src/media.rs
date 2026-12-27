@@ -32,12 +32,24 @@ const MAX_ATTACHMENTS: usize = 8;
 const MAX_ORIGINS: usize = 6;
 const MIB: u64 = 1024 * 1024;
 const MAX_MEDIA_BYTES: u64 = 512 * MIB;
-const DEFAULT_MEDIA_BYTES: u64 = 256 * MIB;
+pub(crate) const DEFAULT_MEDIA_BYTES: u64 = 256 * MIB;
 const MAX_STAGE_CHUNK: usize = MIB as usize;
 const DOWNLOADS_DIRECTORY: &str = "public-media-staging";
 
 static MEDIA_TRANSFERS: Semaphore = Semaphore::const_new(2);
 static MEDIA_FILES: Semaphore = Semaphore::const_new(8);
+// Viewing an album can use every display lease. A user-selected upload
+// must still be able to stage bytes and join the transfer queue.
+static UPLOAD_STAGES: Semaphore = Semaphore::const_new(2);
+
+async fn media_permit<'a>(
+    slots: &'a Semaphore,
+    operation: &Operation,
+) -> Result<SemaphorePermit<'a>, SocialError> {
+    operation
+        .wait(async { slots.acquire().await.map_err(|_| SocialError::Cancelled) })
+        .await
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct MediaAttachment {
@@ -48,6 +60,8 @@ pub struct MediaAttachment {
     pub width: Option<u64>,
     pub height: Option<u64>,
     pub alt: Option<String>,
+    #[serde(default)]
+    pub spoiler: bool,
     pub blurhash: Option<String>,
     pub preview_url: Option<String>,
     pub preview_sha256: Option<String>,
@@ -64,6 +78,8 @@ pub struct PostAttachment {
     pub width: Option<u64>,
     pub height: Option<u64>,
     pub alt: Option<String>,
+    #[serde(default)]
+    pub spoiler: bool,
 }
 
 #[derive(Clone, Copy, uniffi::Record)]
@@ -314,26 +330,62 @@ fn inline_mime(url: &Url) -> Option<&'static str> {
         "webp" => "image/webp",
         "gif" => "image/gif",
         "avif" => "image/avif",
-        "mp4" => "video/mp4",
+        "heif" => "image/heif",
+        "heic" => "image/heic",
+        "bmp" => "image/bmp",
+        "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "aac" => "audio/aac",
         "wav" => "audio/wav",
         _ => return None,
     })
+}
+
+// Many object stores serve a verified file as generic binary. Only use
+// an image/video/audio hint for an absent or generic transport type.
+fn display_type(content_type: Option<&str>, hint: Option<&str>) -> String {
+    let response = content_type.and_then(|value| mime(value.split(';').next()?.trim()));
+    if let Some(actual) = response.as_deref()
+        && !matches!(actual, "application/octet-stream" | "binary/octet-stream")
+    {
+        return actual.to_owned();
+    }
+    hint.and_then(mime)
+        .filter(|value| {
+            matches!(
+                value.split_once('/'),
+                Some(("image" | "video" | "audio", _))
+            )
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_owned())
+}
+
+// A CDN can use the original object's digest as its filename and serve a
+// resized or transcoded image. NIP-92's x describes the delivered bytes;
+// ox (and an ordinary media filename) cannot substitute for it. Keep
+// content-addressed discovery for otherwise opaque Blossom blob URLs.
+fn blob_address(url: &Url) -> Option<sha256::Hash> {
+    if inline_mime(url).is_some() {
+        return None;
+    }
+    extract_sha256(url)
 }
 
 fn attachment(url: &Url, author: PublicKey) -> MediaAttachment {
     MediaAttachment {
         url: url.to_string(),
         mime_type: None,
-        sha256: extract_sha256(url).map(|hash| hash.to_string()),
+        sha256: blob_address(url).map(|hash| hash.to_string()),
         size: None,
         width: None,
         height: None,
         alt: None,
+        spoiler: false,
         blurhash: None,
         preview_url: None,
         preview_sha256: None,
@@ -371,7 +423,7 @@ fn imeta(fields: &[String], url: &Url, author: PublicKey) -> Option<MediaAttachm
         }
     });
     if let Some(hash) = declared_hash {
-        if extract_sha256(url).is_some_and(|expected| expected.to_byte_array() != hash.to_bytes())
+        if blob_address(url).is_some_and(|expected| expected.to_byte_array() != hash.to_bytes())
             || values
                 .iter()
                 .any(|value| matches!(value, Nip94Tag::Sha256(other) if *other != hash))
@@ -402,7 +454,7 @@ fn imeta(fields: &[String], url: &Url, author: PublicKey) -> Option<MediaAttachm
                 if result.preview_url.is_none() =>
             {
                 if let Some(url) = safe_public_url(url.as_str()) {
-                    let embedded = extract_sha256(&url);
+                    let embedded = blob_address(&url);
                     let hash = hash.map(|value| sha256::Hash::from_byte_array(value.to_bytes()));
                     if embedded
                         .zip(hash)
@@ -426,9 +478,17 @@ fn imeta(fields: &[String], url: &Url, author: PublicKey) -> Option<MediaAttachm
             _ => {}
         }
     }
-    if result.mime_type.is_none() {
+    if matches!(
+        result.mime_type.as_deref(),
+        None | Some("application/octet-stream" | "binary/octet-stream")
+    ) {
         result.mime_type = inline_mime(url).map(str::to_owned);
     }
+    result.spoiler = fields.iter().any(|field| field == "spoiler 1")
+        && result
+            .mime_type
+            .as_deref()
+            .is_none_or(|value| value.starts_with("image/"));
     Some(result)
 }
 
@@ -489,14 +549,18 @@ fn attachment_tags(event: &Event, mut matches: impl FnMut(&Url) -> bool) -> Vec<
                 entries.push(media);
             } else {
                 let current = &mut entries[index];
-                match (&*current, media) {
-                    (Some(a), Some(b)) if a.sha256.is_none() => *current = Some(b),
-                    (Some(a), Some(b)) if b.sha256.is_some() && a.sha256 != b.sha256 => {
-                        *current = None
+                *current = match (current.take(), media) {
+                    (Some(a), Some(b))
+                        if a.sha256.is_none() || b.sha256.is_none() || a.sha256 == b.sha256 =>
+                    {
+                        // Coalescing duplicate tags must never lift a spoiler.
+                        let spoiler = a.spoiler || b.spoiler;
+                        let mut combined = if a.sha256.is_some() { a } else { b };
+                        combined.spoiler = spoiler;
+                        Some(combined)
                     }
-                    (_, None) => *current = None,
-                    _ => {}
-                }
+                    _ => None,
+                };
             }
         }
     }
@@ -545,7 +609,7 @@ pub(crate) fn compose_attachments(
             .sha256
             .parse()
             .map_err(|_| SocialError::InvalidMedia)?;
-        if extract_sha256(url).is_some_and(|embedded| embedded != hash) {
+        if blob_address(url).is_some_and(|embedded| embedded != hash) {
             return Err(SocialError::MediaIntegrity);
         }
         let media_type = mime(&attachment.mime_type).ok_or(SocialError::InvalidMedia)?;
@@ -556,6 +620,12 @@ pub(crate) fn compose_attachments(
             format!("x {hash}"),
             format!("size {}", attachment.size),
         ];
+        if attachment.spoiler {
+            if !media_type.starts_with("image/") {
+                return Err(SocialError::InvalidMedia);
+            }
+            fields.push("spoiler 1".to_owned());
+        }
         match (attachment.width, attachment.height) {
             (Some(width), Some(height)) if width > 0 && height > 0 => {
                 fields.push(format!("dim {width}x{height}"));
@@ -750,7 +820,7 @@ impl SocialSession {
             cancellation,
             Some(deadline),
             |session, operation, _| async move {
-                let permit = MEDIA_FILES.try_acquire().map_err(|_| SocialError::Busy)?;
+                let permit = media_permit(&UPLOAD_STAGES, &operation).await?;
                 let file = session
                     .with_store(&operation, |store| {
                         NamedTempFile::new_in(store.directory.join(DOWNLOADS_DIRECTORY))
@@ -841,7 +911,7 @@ impl SocialSession {
         let attempt = dispatched.clone();
         self.run_with_budget(cancellation, Some(limits.timeout()), move |session, operation, _| async move {
             source.check_owner(&session)?;
-            let _transfer = MEDIA_TRANSFERS.try_acquire().map_err(|_| SocialError::Busy)?;
+            let _transfer = media_permit(&MEDIA_TRANSFERS, &operation).await?;
             let file = source.file.try_lock().map_err(|_| SocialError::Busy)?;
             let stage = file.as_ref().ok_or(SocialError::Cancelled)?;
             if stage.size == 0 {
@@ -877,15 +947,16 @@ impl SocialSession {
                 .ok_or(SocialError::MediaUploadUncertain)?;
             Ok(PostAttachment {
                 url: url.to_string(),
-                mime_type: mime(&descriptor.mime_type).unwrap_or(media_type),
+                mime_type: display_type(Some(&descriptor.mime_type), Some(&media_type)),
                 sha256: descriptor.sha256.to_string(),
                 size: descriptor.size,
                 width: None,
                 height: None,
                 alt: None,
+                spoiler: false,
             })
         }).await.map_err(|error| match error {
-            SocialError::Cancelled | SocialError::Deadline if dispatched.load(Ordering::Acquire) => {
+            SocialError::Cancelled | SocialError::Deadline | SocialError::MediaTransfer if dispatched.load(Ordering::Acquire) => {
                 SocialError::MediaUploadUncertain
             }
             error => error,
@@ -917,7 +988,7 @@ impl SocialSession {
             cancellation,
             Some(limits.timeout()),
             move |session, operation, _| async move {
-                let permit = MEDIA_FILES.try_acquire().map_err(|_| SocialError::Busy)?;
+                let permit = media_permit(&MEDIA_FILES, &operation).await?;
                 let primary = safe_public_url(&attachment.url).ok_or(SocialError::UnsafeMedia)?;
                 let explicit = attachment
                     .sha256
@@ -927,7 +998,7 @@ impl SocialSession {
                             .map_err(|_| SocialError::InvalidMedia)
                     })
                     .transpose()?;
-                let path_hash = extract_sha256(&primary);
+                let path_hash = blob_address(&primary);
                 if path_hash
                     .zip(explicit)
                     .is_some_and(|(path, metadata)| path != metadata)
@@ -1002,7 +1073,10 @@ impl SocialSession {
                             })),
                             stop: operation.policy_token().child_token(),
                             size: media.size,
-                            mime_type: media.mime,
+                            mime_type: display_type(
+                                Some(&media.mime),
+                                attachment.mime_type.as_deref(),
+                            ),
                             sha256: media.sha256,
                             hash_verified: expected_hash.is_some(),
                         });
@@ -1038,9 +1112,7 @@ impl SocialSession {
                     }
                     return Ok(lease(cached, Some(entry)));
                 }
-                let _transfer = MEDIA_TRANSFERS
-                    .try_acquire()
-                    .map_err(|_| SocialError::Busy)?;
+                let _transfer = media_permit(&MEDIA_TRANSFERS, &operation).await?;
                 let client =
                     blossom_client(&session, primary.clone(), &operation, limits, false).await?;
                 let urls =
@@ -1070,11 +1142,7 @@ impl SocialSession {
                     drop(file);
                     match download {
                         Ok(download) => {
-                            let mime_type = download
-                                .content_type
-                                .as_deref()
-                                .and_then(|value| mime(value.split(';').next()?.trim()))
-                                .unwrap_or_else(|| "application/octet-stream".to_owned());
+                            let mime_type = display_type(download.content_type.as_deref(), None);
                             let media = crate::media_cache::CachedMedia {
                                 size: download.size,
                                 mime: mime_type,
@@ -1120,6 +1188,41 @@ mod tests {
     use rstest::rstest;
 
     #[test]
+    fn generic_servers_keep_display_types_without_relabelling_explicit_content() {
+        assert_eq!(
+            display_type(Some("application/octet-stream"), Some("image/jpeg")),
+            "image/jpeg"
+        );
+        assert_eq!(display_type(None, Some("video/mp4")), "video/mp4");
+        assert_eq!(
+            display_type(Some("text/html; charset=utf-8"), Some("image/jpeg")),
+            "text/html"
+        );
+        assert_eq!(
+            display_type(None, Some("text/html")),
+            "application/octet-stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn occupied_media_slots_wait_and_release_on_cancellation() {
+        let token = CancellationToken::new();
+        let operation = Operation::background(&token, None);
+        let slots = Semaphore::new(1);
+        let occupied = media_permit(&slots, &operation).await.unwrap();
+        let mut queued = Box::pin(media_permit(&slots, &operation));
+        assert!(futures::poll!(&mut queued).is_pending());
+        drop(occupied);
+        let active = queued.await.unwrap();
+        let mut cancelled = Box::pin(media_permit(&slots, &operation));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        token.cancel();
+        assert!(matches!(cancelled.await, Err(SocialError::Cancelled)));
+        drop(active);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
     fn imeta_only_applies_to_public_inline_media_and_preserves_verifiable_metadata() {
         let url = "https://example.com/a.png";
         let hash = sha256::Hash::hash(b"image");
@@ -1151,6 +1254,7 @@ mod tests {
         let entries = attachments(&signed);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, url);
+        assert!(!entries[0].spoiler);
         assert_eq!(entries[0].sha256, Some(hash.to_string()));
         assert_eq!(
             (entries[0].width, entries[0].height, entries[0].size),
@@ -1189,6 +1293,7 @@ mod tests {
                 width: None,
                 height: None,
                 alt: None,
+                spoiler: true,
             }],
             &mut tags,
         )
@@ -1208,6 +1313,7 @@ mod tests {
         let entries = attachments(&signed);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, url);
+        assert!(entries[0].spoiler);
         assert_eq!(entries[0].sha256, Some(sha256));
     }
 
@@ -1234,6 +1340,7 @@ mod tests {
             width: None,
             height: None,
             alt: None,
+            spoiler: false,
         });
         let mut tags = Vec::new();
         let content = compose_attachments(event.content, &requested, &mut tags).unwrap();
@@ -1255,6 +1362,7 @@ mod tests {
             width: None,
             height: None,
             alt: None,
+            spoiler: false,
         };
         assert!(matches!(
             compose_attachments(String::new(), &[attachment], &mut Vec::new()),
@@ -1287,6 +1395,60 @@ mod tests {
                 format!("https://other.example.com/{hash}.bin"),
             ]
         );
+    }
+
+    #[test]
+    fn cdn_filenames_and_original_hashes_do_not_replace_the_delivered_digest() {
+        let original = sha256::Hash::hash(b"original");
+        let actual = sha256::Hash::hash(b"re-encoded");
+        let url = format!("https://cdn.example/{original}.jpg");
+        let event = |fields: Vec<String>| {
+            let mut builder = EventBuilder::new(Kind::TextNote, url.clone());
+            if !fields.is_empty() {
+                let mut tag = vec!["imeta".to_string(), format!("url {url}")];
+                tag.extend(fields);
+                builder = builder.tag(Tag::parse(tag).unwrap());
+            }
+            builder.finalize(&Keys::generate()).unwrap()
+        };
+        for fields in [
+            vec![],
+            vec![format!("ox {original}")],
+            vec!["m application/octet-stream".to_owned()],
+        ] {
+            let media = &attachments(&event(fields))[0];
+            assert_eq!(media.mime_type.as_deref(), Some("image/jpeg"));
+            assert!(media.sha256.is_none());
+            assert!(blob_address(&Url::parse(&media.url).unwrap()).is_none());
+        }
+        let signed = event(vec![format!("ox {original}"), format!("x {actual}")]);
+        assert_eq!(attachments(&signed)[0].sha256, Some(actual.to_string()));
+        let blob = Url::parse(&format!("https://blossom.example/{original}")).unwrap();
+        assert_eq!(blob_address(&blob), Some(original));
+    }
+
+    #[test]
+    fn a_spoiler_survives_duplicate_metadata_in_either_order() {
+        let url = "https://cdn.example/photo.png";
+        let tags = [
+            Tag::parse(["imeta", &format!("url {url}"), "spoiler 1"]).unwrap(),
+            Tag::parse([
+                "imeta",
+                &format!("url {url}"),
+                &format!("x {}", sha256::Hash::hash(b"image")),
+            ])
+            .unwrap(),
+        ];
+        for fields in [tags.clone(), [tags[1].clone(), tags[0].clone()]] {
+            let event = EventBuilder::new(Kind::TextNote, url)
+                .tags(fields)
+                .finalize(&Keys::generate())
+                .unwrap();
+            let media = attachments(&event);
+            assert_eq!(media.len(), 1);
+            assert!(media[0].spoiler);
+            assert!(media[0].sha256.is_some());
+        }
     }
 
     #[test]

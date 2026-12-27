@@ -8,11 +8,12 @@ import { audioFile, type Track } from "@/core/audio/types";
 import type { MarmotDownload } from "@/core/downloads/types";
 import {
   localMediaUri as localUri,
-  openLocalAttachment,
   shareLocalAttachment,
 } from "@/core/media/open-local-attachment";
 import {
   type IMessage,
+  type MessageMenuItem,
+  ContextMenu,
   MediaViewer,
   MediaViewerPage,
   type MediaViewerPageProps,
@@ -29,16 +30,26 @@ import { BlurTargetView, BlurView } from "expo-blur";
 import { saveToLibraryAsync } from "expo-media-library/legacy";
 import Transition from "react-native-screen-transitions";
 import {
+  type ComponentRef,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useDialog } from "@/components/ui/dialog";
-import { FileNotice, useAttachmentFile } from "@/components/media/file-review";
+import {
+  ImageSpoiler,
+  useSpoilerFrame,
+} from "@/components/media/image-spoiler";
+import {
+  FileNotice,
+  useAttachmentFile,
+  useOpenDocument,
+} from "@/components/media/file-review";
 import {
   ActivityIndicator,
   Pressable,
@@ -52,6 +63,7 @@ import { useGlassTheme } from "@/components/glassyui/glass-provider";
 import { useGlassBackdropTarget } from "@/components/glassyui/lib/glass-backdrop";
 import {
   attachmentKey,
+  hasRetainedAttachment,
   type AttachmentPresentation,
   type AttachmentTarget,
 } from "@/core/marmot/attachment-presentation";
@@ -79,6 +91,10 @@ type AttachmentProps = {
   presentation: AttachmentPresentation;
 };
 type GalleryItem = { asset: Asset; message: IMessage };
+type DocumentActions = {
+  onForward?: (index: number) => void;
+  messageActions?: () => MessageMenuItem[];
+};
 function useRoundPlayer(acquire?: AcquireNote) {
   const [loaded, setLoaded] = useState<{
     acquire: AcquireNote;
@@ -340,6 +356,8 @@ export function MarmotAttachments({
   message,
   presentation,
   gallery,
+  onForward,
+  messageActions,
   foreground,
   visible,
   timestampBackdrop,
@@ -351,6 +369,8 @@ export function MarmotAttachments({
   message: IMessage;
   presentation: AttachmentPresentation;
   gallery: GalleryItem[];
+  onForward?: (index: number) => void;
+  messageActions?: () => MessageMenuItem[];
   foreground: boolean;
   visible: boolean;
   timestampBackdrop: boolean;
@@ -431,7 +451,11 @@ export function MarmotAttachments({
         if (metadata.type.startsWith("image/")) {
           return (
             <PhotoAttachment
-              key={item.index}
+              key={
+                asset
+                  ? attachmentKey(asset.target)
+                  : pending?.id + ":" + item.index
+              }
               visible={visible}
               asset={asset}
               metadata={metadata}
@@ -500,10 +524,19 @@ export function MarmotAttachments({
           asset && (
             <Attachment
               key={asset.item.index}
-              dialog={dialog}
               asset={asset}
               message={message}
               conversation={conversation}
+              onForward={
+                entries.length > 1 && !message.isViewOnce
+                  ? onForward
+                  : undefined
+              }
+              messageActions={
+                entries.length > 1 && !message.isViewOnce
+                  ? messageActions
+                  : undefined
+              }
               presentation={presentation}
               foreground={foreground}
               visible={visible}
@@ -529,7 +562,9 @@ export function MarmotAttachments({
               asset && (
                 <GalleryPage
                   {...props}
+                  key={attachmentKey(asset.target)}
                   asset={asset}
+                  initiallyRevealed={selected === attachmentKey(asset.target)}
                   dialog={dialog}
                   presentation={presentation}
                   foreground={foreground}
@@ -554,17 +589,54 @@ export async function exportMarmotAttachment(
   item: Item,
   action: "save" | "share",
 ) {
-  await presentation.useLocalFile(target, async (file) => {
+  await presentation.useLocalFile(target, async (file, signal) => {
     const source = new File(localUri(file.path));
     if (action === "save" && (photo(item) || item.type.startsWith("video/"))) {
       await saveToLibraryAsync(source.uri);
     } else if (action === "save" && Platform.OS === "android") {
       const location = await Directory.pickDirectoryAsync();
-      if (location) await source.copy(location);
+      if (location && !signal.aborted && presentation.authorize(target))
+        await source.copy(location);
     } else {
-      await shareLocalAttachment(file);
+      await shareLocalAttachment(file, signal);
     }
   });
+}
+
+// The normal transfer control lives above the same opaque mask throughout
+// download, verification and decoding. Finishing a transfer never reveals it.
+function usePhotoSpoiler(
+  enabled: boolean,
+  asset: Asset | undefined,
+  presentation: AttachmentPresentation,
+  { state, uri, review }: ReturnType<typeof useAttachment>,
+  initiallyRevealed = false,
+) {
+  const [revealed, setRevealed] = useState(enabled && initiallyRevealed);
+  const retained = hasRetainedAttachment(state);
+  const frame = useSpoilerFrame(enabled ? uri : undefined);
+  const withheld = state.kind === "local" && !review.preview;
+  const canReveal = !!asset && retained && !withheld && !frame.failed;
+  if (revealed && !canReveal && state.kind !== "checking") setRevealed(false);
+  const hidden = enabled && (!canReveal || !revealed);
+  const cover = enabled && (
+    <ImageSpoiler
+      hidden={hidden}
+      canReveal={canReveal}
+      ready={frame.ready}
+      onReveal={() => {
+        if (
+          !asset ||
+          !presentation.hasLocalFile(asset.target) ||
+          !presentation.authorize(asset.target)
+        )
+          return false;
+        presentation.prepare(attachmentKey(asset.target));
+        setRevealed(true);
+      }}
+    />
+  );
+  return { hidden, frame, cover };
 }
 
 function GalleryPage({
@@ -572,6 +644,8 @@ function GalleryPage({
   dialog,
   presentation,
   foreground,
+  initiallyRevealed = false,
+  chatTransfer = true,
   onPlay,
   ...page
 }: MediaViewerPageProps<IMessage> & {
@@ -579,16 +653,30 @@ function GalleryPage({
   dialog: ReturnType<typeof useDialog>;
   presentation: AttachmentPresentation;
   foreground: boolean;
+  initiallyRevealed?: boolean;
+  chatTransfer?: boolean;
   onPlay?(): void;
 }) {
   const { t } = useTranslation(["messages", "common"]);
   const isVideo = videoFile(asset.item.name, asset.item.type);
-  const { key, state, uri, shown, review } = useAttachment({
+  const attachment = useAttachment({
     asset: isVideo ? undefined : asset,
     active: foreground,
     presentation,
     message: page.message,
   });
+  const { key, state, uri, shown, review } = attachment;
+  const {
+    hidden: concealed,
+    frame,
+    cover,
+  } = usePhotoSpoiler(
+    !!asset.item.spoiler,
+    asset,
+    presentation,
+    attachment,
+    initiallyRevealed,
+  );
   useEffect(() => {
     if (foreground && photo(asset.item) && state.kind === "cached")
       presentation.prepare(key);
@@ -606,22 +694,49 @@ function GalleryPage({
         onOpen={onPlay}
       />
     );
-  if (uri)
-    return <MediaViewerPage {...page} message={{ ...shown, image: uri }} />;
   return (
     <View
       style={[styles.placeholder, { width: page.width, height: page.height }]}
     >
-      {review.state.preview && <Poster item={asset.item} />}
-      {state.kind === "local" && (
-        <FileNotice review={review} open={review.reveal} />
+      {uri && !frame.failed ? (
+        <MediaViewerPage
+          {...page}
+          message={{ ...shown, image: uri }}
+          imageProps={
+            asset.item.spoiler
+              ? {
+                  ...page.imageProps,
+                  fadeDuration: 0,
+                  accessible: !concealed,
+                  onLoad: frame.onDisplay,
+                  onError: frame.onError,
+                }
+              : page.imageProps
+          }
+        />
+      ) : (
+        !concealed && review.state.preview && <Poster item={asset.item} />
       )}
-      <VideoTransferOverlay
-        message={shown}
-        accessibilityLabel={t(
-          shown.transfer ? "common:cancel" : "messages:mediaDownload",
-        )}
-      />
+      {cover}
+      {frame.failed ? (
+        <View style={styles.heldPreview}>
+          <Ink kind="caption" style={styles.overlayText}>
+            {t("messages:mediaOpenFailed")}
+          </Ink>
+        </View>
+      ) : state.kind === "local" && !review.preview ? (
+        <View style={styles.heldPreview}>
+          <FileNotice review={review} open={review.reveal} />
+        </View>
+      ) : null}
+      {chatTransfer && (shown.transfer || shown.isDownloadRequired) && (
+        <VideoTransferOverlay
+          message={shown}
+          accessibilityLabel={t(
+            shown.transfer ? "common:cancel" : "messages:mediaDownload",
+          )}
+        />
+      )}
     </View>
   );
 }
@@ -650,11 +765,13 @@ export function SharedMediaPhotoPage({
 
   return (
     <GalleryPage
+      key={attachmentKey(asset.target)}
       {...page}
       message={message}
       asset={asset}
       dialog={dialog}
       presentation={presentation}
+      chatTransfer={false}
       foreground
     />
   );
@@ -687,12 +804,22 @@ function PhotoAttachment({
   const { width } = useWindowDimensions();
   const backdrop = useGlassBackdropTarget();
   const { preferences } = useGlassTheme();
-  const { state, key, uri, shown, review } = useAttachment({
+  const attachment = useAttachment({
     asset,
     active: foreground && visible,
     message,
     presentation,
   });
+  const { state, key, uri, shown, review } = attachment;
+  const spoiler =
+    "round" in metadata
+      ? metadata.spoiler
+      : metadata.presentation === "spoiler";
+  const {
+    hidden: concealed,
+    frame: decoded,
+    cover,
+  } = usePhotoSpoiler(!!spoiler, asset, presentation, attachment);
   const visualWidth = Math.min(width * 0.67, 300);
   const frame = tile ?? {
     width: visualWidth,
@@ -713,27 +840,35 @@ function PhotoAttachment({
       ? preview
       : undefined);
   useEffect(() => {
+    // Prepare only verified, retained bytes. The cover can then dissolve
+    // immediately on touch. Remote images still require Download first.
     if (foreground && visible && state.kind === "cached")
       presentation.prepare(key);
   }, [foreground, visible, key, presentation, state.kind]);
-  const photo = (review.preview || !!upload) && (
-    <Image
-      source={local}
-      recyclingKey={key}
-      style={StyleSheet.absoluteFill}
-      contentFit="cover"
-      placeholder={
-        review.state.preview && metadata.thumbhash
-          ? { thumbhash: metadata.thumbhash }
-          : undefined
-      }
-      placeholderContentFit="cover"
-      onDisplay={() => {
-        if (uri && preview) setPreview(undefined);
-      }}
-      cachePolicy="none"
-    />
-  );
+  const photo =
+    (concealed && (!uri || !!upload)) || decoded.failed
+      ? null
+      : (review.preview || !!upload) && (
+          <Image
+            source={local}
+            accessible={false}
+            recyclingKey={key}
+            style={StyleSheet.absoluteFill}
+            contentFit="cover"
+            placeholder={
+              review.state.preview && metadata.thumbhash
+                ? { thumbhash: metadata.thumbhash }
+                : undefined
+            }
+            placeholderContentFit="cover"
+            onDisplay={() => {
+              decoded.onDisplay();
+              if (uri && preview) setPreview(undefined);
+            }}
+            onError={decoded.onError}
+            cachePolicy="none"
+          />
+        );
   const notice = attachmentNotice(state);
   return (
     <View style={[styles.item, tile && { width: tile.width }]}>
@@ -741,9 +876,13 @@ function PhotoAttachment({
         {timestampBackdrop && backdrop && !preferences.reduceTransparency ? (
           <BlurTargetView ref={backdrop} style={StyleSheet.absoluteFill}>
             {photo}
+            {cover}
           </BlurTargetView>
         ) : (
-          photo
+          <>
+            {photo}
+            {cover}
+          </>
         )}
         {upload ? (
           upload.retry ? (
@@ -768,25 +907,31 @@ function PhotoAttachment({
               </View>
             </View>
           )
+        ) : decoded.failed ? (
+          <View style={styles.heldPreview}>
+            <Ink kind="caption" style={styles.overlayText}>
+              {t("messages:mediaOpenFailed")}
+            </Ink>
+          </View>
         ) : state.kind === "local" && !review.preview && asset ? (
           <View style={styles.heldPreview}>
             <FileNotice review={review} open={review.reveal} />
           </View>
-        ) : uri ? (
+        ) : uri && !concealed ? (
           <Pressable
             style={StyleSheet.absoluteFill}
             accessibilityRole="imagebutton"
             accessibilityLabel={t("messages:sharedMedia.view")}
             onPress={openPhoto}
           />
-        ) : (
+        ) : shown.transfer || shown.isDownloadRequired ? (
           <VideoTransferOverlay
             message={shown}
             accessibilityLabel={t(
               shown.transfer ? "common:cancel" : "messages:mediaDownload",
             )}
           />
-        )}
+        ) : null}
         {!upload && shown.isDownloadRequired && review.warning && (
           <View style={styles.offerWarning}>
             <FileNotice review={review} compact />
@@ -798,22 +943,25 @@ function PhotoAttachment({
           </Ink>
         )}
       </View>
-      {notice && <Ink kind="caption">{t(`messages:${notice}`)}</Ink>}
+      {notice && !spoiler && (
+        <Ink kind="caption">{t(`messages:${notice}`)}</Ink>
+      )}
     </View>
   );
 }
 
 function Attachment({
-  dialog,
   conversation,
   visible,
+  onForward,
+  messageActions,
   ...props
-}: AttachmentProps & {
-  dialog: ReturnType<typeof useDialog>;
-  conversation: string;
-  foreground: boolean;
-  visible: boolean;
-}) {
+}: AttachmentProps &
+  DocumentActions & {
+    conversation: string;
+    foreground: boolean;
+    visible: boolean;
+  }) {
   const { t } = useTranslation("messages");
   const {
     asset: { item, target, speech: source },
@@ -865,27 +1013,19 @@ function Attachment({
     );
   } else {
     body = (
-      <MessageFile
-        currentMessage={{
+      <DocumentAttachment
+        key={attachmentKey(target)}
+        asset={props.asset}
+        cached={hasRetainedAttachment(state)}
+        presentation={presentation}
+        message={{
           ...shown,
-          file: {
-            uri,
-            name: item.name,
-            size: item.size ?? undefined,
-            mimeType: item.type,
-          },
+          file: { uri, name: item.name, size: item.size, mimeType: item.type },
         }}
         position={position}
-        onPress={() =>
-          review.review(
-            () =>
-              void presentation
-                .useLocalFile(target, openLocalAttachment)
-                .catch(() =>
-                  dialog.show({ title: t("mediaOpenFailed"), tone: "error" }),
-                ),
-          )
-        }
+        foreground={props.foreground}
+        onForward={onForward}
+        messageActions={messageActions}
       />
     );
   }
@@ -896,6 +1036,171 @@ function Attachment({
       {visible && review.warning && <FileNotice review={review} />}
       {notice && <Ink kind="caption">{t(notice)}</Ink>}
     </View>
+  );
+}
+
+function DocumentAttachment({
+  asset: { target, item },
+  cached,
+  message,
+  presentation,
+  position,
+  foreground,
+  onForward,
+  messageActions,
+}: AttachmentProps &
+  DocumentActions & {
+    cached: boolean;
+    position: "left" | "right";
+    foreground: boolean;
+  }) {
+  const { t } = useTranslation(["messages", "common"]);
+  const { colors } = useChatKitTheme();
+  const dialog = useDialog();
+  const openDocument = useOpenDocument(presentation);
+  const view = useRef<ComponentRef<typeof View>>(null);
+  const [anchor, setAnchor] = useState<{
+    pageX: number;
+    pageY: number;
+    bubbleWidth: number;
+    bubbleHeight: number;
+  }>();
+  const key = attachmentKey(target);
+  const active = !!anchor && foreground && !!presentation.authorize(target);
+  if (anchor && !active) setAnchor(undefined);
+  function failed() {
+    if (presentation.authorize(target))
+      void dialog.show({ title: t("messages:mediaOpenFailed"), tone: "error" });
+  }
+  function activate() {
+    if (!presentation.authorize(target)) return;
+    if (message.transfer) presentation.cancel(key);
+    else if (message.isDownloadRequired) presentation.download(key, false);
+    else void openDocument(target).catch(failed);
+  }
+  const label = t(
+    message.transfer
+      ? "common:cancel"
+      : message.isDownloadRequired
+        ? "messages:mediaDownload"
+        : "messages:mediaOpen",
+  );
+  const file = (
+    <MessageFile
+      currentMessage={message}
+      position={position}
+      onPress={activate}
+      accessibilityHint={label}
+    />
+  );
+  if (!onForward && !messageActions) return file;
+  function actions() {
+    const items: MessageMenuItem[] = [
+      {
+        key: "open",
+        label,
+        onPress: activate,
+        icon: (props) => (
+          <Icon
+            name={
+              message.transfer
+                ? "close"
+                : message.isDownloadRequired
+                  ? "download"
+                  : "openExternal"
+            }
+            {...props}
+          />
+        ),
+      },
+    ];
+    if (cached) {
+      if (onForward)
+        items.push({
+          key: "forward",
+          label: t("messages:sharedMedia.forwardFile"),
+          onPress: () => onForward(item.index),
+          icon: (props) => <Icon name="forward" {...props} />,
+        });
+      for (const action of ["save", "share"] as const)
+        items.push({
+          key: action,
+          label: t(
+            action === "save" ? "messages:mediaSave" : "messages:mediaShare",
+          ),
+          icon: (props) => (
+            <Icon name={action === "save" ? "download" : "share"} {...props} />
+          ),
+          onPress: () =>
+            void exportMarmotAttachment(
+              presentation,
+              target,
+              item,
+              action,
+            ).catch(failed),
+        });
+    }
+    for (const action of messageActions?.() ?? []) {
+      if (action.key === "reply" || action.key === "pin") items.push(action);
+      if (action.key === "delete")
+        items.push({ ...action, label: t("messages:deleteWholeMessage") });
+    }
+    return items;
+  }
+  return (
+    <>
+      <Pressable
+        ref={view}
+        accessible
+        collapsable={false}
+        accessibilityRole="button"
+        accessibilityLabel={item.name}
+        accessibilityHint={label}
+        onPress={activate}
+        delayLongPress={400}
+        onLongPress={() => {
+          if (!presentation.authorize(target)) return;
+          view.current?.measureInWindow(
+            (pageX, pageY, bubbleWidth, bubbleHeight) => {
+              if (bubbleWidth && bubbleHeight && presentation.authorize(target))
+                setAnchor({ pageX, pageY, bubbleWidth, bubbleHeight });
+            },
+          );
+        }}
+      >
+        <View
+          collapsable={false}
+          pointerEvents="none"
+          importantForAccessibility="no-hide-descendants"
+          accessibilityElementsHidden
+        >
+          {file}
+        </View>
+      </Pressable>
+      {anchor && active && (
+        <ContextMenu
+          {...anchor}
+          visible
+          onDismiss={() => setAnchor(undefined)}
+          position={position}
+          messagePreview={
+            <View
+              pointerEvents="none"
+              style={{
+                borderRadius: 14,
+                backgroundColor:
+                  position === "right"
+                    ? colors.outgoingBubble
+                    : colors.incomingBubble,
+              }}
+            >
+              {file}
+            </View>
+          }
+          items={actions()}
+        />
+      )}
+    </>
   );
 }
 
@@ -1137,6 +1442,13 @@ const styles = StyleSheet.create({
   offerWarning: { position: "absolute", top: space.xs, start: space.xs },
   heldPreview: { flex: 1, alignItems: "center", justifyContent: "center" },
   placeholder: { backgroundColor: "#333438", overflow: "hidden" },
+  overlayText: {
+    color: "#fff",
+    textAlign: "center",
+    backgroundColor: "#0009",
+    padding: space.sm,
+    borderRadius: 12,
+  },
   photoControl: {
     position: "absolute",
     top: "50%",

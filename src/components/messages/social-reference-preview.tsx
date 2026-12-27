@@ -163,7 +163,12 @@ function ObservedSocialReference({
       </Pressable>
       {safePreview && reference?.preview_attachment ? (
         <SocialMediaOwner.Provider
-          value={{ id: safePreview.id, visible: true, session }}
+          value={{
+            id: safePreview.id,
+            visible: true,
+            session,
+            automatic: false,
+          }}
         >
           <SocialMedia attachment={reference.preview_attachment} compact />
         </SocialMediaOwner.Provider>

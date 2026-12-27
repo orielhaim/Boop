@@ -25,6 +25,7 @@ import type {
 } from "@/core/social/native";
 import {
   postPreview,
+  postDisplayNodes,
   postPreviewLength,
   lineBreakCost,
   previewLink,
@@ -101,9 +102,23 @@ export const SocialPostRow = memo(function SocialPostRow({
   const supported =
     post.visibility === "visible" || post.visibility === "sensitive";
   const contentRevealed = post.visibility !== "sensitive" || showSensitive;
+  const topics = useMemo(() => {
+    const standalone = new Set(post.topics);
+    if (standalone.size) {
+      for (const node of post.content?.nodes ?? []) {
+        if (node.kind === "hashtag") standalone.delete(node.name);
+      }
+    }
+    return [...standalone];
+  }, [post.content, post.topics]);
   const mediaOwner = useMemo(
-    () => ({ id: post.id, visible, session }),
-    [post.id, visible, session],
+    () => ({
+      id: post.id,
+      visible: active && visible && contentRevealed,
+      session,
+      automatic: true,
+    }),
+    [post.id, active, visible, contentRevealed, session],
   );
   const hiddenText = visibilityText(post.visibility, t);
   const authorLabel = profileLabel(post.author, t("post.unknownAuthor"));
@@ -230,6 +245,14 @@ export const SocialPostRow = memo(function SocialPostRow({
             <Ink kind="heading">{post.title}</Ink>
           ) : null}
 
+          {post.summary &&
+            contentRevealed &&
+            post.summary !== post.content?.original && (
+              <Ink muted kind="body" numberOfLines={focused ? undefined : 3}>
+                {post.summary}
+              </Ink>
+            )}
+
           {post.content_warning ? (
             <View
               style={[styles.warning, { backgroundColor: colors.selected }]}
@@ -262,6 +285,24 @@ export const SocialPostRow = memo(function SocialPostRow({
                   onEmoji={previewEmoji}
                   focused={focused}
                 />
+              ) : null}
+              {topics.length ? (
+                <Ink kind="caption">
+                  {topics.map((name) => (
+                    <Text
+                      key={name}
+                      accessibilityRole="button"
+                      style={styles.link}
+                      onPress={(event) => {
+                        event.stopPropagation();
+                        onHashtag(name);
+                      }}
+                    >
+                      {isolateText("#" + name)}
+                      {"  "}
+                    </Text>
+                  ))}
+                </Ink>
               ) : null}
               {post.reply_to && showReplyReference ? (
                 <ReferenceCard
@@ -502,7 +543,8 @@ const PostContent = memo(function PostContent({
     if (preview.text) spans.push(render(preview.text));
   };
 
-  for (const [index, node] of post.content?.nodes.entries() ?? []) {
+  const nodes = postDisplayNodes(post.content?.nodes ?? [], post.attachments);
+  for (const [index, node] of nodes.entries()) {
     if (truncated) break;
     switch (node.kind) {
       case "start": {
@@ -512,7 +554,7 @@ const PostContent = memo(function PostContent({
           mark,
           label:
             mark.kind === "link" && post.content
-              ? markedLinkLabel(post.content.nodes, index)
+              ? markedLinkLabel(nodes, index)
               : undefined,
           next: mark.kind === "list" ? (mark.start ?? undefined) : undefined,
         };
@@ -523,7 +565,10 @@ const PostContent = memo(function PostContent({
           );
         }
         marks.push(entry);
-        if (mark.kind === "image") {
+        if (
+          mark.kind === "image" &&
+          !post.attachments.some((item) => item.url === mark.url)
+        ) {
           blocks.push(
             <SocialMedia
               key={blocks.length}
@@ -781,7 +826,12 @@ export function ReferenceCard({
       ) : null}
       {attachment ? (
         <SocialMediaOwner
-          value={{ id: preview.id, visible, session: owner?.session ?? null }}
+          value={{
+            id: preview.id,
+            visible: visible && !!owner?.visible,
+            session: owner?.session ?? null,
+            automatic: !!owner?.automatic,
+          }}
         >
           <SocialMedia attachment={attachment} compact />
         </SocialMediaOwner>

@@ -38,8 +38,8 @@ mod window;
 mod window_sync;
 
 pub use compose::{
-    ArticleComposition, DraftContent, DraftSummary, LocalDraft, PostComposition, ProfileLookup,
-    ProfileView, SocialReaction,
+    ArticleComposition, DraftContent, DraftSummary, LocalDraft, PostComposition, PostExtras,
+    ProfileLookup, ProfileView, SocialReaction,
 };
 pub use config::{SessionPolicy, SocialOptions};
 pub use content::{ContentDocument, ContentFormat, ContentMark, ContentNode};

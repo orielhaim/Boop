@@ -28,21 +28,29 @@ const attachment = z.object({
   width: integer.nullable(),
   height: integer.nullable(),
   alt: label,
+  spoiler: z.boolean().optional(),
 });
+const extras = {
+  hashtags: z.array(text).default([]),
+  sensitive: z.boolean().default(false),
+  attachments: z.array(attachment).default([]),
+};
 const post = z.object({
   text,
-  hashtags: z.array(text),
   mentioned_authors: z.array(text),
-  sensitive: z.boolean(),
-  attachments: z.array(attachment).default([]),
+  ...extras,
 });
 const poll = z.object({
+  ...extras,
+  title: label.default(null),
+  summary: label.default(null),
   question: text,
   choices: z.array(z.object({ id: text, label: text })),
   multiple: z.boolean(),
   ends_at: integer.nullable(),
 });
 const article = z.object({
+  ...extras,
   identifier: text,
   title: text,
   summary: label,

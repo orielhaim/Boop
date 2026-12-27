@@ -7,7 +7,30 @@ export type LibraryPick = Extract<
   PickedAttachment,
   { type: "image" | "video" }
 >;
-export type GalleryPick = LibraryPick | { type: "grant"; uri: string };
+export type GalleryPick = (
+  LibraryPick | { type: "grant"; uri: string; mediaType?: "image" | "video" }
+) & {
+  spoiler?: boolean;
+};
+
+export function galleryImage(item: GalleryPick) {
+  return (
+    item.type === "image" ||
+    (item.type === "grant" && item.mediaType === "image")
+  );
+}
+
+export function toggleGallerySpoilers(
+  items: readonly GalleryPick[],
+  uri?: string,
+) {
+  const hide = items.some((item) => galleryImage(item) && !item.spoiler);
+  return items.map((item) =>
+    !galleryImage(item) || (uri && item.uri !== uri)
+      ? item
+      : { ...item, spoiler: uri ? !item.spoiler : hide },
+  );
+}
 
 // The embedded picker reports its entire selection on each change. Keep
 // system-picker files, preserve tap order and drop revoked grants immediately.
@@ -37,22 +60,27 @@ export function galleryUploads(
     throw new Error("InvalidMediaPath");
   let index = 0;
   const files = items.map((item) => {
+    let file: MarmotUpload;
     if (item.type === "grant") {
       const copy = copies[index++];
       if (!copy) throw new Error("InvalidMediaPath");
-      return localAttachmentUpload(
+      file = localAttachmentUpload(
         copy.uri,
         copy.name,
         copy.mimeType,
         copy.mimeType.startsWith("image/") ? "image" : "video",
       );
+    } else {
+      file = localAttachmentUpload(
+        item.uri,
+        item.fileName,
+        item.mimeType,
+        item.type,
+      );
     }
-    const file = localAttachmentUpload(
-      item.uri,
-      item.fileName,
-      item.mimeType,
-      item.type,
-    );
+    if (item.spoiler && file.type.startsWith("image/"))
+      file.presentation = "spoiler";
+    if (item.type === "grant") return file;
     const { width, height } = item;
     if (
       width &&

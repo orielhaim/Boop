@@ -61,7 +61,7 @@ export const socialEn = {
     collapseReply: "Minimize reply",
     quoteContext: "Quoting a public post",
     removePollFormat: "Remove poll format",
-    removeArticleFormat: "Remove article format",
+    removeArticleFormat: "Remove title and summary",
     byteFraction: "{{count}} / {{limit}}",
     uploadUncertain:
       "The server may have received this file. It hasn’t been added to the post.",
@@ -78,7 +78,11 @@ export const socialEn = {
     poll: "Poll",
     article: "Article",
     placeholder: "What would you like to share?",
-    articleTitle: "Article title",
+    articleTitle: "Title",
+    topics: "Topics (optional)",
+    invalidTopics:
+      "Use up to 32 topics, separated by spaces or commas. Use letters, numbers and underscores.",
+    addHeading: "Add title and summary",
     articleSummary: "Summary (optional)",
     articleBody: "Write your article…",
     pollQuestion: "Ask a question",
@@ -122,8 +126,16 @@ export const socialEn = {
     attachmentFailed: "Media could not be prepared for the public post.",
     invalidTarget: "This post can no longer be opened for a reply or quote.",
     uploading: "Uploading…",
+    filesSelected: "{{count}} files selected",
+    attachmentLarge: "Choose a file up to 256 MB.",
+    unsupportedMedia: "Choose an image or video in a supported format.",
+    uploadRejected:
+      "The configured servers rejected this upload. Choose another file or check your media servers.",
+    duplicateMedia: "This file is already in the post.",
+    addSpoiler: "Hide image {{position}} as a spoiler",
+    removeSpoiler: "Remove spoiler from image {{position}}",
     uploadHost:
-      "This file will be uploaded to {{host}} for public access. Choose Add to public post to continue.",
+      "Your selection will be public. Upload servers will be tried in this order — {{host}}.",
     uploadNoHost:
       "Choose an attachment server in Settings before adding media.",
     initializing: "Preparing Social…",
@@ -175,6 +187,7 @@ export const socialEn = {
   },
   title: "Social",
   following: "Following",
+  likedPosts: "Liked posts",
   discover: "Discover",
   bookmarks: "Bookmarks",
   search: "Search",
@@ -256,6 +269,10 @@ export const socialEn = {
     bookmarks: {
       title: "No bookmarks yet",
       detail: "Posts saved to your public bookmark list will appear here.",
+    },
+    liked: {
+      title: "No liked posts yet",
+      detail: "Posts you like will appear here.",
     },
     privateBookmarks: {
       title: "No private bookmarks yet",

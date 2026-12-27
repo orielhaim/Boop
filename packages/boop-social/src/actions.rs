@@ -475,7 +475,7 @@ impl SocialSession {
                 server,
                 mime,
                 Some(PublicMediaLimits {
-                    max_bytes: 32 * 1024 * 1024,
+                    max_bytes: crate::media::DEFAULT_MEDIA_BYTES,
                     timeout_secs: 300,
                     idle_timeout_secs: 45,
                 }),

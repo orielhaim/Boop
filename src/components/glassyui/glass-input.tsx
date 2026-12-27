@@ -83,7 +83,12 @@ export const GlassInput = forwardRef<
             {label}
           </Text>
         ) : null}
-        <View>
+        <View style={[variant.control, !editable && variant.disabled]}>
+          {leading && (
+            <View pointerEvents="none" style={variant.leading}>
+              {leading}
+            </View>
+          )}
           <TextInput
             ref={ref}
             accessibilityHint={hint}
@@ -94,20 +99,9 @@ export const GlassInput = forwardRef<
             onFocus={handleFocus}
             placeholderTextColor={colors.mutedForeground}
             underlineColorAndroid="transparent"
-            style={[
-              variant.input,
-              !!endAction && variant.withAction,
-              !!leading && variant.withLeading,
-              !editable && variant.disabled,
-              style,
-            ]}
+            style={[variant.input, !!leading && variant.withLeading, style]}
             {...rest}
           />
-          {leading && (
-            <View pointerEvents="none" style={variant.leading}>
-              {leading}
-            </View>
-          )}
           {endAction ? (
             <View style={variant.endAction}>{endAction}</View>
           ) : null}
@@ -132,22 +126,16 @@ GlassInput.displayName = "GlassInput";
 
 const styles = StyleSheet.create(({ glass, space, radius, type }) => ({
   disabled: { opacity: 0.45 },
-  endAction: {
-    position: "absolute",
-    end: space.xs,
-    top: 0,
-    bottom: 0,
-    justifyContent: "center",
-  },
-  withAction: { paddingEnd: 52 },
-  withLeading: { paddingStart: 44 },
+  // Give adornments real space. Native EditText padding and absolutely
+  // positioned start/end controls can disagree for mixed-direction input.
+  endAction: { marginEnd: space.xs, justifyContent: "center" },
   leading: {
-    position: "absolute",
-    start: space.md,
-    top: 0,
-    bottom: 0,
+    marginStart: space.md,
+    alignItems: "center",
+    minWidth: space.lg,
     justifyContent: "center",
   },
+  withLeading: { paddingHorizontal: space.sm },
   field: {
     alignSelf: "stretch",
     gap: space.sm,
@@ -160,21 +148,29 @@ const styles = StyleSheet.create(({ glass, space, radius, type }) => ({
   },
   input: {
     ...type.body,
-    borderCurve: "continuous",
-    borderRadius: radius.control,
-    borderWidth: 1,
-    borderColor: glass.border,
+    flex: 1,
+    minWidth: 0,
     color: glass.foreground,
-    backgroundColor: glass.controlSurface,
-    boxShadow: glass.wellShadow,
-    minHeight: 48,
     paddingHorizontal: space.lg,
     paddingVertical: space.md,
     variants: {
       compact: {
+        true: { paddingHorizontal: space.md, paddingVertical: space.sm },
+      },
+    },
+  },
+  control: {
+    flexDirection: "row",
+    borderCurve: "continuous",
+    borderRadius: radius.control,
+    borderWidth: 1,
+    borderColor: glass.border,
+    backgroundColor: glass.controlSurface,
+    boxShadow: glass.wellShadow,
+    minHeight: 48,
+    variants: {
+      compact: {
         true: {
-          paddingHorizontal: space.md,
-          paddingVertical: space.sm,
           borderRadius: space.md,
         },
       },

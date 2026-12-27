@@ -19,7 +19,7 @@ import {
 } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import { StyleSheet } from "react-native-unistyles";
-import { ActionMenu } from "@/components/ui/action-menu";
+import { GlassDropdown } from "@/components/glassyui/glass-dropdown";
 import {
   Action,
   Icon,
@@ -28,7 +28,9 @@ import {
   tapFeedback,
 } from "@/components/ui/kit";
 import {
+  galleryImage,
   galleryUploads,
+  toggleGallerySpoilers,
   updateGallerySelection,
   type GalleryPick,
   type LibraryPick,
@@ -100,6 +102,43 @@ export function useGallerySelection({ onSend, onClose, draft }: Options) {
     setFailed(false);
     setItems((current) => updateGallerySelection(current, changes));
     if ("picked" in changes) setReview(true);
+  }
+
+  useEffect(() => {
+    // Grants are opaque. Resolve only the selected URIs, once, for both the
+    // gallery menu and the individual thumbnail controls.
+    const pending = items.filter(
+      (item) => item.type === "grant" && !item.mediaType,
+    );
+    if (!pending.length) return;
+    const request = requestIdleCallback(() => {
+      const types = new Map<string, "image" | "video">();
+      for (const item of pending) {
+        let mime = "";
+        try {
+          mime = new File(item.uri).type;
+        } catch {
+          // A revoked grant is rejected at native staging on Send.
+        }
+        types.set(item.uri, videoFile(item.uri, mime) ? "video" : "image");
+      }
+      setItems((current) =>
+        current.map((item) =>
+          item.type === "grant" && types.has(item.uri)
+            ? { ...item, mediaType: types.get(item.uri) }
+            : item,
+        ),
+      );
+    });
+    return () => cancelIdleCallback(request);
+  }, [items]);
+
+  const photos = items.filter(galleryImage);
+  const hideAll = photos.some((item) => !item.spoiler);
+  function toggleSpoiler(uri?: string) {
+    if (active.current) return;
+    setItems((current) => toggleGallerySpoilers(current, uri));
+    setReview(true);
   }
 
   function remove(uri?: string) {
@@ -183,6 +222,8 @@ export function useGallerySelection({ onSend, onClose, draft }: Options) {
               setExpanded(!tall);
             }}
             onToggle={toggle}
+            hideAll={hideAll}
+            onSpoiler={photos.length ? () => toggleSpoiler() : undefined}
             onClear={() => remove()}
             onOpen={openGallery}
             onClose={onClose}
@@ -196,7 +237,12 @@ export function useGallerySelection({ onSend, onClose, draft }: Options) {
             </Ink>
           ) : null}
           {preview ? (
-            <SelectedMedia items={items} onRemove={remove} busy={busy} />
+            <SelectedMedia
+              items={items}
+              onRemove={remove}
+              onSpoiler={toggleSpoiler}
+              busy={busy}
+            />
           ) : Picker && !unavailable ? (
             <Picker
               key={generation}
@@ -230,6 +276,8 @@ function GalleryHeader({
   preview,
   expanded,
   canBrowse,
+  hideAll,
+  onSpoiler,
   onExpand,
   onToggle,
   onClear,
@@ -241,6 +289,8 @@ function GalleryHeader({
   preview: boolean;
   expanded: boolean;
   canBrowse: boolean;
+  hideAll: boolean;
+  onSpoiler?: () => void;
   busy: boolean;
   onExpand(): void;
   onToggle(): void;
@@ -251,18 +301,7 @@ function GalleryHeader({
   const { t, i18n } = useTranslation(namespaces);
   const gallery = t("chatKit:labels.attachGallery");
   const title = count ? t("messages:gallerySelected", { count }) : gallery;
-  const actions = [
-    { id: "free", title: t("messages:freeSelection") },
-    ...(count && (!preview || canBrowse)
-      ? [
-          {
-            id: "preview",
-            title: preview ? gallery : t("messages:previewSelection"),
-          },
-        ]
-      : []),
-    ...(count ? [{ id: "clear", title: t("messages:clearSelection") }] : []),
-  ];
+  const [open, setOpen] = useState(false);
   return (
     <View
       style={[
@@ -295,19 +334,42 @@ function GalleryHeader({
           accessibilityLabel={t("messages:messageSending")}
         />
       ) : (
-        <ActionMenu
-          label={t("messages:galleryOptions")}
-          actions={actions}
-          onSelect={(action) => {
-            if (action === "free") onOpen();
-            else if (action === "preview") onToggle();
-            else if (action === "clear") onClear();
-          }}
-        >
-          <View style={styles.menu}>
-            <Icon name="moreVertical" />
-          </View>
-        </ActionMenu>
+        <GlassDropdown open={open} onOpenChange={setOpen}>
+          <GlassDropdown.Trigger activation="manual" glass={false}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("messages:galleryOptions")}
+              accessibilityState={{ expanded: open }}
+              style={styles.menu}
+              onPress={() => {
+                tapFeedback();
+                setOpen((value) => !value);
+              }}
+            >
+              <Icon name="moreVertical" />
+            </Pressable>
+          </GlassDropdown.Trigger>
+          <GlassDropdown.Content placement="above" alignment="end">
+            <GlassDropdown.Item icon="media" onSelect={onOpen}>
+              {t("messages:freeSelection")}
+            </GlassDropdown.Item>
+            {count > 0 && (!preview || canBrowse) && (
+              <GlassDropdown.Item icon="fullscreen" onSelect={onToggle}>
+                {preview ? gallery : t("messages:previewSelection")}
+              </GlassDropdown.Item>
+            )}
+            {onSpoiler && (
+              <GlassDropdown.Item icon="eyeOff" onSelect={onSpoiler}>
+                {t(hideAll ? "messages:hidePhotos" : "messages:showPhotos")}
+              </GlassDropdown.Item>
+            )}
+            {count > 0 && (
+              <GlassDropdown.Item destructive icon="trash" onSelect={onClear}>
+                {t("messages:clearSelection")}
+              </GlassDropdown.Item>
+            )}
+          </GlassDropdown.Content>
+        </GlassDropdown>
       )}
     </View>
   );
@@ -316,34 +378,26 @@ function GalleryHeader({
 function SelectionThumbnail({
   item,
   single,
+  busy,
+  position,
+  onSpoiler,
 }: {
   item: GalleryPick;
   single: boolean;
+  busy: boolean;
+  position: number;
+  onSpoiler(): void;
 }) {
   const { reduceMotion } = useTheme();
   const { t } = useTranslation("messages");
-  const [isVideo, setVideo] = useState(
-    () =>
-      item.type === "video" ||
-      (item.type === "grant" && videoFile(item.uri, "")),
-  );
-  useEffect(() => {
-    if (item.type !== "grant" || isVideo) return;
-    // The system picker uses opaque content URIs. Resolve only selected tiles
-    // as they enter the review list, never the user's entire media library.
-    const request = requestIdleCallback(() => {
-      try {
-        if (new File(item.uri).type.startsWith("video/")) setVideo(true);
-      } catch {
-        // A revoked URI is rejected by the native staging check on Send.
-      }
-    });
-    return () => cancelIdleCallback(request);
-  }, [item, isVideo]);
+  const isVideo =
+    item.type === "video" ||
+    (item.type === "grant" && item.mediaType === "video");
   return (
     <>
       <Image
         source={item.uri}
+        blurRadius={item.spoiler && !isVideo ? 24 : 0}
         accessibilityLabel={t(
           isVideo ? "chatPreview.video" : "chatPreview.photo",
         )}
@@ -352,6 +406,25 @@ function SelectionThumbnail({
         transition={reduceMotion ? 0 : 120}
         style={styles.image}
       />
+      {galleryImage(item) && (
+        <Pressable
+          accessibilityRole="checkbox"
+          accessibilityState={{ checked: !!item.spoiler, disabled: busy }}
+          accessibilityLabel={t(item.spoiler ? "showImage" : "hideImage", {
+            position,
+          })}
+          style={[styles.spoilerButton, item.spoiler && styles.spoilerSelected]}
+          disabled={busy}
+          onPress={onSpoiler}
+        >
+          <Icon
+            name="eyeOff"
+            size={19}
+            color="#fff"
+            weight={item.spoiler ? "fill" : "regular"}
+          />
+        </Pressable>
+      )}
       {isVideo && (
         <View pointerEvents="none" style={styles.video}>
           <Icon name="play" size={16} color="#fff" />
@@ -365,10 +438,12 @@ function SelectedMedia({
   items,
   busy,
   onRemove,
+  onSpoiler,
 }: {
   items: GalleryPick[];
   busy: boolean;
   onRemove(uri: string): void;
+  onSpoiler(uri: string): void;
 }) {
   const { t } = useTranslation(namespaces);
   const { colors } = useTheme();
@@ -391,7 +466,14 @@ function SelectedMedia({
             columns === 1 && styles.single,
           ]}
         >
-          <SelectionThumbnail item={item} single={columns === 1} />
+          <SelectionThumbnail
+            key={item.uri}
+            item={item}
+            single={columns === 1}
+            busy={busy}
+            position={index + 1}
+            onSpoiler={() => onSpoiler(item.uri)}
+          />
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t("messages:removeSelection", {
@@ -450,6 +532,18 @@ const styles = StyleSheet.create(({ colors, space, radius }) => ({
     backgroundColor: "#000A",
     padding: space.xs,
   },
+  spoilerButton: {
+    position: "absolute",
+    bottom: space.xs,
+    start: space.xs,
+    width: 40,
+    height: 40,
+    borderRadius: radius.round,
+    backgroundColor: "#000A",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  spoilerSelected: { backgroundColor: colors.outgoing },
   remove: {
     position: "absolute",
     top: space.sm,

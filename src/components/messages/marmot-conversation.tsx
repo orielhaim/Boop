@@ -2,11 +2,13 @@ import { HistoryNotice } from "./history-notice";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import {
   acceptedAttachments,
+  canForwardMessage,
   delivery,
   messageReactions,
 } from "@/core/marmot/message-projection";
 import { plainMessageText, quoteText } from "@/core/marmot/message-content";
 import { PreparedMessageText } from "./prepared-message-text";
+import { TextActionBubble } from "./text-action-bubble";
 import { ContactPicker } from "./contact-picker";
 import { ContactCard } from "./contact-card";
 import { GlassSheet } from "@/components/glassyui/glass-sheet";
@@ -43,6 +45,7 @@ import {
   InputToolbar,
   Send,
 } from "@kesha-antonov/react-native-chat";
+import { SelectionBar } from "@kesha-antonov/react-native-chat/lib/components/SelectionBar";
 import { randomUUID } from "expo-crypto";
 import { File, Paths } from "expo-file-system";
 import { removeMediaFile } from "@/core/media/files";
@@ -616,6 +619,7 @@ function MarmotConversationContent({
     return () => back.remove();
   }, [closeSearch, focused, searching]);
   const [selectedId, setSelectedId] = useState<string>();
+  const [forwardAttachment, setForwardAttachment] = useState<number>();
   const [jump, setJump] = useState<{ message: string } | { latest: true }>();
   const [highlight, setHighlight] = useState("");
   const [resolvedTarget, setResolvedTarget] = useState(false);
@@ -1471,7 +1475,6 @@ function MarmotConversationContent({
     const targets = state.snapshot.messages.filter(
       (row) =>
         ids.has(row.id) &&
-        !row.deleted &&
         !row.system &&
         !hidden.includes(row.id) &&
         (row.expiresAt == null || row.expiresAt * 1000 > Date.now()),
@@ -1481,6 +1484,7 @@ function MarmotConversationContent({
 
   function canDeleteForEveryone(row: MarmotMessage) {
     return (
+      !row.deleted &&
       row.sender === self &&
       (delivery(row) === "published" || delivery(row) === "received")
     );
@@ -2125,6 +2129,29 @@ function MarmotConversationContent({
       : undefined;
 
   const toolsActive = focused && foreground && !locked && !blocked;
+  const canForward = (message: ChatMessage) =>
+    !message.isViewOnce &&
+    !!message.row &&
+    canForwardMessage(message.row) &&
+    (!message.sharedContact || !privacy.isBlocked(message.sharedContact));
+  function forward(message: ChatMessage, index?: number) {
+    if (!toolsActive || !canDispatchText() || !canForward(message)) return;
+    const live = liveMessage(message._id);
+    if (
+      !live ||
+      !canForwardMessage(live) ||
+      live.sourceId !== message.row?.sourceId
+    )
+      return;
+    if (
+      index != null &&
+      !acceptedAttachments(live).some((item) => item.index === index)
+    )
+      return;
+    setSelectedId(live.id);
+    setForwardAttachment(index);
+    setPanel("forward");
+  }
   const selected =
     toolsActive && selectedId && !hidden.includes(selectedId)
       ? snapshot.messages.find(
@@ -2464,6 +2491,7 @@ function MarmotConversationContent({
                   !plugins.mayMatch(message.text) &&
                   !kit.rtl &&
                   !/[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(message.text) &&
+                  !message.sharedContact &&
                   !message.originalText &&
                   !message.isViewOnce;
                 const overlayTime =
@@ -2472,9 +2500,43 @@ function MarmotConversationContent({
                   message?.singleVisual &&
                   !message.isViewOnce &&
                   !message.text.trim();
+                const groupedFiles =
+                  !!row &&
+                  row.attachments.length > 1 &&
+                  acceptedAttachments(row).some(
+                    (item) =>
+                      !item.type.startsWith("image/") &&
+                      !videoFile(item.name, item.type) &&
+                      !audioFile(item.name, item.type),
+                  );
+                const MessageBubble =
+                  toolsActive &&
+                  !invited &&
+                  row &&
+                  (row.deleted ||
+                    (message.plainText &&
+                      !message.replyMessage &&
+                      !message.originalText &&
+                      !message.sharedContact &&
+                      !message.isViewOnce &&
+                      !plugins.mayMatch(message.text)))
+                    ? TextActionBubble
+                    : Bubble;
                 const bubble = (
-                  <Bubble
+                  <MessageBubble
                     {...props}
+                    isMessageGestureEnabled={
+                      groupedFiles ? false : props.isMessageGestureEnabled
+                    }
+                    reactions={
+                      row &&
+                      !invited &&
+                      !row.system &&
+                      !row.deleted &&
+                      !row.invalidationStatus
+                        ? props.reactions
+                        : undefined
+                    }
                     renderMessageText={
                       plain ? undefined : props.renderMessageText
                     }
@@ -2923,15 +2985,29 @@ function MarmotConversationContent({
                 );
                 setPinOffset(0);
               }}
-              onForwardMessage={(message) => {
-                setSelectedId(message.row?.id);
-                setPanel("forward");
-              }}
+              onForwardMessage={(message) => forward(message)}
+              renderSelectionBar={({ messages, actions, ...bar }) => (
+                <SelectionBar
+                  {...bar}
+                  actions={actions.filter(
+                    ({ key }) =>
+                      key !== "forward" ||
+                      (messages.length > 0 && messages.every(canForward)),
+                  )}
+                />
+              )}
               messageActions={(message, defaults) => {
                 const outgoing = byLocalId.get(message._id);
                 if (outgoing) {
-                  if (outgoing.status === "accepted") return [];
+                  const copy = defaults.filter(
+                    ({ key }) =>
+                      key === "copy" &&
+                      outgoing.request.kind === "text" &&
+                      !sourceUnavailable(outgoing),
+                  );
+                  if (outgoing.status === "accepted") return copy;
                   return [
+                    ...copy,
                     ...defaults.filter(
                       ({ key }) =>
                         key === "retry" &&
@@ -2952,13 +3028,20 @@ function MarmotConversationContent({
                 const row = message.row;
                 if (message.openLaterPreview !== undefined)
                   return defaults.filter(({ key }) => key === "retry");
-                if (invited || !row || row.deleted || row.system) return [];
-                const forwardable =
-                  !row.invalidationStatus &&
-                  (!row.sharedContact ||
-                    !privacy.isBlocked(row.sharedContact)) &&
-                  (Boolean(row.poll) ||
-                    [9, 1111, locationKind].includes(row.eventKind));
+                if (invited || !row || row.system) return [];
+                if (row.deleted)
+                  return [
+                    {
+                      key: "delete",
+                      label: t("messages:marmot.deleteForMe"),
+                      icon: ({ color, size }) => (
+                        <Icon name="trash" color={color} size={size} />
+                      ),
+                      destructive: true,
+                      onPress: () => requestDeletion([row.id]),
+                    },
+                  ];
+                const forwardable = canForward(message);
                 const textEditable =
                   (row.eventKind === 9 || row.eventKind === 1111) &&
                   !row.sharedContact &&
@@ -3174,7 +3257,11 @@ function MarmotConversationContent({
                 getUser: noReactionAvatar,
                 onReactionPress: reactToMessage,
               }}
-              renderCustomView={({ currentMessage, mediaOverlay }) => {
+              renderCustomView={({
+                currentMessage,
+                mediaOverlay,
+                messageActions,
+              }) => {
                 const timestampBackdrop = Boolean(mediaOverlay);
                 const entry =
                   currentMessage &&
@@ -3223,6 +3310,7 @@ function MarmotConversationContent({
                       message={currentMessage._id}
                       publicKey={currentMessage.sharedContact}
                       rtl={kit.rtl}
+                      outgoing={currentMessage.user._id === self}
                       authorizeQueued={
                         row
                           ? undefined
@@ -3341,6 +3429,16 @@ function MarmotConversationContent({
                       message={currentMessage}
                       presentation={presentation}
                       gallery={gallery}
+                      onForward={
+                        canForward(currentMessage)
+                          ? (index) => forward(currentMessage, index)
+                          : undefined
+                      }
+                      messageActions={() =>
+                        typeof messageActions === "function"
+                          ? messageActions(currentMessage)
+                          : (messageActions ?? [])
+                      }
                       foreground={focused && foreground}
                       visible={
                         row !== undefined &&
@@ -3464,16 +3562,18 @@ function MarmotConversationContent({
         </ScreenInsets>
       </GlassBackdropTarget>
       {chrome}
-      {panel === "forward" && selected && (
+      {panel === "forward" && selected && canForwardMessage(selected) && (
         <ForwardMessage
           key={selected.id}
           group={id}
           row={selected}
+          onlyAttachment={forwardAttachment}
           canDispatch={() => {
             if (!canDispatchText()) return false;
             const live = liveMessage(selected.id);
             return (
               !!live &&
+              canForwardMessage(live) &&
               live.text === selected.text &&
               live.sourceId === selected.sourceId
             );

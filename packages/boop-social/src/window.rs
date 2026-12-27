@@ -1071,7 +1071,7 @@ impl SocialWindow {
                     ))
                 }
                 WindowSource::Feed(source) => {
-                    let query = source.query(&read, self.viewer, discovery)?;
+                    let query = source.query(&read, self.viewer, discovery, operation)?;
                     let FeedSlice {
                         rows,
                         previous_cached,
@@ -1133,6 +1133,7 @@ impl SocialWindow {
                         network,
                         next_expiration,
                         graph_inputs,
+                        ..
                     } = query;
                     let plan = Plan {
                         filters: network_filters,
@@ -1288,6 +1289,17 @@ impl SocialWindow {
         command: Option<Command>,
         last_key: u64,
     ) -> Result<FeedSlice, SocialError> {
+        let changed_likes = query.revalidate_cached_rows
+            && state.accepted.is_some()
+            && *state.accepted_filters != query.filters;
+        // Unlike removes just that target, keeping the already paged extent.
+        let visible_limit = if changed_likes {
+            state.seek_older = false;
+            state.accepted = None;
+            state.page.max(state.keys.len())
+        } else {
+            state.page
+        };
         let page = |selection, count| query.page(read, operation, selection, count);
         let reveal = matches!(command, Some(Command::Reveal(_)));
         let mut anchor = state.snapshot.info.anchor.clone();
@@ -1296,8 +1308,8 @@ impl SocialWindow {
         } else {
             None
         };
-        let rows = if reveal || state.accepted.is_none() && state.keys.is_empty() {
-            let rows = page(PageSelection::Before(None), state.page)?;
+        let rows = if reveal || changed_likes || state.accepted.is_none() && state.keys.is_empty() {
+            let rows = page(PageSelection::Before(None), visible_limit)?;
             let target = pending_page.as_ref().and_then(|page| page.newest.as_ref());
             let mut rows = if let Some((key, event)) = target
                 && !rows.iter().any(|(candidate, _)| *candidate == *key)
@@ -1308,7 +1320,7 @@ impl SocialWindow {
             } else {
                 rows
             };
-            rows.truncate(state.page);
+            rows.truncate(visible_limit);
             if reveal {
                 state.seek_older = false;
                 state.navigation_target = target
@@ -1332,8 +1344,25 @@ impl SocialWindow {
                             .iter()
                             .any(|filter| filter.match_event(&event, MatchEventOptions::default())))
                 {
+                    if query.revalidate_cached_rows {
+                        if event.is_expired() {
+                            continue;
+                        }
+                        if let Some(address) = event.coordinate()
+                            && read
+                                .latest(&address)?
+                                .is_none_or(|head| head.id != event.id)
+                        {
+                            continue;
+                        }
+                    }
                     rows.push((*key, event));
                 }
+            }
+            if query.revalidate_cached_rows && !rows.is_empty() {
+                let withdrawn =
+                    read.withdrawals(&rows.iter().map(|(_, event)| event).collect::<Vec<_>>())?;
+                rows.retain(|(_, event)| !withdrawn.contains(&event.id));
             }
             if matches!(command, Some(Command::Previous)) {
                 state.seek_older = false;
@@ -1837,7 +1866,9 @@ impl SocialWindow {
                 {
                     state.history_complete = history_complete;
                     state.sync = sync;
-                    if state.seek_older && sync != WindowSync::Suspended {
+                    let refresh_feed_source =
+                        matches!(&self.source, WindowSource::Feed(Source::Liked));
+                    if (state.seek_older || refresh_feed_source) && sync != WindowSync::Suspended {
                         if self.project(&mut state, store, &operation, None).is_err() {
                             store.notify_views();
                             return Ok(());

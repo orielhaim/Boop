@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { messageContent } from "./message-content";
 import { projectContact } from "./contact-share";
+import { locationKind } from "../messaging/special-messages/kinds";
 
 const decimal = z.string().regex(/^\d{1,20}$/);
 const deletionSource = z.enum(["author", "admin", "unknown"]);
@@ -55,6 +56,8 @@ export const acceptedAttachment = accepted.transform((item) => {
       .slice(0, 64),
     round: kind === "round" && item.type.startsWith("video/"),
     voice: kind === "voice" && item.type.startsWith("audio/"),
+    ...(kind === "spoiler" &&
+      item.type.toLowerCase().startsWith("image/") && { spoiler: true }),
   };
 });
 export const attachments = z.array(z.union([acceptedAttachment, rejected]));
@@ -133,6 +136,19 @@ export const message = z
   .transform(projectContact);
 
 type Message = z.infer<typeof message>;
+export function canForwardMessage(row: Message) {
+  return (
+    !row.poll &&
+    !row.deleted &&
+    !row.system &&
+    !row.invalidationStatus &&
+    (row.expiresAt == null || row.expiresAt * 1000 > Date.now()) &&
+    (row.eventKind === 9 ||
+      row.eventKind === 1111 ||
+      row.eventKind === locationKind)
+  );
+}
+
 export function acceptedAttachments(row: Message) {
   return row.attachments.filter((item) => item.outcome === "accepted");
 }

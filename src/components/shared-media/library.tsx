@@ -1206,6 +1206,7 @@ export function SharedMediaLibrary({
         >
           {forwarding && (
             <ForwardMessage
+              inline
               group={forwarding.row.group}
               row={forwarding.message}
               onlyAttachment={forwarding.row.item.index}

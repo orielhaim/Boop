@@ -38,7 +38,7 @@ const attachment = z.object({
     thumbhash: z.string().optional(),
     duration: z.string().optional(),
     waveform: z.string().optional(),
-    presentation: z.enum(["voice", "round"]).optional(),
+    presentation: z.enum(["voice", "round", "spoiler"]).optional(),
   }),
   size: z.number().int().positive(),
   key: z.string().regex(/^[0-9a-f]{64}$/),

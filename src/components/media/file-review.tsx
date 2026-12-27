@@ -1,5 +1,12 @@
 import { useIsFocused } from "expo-router";
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Pressable } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -15,6 +22,7 @@ import type {
   AttachmentPresentation,
   AttachmentTarget,
 } from "@/core/marmot/attachment-presentation";
+import { openLocalAttachment } from "@/core/media/open-local-attachment";
 import type { FileRegistration, PreviewGate } from "@/core/media/file-registry";
 import type { FileReader } from "@/core/plugins/assessments";
 import type { FileSubject, Assessment } from "@/core/plugins/contracts";
@@ -58,6 +66,37 @@ export function useFileApproval(): PreviewGate {
         prompt(file.name, reports, true),
       ),
     [files, prompt],
+  );
+}
+
+/** A deliberate open owns a fresh verified lease. A passive tile check may
+ * still be pending or have stopped when the list's visibility changed. */
+export function useOpenDocument(presentation: AttachmentPresentation) {
+  const approve = useFileApproval();
+  const focused = useIsFocused();
+  const pending = useRef<AbortController>(undefined);
+  useEffect(() => () => pending.current?.abort(), [focused, presentation]);
+  return useCallback(
+    async (target: AttachmentTarget) => {
+      if (!focused || pending.current || !presentation.authorize(target))
+        return;
+      const controller = new AbortController();
+      pending.current = controller;
+      try {
+        await presentation.useLocalFile(target, async (lease, revoked) => {
+          const signal = AbortSignal.any([controller.signal, revoked]);
+          if (
+            (await approve(lease, signal)) &&
+            !signal.aborted &&
+            presentation.authorize(target)
+          )
+            await openLocalAttachment(lease, false, signal);
+        });
+      } finally {
+        if (pending.current === controller) pending.current = undefined;
+      }
+    },
+    [approve, focused, presentation],
   );
 }
 

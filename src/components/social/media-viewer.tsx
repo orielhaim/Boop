@@ -41,7 +41,9 @@ type ViewerProps = {
   session: SocialSessionHandle;
   authorLabel: string;
   initialIndex: number;
+  onSelect(index: number): void;
   media: ReadonlyMap<number, GalleryMedia>;
+  revealed: ReadonlySet<number>;
   renderSlide: (
     attachment: SocialAttachment,
     index: number,
@@ -72,7 +74,9 @@ function ViewerContent({
   session,
   authorLabel,
   initialIndex,
+  onSelect,
   media,
+  revealed,
   renderSlide,
   openThread,
   openProfile,
@@ -93,7 +97,10 @@ function ViewerContent({
   const [footerHeight, setFooterHeight] = useState(0);
   const [showChrome, setShowChrome] = useState(true);
   const attachment = attachments[selected];
-  const current = media.get(selected);
+  const current =
+    !attachment?.spoiler || revealed.has(selected)
+      ? media.get(selected)
+      : undefined;
   const isImage =
     current?.kind === "ready" && current.mime.startsWith("image/");
   const tiles = attachments.map((item, index) => ({ item, index }));
@@ -148,7 +155,11 @@ function ViewerContent({
             initialIndex={page(selected)}
             selectedIndex={page(selected)}
             reduceMotion={reduceMotion}
-            onSelect={(index) => setSelected(page(index))}
+            onSelect={(index) => {
+              const next = page(index);
+              setSelected(next);
+              onSelect(next);
+            }}
             keyExtractor={({ item, index }) => `${item.url}:${index}`}
             renderItem={({ item, index }) => {
               const source = media.get(index);
@@ -174,7 +185,11 @@ function ViewerContent({
                           ? "media.hideControls"
                           : "media.showControls",
                       )}
-                      disabled={selected !== index}
+                      accessible={!item.spoiler || revealed.has(index)}
+                      disabled={
+                        selected !== index ||
+                        (!!item.spoiler && !revealed.has(index))
+                      }
                       onPress={() => setShowChrome((visible) => !visible)}
                       style={styles.slide}
                     >
@@ -222,7 +237,8 @@ function ViewerContent({
             label={t("post.moreActions")}
             actions={[
               { id: "copy", title: t("media.copyPostLink"), icon: "copy" },
-              ...(attachment?.alt
+              ...(attachment?.alt &&
+              (!attachment.spoiler || current?.kind === "ready")
                 ? [
                     {
                       id: "alt",
@@ -281,12 +297,16 @@ function ViewerContent({
         )}
         {tiles.length > 1 ? (
           <Thumbnails
+            revealed={revealed}
             tiles={tiles}
             media={media}
             selected={selected}
             page={page(selected)}
             reduceMotion={reduceMotion}
-            select={setSelected}
+            select={(index) => {
+              setSelected(index);
+              onSelect(index);
+            }}
           />
         ) : null}
         <View style={styles.post}>
@@ -380,6 +400,7 @@ const thumbSize = 48;
 const thumbGap = 6;
 
 function Thumbnails({
+  revealed,
   tiles,
   media,
   selected,
@@ -388,6 +409,7 @@ function Thumbnails({
   select,
 }: {
   tiles: { item: SocialAttachment; index: number }[];
+  revealed: ReadonlySet<number>;
   media: ReadonlyMap<number, GalleryMedia>;
   selected: number;
   page: number;
@@ -431,7 +453,8 @@ function Thumbnails({
             ]}
             onPress={() => select(index)}
           >
-            {resource?.kind === "ready" &&
+            {(!item.spoiler || revealed.has(index)) &&
+            resource?.kind === "ready" &&
             resource.mime.startsWith("image/") ? (
               <Image
                 source={{ uri: resource.uri }}
@@ -441,6 +464,8 @@ function Thumbnails({
                 contentFit="cover"
                 style={styles.thumbnailImage}
               />
+            ) : item.spoiler ? (
+              <Icon name="eyeOff" size={19} color={colors.onMedia} />
             ) : item.blurhash ? (
               <Image
                 placeholder={{ blurhash: item.blurhash }}

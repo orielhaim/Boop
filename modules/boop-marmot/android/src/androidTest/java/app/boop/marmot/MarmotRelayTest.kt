@@ -169,6 +169,7 @@ class MarmotRelayTest {
             width = null,
             height = null,
             alt = null,
+            spoiler = true,
           )),
         )))
         val request = JSONObject().put("kind", "publish_draft")
@@ -195,6 +196,7 @@ class MarmotRelayTest {
         assertEquals(1, cached.getInt("kind"))
         assertEquals(128, cached.getString("sig").length)
         assertTrue(cached.getString("content").endsWith("https://cdn.example.org/fixture.png"))
+        assertTrue(cached.getJSONArray("tags").toString().contains("spoiler 1"))
         assertTrue(session.recentCachedNotesJson(10u).any { JSONObject(it).getString("id") == publishedId })
         SocialCancellation().use {
           val receipt = JSONObject(session.actionJson(request.toString(), it))
@@ -329,8 +331,17 @@ class MarmotRelayTest {
         assertEquals(file.name, it.getString(0))
       } ?: fail("Handoff file has no display name")
       assertTrue(runCatching { resolver.openFileDescriptor(uri, "w")?.close() }.isFailure)
+      val other = UUID.randomUUID().toString()
+      val sheet = File(directory, "דוח 3.1.27.xlsx").apply { writeText("spreadsheet payload") }
+      assertTrue(AttachmentHandoffProvider.register("owner", generation, other, sheet.path, sheet.name, "application/octet-stream"))
+      val (sheetUri, type) = checkNotNull(AttachmentHandoffProvider.uri(context, "owner", generation, other))
+      assertEquals("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type)
+      assertEquals(type, resolver.getType(sheetUri))
+      assertEquals("spreadsheet payload", resolver.openInputStream(sheetUri)?.bufferedReader()?.use { it.readText() })
       AttachmentHandoffProvider.release(lease)
       assertTrue(runCatching { resolver.openInputStream(uri)?.close() }.isFailure)
+      assertEquals("spreadsheet payload", resolver.openInputStream(sheetUri)?.bufferedReader()?.use { it.readText() })
+      AttachmentHandoffProvider.release(other)
       assertTrue(AttachmentHandoffProvider.register("owner", generation, lease, file.path, file.name, "application/pdf"))
       AttachmentHandoffProvider.retire("owner", generation)
       assertNull(AttachmentHandoffProvider.uri(context, "owner", generation, lease))
@@ -368,6 +379,25 @@ class MarmotRelayTest {
       val reply = alice.kit.sendTextWithClientToken(alice.key, direct, "Shared media reply fixture", "shared-media-reply")
       bob.receives(direct, alice.key, "Shared media reply fixture")
       mediaRoundTrip(alice, bob, direct, blossom, reply.messageIdHex)
+      val photos = listOf("covered", "visible").map { label ->
+        val file = File(alice.directory, "$label.png").apply { writeText("Fixture $label") }
+        MediaFileUploadAttachmentRequestFfi(file.canonicalPath, null, file.length().toULong(), file.name, "image/png", "2x2", null)
+      }
+      val metadata = photos.mapIndexed { index, input ->
+        val display = mediaPresentation(if (index == 0) "spoiler" else "file", input.mediaType)
+        mediaMetadata(index, checkNotNull(input.expectedSize), null, emptyList(), display)
+      }
+      assertEquals("file", mediaPresentation("spoiler", "video/mp4"))
+      val album = MediaFileUploadRequestFfi(photos, "Spoiler album", true, blossom, metadata)
+      MediaFileTransferControlFfi().use { control ->
+        assertNotNull(alice.kit.uploadMediaFilesWithClientToken(alice.key, direct, album, control, "mixed-spoiler").acceptance)
+      }
+      bob.receives(direct, alice.key, "Spoiler album")
+      bob.close()
+      bob.start()
+      val row = bob.kit.timelineMessages(bob.key, latestTimeline(direct, "Spoiler album")).messages.single()
+      val flags = row.media.map { (attachmentDocument(row, it)["metadata"] as List<*>).last() }
+      assertEquals(listOf("spoiler", "file"), flags)
       val large = File(alice.directory, "large-outgoing.bin")
       val stagedLarge = File(alice.directory, "large-outgoing.stage")
       val bytes = 48L * 1024 * 1024 + 17

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   galleryUploads,
+  toggleGallerySpoilers,
   updateGallerySelection,
   type GalleryPick,
   type LibraryPick,
@@ -24,6 +25,47 @@ const photo = {
   uri: "file:///cache/still.jpg",
   mimeType: "image/jpeg",
 };
+
+test("spoilers stay with the selected image across picker changes and copies", () => {
+  const items: GalleryPick[] = [
+    { type: "grant", uri: "content://video", spoiler: true },
+    { ...camera, spoiler: true },
+    { type: "grant", uri: "content://still", spoiler: true },
+    { type: "grant", uri: "content://visible" },
+  ];
+  const selected = updateGallerySelection(items, {
+    granted: ["content://video", "content://still", "content://visible"],
+  });
+  expect(
+    galleryUploads(selected, [video, photo, photo]).map(
+      (file) => file.presentation,
+    ),
+  ).toEqual([undefined, "spoiler", "spoiler", undefined]);
+});
+
+test("bulk and single spoiler changes affect only selected images, and revoked grants forget the choice", () => {
+  const picks: GalleryPick[] = [
+    { type: "grant", uri: "content://still", mediaType: "image" },
+    { type: "grant", uri: "content://movie", mediaType: "video" },
+    camera,
+  ];
+  const hidden = toggleGallerySpoilers(picks);
+  expect(hidden.map((item) => !!item.spoiler)).toEqual([true, false, true]);
+  expect(toggleGallerySpoilers(hidden).map((item) => !!item.spoiler)).toEqual([
+    false,
+    false,
+    false,
+  ]);
+  const other = toggleGallerySpoilers(hidden, camera.uri);
+  expect(
+    galleryUploads(other, [photo, video]).map((file) => file.presentation),
+  ).toEqual(["spoiler", undefined, undefined]);
+  const revoked = updateGallerySelection(other, { granted: [] });
+  const restored = updateGallerySelection(revoked, {
+    granted: ["content://still"],
+  });
+  expect(restored.some((item) => item.spoiler)).toBe(false);
+});
 
 test("gallery and camera selections stay in tap order and revoked images are not sent", () => {
   const first = updateGallerySelection([], {

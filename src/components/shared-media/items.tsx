@@ -4,6 +4,8 @@ import {
   type IMessage,
 } from "@kesha-antonov/react-native-chat";
 import { Image } from "expo-image";
+import { SpoilerPlaceholder } from "@/components/media/image-spoiler";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   useCallback,
   useEffect,
@@ -227,7 +229,9 @@ export function SharedMediaItem({
     state,
     visible,
   );
-  const thumbhash = review.state.preview ? row.item.thumbhash : undefined;
+  const concealed = !!row.item.spoiler;
+  const thumbhash =
+    !concealed && review.state.preview ? row.item.thumbhash : undefined;
   const senderName = usePresentedName(row.sender);
   const locale = resolveLanguage(i18n.resolvedLanguage);
   const localPath =
@@ -250,10 +254,11 @@ export function SharedMediaItem({
     .join(". ");
 
   useEffect(() => {
-    if (visible && image && state.kind === "cached") presentation.prepare(key);
-  }, [image, key, presentation, state.kind, visible]);
+    if (!concealed && visible && image && state.kind === "cached")
+      presentation.prepare(key);
+  }, [concealed, image, key, presentation, state.kind, visible]);
 
-  const thumb = image ? localPath : undefined;
+  const thumb = !concealed && image ? localPath : undefined;
   const posterSource = thumb ? { uri: thumb } : undefined;
   const categoryIcon = mediaIcon(row);
   const duration = row.item.duration && formatDuration(row.item.duration);
@@ -286,6 +291,7 @@ export function SharedMediaItem({
       onPress={
         selection ||
         !visible ||
+        row.category === "file" ||
         (state.kind !== "cached" && state.kind !== "local") ||
         image
           ? onPress
@@ -310,14 +316,19 @@ export function SharedMediaItem({
             placeholder={thumbhash ? { thumbhash } : undefined}
             placeholderContentFit="cover"
           />
-          {!posterSource && !thumbhash && (
-            <View style={styles.filePreview}>
-              <Icon
-                name={review.warning ? "warning" : categoryIcon}
-                size={30}
-                color={review.warning ? colors.danger : colors.accent}
-              />
-            </View>
+          {concealed ? (
+            <SpoilerPlaceholder />
+          ) : (
+            !posterSource &&
+            !thumbhash && (
+              <View style={styles.filePreview}>
+                <Icon
+                  name={review.warning ? "warning" : categoryIcon}
+                  size={30}
+                  color={review.warning ? colors.danger : colors.accent}
+                />
+              </View>
+            )
           )}
           {(categoryIcon === "camera" || gif) && (
             <View style={styles.playBadge}>
@@ -337,7 +348,9 @@ export function SharedMediaItem({
       ) : (
         <>
           <View style={styles.rowPreview}>
-            {image ? (
+            {concealed ? (
+              <SpoilerPlaceholder />
+            ) : image ? (
               <Image
                 source={posterSource}
                 style={StyleSheet.absoluteFill}
@@ -502,6 +515,7 @@ function ViewerPage({
   const { colors } = useTheme();
   const dialog = useDialog();
   const { width, height } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const { key, state, download } = useMediaState(row, presentation, true);
   const review = useAttachmentFile(
     presentation,
@@ -548,7 +562,7 @@ function ViewerPage({
 
   return (
     <View style={{ width, height }}>
-      {canView && row.category === "image" ? (
+      {row.category === "image" && (canView || row.item.spoiler) ? (
         <SharedMediaPhotoPage
           {...page}
           index={index}
@@ -580,7 +594,13 @@ function ViewerPage({
           )}
         </View>
       )}
-      <View pointerEvents="box-none" style={styles.viewerControls}>
+      <View
+        pointerEvents="box-none"
+        style={[
+          styles.viewerControls,
+          { paddingTop: insets.top + 56 + space.xs },
+        ]}
+      >
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${menuLabel}. ${itemContext}`}
@@ -862,7 +882,6 @@ const styles = StyleSheet.create(({ colors, radius }) => ({
   viewerControls: {
     ...StyleSheet.absoluteFillObject,
     alignItems: "flex-end",
-    paddingTop: space.xl,
     paddingEnd: space.md,
     gap: space.sm,
   },

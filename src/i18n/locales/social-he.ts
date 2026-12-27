@@ -59,7 +59,7 @@ export const socialHe = {
     collapseReply: "מזעור התגובה",
     quoteContext: "ציטוט של פוסט ציבורי",
     removePollFormat: "הסרת פורמט הסקר",
-    removeArticleFormat: "הסרת פורמט המאמר",
+    removeArticleFormat: "הסרת כותרת ותקציר",
     byteFraction: "{{count}} / {{limit}}",
     uploadUncertain: "ייתכן שהשרת קיבל את הקובץ. הוא עדיין לא נוסף לפוסט.",
     title: "פוסט חדש",
@@ -75,7 +75,11 @@ export const socialHe = {
     poll: "סקר",
     article: "מאמר",
     placeholder: "מה תרצו לשתף?",
-    articleTitle: "כותרת המאמר",
+    articleTitle: "כותרת",
+    topics: "נושאים (רשות)",
+    invalidTopics:
+      "אפשר להוסיף עד 32 נושאים, מופרדים ברווח או בפסיק. השתמשו באותיות, בספרות ובקו תחתון.",
+    addHeading: "הוספת כותרת ותקציר",
     articleSummary: "תקציר (רשות)",
     articleBody: "כתבו את המאמר…",
     pollQuestion: "שאלו שאלה",
@@ -118,8 +122,16 @@ export const socialHe = {
     attachmentFailed: "לא ניתן להכין את המדיה לפוסט הפומבי.",
     invalidTarget: "לא ניתן לפתוח את הפוסט הזה לתגובה או לציטוט.",
     uploading: "מעלה…",
+    filesSelected: "נבחרו {{count}} קבצים",
+    attachmentLarge: "בחרו קובץ בגודל של עד 256 מ״ב.",
+    unsupportedMedia: "בחרו תמונה או סרטון בפורמט נתמך.",
+    uploadRejected:
+      "שרתי המדיה דחו את ההעלאה. בחרו קובץ אחר או בדקו את ההגדרות.",
+    duplicateMedia: "הקובץ הזה כבר מצורף לפוסט.",
+    addSpoiler: "הסתרת תמונה {{position}} כספוילר",
+    removeSpoiler: "הסרת הספוילר מתמונה {{position}}",
     uploadHost:
-      "הקובץ יועלה אל {{host}} ויהיה זמין לציבור. יש לבחור «הוספה לפוסט הפומבי» כדי להמשיך.",
+      "הקבצים יהיו גלויים לכולם. ההעלאה תתבצע לפי סדר השרתים הבא — {{host}}.",
     uploadNoHost: "יש לבחור ממסר קבצים בהגדרות לפני הוספת מדיה.",
     initializing: "מכינים את Social…",
     alreadySubmitted:
@@ -169,6 +181,7 @@ export const socialHe = {
   },
   title: "חברתי",
   following: "במעקב",
+  likedPosts: "פוסטים שאהבתי",
   discover: "גילוי",
   bookmarks: "סימניות",
   search: "חיפוש",
@@ -251,6 +264,10 @@ export const socialHe = {
     bookmarks: {
       title: "אין עדיין סימניות",
       detail: "כאן יופיעו פוסטים שנשמרו ברשימת הסימניות הציבורית שלך.",
+    },
+    liked: {
+      title: "אין עדיין פוסטים שאהבתי",
+      detail: "כאן יופיעו פוסטים שסימנת להם לייק.",
     },
     privateBookmarks: {
       title: "אין עדיין סימניות פרטיות",

@@ -1,3 +1,4 @@
+import { useTheme as useChatTheme } from "@kesha-antonov/react-native-chat";
 import { setStringAsync } from "expo-clipboard";
 import { router } from "expo-router";
 import {
@@ -40,6 +41,7 @@ type CardProps = {
   message: string;
   publicKey: string;
   rtl: boolean;
+  outgoing: boolean;
   authorizeQueued?: () => boolean;
 };
 
@@ -48,10 +50,14 @@ export const ContactCard = memo(function ContactCard({
   message,
   publicKey,
   rtl,
+  outgoing,
   authorizeQueued,
 }: CardProps) {
   const { t } = useTranslation(namespaces);
   const { colors, reduceMotion } = useTheme();
+  const { colors: chat } = useChatTheme();
+  const foreground = outgoing ? chat.outgoingText : chat.incomingText;
+  const secondary = outgoing ? chat.outgoingMeta : chat.incomingMeta;
   const { width } = useWindowDimensions();
   const { identity, avatars, marmotViewport, features, privacy } = useLocal();
   const add = useContactAddition();
@@ -185,16 +191,20 @@ export const ContactCard = memo(function ContactCard({
           style={styles.name}
           onPress={openProfile}
         >
-          <Ink kind="rowTitle" numberOfLines={1}>
+          <Ink kind="rowTitle" style={{ color: foreground }} numberOfLines={1}>
             {label}
           </Ink>
           {handle && handle !== label && (
-            <Ink kind="caption" muted numberOfLines={1}>
+            <Ink kind="caption" style={{ color: secondary }} numberOfLines={1}>
               @{handle}
             </Ink>
           )}
           {!blocked && (
-            <Ink kind="caption" muted style={styles.address} numberOfLines={1}>
+            <Ink
+              kind="caption"
+              style={[styles.address, { color: secondary }]}
+              numberOfLines={1}
+            >
               {address.slice(0, 10)}…{address.slice(-6)}
             </Ink>
           )}
@@ -210,14 +220,13 @@ export const ContactCard = memo(function ContactCard({
             <Icon
               name={copied ? "check" : "copy"}
               size={17}
-              color={copied ? colors.positive : colors.muted}
+              color={copied ? foreground : secondary}
             />
           </Pressable>
         )}
       </View>
       {reachable && !contact && (
         <CompactAction
-          prominent
           style={styles.add}
           icon="addPerson"
           label={t("contacts:addToContacts")}
@@ -263,10 +272,10 @@ export const ContactCard = memo(function ContactCard({
 const styles = StyleSheet.create(({ colors, radius, space }) => ({
   card: {
     maxWidth: "100%",
-    padding: space.sm,
+    paddingHorizontal: space.sm,
+    paddingTop: space.sm,
+    paddingBottom: space.xs,
     gap: space.sm,
-    backgroundColor: colors.grouped,
-    borderRadius: radius.control,
   },
   identity: { flexDirection: "row", alignItems: "center", gap: space.sm },
   name: { flex: 1, minHeight: 48, justifyContent: "center" },
@@ -291,7 +300,11 @@ const styles = StyleSheet.create(({ colors, radius, space }) => ({
     justifyContent: "center",
   },
   actions: { flexDirection: "row", gap: space.sm },
-  add: { minHeight: 44, alignSelf: "stretch" },
+  add: {
+    minHeight: 44,
+    alignSelf: "stretch",
+    backgroundColor: colors.selected,
+  },
   action: {
     flex: 1,
     minHeight: 44,

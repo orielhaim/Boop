@@ -1,6 +1,9 @@
-import { File } from "expo-file-system";
+import { Directory, File, Paths } from "expo-file-system";
 import { randomUUID } from "expo-crypto";
-import { launchImageLibraryAsync } from "expo-image-picker";
+import {
+  launchImageLibraryAsync,
+  type ImagePickerAsset,
+} from "expo-image-picker";
 import {
   type ComponentRef,
   useCallback,
@@ -9,6 +12,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 import {
@@ -25,7 +29,6 @@ import {
   uploadSocialAttachment,
   type SocialDraft,
   type SocialDraftContent,
-  type SocialPostAttachment,
 } from "@/core/social/mutations";
 import type { SocialTarget } from "@/core/social/native";
 import type { PrivateReplyTarget } from "@/core/social/wire";
@@ -36,129 +39,100 @@ import {
 
 import {
   draftPublicationToken,
-  replyContent,
+  type EditorFields,
+  newFields,
+  contentFields,
+  hasContent,
+  toContent,
+  validTopics,
   isSubmitted,
   postByteLimit,
   pollByteLimit,
   utf8ByteLength,
 } from "@/core/social/compose";
+import {
+  attachmentLimit,
+  pickedMediaType,
+  publicUploadLimit,
+  uploadToSocialServers,
+} from "@/core/social/media";
 import { useDialog } from "@/components/ui/dialog";
 import { SocialBridgeError } from "@/core/social/errors";
 import { useLocal } from "@/services/local-context";
 
-type ComposeMode = "post" | "reply" | "quote" | "poll" | "article";
-
 type PickerAsset = {
   uri: string;
-  mimeType: string | null;
+  mimeType: string;
   fileName: string | null;
-};
-type EditorFields = {
-  mode: ComposeMode;
-  privateTarget?: PrivateReplyTarget;
-  text: string;
-  title: string;
-  summary: string;
-  identifier: string;
-  sensitive: boolean;
-  attachments: SocialPostAttachment[];
-  question: string;
-  choices: string[];
-  multiple: boolean;
+  width: number | null;
+  height: number | null;
+  spoiler?: boolean;
 };
 
-const newFields = (mode: ComposeMode): EditorFields => ({
-  mode,
-  text: "",
-  title: "",
-  summary: "",
-  identifier: mode === "article" ? randomUUID() : "",
-  sensitive: false,
-  attachments: [],
-  question: "",
-  choices: ["", ""],
-  multiple: false,
-});
-
-function toContent(
-  fields: EditorFields,
-  target?: SocialTarget,
-  bound?: PrivateReplyTarget,
-): SocialDraftContent | undefined {
-  const post = {
-    text: fields.text,
-    hashtags: [],
-    mentioned_authors: [],
-    sensitive: fields.sensitive,
-    attachments: fields.attachments,
-  };
-  switch (fields.mode) {
-    case "reply":
-      return replyContent(post, target, fields.privateTarget, bound);
-    case "quote":
-      if (!target) return undefined;
-      return { kind: "quote", post, target };
-    case "poll":
-      return {
-        kind: "poll",
-        poll: {
-          question: fields.question,
-          choices: fields.choices.map((label, index) => ({
-            id: `choice${index + 1}`,
-            label,
-          })),
-          multiple: fields.multiple,
-          ends_at: null,
-        },
-      };
-    case "article":
-      return {
-        kind: "article",
-        article: {
-          identifier: fields.identifier,
-          title: fields.title,
-          summary: fields.summary || null,
-          text: fields.text,
-        },
-      };
-    case "post":
-      return { kind: "post", post };
+function discardPickerFile(uri: string) {
+  try {
+    new File(uri).delete();
+  } catch {
+    /* The picker cache may have been reclaimed. */
   }
 }
 
-function contentFields(content: SocialDraftContent): EditorFields {
-  switch (content.kind) {
-    case "private_reply":
-      return {
-        ...newFields("reply"),
-        text: content.text,
-        privateTarget: content.target,
-      };
-    case "post":
-    case "reply":
-    case "quote":
-      return {
-        ...newFields(content.kind),
-        text: content.post.text,
-        attachments: content.post.attachments,
-        sensitive: content.post.sensitive,
-      };
-    case "poll":
-      return {
-        ...newFields("poll"),
-        question: content.poll.question,
-        choices: content.poll.choices.map(({ label }) => label),
-        multiple: content.poll.multiple,
-      };
-    case "article":
-      return {
-        ...newFields("article"),
-        identifier: content.article.identifier,
-        title: content.article.title,
-        summary: content.article.summary ?? "",
-        text: content.article.text,
-      };
+// The native bridge grants read access only to direct children of the picker
+// cache. Keep that boundary even when a system picker returns a content grant
+// or an Expo cache URL outside its usual subdirectory.
+async function preparePickedFile(
+  asset: ImagePickerAsset,
+): Promise<PickerAsset> {
+  const cache = new Directory(Paths.cache, "ImagePicker");
+  const source = new File(asset.uri);
+  const granted =
+    Platform.OS === "android" && asset.uri.startsWith("content://");
+  const owned = !granted && source.parentDirectory.uri === cache.uri;
+  if (!granted && !owned && source.parentDirectory.uri !== Paths.cache.uri)
+    throw new SocialBridgeError("SocialUnsafeMedia");
+  let file = source;
+  try {
+    const mimeType = pickedMediaType(asset);
+    if (!mimeType) throw new SocialBridgeError("SocialInvalidMedia");
+    if ((asset.fileSize ?? source.size) > publicUploadLimit)
+      throw new SocialBridgeError("SocialMediaTooLarge");
+    if (!owned) {
+      cache.create({ intermediates: true, idempotent: true });
+      file = new File(cache, randomUUID() + source.extension);
+      await source.copy(file);
+    }
+    const dimensions =
+      Number.isSafeInteger(asset.width) &&
+      Number.isSafeInteger(asset.height) &&
+      asset.width > 0 &&
+      asset.height > 0;
+    return {
+      uri: file.uri,
+      mimeType,
+      fileName: asset.fileName ?? null,
+      width: dimensions ? asset.width : null,
+      height: dimensions ? asset.height : null,
+    };
+  } catch (error) {
+    if (owned || file !== source) discardPickerFile(file.uri);
+    throw error;
   }
+}
+
+function attachmentFailure(error: unknown) {
+  if (error instanceof SocialBridgeError) {
+    switch (error.code) {
+      case "SocialMediaTooLarge":
+        return "large";
+      case "SocialInvalidMedia":
+        return "unsupported";
+      case "SocialMediaUploadRejected":
+        return "rejected";
+      case "SocialMediaUploadUncertain":
+        return "uncertain";
+    }
+  }
+  return "failed";
 }
 
 export type SocialComposer = ReturnType<typeof useSocialComposer>;
@@ -197,10 +171,17 @@ export function useSocialComposer({
   }>();
   const [publishing, setPublishing] = useState(false);
   const [publishError, setPublishError] = useState(false);
-  const [pendingAsset, setPendingAsset] = useState<PickerAsset>();
+  const [pendingAssets, setPendingAssets] = useState<PickerAsset[]>([]);
+  const pendingAsset = pendingAssets[0];
+  const [previews, setPreviews] = useState<ReadonlyMap<string, PickerAsset>>(
+    () => new Map(),
+  );
+  const pendingFiles = useRef(new Set<string>());
+  const transfer = useRef<AbortController>(undefined);
+  const picker = useRef<AbortController>(undefined);
   const [uploading, setUploading] = useState(false);
   const [attachmentError, setAttachmentError] = useState<
-    "failed" | "uncertain"
+    "failed" | "uncertain" | "large" | "unsupported" | "rejected" | "duplicate"
   >();
   const [loaded, setLoaded] = useState(!draftParam);
   const [alreadySubmitted, setAlreadySubmitted] = useState(false);
@@ -214,7 +195,10 @@ export function useSocialComposer({
   const persistedContent = useRef<SocialDraftContent | undefined>(undefined);
   const restored = useRef(false);
   const writeQueue = useRef(Promise.resolve());
-  const attachmentServer = mediaSdk.configured("attachment")[0]?.origin;
+  useSyncExternalStore(mediaSdk.subscribe, mediaSdk.revision);
+  const attachmentServers = mediaSdk
+    .configured("attachment")
+    .map((server) => server.origin);
   const active = session && status === "active" ? session : undefined;
   const [original, setOriginal] = useState<{
     fields: EditorFields;
@@ -243,45 +227,26 @@ export function useSocialComposer({
     () => (fields.mode === "reply" ? 0 : utf8ByteLength(fields.text)),
     [fields.mode, fields.text],
   );
-  const postTextTooLong =
-    fields.mode !== "poll" &&
-    fields.mode !== "reply" &&
-    postTextBytes > postByteLimit;
+  const textLimit = fields.poll ? pollByteLimit : postByteLimit;
+  const postTextTooLong = fields.mode !== "reply" && postTextBytes > textLimit;
   const formatLocked =
     requestedMode !== "post" ||
     fields.mode === "reply" ||
     fields.mode === "quote";
-  const canAttach =
-    fields.mode === "post" ||
-    (fields.mode === "reply" && !fields.privateTarget) ||
-    fields.mode === "quote";
-  const canChangeFormat =
-    !formatLocked && !fields.sensitive && fields.attachments.length === 0;
-  const canTogglePoll =
-    canChangeFormat &&
-    ((fields.mode === "post" && postTextBytes <= pollByteLimit) ||
-      (fields.mode === "poll" &&
-        fields.choices.every((choice) => !choice.trim())));
-  const canToggleArticle =
-    canChangeFormat &&
-    (fields.mode === "post" ||
-      (fields.mode === "article" &&
-        !fields.title.trim() &&
-        !fields.summary.trim()));
+  const canAttach = !fields.privateTarget && !bound?.parent_id;
+  const topicsValid = validTopics(fields.topics);
   const canPublish =
     hasWriteRelay &&
-    Boolean(
-      content &&
-      (fields.mode === "poll"
-        ? fields.question.trim() &&
-          fields.choices.length >= 2 &&
-          fields.choices.every((choice) => choice.trim())
-        : fields.mode === "article"
-          ? fields.title.trim() && fields.text.trim()
-          : fields.mode === "quote" ||
-            fields.text.trim() ||
-            fields.attachments.length),
-    );
+    topicsValid &&
+    content &&
+    (fields.mode !== "article" || fields.title.trim()) &&
+    (fields.poll
+      ? fields.text.trim() &&
+        fields.choices.length >= 2 &&
+        fields.choices.every((choice) => choice.trim())
+      : fields.mode === "quote" ||
+        fields.text.trim() ||
+        fields.attachments.length);
   const mainInput = useRef<ComponentRef<typeof TextInput>>(null);
   const titleInput = useRef<ComponentRef<typeof TextInput>>(null);
 
@@ -343,16 +308,57 @@ export function useSocialComposer({
     return () => cancelAnimationFrame(frame);
   }, [focusInput, inputLaidOut]);
 
+  function discardFile(uri: string) {
+    if (!pendingFiles.current.delete(uri)) return;
+    discardPickerFile(uri);
+  }
+  function cancelSelection() {
+    if (transfer.current) return;
+    for (const file of pendingAssets) discardFile(file.uri);
+    setPendingAssets([]);
+    setAttachmentError(undefined);
+  }
+  function removePending(uri: string) {
+    if (transfer.current) return;
+    discardFile(uri);
+    setPendingAssets((current) => current.filter((item) => item.uri !== uri));
+    setAttachmentError(undefined);
+  }
+  function togglePendingSpoiler(uri: string) {
+    if (transfer.current) return;
+    setPendingAssets((current) =>
+      current.map((asset) =>
+        asset.uri === uri && asset.mimeType.startsWith("image/")
+          ? { ...asset, spoiler: !asset.spoiler }
+          : asset,
+      ),
+    );
+  }
+  function removeAttachment(url: string) {
+    if (editorLocked) return;
+    const asset = previews.get(url);
+    if (asset) {
+      discardFile(asset.uri);
+      setPreviews((current) => {
+        const next = new Map(current);
+        next.delete(url);
+        return next;
+      });
+    }
+    setFields((current) => ({
+      ...current,
+      attachments: current.attachments.filter((item) => item.url !== url),
+    }));
+  }
   useEffect(() => {
-    if (!pendingAsset) return;
+    const files = pendingFiles.current;
     return () => {
-      try {
-        new File(pendingAsset.uri).delete();
-      } catch {
-        /* A selected cache file may already be gone. */
-      }
+      picker.current?.abort();
+      transfer.current?.abort();
+      for (const uri of files) discardPickerFile(uri);
+      files.clear();
     };
-  }, [pendingAsset]);
+  }, []);
 
   useEffect(() => {
     if (!active || !draftParam || restored.current) return;
@@ -392,6 +398,8 @@ export function useSocialComposer({
           if (controller.signal.aborted) return;
           latestDraft.current = saved;
           const fields = contentFields(saved.content);
+          if (fields.mode === "article" && !fields.identifier)
+            fields.identifier = randomUUID();
           persistedContent.current = saved.content;
           setOriginal({ fields, content: saved.content });
           setFields(fields);
@@ -517,76 +525,132 @@ export function useSocialComposer({
   }
 
   async function selectMedia() {
-    if (!canAttach || editorLocked) return;
+    const remaining = attachmentLimit - fields.attachments.length;
+    if (
+      !canAttach ||
+      editorLocked ||
+      remaining <= 0 ||
+      picker.current ||
+      pendingAsset ||
+      !active
+    )
+      return;
+    const controller = new AbortController();
+    picker.current = controller;
     Keyboard.dismiss();
     setAttachmentError(undefined);
     try {
-      await saveNow();
+      await saveNow().catch(() => setDraftError(true));
+      if (controller.signal.aborted) return;
       const result = await launchImageLibraryAsync({
         mediaTypes: ["images", "videos"],
-        allowsMultipleSelection: false,
+        allowsMultipleSelection: remaining > 1,
+        selectionLimit: remaining,
+        quality: 1,
         exif: false,
       });
       if (result.canceled) return;
-      const asset = result.assets[0];
-      if (!asset || !asset.uri.startsWith("file://"))
-        throw new Error("Selected media is unavailable");
-      setPendingAsset({
-        uri: asset.uri,
-        mimeType: asset.mimeType ?? null,
-        fileName: asset.fileName ?? null,
-      });
-    } catch {
-      setAttachmentError("failed");
+      const selected: PickerAsset[] = [];
+      for (const asset of result.assets) {
+        if (pendingFiles.current.has(asset.uri)) continue;
+        try {
+          const file = await preparePickedFile(asset);
+          if (controller.signal.aborted || selected.length >= remaining) {
+            discardPickerFile(file.uri);
+            continue;
+          }
+          pendingFiles.current.add(file.uri);
+          selected.push(file);
+        } catch (error) {
+          if (!controller.signal.aborted)
+            setAttachmentError(attachmentFailure(error));
+        }
+      }
+      if (!controller.signal.aborted) setPendingAssets(selected);
+    } catch (error) {
+      if (!controller.signal.aborted)
+        setAttachmentError(attachmentFailure(error));
+    } finally {
+      picker.current = undefined;
     }
   }
 
   async function confirmMedia() {
-    if (!active || !pendingAsset || !canAttach || editorLocked) return;
+    if (
+      !active ||
+      !focused ||
+      !pendingAsset ||
+      !canAttach ||
+      editorLocked ||
+      transfer.current
+    )
+      return;
+    const controller = new AbortController();
+    transfer.current = controller;
     setUploading(true);
     setAttachmentError(undefined);
+    const urls = new Set(fields.attachments.map(({ url }) => url));
     try {
-      if (!attachmentServer)
-        throw new Error("Attachment server is not configured");
-      const mime = pendingAsset.mimeType;
-      if (!mime || (!mime.startsWith("image/") && !mime.startsWith("video/")))
-        throw new Error("Selected media type is unsupported");
-      const uploaded = await uploadSocialAttachment(active, {
-        uri: pendingAsset.uri,
-        mime,
-        server: attachmentServer,
-      });
-      setFields((current) => ({
-        ...current,
-        attachments: [...current.attachments, uploaded],
-      }));
-      setPendingAsset(undefined);
+      for (const asset of pendingAssets) {
+        const uploaded = await uploadToSocialServers(
+          attachmentServers,
+          (origin) =>
+            mediaSdk
+              .configured("attachment")
+              .some((server) => server.origin === origin),
+          controller.signal,
+          (server) =>
+            uploadSocialAttachment(
+              active,
+              { uri: asset.uri, mime: asset.mimeType, server },
+              controller.signal,
+            ),
+        );
+        controller.signal.throwIfAborted();
+        if (urls.has(uploaded.url)) {
+          setAttachmentError("duplicate");
+          discardFile(asset.uri);
+        } else {
+          urls.add(uploaded.url);
+          const attachment = {
+            ...uploaded,
+            width: asset.width,
+            height: asset.height,
+            spoiler: !!asset.spoiler,
+          };
+          if (asset.mimeType.startsWith("image/"))
+            setPreviews((current) => new Map(current).set(uploaded.url, asset));
+          else discardFile(asset.uri);
+          setFields((current) => ({
+            ...current,
+            attachments: [...current.attachments, attachment],
+          }));
+        }
+        setPendingAssets((current) =>
+          current.filter((item) => item.uri !== asset.uri),
+        );
+      }
     } catch (error) {
-      setAttachmentError(
-        error instanceof SocialBridgeError &&
-          error.code === "SocialMediaUploadUncertain"
-          ? "uncertain"
-          : "failed",
-      );
+      if (!controller.signal.aborted)
+        setAttachmentError(attachmentFailure(error));
     } finally {
+      transfer.current = undefined;
       setUploading(false);
     }
   }
 
   function toggleFormat(format: "poll" | "article") {
     if (editorLocked) return;
-    if (format === "poll" && canTogglePoll) {
-      setFields((current) =>
-        current.mode === "poll"
-          ? { ...newFields("post"), text: current.question }
-          : { ...newFields("poll"), question: current.text },
-      );
-    } else if (format === "article" && canToggleArticle) {
-      setFields((current) =>
-        current.mode === "article"
-          ? { ...newFields("post"), text: current.text }
-          : { ...newFields("article"), text: current.text },
-      );
+    if (formatLocked) return;
+    if (format === "poll") {
+      setFields((current) => ({ ...current, poll: !current.poll }));
+    } else {
+      const identifier = fields.identifier || randomUUID();
+      setFields((current) => ({
+        ...current,
+        identifier,
+        mode: current.mode === "article" ? "post" : "article",
+      }));
     }
   }
 
@@ -682,8 +746,8 @@ export function useSocialComposer({
     draftStatus,
     postTextBytes,
     postTextTooLong,
-    canToggleArticle,
-    canTogglePoll,
+    textLimit,
+    topicsValid,
     canAttach,
     formatLocked,
     canPublish: Boolean(
@@ -702,9 +766,14 @@ export function useSocialComposer({
     setText,
     selectMedia,
     pendingAsset,
-    setPendingAsset,
+    pendingAssets,
+    previews,
+    removeAttachment,
+    removePending,
+    togglePendingSpoiler,
+    cancelSelection,
     confirmMedia,
-    attachmentServer,
+    attachmentServers,
     uploading,
     toggleFormat,
     closeComposer,
@@ -720,29 +789,4 @@ export function useSocialComposer({
     receiptCheckFailed,
     loaded,
   };
-}
-function hasContent(content: SocialDraftContent) {
-  switch (content.kind) {
-    case "private_reply":
-      return Boolean(content.text);
-    case "post":
-    case "reply":
-    case "quote":
-      return Boolean(
-        content.post.text ||
-        content.post.attachments.length ||
-        content.post.sensitive,
-      );
-    case "poll":
-      return Boolean(
-        content.poll.question ||
-        content.poll.choices.some(({ label }) => label),
-      );
-    case "article":
-      return Boolean(
-        content.article.title ||
-        content.article.summary ||
-        content.article.text,
-      );
-  }
 }

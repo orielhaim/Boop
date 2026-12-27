@@ -42,7 +42,7 @@ type Entry = {
   };
 };
 const checking: State = { kind: "checking" };
-const isLocal = (state: State) =>
+export const hasRetainedAttachment = (state: State) =>
   state.kind === "cached" ||
   state.kind === "local" ||
   state.kind === "preparing";
@@ -64,6 +64,7 @@ export function createAttachmentPresentation(
   retainedAtDiscovery?: (target: AttachmentTarget) => boolean | undefined,
 ) {
   const entries = new Map<string, Entry>();
+  const inUse = new Map<AbortController, AttachmentTarget>();
   const availabilityListeners = new Set<() => void>();
   let availabilityRevision = 0;
   const allowed = (entry: Entry) =>
@@ -73,8 +74,9 @@ export function createAttachmentPresentation(
     interactive() ? sourceFor(target) : undefined;
 
   function set(entry: Entry, state: State) {
-    const availabilityChanged = isLocal(entry.state) !== isLocal(state);
-    if (!isLocal(state) && entry.access) {
+    const availabilityChanged =
+      hasRetainedAttachment(entry.state) !== hasRetainedAttachment(state);
+    if (!hasRetainedAttachment(state) && entry.access) {
       const access = entry.access;
       entry.access = undefined;
       void access.retire().catch(() => undefined);
@@ -222,7 +224,9 @@ export function createAttachmentPresentation(
       return () => availabilityListeners.delete(notify);
     },
     hasLocalFile(target: AttachmentTarget) {
-      return isLocal(entries.get(attachmentKey(target))?.state ?? checking);
+      return hasRetainedAttachment(
+        entries.get(attachmentKey(target))?.state ?? checking,
+      );
     },
     authorize,
     sourceFor,
@@ -263,7 +267,11 @@ export function createAttachmentPresentation(
     },
     download(key: string, openAfterDownload = true) {
       const entry = entries.get(key);
-      if (!entry || isLocal(entry.state) || entry.state.kind === "downloading")
+      if (
+        !entry ||
+        hasRetainedAttachment(entry.state) ||
+        entry.state.kind === "downloading"
+      )
         return;
       const source = authorize(entry.target);
       if (!source) return;
@@ -282,31 +290,37 @@ export function createAttachmentPresentation(
     },
     async useLocalFile(
       target: AttachmentTarget,
-      consume: (lease: Lease) => Promise<void>,
+      consume: (lease: Lease, signal: AbortSignal) => Promise<void>,
     ) {
       const source = authorize(target);
       if (!source) return;
-      let removed = false;
+      const access = new AbortController();
       const done = Promise.withResolvers<void>();
       const unpin = downloads.holdForPlayback(source, () => {
-        removed = true;
+        access.abort();
         return done.promise;
       });
       if (!unpin) throw new Error("MediaUnavailable");
+      inUse.set(access, target);
       try {
         const lease = await native.openAttachment(...target);
         if (!lease) throw new Error("MediaUnavailable");
         try {
-          if (!removed && authorize(target)) await consume(lease);
+          if (!access.signal.aborted && authorize(target))
+            await consume(lease, access.signal);
         } finally {
           await native.releaseAttachment(lease.lease);
         }
       } finally {
+        inUse.delete(access);
         unpin();
         done.resolve();
       }
     },
     reconcile() {
+      for (const [access, target] of inUse) {
+        if (!sourceFor(target)) access.abort();
+      }
       for (const [key, entry] of entries) {
         if (!allowed(entry)) {
           entry.job = undefined;
@@ -319,6 +333,7 @@ export function createAttachmentPresentation(
       }
     },
     stop() {
+      for (const access of inUse.keys()) access.abort();
       for (const entry of entries.values()) dispose(entry);
       entries.clear();
     },
