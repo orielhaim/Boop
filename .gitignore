@@ -42,7 +42,9 @@ example
 # generated native folders
 /ios
 /android
-/android-preserved-release-*/
+# Preserved copies of generated native projects
+/android-preserved-*/
+/ios-preserved-*/
 /target/
 /modules/*/android/.gradle/
 /extensions/*/android/.gradle/
