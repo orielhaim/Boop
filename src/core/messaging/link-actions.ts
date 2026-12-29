@@ -5,6 +5,7 @@ import type { LinkSubject } from "@/core/plugins/contracts";
 // The originating surface owns navigation. An inert destination has no opener.
 // "reviewed" means the user selected Open explicitly, never that a URL is safe.
 export type LinkTarget = LinkSubject & {
+  confirmation?: { displayHost?: { ascii: string; unicode: string } | null };
   open?(reviewed: boolean): void;
   allowed?(): boolean;
 };
@@ -24,7 +25,12 @@ export async function activateLink(
   const allowed = () =>
     !signal.aborted && context.allowed() && (target.allowed?.() ?? true);
   if (!allowed()) return;
-  if (gesture === "press" && open && context.mode === "long-press") {
+  if (
+    gesture === "press" &&
+    open &&
+    !target.confirmation &&
+    context.mode === "long-press"
+  ) {
     open(false);
     return;
   }

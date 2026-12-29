@@ -86,6 +86,33 @@ fn validate_event_payload(event: &Event) -> Result<PublicEventClass, SocialError
     Ok(class)
 }
 
+/// Use the same size envelope, secret and tag checks as public posts.
+/// Only fields that MDK can merge under the account writer lock cross FFI.
+pub(crate) fn validate_identity_document(
+    account: nostr::prelude::PublicKey,
+    kind: Kind,
+    tags: Vec<Tag>,
+    content: String,
+) -> Result<(Vec<Vec<String>>, String), SocialError> {
+    let mut envelope = UnsignedEvent::new(
+        account,
+        crate::time::to_nostr(crate::time::now()),
+        kind,
+        tags,
+        content,
+    );
+    envelope.ensure_id();
+    validate_unsigned(&envelope)?;
+    Ok((
+        envelope
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice().to_vec())
+            .collect(),
+        envelope.content,
+    ))
+}
+
 pub(crate) fn validate_unsigned(event: &UnsignedEvent) -> Result<(), SocialError> {
     validate_payload(event.kind, event.created_at, &event.tags, &event.content)?;
     if event.tags.iter().any(|tag| tag.kind() == "expiration")

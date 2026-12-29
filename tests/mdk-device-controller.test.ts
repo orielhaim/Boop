@@ -76,11 +76,22 @@ function fixture() {
     linkedDevices: async () => [],
     accountIsUnlinked: async () => false,
     deviceLinkSnapshot: async () => pairing,
+    deviceLinkActivity: async () => [],
+    deviceSecurityStatus: async () => ({
+      deviceGroup: null,
+      accountPqKeyHashHex: null,
+      keyPackageSlots: [],
+    }),
+    peerPqKeyAlerts: async () => [],
+    confirmPeerPqKey: async () => {},
+    dismissPeerPqKeyAlert: async () => {},
     startDeviceLink: async () => pairing,
     cancelDeviceLink: async () => pairing,
     confirmDeviceLinkMatch: async () => pairing,
+    reportDeviceLinkMismatch: async () => pairing,
     linkDevice: async () => pairing,
     declineDeviceLink: async () => pairing,
+    reportDeviceLinkPromptMismatch: async () => pairing,
     renameLinkedDevice: async () => {},
     updateLinkedDeviceSettings: async () => {},
     removeLinkedDevice: async () => {},
@@ -141,6 +152,105 @@ function fixture() {
 }
 
 describe("MDK device controller", () => {
+  test("peer key decisions recheck the exact currently observed hash", async () => {
+    const { controller, source, observers } = fixture();
+    const peer = "b".repeat(64);
+    const observed = "c".repeat(64);
+    const accepted: string[] = [];
+    source.peerPqKeyAlerts = async () => [
+      {
+        accountIdHex: peer,
+        observedPqKeyHashHex: observed,
+        pinnedPqKeyHashHex: "d".repeat(64),
+        groupIdHex: null,
+        leafIndex: null,
+        source: "keyPackage",
+        firstSeenAt: 1,
+      },
+    ];
+    source.confirmPeerPqKey = async (_account, _peer, hash) => {
+      accepted.push(hash);
+    };
+    controller.start();
+    try {
+      observers[0]?.ready.resolve();
+      await drain();
+      await expect(
+        controller.decidePeerKey(peer, "e".repeat(64), true),
+      ).rejects.toThrow("PeerPqKeyAlertChanged");
+      expect(accepted).toEqual([]);
+      await controller.decidePeerKey(peer, observed, true);
+      expect(accepted).toEqual([observed]);
+    } finally {
+      controller.stop();
+    }
+  });
+
+  test("a missing peer key cannot be accepted as a trusted key", async () => {
+    const { controller, source, observers } = fixture();
+    const peer = "f".repeat(64);
+    source.peerPqKeyAlerts = async () => [
+      {
+        accountIdHex: peer,
+        observedPqKeyHashHex: null,
+        pinnedPqKeyHashHex: "e".repeat(64),
+        groupIdHex: null,
+        leafIndex: null,
+        source: "keyPackage",
+        firstSeenAt: 1,
+      },
+    ];
+    let dismissals = 0;
+    source.dismissPeerPqKeyAlert = async () => {
+      dismissals++;
+    };
+    controller.start();
+    try {
+      observers[0]?.ready.resolve();
+      await drain();
+      await expect(controller.decidePeerKey(peer, null, true)).rejects.toThrow(
+        "PeerPqKeyMissing",
+      );
+      expect(dismissals).toBe(0);
+      await controller.decidePeerKey(peer, null, false);
+      expect(dismissals).toBe(1);
+    } finally {
+      controller.stop();
+    }
+  });
+
+  test("refreshes link activity and peer key alerts from their account events", async () => {
+    const { controller, source, observers } = fixture();
+    let activityReads = 0;
+    let alertReads = 0;
+    source.deviceLinkActivity = async () => {
+      activityReads++;
+      return [];
+    };
+    source.peerPqKeyAlerts = async () => {
+      alertReads++;
+      return [];
+    };
+    controller.start();
+    try {
+      observers[0]?.ready.resolve();
+      await drain();
+      expect(activityReads).toBe(0);
+      expect(alertReads).toBe(1);
+      const close = controller.observeDetails();
+      await drain();
+      expect(activityReads).toBe(1);
+      observers[0]?.receive("deviceLinkActivityChanged");
+      observers[0]?.receive("peerPqKeyAlertsChanged");
+      await drain();
+      expect(activityReads).toBe(2);
+      expect(alertReads).toBe(2);
+      close();
+    } finally {
+      controller.stop();
+    }
+  });
+
   test("chat notices share recovery reads with Devices and refresh after stale dismissal", async () => {
     const { controller, source, observers } = fixture();
     const firstId = "ab".repeat(24);
@@ -204,6 +314,7 @@ describe("MDK device controller", () => {
       await drain();
       expect(Object.keys(controller.getState().projections).sort()).toEqual([
         "pairing",
+        "peerKeyAlerts",
         "signIns",
         "startedFresh",
         "warnings",
@@ -213,10 +324,10 @@ describe("MDK device controller", () => {
       expect(controller.getState().projections.history).toBeUndefined();
       roster.resolve([]);
       await drain();
-      expect(Object.keys(controller.getState().projections)).toHaveLength(5);
+      expect(Object.keys(controller.getState().projections)).toHaveLength(6);
       const close = controller.observeDetails();
       await drain();
-      expect(Object.keys(controller.getState().projections)).toHaveLength(10);
+      expect(Object.keys(controller.getState().projections)).toHaveLength(13);
       close();
     } finally {
       controller.stop();
@@ -384,6 +495,7 @@ describe("MDK device controller", () => {
       signedIn: true,
       state: { kind: "linkedElsewhere" },
       previouslyLinkedHere: false,
+      otherPqKey: false,
       linkedBySlotIdHex: null,
     });
     source.unrecognizedSignIns = async () => [signIn];

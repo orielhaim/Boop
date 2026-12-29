@@ -7,7 +7,9 @@
 3. Bind the host callbacks to the returned session generation before enabling the session. Set `SessionPolicy` from the app's enabled, foreground, and unlocked state, then call `configure_relays` with public relay roles.
 4. Revoke access when the host policy changes. Serialize activation, retirement, and deletion with the host's account transitions. Use `retire` to end a generation, `remove_account` for an explicit wipe, and `shutdown` to close the engine. Shutdown drains work and releases the root lock even if its caller stops waiting.
 
-The host authorizes each callback against the active account and generation. Keep the Nostr secret key in the host. Return the Schnorr signature for the exact event in `SignEventRequest`. The SDK verifies it before use. If the host owns an identity record, supply its authoritative state and handle its mutations through `HostSigner`. Keep one writer for each identity record. Keep Social mutes separate from messaging blocks.
+The host authorizes each callback against the active account and generation. Keep the Nostr secret key in the host. Return the Schnorr signature for the exact event in `SignEventRequest`. The SDK verifies it before use. The host owns profile, follow, NIP-65 and mute list changes. Implement both identity callbacks on `HostSigner`. Return the verified signed head in `HostIdentityState.Document` or the public and decrypted private entries in `HostIdentityState.Mutes`. An empty document is valid only after a complete read. Return an error if the head cannot be established.
+
+Social validates a change and preserves unrelated tags and content. The version 2 mutation carries the expected base and the reviewed edit. Boop delegates concurrency checks, timestamp allocation, signing, relay publication and recovery to MarmotKit. A changed base requires a new read. A generic signature request cannot publish these records. Other Social lists, including bookmarks, still use Social's own outbox. Social muting and messaging blocks have separate effects even when the entries travel in the same kind 10000 event.
 
 ## Observe and synchronize
 

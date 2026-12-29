@@ -1,4 +1,8 @@
 import type {
+  AttachmentVerification,
+  RetainedAttachment,
+} from "../marmot/attachment-verification";
+import type {
   BlossomDownload,
   DownloadSource,
   MarmotDownload,
@@ -6,12 +10,19 @@ import type {
 } from "./types";
 
 export type TransferProgress = {
+  asset?: RetainedAttachment;
   state: string;
   received: number;
   total?: number;
 };
 export type DownloadControl = "pause" | "cancel" | "remove";
-export type DownloadFile = { path: string; type: string; name: string };
+export type DownloadFile = {
+  path: string;
+  type: string;
+  name: string;
+  verification?: AttachmentVerification;
+  lease?: string;
+};
 export type ProgressiveRead = {
   uri: string;
   size: number;

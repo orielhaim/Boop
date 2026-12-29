@@ -7,7 +7,7 @@ Boop Social is an open-source, offline-first Rust SDK for building apps on publi
 - Find people and posts through the social graph and search. Manage lists, bookmarks, moderation, and notifications.
 - Attach and download public media with Blossom support.
 
-The SDK reads from the local cache while offline and synchronizes with relays as needed. The host app controls identity and signing and keeps custody of its keys. The SDK owns event validation, routing, and storage. Relay coverage and publication results are reported explicitly.
+The SDK reads from the local cache while offline and synchronizes with relays as needed. The host app controls identity and signing and keeps custody of its keys. Implement the host identity callbacks for profiles, follows, relay lists and mutes. The SDK owns Social event validation, feed routing and storage. Relay coverage and publication results are reported explicitly.
 
 See the [developer guide](docs.md) for integration and builds.
 

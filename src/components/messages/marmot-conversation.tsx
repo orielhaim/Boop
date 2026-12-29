@@ -1,4 +1,4 @@
-import { HistoryNotice } from "./history-notice";
+import { HistoryNotice, SuccessorNotice } from "./history-notice";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import {
   acceptedAttachments,
@@ -161,6 +161,7 @@ import { useOpenLater } from "./use-open-later";
 import { MarmotLink } from "./marmot-link";
 import { PluginEmbeds } from "@/components/plugins/embeds";
 import { useLinkMenu } from "@/components/ui/link-menu";
+import { useFileApproval } from "@/components/media/file-review";
 import {
   ConversationSearch,
   ForwardMessage,
@@ -422,6 +423,7 @@ function MarmotConversationContent({
   messageTarget,
 }: MarmotConversationScreenProps) {
   const { t } = useTranslation(namespaces);
+  const approveHandoff = useFileApproval();
   const callsEnabled = useFeatureEnabled("calls");
   const dialog = useDialog();
   const { linkProps } = useLinkMenu(id);
@@ -1144,7 +1146,12 @@ function MarmotConversationContent({
     });
     return () => cancelAnimationFrame(task);
   }, [focused, foreground, jump, lock, locked, messages, navigation]);
-  const canSend = Boolean(snapshot?.canSend && !blocked && !snapshot.invited);
+  const canSend = Boolean(
+    snapshot?.canSend &&
+    snapshot.lifecycle !== "reinitialized" &&
+    !blocked &&
+    !snapshot.invited,
+  );
   const canQueueText = Boolean(
     snapshot && !blocked && canQueueConversationText(snapshot),
   );
@@ -1386,6 +1393,7 @@ function MarmotConversationContent({
     const state = conversations.get(id, target)?.window?.getState();
     return Boolean(
       state?.status === "ready" &&
+      state.snapshot.lifecycle !== "reinitialized" &&
       features.getSnapshot().enabled.chats &&
       isCurrent() &&
       marmotSession.revision() === accountRevision &&
@@ -2307,6 +2315,12 @@ function MarmotConversationContent({
       {!snapshot.invited && (
         <>
           {!searching && !blocked && !locked && <HistoryNotice group={id} />}
+          {!searching &&
+            !blocked &&
+            !locked &&
+            snapshot.lifecycle === "reinitialized" && (
+              <SuccessorNotice group={id} />
+            )}
           {!searching && !blocked && !locked && pin && (
             <GlassSurface
               preset="control"
@@ -2675,6 +2689,7 @@ function MarmotConversationContent({
                   ) : null;
                 const socialReference =
                   row?.sourceId &&
+                  row.content &&
                   /nostr:/iu.test(row.text) &&
                   !currentMessage.isViewOnce &&
                   !row.deleted &&
@@ -2691,7 +2706,7 @@ function MarmotConversationContent({
                   visible.has(row.id) ? (
                     <SocialReferencePreview
                       key={`${row.id}:${row.sourceId}:social-reference`}
-                      text={row.text}
+                      content={row.content}
                     />
                   ) : null;
                 return (
@@ -3094,8 +3109,8 @@ function MarmotConversationContent({
                             void exportMarmotAttachment(
                               presentation,
                               source.target,
-                              item,
                               action,
+                              approveHandoff,
                             ).catch(() =>
                               dialog.show({
                                 title: t("messages:mediaOpenFailed"),

@@ -18,7 +18,7 @@ export function pluginMessageText(raw: string, content?: Content | null) {
         node.kind === "text"
           ? node.text
           : node.kind === "link"
-            ? (node.pluginDestination ?? node.destination)
+            ? node.pluginDestination
             : undefined;
       if (text) {
         size += text.length + 1;

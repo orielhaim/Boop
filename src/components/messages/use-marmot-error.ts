@@ -11,6 +11,7 @@ export function useMarmotError() {
       return t("security:blockedUnavailable");
     if (code === "GroupCommitPending")
       return t("messages:marmot.pendingCommit");
+    if (code === "PeerPqKeyUnconfirmed") return t("devices:peerKeyUnconfirmed");
     if (code === "ObsoleteKeyPackage")
       return t("messages:marmot.invites.obsolete_key_package");
     if (code === "IncompatibleKeyPackage")

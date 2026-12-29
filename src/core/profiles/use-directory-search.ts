@@ -1,5 +1,6 @@
 import { randomUUID } from "expo-crypto";
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { parsePublicKey } from "../identity/keys";
 import { marmotDirectory } from "../marmot/native";
 import { nip05Address } from "../nostr/nip05";
 import { useLocal } from "@/services/local-context";
@@ -70,10 +71,7 @@ export function useDirectorySearch(input: string, enabled: boolean) {
       () => {
         void (async () => {
           if (isReference) {
-            const key = await marmotDirectory.normalize(
-              identity.publicKey,
-              term,
-            );
+            const key = parsePublicKey(term);
             if (!signal.aborted && key && !privacy.isBlocked(key)) {
               setResult({ query: term, exactKey: key });
               return;

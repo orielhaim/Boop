@@ -37,7 +37,7 @@ export async function cargoBuildInputs(
   const hash = createHash("sha256");
   const environment = Object.entries(env)
     .filter(([name]) =>
-      /^(?:CARGO_(?:BUILD_(?!JOBS$)|PROFILE|TARGET_(?!DIR$)|ENCODED_RUSTFLAGS$)|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN$|RUSTC(?:_|$)|CC(?:_|$)|CXX(?:_|$)|CFLAGS(?:_|$)|CXXFLAGS(?:_|$)|AR(?:_|$)|RANLIB(?:_|$)|PKG_CONFIG(?:_|$)|MAKEFLAGS$|OPENSSL_|SODIUM_|BOOP_MSYS2_BIN$|PATH$|SDKROOT$|IPHONEOS_DEPLOYMENT_TARGET$|ODIN$)/i.test(
+      /^(?:CARGO_(?:BUILD_(?!JOBS$)|PROFILE|TARGET_(?!DIR$)|ENCODED_RUSTFLAGS$)|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN$|RUSTC(?:_|$)|CC(?:_|$)|CXX(?:_|$)|CFLAGS(?:_|$)|CXXFLAGS(?:_|$)|AR(?:_|$)|RANLIB(?:_|$)|PKG_CONFIG(?:_|$)|MAKEFLAGS$|OPENSSL_|SODIUM_|BOOP_MSYS2_BIN$|PATH$|SDKROOT$|IPHONEOS_DEPLOYMENT_TARGET$)/i.test(
         name,
       ),
     )

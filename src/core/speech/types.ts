@@ -82,8 +82,10 @@ export type SpeechJob = z.infer<typeof jobSchema>;
 
 const speechFormat = "expo-speech@0.4.0/required/1";
 export const speechKeySlot = (account: string) => `boop.speech.v1.${account}`;
-export const attachmentId = ({ target, hash }: SpeechSource) =>
-  JSON.stringify([...target, hash]);
+export const attachmentId = (
+  { target: [group, ...target], hash }: SpeechSource,
+  stable?: (group: string) => string,
+) => JSON.stringify([stable?.(group) ?? group, ...target, hash]);
 
 export function jobId(
   account: string,

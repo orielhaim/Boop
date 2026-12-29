@@ -40,7 +40,7 @@ internal fun attachmentDocument(row: TimelineMessageRecordFfi, media: MediaAttac
         "outcome" to "rejected", "index" to media.attachmentIndex.toDouble(), "reason" to "unsupported_format",
       ) else mapOf(
         "outcome" to "accepted", "index" to media.attachmentIndex.toDouble(),
-        "name" to reference.fileName, "type" to reference.mediaType,
+        "name" to reference.displayName, "type" to reference.mediaType,
         "thumbhash" to reference.thumbhash, "dimensions" to reference.dim,
         "plaintextHash" to reference.plaintextSha256,
         "metadata" to metadata?.takeIf { it.all { value -> value.length <= 192 } },
@@ -175,6 +175,9 @@ internal suspend fun groupDocument(kit: Marmot, account: String, group: String):
     "unrecoverable" to details.mlsState.unrecoverable,
     "convergenceParked" to details.mlsState.convergenceParked,
     "disbanding" to details.mlsState.disbanding,
+    "encryptionStatus" to details.mlsState.encryptionStatus.name.lowercase(),
+    "reinitialized" to details.group.reinitialized,
+    "successorStatus" to details.group.successorStatus?.name?.lowercase(),
     "epoch" to details.mlsState.epoch.toString(),
     "membership" to details.group.selfMembership.name.lowercase(),
     "pendingInvitation" to details.group.pendingConfirmation,
@@ -182,6 +185,7 @@ internal suspend fun groupDocument(kit: Marmot, account: String, group: String):
     "pendingLeave" to policy.leaveRequestPending, "leaveBlocked" to policy.leaveBlocked,
     "createdAt" to chat?.conversationCreatedAt?.toDouble(),
     "muted" to notifications.muted, "mutedUntilMs" to notifications.mutedUntilMs?.toDouble(),
+    "notificationMode" to notifications.mode.name.lowercase(),
     "archived" to details.group.archived, "canEdit" to policy.isSelfAdmin,
     "lifecycle" to policy.lifecycleState.name.lowercase(),
     "canStepDown" to (policy.isSelfAdmin && !policy.isLastAdmin),
@@ -391,6 +395,7 @@ private fun project(snapshot: ConversationWindowSnapshotFfi): Document = mapOf(
           "expiresAt" to it.retentionExpiresAt?.toDouble(), "mentions" to message.references.replyMentions)
       },
       "mentions" to message.references.mentions,
+      "mentionsViewer" to message.references.mentionsViewer,
       "retentionSeconds" to row.retentionSeconds?.toString(),
       "reactions" to message.references.reactions.items.map {
         mapOf("emoji" to it.emoji, "count" to it.count.toDouble(), "users" to it.reactors, "own" to it.viewerReacted)

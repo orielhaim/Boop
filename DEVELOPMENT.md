@@ -26,19 +26,21 @@ For call signaling, run `bun scripts/test-call-relay.ts` with OpenSSL on PATH. F
 
 ### MarmotKit source and upgrades
 
-The [MDK integration guide](modules/boop-marmot/MDK.md) records the pinned source, ownership of durable sends, account permissions, backup handling, each remaining patch area and its regeneration procedure. The account store is forward-only. Rebuild the native client and generated bindings together whenever the pin changes.
+The [MDK integration guide](modules/boop-marmot/MDK.md) records the pinned source, ownership of durable sends, account permissions, backup handling, each remaining patch area and its regeneration procedure. The 0.25 account store is forward-only. Upgrade every process that opens the store together. Rebuild the native client and generated bindings whenever the pin changes. Keep an unopened backup of any test account needed for a comparison. Use disposable copies for migration tests and never point an older binary at the upgraded account.
 
 ### Android relay and media fixtures
 
-Start two instances of `bun scripts/marmot-test-relay.ts`. Forward each printed port and run the tests from `android`. Replace the example ports and ABI with your fixture and device values.
+Start two instances each of `bun scripts/marmot-test-relay.ts` and `bun scripts/marmot-test-blossom.ts`. Even a direct conversation can need an external ratchet tree for a post-quantum Welcome. Forward the printed ports and run the tests from `android`. Replace the example ports and ABI with your fixture and device values.
 
 ```sh
 adb reverse tcp:19310 tcp:19310
 adb reverse tcp:19311 tcp:19311
-./gradlew :boop-marmot:connectedDebugAndroidTest -PreactNativeArchitectures=x86_64 -Pandroid.testInstrumentationRunnerArguments.relay=ws://127.0.0.1:19310 -Pandroid.testInstrumentationRunnerArguments.secondRelay=ws://127.0.0.1:19311
+adb reverse tcp:19312 tcp:19312
+adb reverse tcp:19313 tcp:19313
+./gradlew :boop-marmot:connectedDebugAndroidTest -PreactNativeArchitectures=x86_64 -Pandroid.testInstrumentationRunnerArguments.relay=ws://127.0.0.1:19310 -Pandroid.testInstrumentationRunnerArguments.secondRelay=ws://127.0.0.1:19311 -Pandroid.testInstrumentationRunnerArguments.blossom=http://127.0.0.1:19312 -Pandroid.testInstrumentationRunnerArguments.secondBlossom=http://127.0.0.1:19313
 ```
 
-For attachments, run `bun scripts/marmot-test-blossom.ts`, forward its port, and add `-Pandroid.testInstrumentationRunnerArguments.blossom=<origin>`. The fixture checks explicit download, cancellation, and retry. Quote each instrumentation argument in PowerShell.
+The fixtures check explicit download, cancellation, retry, verified handoff, same-ciphertext mirroring and failover on HTTP 503. Quote each instrumentation argument in PowerShell.
 
 ### Social SDK native integration
 
@@ -62,7 +64,7 @@ Use `cargo metadata --locked --format-version 1` in `packages/boop-social` to in
 
 ### Account devices
 
-MDK owns device slots, the trusted group, roster, sign-in decisions, and pairing state. An account public key identifies the identity, and device slots identify individual installations. The protected account in `src/services/local.ts` owns the device controller. It subscribes before reading projections, refreshes them on native events, and discards results from retired streams and accounts. The session monitors roster, pairing, sign-ins, compromise warnings and fresh starts. Chats and Devices share the recovery status. Focusing Devices also admits history-import, key-health and closed-chat reads. The Devices screen shares that controller with Settings and the account-security banner. An import uses the same controller and pairing view once MDK completes account setup.
+MDK owns device slots, the trusted group, roster, sign-in decisions, and pairing state. An account public key identifies the identity, and device slots identify individual installations. The protected account in `src/services/local.ts` owns the device controller. It subscribes before reading projections, refreshes them on native events, and discards results from retired streams and accounts. The session monitors roster, pairing, link activity, sign-ins, post-quantum key changes, compromise warnings and fresh starts. Compare changed keys with the contact through a separate trusted channel before confirming a replacement. Chats and Devices share the recovery status. Focusing Devices also admits history-import, key-health and closed-chat reads. The Devices screen shares that controller with Settings and the account-security banner. An import uses the same controller and pairing view once MDK completes account setup.
 
 When App Lock activates, pause presentation and command admission while continuing to observe native unlink. When Chats is disconnected, keep Devices and local account actions available and pause reads that would restart the MDK chat worker. Those reads and remote device actions resume when Chats reconnects. `checkSignIns` reports relay failure separately from an empty result.
 
@@ -131,7 +133,7 @@ $env:CARGO_TARGET_DIR = 'D:\tmp\boop-mdk'
 ```
 
 - Install Visual Studio C++ tools, native Windows Perl, and MSYS2 `make` and `perl`. Put native Perl before MSYS2 on PATH. The Android OpenSSL build uses the Perl next to `make`. Set `_CL_=/FS` for shared MSVC program databases.
-- Set `ODIN` to the pinned compiler required by the MarmotKit checkout. Set `ANDROID_NDK_HOME` if SDK discovery selects the wrong NDK. Compile the SDK directly with `bun scripts/fetch-marmotkit.ts android x86_64` or omit the ABI to prepare all four.
+- Set `ANDROID_NDK_HOME` if SDK discovery selects the wrong NDK. Compile the SDK directly with `bun scripts/fetch-marmotkit.ts android x86_64` or omit the ABI to prepare all four. MDK 0.25 builds its own standalone UniFFI generator with Rust.
 - Reuse the same short Cargo directory across attempts. Each Android ABI set gets a separate output directory. The builders verify the input fingerprint and output hashes before reuse. On Windows, MarmotKit reads the binding metadata from the Android library before stripping it. OpenSSL and Rust optimization can keep the log quiet for minutes. Check the compiler before interrupting and wait for an active Cargo build to release its lock.
 - Cross-drive hard-link warnings fall back to copies. Keep SDK backups outside the SDK directory to avoid duplicate-package warnings.
 

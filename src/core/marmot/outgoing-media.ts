@@ -5,15 +5,10 @@ import { Directory, File, Paths } from "expo-file-system";
 import { Image } from "expo-image";
 import type { MediaSdk } from "../media";
 import { localMediaUri } from "../media/open-local-attachment";
-import {
-  mediaUploadArguments,
-  sendOnAttachmentServers,
-  uploadWithStartupDeadline,
-} from "./media-send";
+import { mediaUploadArguments, sendWithAttachmentPolicy } from "./media-send";
 import { marmot, type MarmotUpload, type MarmotOutbox } from "./native";
 import { videoFile } from "../video/types";
 import type { StagedOutgoingFile } from "./outgoing-types";
-import { messagingMetric } from "../messaging/diagnostics";
 
 const uuidPattern =
   /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu;
@@ -218,51 +213,23 @@ export async function processOutgoingMedia({
 }) {
   checkOperation(signal, allowed);
   if (!files.length) throw new Error("InvalidMediaPath");
-  const origins = () =>
-    sdk.configured("attachment").map(({ origin }) => origin);
-  const maxCiphertext = Math.max(...files.map(({ size }) => size + 16));
   const uploads = mediaUploadArguments(files, (index) =>
     stagedPath(outbox.account, id, index),
   );
-  const accepted = await sendOnAttachmentServers({
-    origins: origins(),
-    isEnabled: (origin) => allowed() && origins().includes(origin),
-    signal,
-    check: (origin) => sdk.check(origin, "attachment", signal, maxCiphertext),
-    send: (origin) => {
-      const submit = (attempt: AbortSignal, report: typeof progress) =>
-        outbox.sendQueuedMedia(
-          group,
-          uploads,
-          caption,
-          token,
-          origin,
-          reply,
-          report,
-          attempt,
-        );
-      return files.length === 1
-        ? uploadWithStartupDeadline({
-            signal,
-            progress,
-            submit,
-            unadmitted: async () =>
-              (await outbox.status({ group, token })).state === "absent",
-          })
-        : submit(signal, progress);
-    },
+  return sendWithAttachmentPolicy(sdk, signal, (servers, mirror, transfer) => {
+    checkOperation(transfer, allowed);
+    return outbox.sendQueuedMedia(
+      group,
+      uploads,
+      caption,
+      token,
+      servers,
+      mirror,
+      reply,
+      progress,
+      transfer,
+    );
   });
-  if (accepted.blobs.length && !signal.aborted && allowed())
-    void sdk
-      .mirrorAttachments(accepted.blobs, signal, allowed)
-      .catch(() => false)
-      .then((ok) => {
-        if (!ok && !signal.aborted && allowed())
-          messagingMetric("attachment-mirror-failed", {
-            count: accepted.blobs.length,
-          });
-      });
-  return accepted.id;
 }
 
 export function removeOutgoingMedia(account: string, token: string) {

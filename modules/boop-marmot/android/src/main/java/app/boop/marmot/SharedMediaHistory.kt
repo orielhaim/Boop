@@ -159,7 +159,7 @@ internal class SharedMediaHistory {
       it.groupIdHex to it.memberIdsHex.singleOrNull { member -> member != account }
     }
     val rows = mutableMapOf<Pair<String, String>, TimelineMessageRecordFfi>()
-    val assets = mutableSetOf<Pair<String, AttachmentLocalTargetFfi>>()
+    val assets = mutableMapOf<Pair<String, AttachmentLocalTargetFfi>, Document>()
     for ((group, groupEntries) in candidates.groupBy({ it.first }, { it.second })) {
       if (group !in chats || (group in directGroups && peers[group] == null)) continue
       for ((at, batch) in groupEntries.groupBy { it.timelineAt }) {
@@ -172,7 +172,9 @@ internal class SharedMediaHistory {
       }
       if (targets.isNotEmpty()) {
         val local = kit.attachmentLocalAssets(account, group, targets)
-        targets.zip(local).forEach { (target, asset) -> if (asset.reference != null) assets.add(group to target) }
+        targets.zip(local).forEach { (target, asset) ->
+          asset.retainedDocument()?.let { assets[group to target] = it }
+        }
       }
     }
     val now = (System.currentTimeMillis() / 1_000L).toULong()
@@ -189,7 +191,7 @@ internal class SharedMediaHistory {
         "at" to row.timelineAt.toDouble(), "expiresAt" to row.retentionExpiresAt?.toDouble(),
         "caption" to row.plaintext, "category" to entry.category.name.lowercase(),
         "item" to attachmentDocument(row, item),
-        "local" to ((group to target) in assets),
+        "local" to assets[group to target],
       )
     }
   }

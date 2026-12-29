@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { useAudioActions } from "@/components/audio/actions";
-import type { Review } from "@/components/media/file-review";
+import { useFileApproval, type Review } from "@/components/media/file-review";
 import { useDialog } from "@/components/ui/dialog";
 import { audioFile } from "@/core/audio/types";
 import { sourceId, type DownloadSource } from "@/core/downloads/types";
@@ -10,7 +10,8 @@ import { videoFile } from "@/core/video/types";
 import { useLocal } from "@/services/local-context";
 
 export function useOpenDownload(source: DownloadSource, review: Review) {
-  const { downloads } = useLocal();
+  const { downloads, lock, isCurrent } = useLocal();
+  const approve = useFileApproval();
   const audio = useAudioActions();
   const dialog = useDialog();
   const { t } = useTranslation("downloads");
@@ -28,9 +29,24 @@ export function useOpenDownload(source: DownloadSource, review: Review) {
       if (!(await openDownloadedVideo(id, { allowProgressive: true })))
         throw new Error("OpenFailed");
     } else {
-      await downloads.open(id, (file) =>
-        openLocalAttachment(file, source.kind === "provider"),
-      );
+      const foreground = lock.foregroundGuard();
+      await downloads.open(id, async (file) => {
+        if (source.kind === "marmot") {
+          if (
+            !file.verification ||
+            !(await approve(file, new AbortController().signal))
+          )
+            return;
+          if (
+            !foreground() ||
+            !isCurrent() ||
+            downloads.get(id)?.state !== "completed" ||
+            downloads.get(id)?.intent
+          )
+            return;
+        }
+        await openLocalAttachment(file, source.kind === "provider");
+      });
     }
   }
   return () =>

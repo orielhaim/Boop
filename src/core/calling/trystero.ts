@@ -6,7 +6,7 @@ import type {
   MediaStreamTrack as NativeTrack,
 } from "react-native-webrtc";
 import { z } from "zod";
-import { publicKeySchema } from "../identity/keys";
+import { publicKeySchema } from "../identity/public-key";
 import { captureCamera } from "./camera";
 import {
   admission,

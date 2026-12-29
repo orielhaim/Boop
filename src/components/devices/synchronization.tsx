@@ -41,7 +41,7 @@ export function DeviceSynchronization({
   const [historyLimit, setHistoryLimit] = useState(PAGE_SIZE);
   const [closedLimit, setClosedLimit] = useState(PAGE_SIZE);
   const { inbox, archive } = useMarmotChatLists();
-  const { privacy } = useLocal();
+  const { privacy, marmotChats } = useLocal();
   useSyncExternalStore(privacy.subscribe, privacy.revision);
   const { byKey } = useContactDirectory(
     chatsEnabled && Boolean(history?.length || closedChats?.length),
@@ -59,7 +59,8 @@ export function DeviceSynchronization({
     }
   }
   const chatName = (id: string, index: number) =>
-    titles.get(id) ?? t("conversationNumber", { number: index + 1 });
+    titles.get(marmotChats.conversationKey(id)) ??
+    t("conversationNumber", { number: index + 1 });
 
   return (
     <>

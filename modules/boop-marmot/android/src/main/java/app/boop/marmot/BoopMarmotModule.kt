@@ -18,12 +18,6 @@ import android.util.Log
 import app.boop.social.ffi.HostException
 import app.boop.social.ffi.HostModerationSnapshot
 import app.boop.social.ffi.HostMuteList
-import app.boop.social.ffi.HostIdentityRequest
-import app.boop.social.ffi.IdentityBase
-import app.boop.social.ffi.IdentityChange
-import app.boop.social.ffi.IdentityKind
-import app.boop.social.ffi.ListEntry
-import app.boop.social.ffi.ListPrivacy
 import app.boop.social.ffi.SocialSession
 import app.boop.social.ffi.SocialException
 import app.boop.social.ffi.SocialWindow
@@ -55,9 +49,50 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-private const val ATTACHMENT_STALL_TIMEOUT_MS = 180_000L
 private const val ATTACHMENT_CANCEL_TIMEOUT_MS = 10_000L
 private const val ATTACHMENT_HANDOFF_REQUEST = 18438
+
+private fun relayHealthDocument(health: AccountRelayHealthFfi): Map<String, Any?> = mapOf(
+  "inboxList" to health.inboxList.name.lowercase(),
+  "rows" to health.rows.map { row -> mapOf(
+    "url" to row.url, "roles" to row.roles.map { it.name.lowercase() },
+    "state" to row.state.name.lowercase(), "fault" to row.fault?.name?.lowercase(),
+    "liveness" to row.liveness.name.lowercase(), "checkedAtUnix" to row.checkedAtUnix?.toDouble(),
+    "checking" to row.checking, "lastHealthyUnix" to row.lastHealthyUnix?.toDouble(),
+    "unhealthySinceUnix" to row.unhealthySinceUnix?.toDouble(),
+    "consecutiveFailures" to row.consecutiveFailures.toDouble(),
+    "capabilities" to mapOf("nip11Status" to row.capabilities.nip11Status.name.lowercase(),
+      "effectiveMaxEventBytes" to row.capabilities.effectiveMaxEventBytes?.toDouble(),
+      "maxContentLength" to row.capabilities.maxContentLength?.toDouble(),
+      "minPowDifficulty" to row.capabilities.minPowDifficulty?.toDouble(),
+      "authRequired" to row.capabilities.authRequired, "paymentRequired" to row.capabilities.paymentRequired,
+      "restrictedWrites" to row.capabilities.restrictedWrites, "supportsNegentropy" to row.capabilities.supportsNegentropy,
+      "name" to row.capabilities.name, "software" to row.capabilities.software, "version" to row.capabilities.version)
+  ) },
+  "warnings" to health.warnings.map { warning -> mapOf(
+    "kind" to warning.kind.name.lowercase(), "severity" to warning.severity.name.lowercase(),
+    "relays" to warning.relays, "actions" to warning.actions.map { it.name.lowercase() },
+    "observedValue" to warning.observedValue?.toDouble(), "recommendedValue" to warning.recommendedValue?.toDouble(),
+    "dismissed" to warning.dismissed, "affectedRelaysFingerprint" to warning.affectedRelaysFingerprint,
+    "dismissedUntilUnix" to warning.dismissedUntilUnix?.toDouble()) },
+  "highestSeverity" to health.highestSeverity?.name?.lowercase(),
+  "fallsBackToDefaults" to health.fallsBackToDefaults,
+  "activeHighestSeverity" to health.activeHighestSeverity?.name?.lowercase(),
+)
+
+private fun relayRepairProposalDocument(proposal: RelayRepairProposalFfi): Map<String, Any?> {
+  fun entry(value: RelayRepairEntryFfi) = mapOf(
+    "url" to value.url, "roles" to value.roles.map { it.name.lowercase() }, "reason" to value.reason?.name?.lowercase())
+  fun change(value: RelayRepairTagChangeFfi) = mapOf(
+    "disposition" to value.disposition.name.lowercase(), "url" to value.url, "rawFields" to value.rawFields,
+    "roles" to value.roles.map { it.name.lowercase() }, "reason" to value.reason?.name?.lowercase())
+  return mapOf(
+    "scope" to proposal.scope.name.lowercase(), "mode" to proposal.mode.name.lowercase(), "proposalId" to proposal.proposalId,
+    "baseInboxEventId" to proposal.baseInboxEventId, "baseNip65EventId" to proposal.baseNip65EventId,
+    "baseInboxCreatedAt" to proposal.baseInboxCreatedAt?.toDouble(), "baseNip65CreatedAt" to proposal.baseNip65CreatedAt?.toDouble(),
+    "inboxChanges" to proposal.inboxChanges.map(::change), "nip65Changes" to proposal.nip65Changes.map(::change),
+    "adding" to proposal.adding.map(::entry), "removing" to proposal.removing.map(::entry), "retaining" to proposal.retaining.map(::entry))
+}
 
 class BoopMarmotModule : Module() {
   private val lifecycle = Mutex()
@@ -559,20 +594,40 @@ class BoopMarmotModule : Module() {
     AsyncFunction("discardIdentityImport") Coroutine { token: String ->
       lifecycle.withLock { if (identityImport?.first == token) discardImport() }
     }
-    AsyncFunction("installAccount") Coroutine { token: String?, name: String?, about: String?, general: List<String>, inbox: List<String>, discovery: List<String> ->
+    AsyncFunction("accountSetupDestinations") Coroutine { token: String?, declared: List<String>, selected: List<String>, selectedOnly: Boolean ->
+      lifecycle.withLock {
+        protocol {
+          val kit = marmotRuntime ?: throw problem("AccountClosed")
+          val account = token?.let { request ->
+            val key = identityImport?.takeIf { it.first == request }?.second?.publicKey()
+              ?: throw problem("IdentityImportExpired")
+            key.takeIf { kit.listAccounts().any { it.accountIdHex == key } }
+          }
+          kit.accountSetupDestinations(account, declared, selected, selectedOnly).map {
+            mapOf("endpoint" to it.endpoint, "declared" to it.declared, "selected" to it.selected, "publicIndexer" to it.publicIndexer)
+          }
+        }
+      }
+    }
+    AsyncFunction("installAccount") Coroutine { token: String?, name: String?, about: String?, general: List<String>, inbox: List<String>, discovery: List<String>, selectedRelaysOnly: Boolean ->
       socialLifecycle.withLock {
         withRuntime(general, discovery, null, reconfigure = false) { kit ->
           if (!downloadsForeground) throw problem("AccountClosed")
-          if (token != null) {
+          val account = if (token != null) {
             val prepared = identityImport?.takeIf { it.first == token }?.second ?: throw problem("IdentityImportExpired")
             identityImport = null
             try {
-              kit.beginPreparedOnboarding(prepared, OnboardingOptionsFfi(general, discovery, inbox)).accountIdHex
+              kit.beginPreparedOnboarding(prepared, OnboardingOptionsFfi(
+                defaultRelays = general, discoveryRelays = discovery, inboxRelays = inbox,
+                selectedRelaysOnly = selectedRelaysOnly,
+              )).accountIdHex
             } finally { prepared.close() }
           } else {
             val profile = UserProfileMetadataFfi(name, name, about, null, null, null, null)
-            kit.createIdentityWithInitialProfile(profile, general, general, inbox).account.accountIdHex
+            kit.createIdentityWithInitialProfile(profile, general, general, inbox, selectedRelaysOnly).account.accountIdHex
           }
+          disableAutomaticAttachmentAcquisition(kit, account)
+          account
         }
       }
     }
@@ -644,24 +699,30 @@ class BoopMarmotModule : Module() {
     }
   }
 
+  private fun projectProfile(item: CachedIdentityProjectionFfi): Document? {
+    val key = item.accountIdHex ?: return null
+    return profileDocument(key, item.profile ?: return null, item.website, item.bot)
+  }
+
   private fun ModuleDefinitionBuilder.defineDirectory() {
     AsyncFunction("readProfiles") Coroutine { owner: String, keys: List<String> ->
-      withSigner(owner) { kit ->
-        kit.cachedIdentityProjections(keys).mapNotNull { item ->
-          val key = item.accountIdHex ?: return@mapNotNull null
-          val profile = item.profile ?: return@mapNotNull null
-          profileDocument(key, profile, item.website, item.bot)
-        }
-      }
+      withSigner(owner) { kit -> kit.cachedIdentityProjections(keys).mapNotNull(::projectProfile) }
     }
-    AsyncFunction("refreshPublicProfile") Coroutine { owner: String, key: String, relays: List<String> ->
-      withDirectory(owner) { kit -> kit.refreshProfile(key, relays); Unit }
+    AsyncFunction("refreshProfiles") Coroutine { owner: String, keys: List<String>, hints: List<String> ->
+      withDirectory(owner) { kit ->
+        val result = if (keys.size == 1 && hints.isNotEmpty() && !kit.accountSelectedRelaysOnly(owner)) {
+          kit.refreshProfile(keys.single(), hints)
+          kit.cachedIdentityProjections(keys)
+        } else kit.refreshProfiles(owner, keys)
+        result.mapNotNull(::projectProfile)
+      }
     }
     AsyncFunction("updatePublicProfile") Coroutine { owner: String, fields: Map<String, String> ->
       withDirectory(owner) { kit -> kit.updateUserProfileUsingAccountRelays(owner, fields); Unit }
     }
-    AsyncFunction("normalizeDirectoryIdentity") Coroutine { owner: String, reference: String ->
-      withSigner(owner) { it.accountIdHex(reference) }
+    Function("decodeIdentityReference") { reference: String ->
+      initializeBindings(appContext.reactContext ?: throw problem("ContextUnavailable"))
+      referenceDocument(reference, ReferenceContextFfi.IDENTITY)
     }
     AsyncFunction("cachedDirectorySearch") Coroutine { owner: String, query: String ->
       withSigner(owner) { kit -> kit.searchCachedUsers(owner, query, 48u).map { searchResultDocument(it) } }
@@ -894,7 +955,36 @@ class BoopMarmotModule : Module() {
       }
     }
     AsyncFunction("shutdownRuntime").Coroutine<Unit> { shutdown(closeRuntime = true) }
-    AsyncFunction("catchUp") Coroutine { owner: String -> withSession(owner) { it.kit.catchUpAccounts() } }
+    AsyncFunction("catchUp") Coroutine { owner: String ->
+      withSession(owner) { session ->
+        val events = session.kit.subscribeNotificationEvents()
+        try {
+          val catchUpId = session.kit.catchUpAccountsWithId()
+          withTimeoutOrNull(30_000L) {
+            while (true) {
+              when (val event = events.nextEvent() ?: throw problem("CatchUpCompletionUnavailable")) {
+                is NotificationSubscriptionEventFfi.DrainedThrough ->
+                  if (event.catchUpId == catchUpId) return@withTimeoutOrNull Unit
+                is NotificationSubscriptionEventFfi.Notification -> Unit
+              }
+            }
+          } ?: throw problem("CatchUpCompletionUnavailable")
+        } finally {
+          events.close()
+        }
+      }
+    }
+    AsyncFunction("nextRetentionSweepDue") Coroutine { owner: String, nowMs: Double ->
+      withSession(owner) { session ->
+        mapOf("dueAtMs" to session.kit.nextRetentionSweepDue(owner, nowMs.toLong().toULong()).dueAtMs?.toDouble())
+      }
+    }
+    AsyncFunction("sweepExpiredRetention") Coroutine { owner: String, nowMs: Double ->
+      withSession(owner) { session ->
+        val report = session.kit.sweepExpiredRetention(owner, nowMs.toLong().toULong())
+        if (report.groups.any { it.status == RetentionSweepStatusFfi.FAILED }) throw problem("RetentionSweepFailed")
+      }
+    }
     AsyncFunction("notifyConnectivityRestored") Coroutine { owner: String ->
       withSession(owner) { it.kit.notifyConnectivityRestored() }
     }
@@ -913,20 +1003,34 @@ class BoopMarmotModule : Module() {
           "retiredHosts" to kit.retiredRelayHosts())
       }
     }
-    AsyncFunction("accountInboxHealth") Coroutine { key: String, check: Boolean ->
+    AsyncFunction("accountRelayHealth") Coroutine { key: String, check: Boolean ->
       withSession(key) { session ->
-        val health = if (check) session.kit.checkAccountRelays(key) else session.kit.accountRelayHealth(key)
-        mapOf(
-          "published" to (health.inboxList == RelayListPresenceFfi.PUBLISHED),
-          "warnings" to health.warnings.map { it.kind.name.lowercase() },
-          "rows" to health.rows.filter { RelayRoleFfi.INBOX in it.roles }.map { row ->
-            mapOf(
-              "url" to row.url, "state" to row.state.name.lowercase(),
-              "fault" to row.fault?.name?.lowercase(), "checking" to row.checking,
-              "checkedAt" to row.checkedAtUnix?.toDouble(),
-            )
-          },
-        )
+        relayHealthDocument(if (check) session.kit.checkAccountRelays(key) else session.kit.accountRelayHealth(key))
+      }
+    }
+    AsyncFunction("accountSelectedRelaysOnly") Coroutine { key: String -> withSigner(key) { it.accountSelectedRelaysOnly(key) } }
+    AsyncFunction("setAccountSelectedRelaysOnly") Coroutine { key: String, selected: Boolean -> withSigner(key) { it.setAccountSelectedRelaysOnly(key, selected) } }
+    AsyncFunction("dismissRelayWarning") Coroutine { key: String, kind: String, fingerprint: String ->
+      withSigner(key) { kit -> relayHealthDocument(kit.dismissRelayWarning(key, RelayWarningKindFfi.valueOf(kind.uppercase()), fingerprint)) }
+    }
+    AsyncFunction("clearDismissedRelayWarnings") Coroutine { key: String -> withSigner(key) { kit -> relayHealthDocument(kit.clearDismissedRelayWarnings(key)) } }
+    AsyncFunction("proposeRelayRepair") Coroutine { key: String ->
+      withSession(key) { session ->
+        val proposal = session.kit.proposeRelayRepair(key, RelayRepairScopeFfi.ALL)
+        session.repair.set(proposal)
+        relayRepairProposalDocument(proposal)
+      }
+    }
+    AsyncFunction("applyRelayRepair") Coroutine { key: String, proposalId: String ->
+      withSession(key) { session ->
+        val proposal = session.repair.get()
+        if (proposal == null || proposal.proposalId != proposalId ||
+            proposal.mode != RelayRepairModeFfi.APPLICABLE || !session.repair.compareAndSet(proposal, null))
+          throw problem("StaleRelayRepairProposal")
+        val outcome = session.kit.applyRelayRepair(key, proposal)
+        mapOf("inboxPublished" to outcome.inboxPublished, "nip65Published" to outcome.nip65Published,
+          "inboxError" to outcome.inboxError, "nip65Error" to outcome.nip65Error,
+          "health" to relayHealthDocument(outcome.health))
       }
     }
     AsyncFunction("refreshAccountRelayLists") Coroutine { key: String, urls: List<String> ->
@@ -971,6 +1075,9 @@ class BoopMarmotModule : Module() {
   }
 
   private fun ModuleDefinitionBuilder.defineWindows() {
+    AsyncFunction("conversationSuccessors") Coroutine { owner: String ->
+      withSession(owner) { it.kit.conversationSuccessors(it.account) }
+    }
     AsyncFunction("openChatList") Coroutine { owner: String, id: String, view: String, invitations: Boolean, search: String? ->
       withSession(owner) { active ->
         val selected = ChatListViewFfi.valueOf(view.uppercase())
@@ -1143,20 +1250,61 @@ class BoopMarmotModule : Module() {
         Unit
       }
     }
+    AsyncFunction("pendingExternalTreeInvites") Coroutine { owner: String ->
+      withSession(owner) { active ->
+        active.kit.pendingExternalTreeInvites(active.account).map { invite ->
+          mapOf(
+            "deliveryId" to invite.deliveryIdHex,
+            "transportSender" to invite.transportSenderHex,
+            "unverifiedGroupId" to invite.unverifiedGroupIdHex,
+            "unverifiedGroupName" to invite.unverifiedGroupName,
+            "unverifiedGroupDescription" to invite.unverifiedGroupDescription,
+            "externalHosts" to invite.externalHosts.map { host -> mapOf("ascii" to host.ascii, "unicode" to host.unicode) },
+            "blobSize" to invite.blobSize.toDouble(),
+            "receivedAt" to invite.receivedAt.toDouble(),
+            "availableUntil" to invite.availableUntil.toDouble(),
+          )
+        }
+      }
+    }
+    AsyncFunction("acceptExternalTreeInvite") Coroutine { owner: String, deliveryId: String ->
+      withSession(owner) { active ->
+        when (val outcome = active.kit.acceptExternalTreeInvite(active.account, deliveryId)) {
+          is ExternalTreeInviteAcceptOutcomeFfi.Joined -> mapOf("kind" to "joined", "groupId" to outcome.groupIdHex)
+          is ExternalTreeInviteAcceptOutcomeFfi.RejoinOfferCreated -> mapOf("kind" to "rejoinOfferCreated", "groupId" to outcome.groupIdHex)
+          ExternalTreeInviteAcceptOutcomeFfi.AlreadyProcessed -> mapOf("kind" to "alreadyProcessed")
+        }
+      }
+    }
+    AsyncFunction("declineExternalTreeInvite") Coroutine { owner: String, deliveryId: String ->
+      withSession(owner) { active -> active.kit.declineExternalTreeInvite(active.account, deliveryId) }
+    }
     AsyncFunction("groupDiagnostics") Coroutine { owner: String, group: String ->
       withSession(owner) { groupDiagnostics(it.kit, it.account, group) }
+    }
+    AsyncFunction("dismissReinitSuccessorNotice") Coroutine { owner: String, group: String ->
+      withSession(owner) {
+        val record = it.kit.groupDetails(it.account, group).group
+        if (record.groupIdHex != group || record.successorStatus != ReInitSuccessorStatusFfi.NOT_RECEIVED)
+          throw problem("GroupStateChanged")
+        it.kit.dismissReinitSuccessorNotice(it.account, group)
+      }
     }
     AsyncFunction("groupAccess") Coroutine { owner: String, group: String, includeMembers: Boolean ->
       withSession<Document>(owner) {
         val details = it.kit.groupDetails(it.account, group)
         val row = if (includeMembers) it.kit.chatListRow(it.account, group) else null
         mapOf(
+          "id" to details.group.groupIdHex,
           "membership" to details.group.selfMembership.name.lowercase(),
           "pendingInvitation" to details.group.pendingConfirmation,
           "pendingLeave" to details.group.leaveRequestPending,
           "unrecoverable" to details.mlsState.unrecoverable,
           "disbanding" to details.mlsState.disbanding,
           "lifecycle" to details.mlsState.lifecycleState.name.lowercase(),
+          "encryptionStatus" to details.mlsState.encryptionStatus.name.lowercase(),
+          "reinitialized" to details.group.reinitialized,
+          "successorStatus" to details.group.successorStatus?.name?.lowercase(),
           "kind" to row?.conversationKind?.name?.lowercase(),
           "members" to if (includeMembers) details.members.map { member -> member.memberIdHex } else emptyList(),
         )
@@ -1340,11 +1488,11 @@ class BoopMarmotModule : Module() {
   }
 
   private fun ModuleDefinitionBuilder.defineAttachments() {
-    AsyncFunction("retainedAttachmentBytes") Coroutine { owner: String, group: String, id: String, source: String, index: Int ->
+    AsyncFunction("retainedAttachment") Coroutine { owner: String, group: String, id: String, source: String, index: Int ->
       withSession(owner) { active ->
         val target = AttachmentLocalTargetFfi(id, source, index.toUInt())
         active.kit.attachmentLocalAssets(active.account, group, listOf(target))
-          .firstOrNull()?.takeIf { it.reference != null }?.byteCount?.toDouble()
+          .firstOrNull()?.retainedDocument()
       }
     }
     AsyncFunction("attachmentTransferState") Coroutine { owner: String, group: String, id: String, source: String, index: Int ->
@@ -1405,26 +1553,17 @@ class BoopMarmotModule : Module() {
           }
           active.kit.subscribeAttachmentTransfers(active.account, group, listOf(target)).use { updates ->
             var lastProgress = before?.takeIf { it.reference == reference }?.let { it.state.name.lowercase() to it.received }
-            var lastProgressAt = SystemClock.elapsedRealtime()
             while (true) {
-              val remaining = (ATTACHMENT_STALL_TIMEOUT_MS - (SystemClock.elapsedRealtime() - lastProgressAt)).coerceAtLeast(1L)
-              val (timedOut, snapshot) = withTimeoutOrNull(remaining) { false to updates.next() } ?: (true to null)
-              val item = if (timedOut) {
-                active.kit.attachmentTransferSnapshot(active.account, group, listOf(target)).items.firstOrNull()
-              } else {
-                snapshot?.items?.firstOrNull()
-              }
+              val snapshot = updates.next()
+              val item = snapshot?.items?.firstOrNull()
               if (item == null) {
-                if (admission.get()) return@withSession "cancelled"
-                control.cancel()
-                return@withSession "interrupted"
+                return@withSession if (admission.get()) "cancelled" else "interrupted"
               }
               if (item.reference != reference) return@withSession "unavailable"
               val state = item.state.name.lowercase()
               val progress = state to item.received
               if (progress != lastProgress) {
                 lastProgress = progress
-                lastProgressAt = SystemClock.elapsedRealtime()
                 sendEvent("attachmentProgress", mapOf("transfer" to transfer, "received" to item.received.toDouble(), "total" to item.total?.toDouble(), "state" to state))
               }
               when (item.state) {
@@ -1435,14 +1574,6 @@ class BoopMarmotModule : Module() {
                 AttachmentTransferStateFfi.CLEANED_BY_SETTING, AttachmentTransferStateFfi.COMPLETED_UNRETAINED ->
                   return@withSession state
                 else -> Unit
-              }
-              if (timedOut) {
-                if (admission.get()) {
-                  control.cancel()
-                  return@withSession "cancelled"
-                }
-                control.cancel()
-                return@withSession "interrupted"
               }
             }
             @Suppress("UNREACHABLE_CODE")
@@ -1462,7 +1593,8 @@ class BoopMarmotModule : Module() {
               lifecycle.withLock {
                 if (closingAccount || session !== it || it.closing) false else {
                   requireEligibleAccount(it.kit, it.account)
-                  AttachmentHandoffProvider.register(it.account, it.generation, file.lease, file.path, file.fileName, file.mediaType)
+                  AttachmentHandoffProvider.register(it.account, it.generation, file.lease, file.path,
+                    file.verification.fileName)
                 }
               }
             } catch (error: Throwable) {
@@ -1473,7 +1605,7 @@ class BoopMarmotModule : Module() {
               runCatching { it.kit.releaseAttachmentHandoff(file.lease) }
               throw problem("AccountClosed")
             }
-            mapOf("lease" to file.lease, "path" to file.path, "type" to file.mediaType, "name" to file.fileName)
+            mapOf("lease" to file.lease, "path" to file.path, "verification" to file.verification.document())
           }
         }
       }
@@ -1674,6 +1806,17 @@ class BoopMarmotModule : Module() {
         it.kit.setChatMuted(it.account, group, until); Unit
       }
     }
+    AsyncFunction("setChatNotificationMode") Coroutine { owner: String, group: String, mode: String ->
+      withSession(owner) { active ->
+        val nativeMode = when (mode) {
+          "all" -> ChatNotificationModeFfi.ALL
+          "mentions" -> ChatNotificationModeFfi.DIRECT_MENTIONS_ONLY
+          else -> throw problem("InvalidNotificationMode")
+        }
+        active.kit.setChatNotificationMode(active.account, group, nativeMode)
+        Unit
+      }
+    }
     AsyncFunction("clearChatMuted") Coroutine { owner: String, group: String ->
       withSession(owner) { it.kit.clearChatMuted(it.account, group); Unit }
     }
@@ -1743,8 +1886,9 @@ class BoopMarmotModule : Module() {
       withSession(account) { active ->
         if (kind != 24881 && kind != 24883) throw problem("InvalidApplicationEvent")
         if (account !in recipients) throw problem("InvalidApplicationEvent")
-        val event = MemberBoundEventFfi(kind.toULong(), tags, body, recipients)
-        active.kit.submitCustomEventToMembers(account, group, event, token).messageIdHex
+        active.kit.sendCustomEventToMembersWithClientToken(
+          account, group, kind.toULong(), tags, body, recipients, token
+        ).messageIdHex
       }
     }
     AsyncFunction("stageOutgoingFile") Coroutine { account: String, source: String, destination: String, keyHex: String, transfer: String ->
@@ -1766,7 +1910,7 @@ class BoopMarmotModule : Module() {
         }
       }
     }
-    AsyncFunction("sendQueuedMedia") Coroutine { account: String, group: String, files: List<Map<String, String>>, caption: String?, token: String, server: String?, tags: List<List<String>> ->
+    AsyncFunction("sendQueuedMedia") Coroutine { account: String, group: String, files: List<Map<String, String>>, caption: String?, token: String, servers: List<String>, mirror: Boolean, tags: List<List<String>> ->
       withSession(account) { active ->
         if (active.kit.groupDetails(active.account, group).group.encryptedMedia.version != EncryptedMediaVersionFfi.V2)
           throw problem("MediaNotConfigured")
@@ -1777,7 +1921,10 @@ class BoopMarmotModule : Module() {
             mediaDuration(file["duration"]), mediaWaveform(file["waveform"]),
             mediaPresentation(file["presentation"], input.mediaType))
         }
-        withUploadControl(active, token) { control ->
+        val keys = inputs.indices.associate { inputs[it].sourcePath to files[it].getValue("keyHex") }
+        if (keys.size != inputs.size || servers.isEmpty()) throw problem("InvalidMediaPath")
+        val upload = MediaFileTransferControlFfi.sealedUpload(keys, servers, mirror)
+        withUploadControl(active, token, upload) { control ->
           val total = inputs.sumOf { it.expectedSize?.toLong() ?: 0L } * 3.0
           try {
             coroutineScope {
@@ -1791,22 +1938,14 @@ class BoopMarmotModule : Module() {
                 }
               }
               try {
-                val request = MediaFileUploadRequestFfi(inputs, caption, true, server, metadata + tags)
+                val request = MediaFileUploadRequestFfi(inputs, caption, true, null, metadata + tags)
                 val result = active.kit.uploadMediaFilesWithClientToken(active.account, group, request, control, token)
-                mapOf("id" to (result.acceptance?.messageIdHex ?: throw problem("MediaSendNotAccepted")),
-                  "blobs" to result.upload.attachments.mapNotNull { item ->
-                    item.reference.locators.firstOrNull()?.let { locator ->
-                      mapOf("url" to locator.value, "hash" to item.reference.ciphertextSha256,
-                        "size" to item.encryptedSizeBytes.toDouble())
-                    }
-                  }
-                )
+                result.acceptance?.messageIdHex ?: throw problem("MediaSendNotAccepted")
               } finally { progress.cancelAndJoin() }
             }
-          } catch (error: MarmotKitException.Runtime) {
+          } catch (error: MarmotKitException) {
             if (control.isCancelled()) throw problem("MediaCancelled")
-            if (error.details == "media upload timed out" ||
-              error.details.startsWith("blob store request failed: upload failed for all Blossom servers:"))
+            if (error is MarmotKitException.Refused && error.code == "upload_endpoint_failed")
               throw problem("UploadEndpointFailed")
             throw error
           }
@@ -1838,7 +1977,7 @@ class BoopMarmotModule : Module() {
     AsyncFunction("sendQueuedPoll") Coroutine { account: String, group: String, question: String, options: List<String>, multiple: Boolean, expiresAt: Double?, token: String, tags: List<List<String>> ->
       withSession(account) {
         val type = if (multiple) PollTypeFfi.MULTIPLE_CHOICE else PollTypeFfi.SINGLE_CHOICE
-        it.kit.submitPoll(it.account, group, PendingPollFfi(question, options, type, expiresAt?.toULong()), tags, token).messageIdHex
+        it.kit.submitTaggedPoll(it.account, group, question, options, type, expiresAt?.toULong(), tags, token).messageIdHex
       }
     }
   }
@@ -1922,7 +2061,7 @@ class BoopMarmotModule : Module() {
         throw problem("InvalidMediaPath")
       requireOutgoingStagePath(account, path, context.filesDir)
       MediaFileUploadAttachmentRequestFfi(
-        path.path, keyHex, size, file.getValue("name"), file.getValue("type"),
+        path.path, size, file.getValue("name"), file.getValue("type"),
         file["dimensions"], file["thumbhash"],
       )
     }
@@ -2145,8 +2284,9 @@ class BoopMarmotModule : Module() {
   }
 
   private suspend fun <T> withUploadControl(
-    active: Session, token: String, work: suspend (MediaFileTransferControlFfi) -> T,
-  ): T = MediaFileTransferControlFfi().use { control ->
+    active: Session, token: String, transfer: MediaFileTransferControlFfi = MediaFileTransferControlFfi(),
+    work: suspend (MediaFileTransferControlFfi) -> T,
+  ): T = transfer.use { control ->
     lifecycle.withLock {
       if (session !== active || active.closing) throw problem("AccountClosed")
       requireEligibleAccount(active.kit, active.account)
@@ -2179,6 +2319,7 @@ class BoopMarmotModule : Module() {
     var activeCalls: Int = 0,
     var closing: Boolean = false,
     val callsDrained: CompletableDeferred<Unit> = CompletableDeferred(),
+    val repair: java.util.concurrent.atomic.AtomicReference<RelayRepairProposalFfi?> = java.util.concurrent.atomic.AtomicReference(),
   ) {
     fun readiness() = kit.accountSetupReadiness(account).name.lowercase()
   }
@@ -2233,6 +2374,7 @@ class BoopMarmotModule : Module() {
         MarmotOptions(
           clientName = "Boop", devicePlatform = "Android",
           attachmentAcquisitionMode = AttachmentAcquisitionModeFfi.HOST_MANAGED,
+          parallelExplicitDownloads = true,
           disablePublicAvatarAcquisition = true,
           chatReadRelays = configuration.chatRead.orEmpty(),
           chatAccount = configuration.chatAccount,
@@ -2310,6 +2452,12 @@ class BoopMarmotModule : Module() {
   private suspend fun startRuntime(kit: Marmot) {
     if (runtimeStarted) return
     try {
+      val selected = runtimeConfiguration?.chatAccount
+      kit.listAccounts().filter {
+        it.localSigning && !it.unlinked && !it.signedOut && (selected == null || it.accountIdHex == selected)
+      }.forEach { account ->
+        disableAutomaticAttachmentAcquisition(kit, account.accountIdHex)
+      }
       kit.setRuntimeBackupBackgroundConditions(false, false)
       kit.start()
       runtimeStarted = true
@@ -2323,6 +2471,23 @@ class BoopMarmotModule : Module() {
       }
       throw error
     }
+  }
+
+  private suspend fun disableAutomaticAttachmentAcquisition(kit: Marmot, account: String) {
+    val current = kit.automaticFetchPolicy(account)
+    if (current.images == AutoFetchNetworkRuleFfi.NEVER &&
+      current.videos == AutoFetchNetworkRuleFfi.NEVER &&
+      current.audio == AutoFetchNetworkRuleFfi.NEVER &&
+      current.files == AutoFetchNetworkRuleFfi.NEVER) return
+    kit.setAutomaticFetchPolicy(account, AutomaticFetchPolicyFfi(
+      images = AutoFetchNetworkRuleFfi.NEVER,
+      videos = AutoFetchNetworkRuleFfi.NEVER,
+      audio = AutoFetchNetworkRuleFfi.NEVER,
+      files = AutoFetchNetworkRuleFfi.NEVER,
+      remoteAvatars = current.remoteAvatars,
+      senderAudience = current.senderAudience,
+      hostPolicy = current.hostPolicy,
+    ))
   }
 
   private suspend fun withObservation(owner: String, id: String, work: suspend (Marmot) -> Unit) {
@@ -2390,13 +2555,7 @@ class BoopMarmotModule : Module() {
         readBlockList = { key -> readSocialModeration(key, null) },
         waitForBlockListChange = ::readSocialModeration,
         readAuthoritativeIdentity = { key, kind ->
-          val eventKind = when (kind) {
-            IdentityKind.PROFILE -> 0uL
-            IdentityKind.FOLLOWS -> 3uL
-            IdentityKind.RELAY_DECLARATION -> 10_002uL
-            IdentityKind.MUTES -> throw HostException.IdentityUnavailable()
-          }
-          withSignerLease(key) { kit -> kit.socialIdentityHead(key, eventKind) }
+          withSignerLease(key) { kit -> kit.readSocialIdentity(key, kind) }
         },
         readAuthoritativeMutes = { key, check ->
           withSignerLease(key) { kit ->
@@ -2409,7 +2568,9 @@ class BoopMarmotModule : Module() {
         postNotification = { notification, check ->
           postSocialNotification(context, notification.id, check)
         },
-        writeIdentity = ::mutateSocialIdentityWithMdk,
+        writeIdentity = { request, check ->
+          withSignerLease(request.account, verifyAfter = false) { kit -> kit.applySocialIdentity(request, check) }
+        },
       ).also { socialOwner = it }
     }
   }
@@ -2571,50 +2732,6 @@ class BoopMarmotModule : Module() {
     if (--calls.count == 0) {
       signerCalls.remove(generation)
       calls.drained.complete(Unit)
-    }
-  }
-
-  private suspend fun mutateSocialIdentityWithMdk(request: HostIdentityRequest, check: () -> Unit) {
-    val expected = when (val base = request.base) {
-      is IdentityBase.Current -> base.eventId
-      IdentityBase.Initialize -> null
-    }
-    withSignerLease(request.account, verifyAfter = false) { kit ->
-      check()
-      suspend fun publish(kind: Int): Boolean? {
-        val event = request.unsignedJson ?: throw HostException.Unauthorized()
-        if (JSONObject(event).optInt("kind", -1) != kind) throw HostException.IdentityUnavailable()
-        check()
-        return kit.publishSocialIdentityEvent(request.account, expected, event)
-      }
-      val outcome = when (val change = request.change) {
-        is IdentityChange.SetProfileField -> publish(0)
-        is IdentityChange.SetFollow -> publish(3)
-        is IdentityChange.SetRelay -> publish(10002)
-        is IdentityChange.SetMuteListEntry -> {
-          val isPrivate = change.privacy == ListPrivacy.PRIVATE
-          when (val entry = change.entry) {
-            is ListEntry.Author -> {
-              throw HostException.Unauthorized()
-            }
-            is ListEntry.Event -> kit.setSocialMuteEntry(
-              request.account, "e", entry.eventId, isPrivate, change.present, expected,
-            )
-            is ListEntry.Hashtag -> kit.setSocialMuteEntry(
-              request.account, "t", entry.hashtag, isPrivate, change.present, expected,
-            )
-            is ListEntry.Word -> kit.setSocialMuteEntry(
-              request.account, "word", entry.word, isPrivate, change.present, expected,
-            )
-            is ListEntry.Address -> throw HostException.Unauthorized()
-          }
-        }
-      }
-      when (outcome) {
-        true -> Unit
-        false -> throw HostException.IdentityConflict()
-        null -> throw HostException.IdentityUnavailable()
-      }
     }
   }
 
@@ -2808,12 +2925,18 @@ class BoopMarmotModule : Module() {
                 is MarmotEventFfi.UnrecognizedSignInsChanged -> event.accountIdHex to "unrecognizedSignInsChanged"
                 is MarmotEventFfi.CompromiseWarningChanged -> event.accountIdHex to "compromiseWarningChanged"
                 is MarmotEventFfi.DeviceLinkChanged -> event.accountIdHex to "deviceLinkChanged"
+                is MarmotEventFfi.DeviceLinkActivityChanged -> event.accountIdHex to "deviceLinkActivityChanged"
+                is MarmotEventFfi.PeerPqKeyAlertsChanged -> event.accountIdHex to "peerPqKeyAlertsChanged"
                 is MarmotEventFfi.ChatHistoryImportsChanged -> event.accountIdHex to "chatHistoryImportsChanged"
                 is MarmotEventFfi.RecoveryStatusChanged -> event.accountIdHex to "recoveryStatusChanged"
                 is MarmotEventFfi.HistoryNoticesChanged -> event.accountIdHex to "recoveryStatusChanged"
                 is MarmotEventFfi.DeviceUnlinked -> event.accountIdHex to "deviceUnlinked"
+                is MarmotEventFfi.MessageReceived -> event.received.accountIdHex to "retentionChanged"
+                is MarmotEventFfi.GroupJoined -> event.accountIdHex to "conversationGroupsChanged"
+                is MarmotEventFfi.GroupStateUpdated -> event.accountIdHex to "conversationGroupsChanged"
                 is MarmotEventFfi.RelayHealthChanged -> event.accountIdHex to "relayHealthChanged"
                 is MarmotEventFfi.InviteDeliveryChanged -> event.accountIdHex to "inviteDeliveryChanged"
+                is MarmotEventFfi.PendingExternalTreeInvitesChanged -> event.accountIdHex to "pendingExternalTreeInvitesChanged"
                 else -> continue
               }
               if (eventAccount == account && accountObservations[id]?.job === ownJob) {
@@ -2932,24 +3055,38 @@ private class AttachmentTransferControl(
   }
 }
 
+internal fun AttachmentVerificationFfi.document(): Document = mapOf(
+    "kind" to kind.name.lowercase(), "declaredMediaType" to declaredMediaType,
+    "declaredMatch" to declaredMatch.name.lowercase(), "openClass" to openClass.name.lowercase(),
+    "fileName" to fileName,
+  )
+
+internal fun AttachmentLocalAssetFfi.retainedDocument(): Document? =
+  if (reference == null) null else verification?.let {
+    mapOf("bytes" to byteCount.toDouble(), "verification" to it.document())
+  }
+
 internal fun problem(code: String) = CodedException(code, code, null)
 internal fun errorCode(error: Exception) = when (error) {
   is MarmotKitException.MissingKeyPackage -> if (error.reason == MissingKeyPackageReasonFfi.OBSOLETE_ONLY) "ObsoleteKeyPackage" else "MissingKeyPackage"
   is MarmotKitException.InvalidIdentity -> if (error.details == "identity backup exceeds the supported scrypt cost") "BackupCost" else "InvalidIdentity"
-  is MarmotKitException.Runtime -> when (error.details) {
-    "device group refused: recovery_words_mismatch" -> "RecoveryMismatch"
-    "device group refused: recovery_words_not_started" -> "RecoverySetupExpired"
-    "device group refused: backup_recovery_words" -> "InvalidRecoveryPhrase"
-    "device group refused: device_group_busy" -> "DeviceGroupBusy"
-    "device group refused: device_link_pending" -> "DeviceLinkPending"
-    "device group refused: roster_unavailable" -> "DeviceRosterUnavailable"
-    "device group refused: key_packages_unreachable" -> "DeviceDiscoveryUnavailable"
-    "device group refused: unknown_prompt" -> "PairingChanged"
-    "device group refused: sign_in_unknown",
-    "device group refused: sign_in_answered",
-    "device group refused: sign_in_answered_elsewhere",
-    "device group refused: sign_in_unanswered" -> "SignInChanged"
-    else -> "Runtime"
+  is MarmotKitException.PeerPqKeyUnconfirmed -> "PeerPqKeyUnconfirmed"
+  is MarmotKitException.RelayWarningNotDismissible -> "RelayWarningNotDismissible"
+  is MarmotKitException.StaleRelayRepairProposal -> "StaleRelayRepairProposal"
+  is MarmotKitException.Refused -> when (error.code) {
+    "recovery_words_mismatch" -> "RecoveryMismatch"
+    "recovery_words_not_started" -> "RecoverySetupExpired"
+    "backup_recovery_words" -> "InvalidRecoveryPhrase"
+    "device_group_busy" -> "DeviceGroupBusy"
+    "device_link_pending" -> "DeviceLinkPending"
+    "roster_unavailable" -> "DeviceRosterUnavailable"
+    "key_packages_unreachable" -> "DeviceDiscoveryUnavailable"
+    "unknown_prompt" -> "PairingChanged"
+    "sign_in_unknown",
+    "sign_in_answered",
+    "sign_in_answered_elsewhere",
+    "sign_in_unanswered" -> "SignInChanged"
+    else -> error.code
   }
   is MarmotKitException -> error.javaClass.simpleName
   is CodedException -> error.code

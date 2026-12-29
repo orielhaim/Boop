@@ -1,3 +1,9 @@
+import {
+  handoff,
+  isVerifiedMedia,
+  requiresFileWarning,
+  retainedAttachment,
+} from "../src/core/marmot/attachment-verification";
 import type { TransferProgress } from "../src/core/downloads/transport";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -28,6 +34,58 @@ const source = (id: string, hash?: string): MarmotDownload => ({
   hash,
 });
 const id = (name: string) => downloadId(source(name).target);
+const verification = {
+  kind: "jpeg",
+  declaredMediaType: "image/jpeg",
+  declaredMatch: "matches",
+  openClass: "media",
+  fileName: "file.jpg",
+} as const;
+const retained = retainedAttachment.parse({ bytes: 400, verification });
+
+test("an attachment uses MDK's verified kind and name, warning on mismatches and runnable files", () => {
+  const lease = (data: unknown) =>
+    handoff.parse({
+      lease: "private",
+      path: "/handoff/valid",
+      name: "photo.jpg",
+      type: "image/jpeg",
+      verification: data,
+    });
+  expect(requiresFileWarning(lease(verification))).toBe(false);
+  const disguised = lease({
+    ...verification,
+    declaredMatch: "differs",
+    kind: "pdf",
+    openClass: "document",
+    fileName: "photo.pdf",
+  });
+  expect(disguised.type).toBe("application/pdf");
+  expect(disguised.name).toBe("photo.pdf");
+  expect(requiresFileWarning(disguised)).toBe(true);
+  expect(isVerifiedMedia(disguised, "image")).toBe(false);
+  expect(isVerifiedMedia(retained, "image")).toBe(true);
+  expect(isVerifiedMedia(retained, "video")).toBe(false);
+  expect(
+    isVerifiedMedia(
+      lease({ ...verification, declaredMatch: "differs" }),
+      "image",
+    ),
+  ).toBe(false);
+  expect(
+    requiresFileWarning(
+      lease({
+        ...verification,
+        kind: "plain_text",
+        fileName: "script.sh",
+        openClass: "runs_code",
+      }),
+    ),
+  ).toBe(true);
+  expect(() => lease(undefined)).toThrow();
+  expect(() => lease({ ...verification, kind: "invalid" })).toThrow();
+});
+
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 test("provider downloads use a stable provider scoped identity", () => {
@@ -573,6 +631,13 @@ function fixture(sqlite: Database) {
   function finish(id: string, phase = "ready") {
     const task = held.get(id);
     if (!task) throw new Error(`No active transfer for ${id}`);
+    if (phase === "ready")
+      task.progress({
+        state: phase,
+        received: retained.bytes,
+        total: retained.bytes,
+        asset: retained,
+      });
     task.resolve(phase);
   }
   return {
@@ -800,14 +865,15 @@ test("chat mounting requests no bytes, leaving chat keeps the transfer, and reop
   const local = {
     path: "/verified/image.jpg",
     lease: "lease",
+    verification,
     name: "image.jpg",
     type: "image/jpeg",
   };
   const released: string[] = [];
   const presentation = createAttachmentPresentation(
     {
-      retainedAttachmentBytes: async () =>
-        f.statuses.get("one") === "ready" ? 400 : null,
+      retainedAttachment: async () =>
+        f.statuses.get("one") === "ready" ? retained : null,
       openAttachment: async () =>
         f.statuses.get("one") === "ready" ? local : null,
       releaseAttachment: async (lease) => {
@@ -836,7 +902,10 @@ test("chat mounting requests no bytes, leaving chat keeps the transfer, and reop
   expect(f.completed).toEqual(["one"]);
   const reopened = presentation.subscribe(target, () => {});
   await tick();
-  expect(presentation.state(id("one"))).toEqual({ kind: "cached" });
+  expect(presentation.state(id("one"))).toEqual({
+    kind: "cached",
+    asset: retained,
+  });
   presentation.prepare(id("one"));
   await tick();
   expect(presentation.state(id("one"))).toEqual({
@@ -859,6 +928,7 @@ test("shared media removal waits for its handoff lease to be deleted", async () 
   const lease = {
     path: "/private/handoff/lease/file.jpg",
     lease: "lease",
+    verification,
     name: "file.jpg",
     type: "image/jpeg",
   };
@@ -867,7 +937,7 @@ test("shared media removal waits for its handoff lease to be deleted", async () 
   let releaseStarted = false;
   const presentation = createAttachmentPresentation(
     {
-      retainedAttachmentBytes: async () => 400,
+      retainedAttachment: async () => retained,
       openAttachment: () => opened.promise,
       releaseAttachment: async () => {
         releaseStarted = true;
@@ -922,7 +992,7 @@ test("removing retained content waits for an active export and blocks new opens"
   const order: string[] = [];
   const presentation = createAttachmentPresentation(
     {
-      retainedAttachmentBytes: async () => 400,
+      retainedAttachment: async () => retained,
       openAttachment: async () => {
         order.push("opened");
         return {
@@ -930,6 +1000,7 @@ test("removing retained content waits for an active export and blocks new opens"
           name: "name",
           type: "image/jpeg",
           lease: "export",
+          verification,
         };
       },
       releaseAttachment: async () => {
@@ -981,10 +1052,11 @@ test("losing one file during review cancels only its handoff, even if it becomes
   let firstAvailable = true;
   const presentation = createAttachmentPresentation(
     {
-      retainedAttachmentBytes: async () => 400,
+      retainedAttachment: async () => retained,
       openAttachment: async (_group, _message, _source, index) => ({
         path: "/verified/" + index,
         lease: String(index),
+        verification,
         name: index === 0 ? "sheet.xlsx" : "map.pdf",
         type: "application/octet-stream",
       }),
@@ -1029,11 +1101,11 @@ test("an observed download completion is immediately available while retained ch
   const manager = f.create();
   const stop = manager.start();
   const { target } = source("one");
-  const lookup = Promise.withResolvers<number | null>();
+  const lookup = Promise.withResolvers<typeof retained | null>();
   let opens = 0;
   const presentation = createAttachmentPresentation(
     {
-      retainedAttachmentBytes: () => lookup.promise,
+      retainedAttachment: () => lookup.promise,
       openAttachment: async () => {
         opens++;
         return null;
@@ -1058,7 +1130,10 @@ test("an observed download completion is immediately available while retained ch
     f.finish("one");
     await tick();
     expect(manager.get(id("one"))?.state).toBe("completed");
-    expect(presentation.state(id("one"))).toEqual({ kind: "cached" });
+    expect(presentation.state(id("one"))).toEqual({
+      kind: "cached",
+      asset: retained,
+    });
     expect(presentation.hasLocalFile(target)).toBe(true);
     expect(opens).toBe(0);
   } finally {
@@ -1074,11 +1149,11 @@ test("a previously downloaded attachment needs Download again if no local bytes 
   const manager = f.create();
   const stop = manager.start();
   const target = source("one").target;
-  const lookup = Promise.withResolvers<number | null>();
+  const lookup = Promise.withResolvers<typeof retained | null>();
   let nextLookup = lookup.promise;
   const presentation = createAttachmentPresentation(
     {
-      retainedAttachmentBytes: () => nextLookup,
+      retainedAttachment: () => nextLookup,
       openAttachment: async () => null,
       releaseAttachment: async () => {},
     },
@@ -1104,7 +1179,7 @@ test("a previously downloaded attachment needs Download again if no local bytes 
   presentation.download(id("one"), false);
   await tick();
   expect(f.calls).toEqual(["one", "one"]);
-  nextLookup = Promise.resolve(400);
+  nextLookup = Promise.resolve(retained);
   f.finish("one");
   await tick();
   expect(presentation.hasLocalFile(target)).toBe(true);
@@ -1123,6 +1198,7 @@ test("the document picker preserves confirmed local attachments and suspends cha
   const lease = {
     path: "/verified/file.jpg",
     lease: "picker-test-lease",
+    verification,
     name: "file.jpg",
     type: "image/jpeg",
   };
@@ -1133,9 +1209,9 @@ test("the document picker preserves confirmed local attachments and suspends cha
   let authorized = true;
   const presentation = createAttachmentPresentation(
     {
-      retainedAttachmentBytes: async () => {
+      retainedAttachment: async () => {
         checks++;
-        return 400;
+        return retained;
       },
       openAttachment: async () => {
         opens++;
@@ -1575,4 +1651,81 @@ test("explicit pause and cancel survive manager restart", async () => {
   expect(reopened.get(id("cancelled"))?.state).toBe("cancelled");
   expect(f.calls).toEqual(["paused", "cancelled"]);
   stopReopened();
+});
+
+test("a restored download keeps its sealed control ID across a verified stitch", async () => {
+  using sqlite = new Database(":memory:");
+  const f = fixture(sqlite);
+  const manager = f.create();
+  const stop = manager.start();
+  const item = source("restored");
+  manager.enqueue(item);
+  await tick();
+  const stable = (group: string) => (group === "group" ? "origin" : group);
+  manager.reconcileGroups(stable);
+  const moved: MarmotDownload = {
+    ...item,
+    target: ["origin", "restored", "verified-source", 0],
+  };
+  manager.enqueue(moved);
+  await tick();
+  expect(f.calls).toEqual(["restored"]);
+  f.finish("restored");
+  await tick();
+  expect(manager.get(sourceId(moved))?.state).toBe("completed");
+  expect(f.store.load()[0]?.id).toBe(sourceId(item));
+  expect(manager.displayId(manager.snapshot()[0])).toBe(sourceId(moved));
+  await manager.remove(sourceId(moved));
+  expect(manager.get(sourceId(item))).toBeUndefined();
+  expect(f.store.load()).toHaveLength(0);
+  stop();
+});
+
+test("shared media keeps MDK's verified batch projection without opening or fetching a file", async () => {
+  using sqlite = new Database(":memory:");
+  const f = fixture(sqlite);
+  const manager = f.create();
+  const stop = manager.start();
+  const attachment = source("shared");
+  const document = retainedAttachment.parse({
+    bytes: 400,
+    verification: {
+      ...verification,
+      kind: "pdf",
+      fileName: "photo.pdf",
+      declaredMatch: "differs",
+      openClass: "document",
+    },
+  });
+  let reads = 0;
+  const presentation = createAttachmentPresentation(
+    {
+      retainedAttachment: async () => {
+        reads++;
+        return null;
+      },
+      openAttachment: async () => {
+        reads++;
+        return null;
+      },
+      releaseAttachment: async () => {},
+    },
+    manager,
+    () => attachment,
+    () => true,
+    () => document,
+  );
+  const unsubscribe = presentation.subscribe(attachment.target, () => {});
+  try {
+    await tick();
+    expect(presentation.state(id("shared"))).toEqual({
+      kind: "cached",
+      asset: document,
+    });
+    expect(reads).toBe(0);
+    expect(f.calls).toEqual([]);
+  } finally {
+    unsubscribe();
+    stop();
+  }
 });

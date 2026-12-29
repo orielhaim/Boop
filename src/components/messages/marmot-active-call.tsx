@@ -90,7 +90,9 @@ export function MarmotActiveCall({
   const dialog = useDialog();
   const navigation = useNavigation();
   const { colors } = useTheme();
-  const { calling, privacy, lock } = useLocal();
+  const { calling, privacy, lock, marmotChats } = useLocal();
+  const sameChat = (id?: string) =>
+    id !== undefined && marmotChats.conversationKey(id) === group;
   const state = useStore(calling.store);
   const lockState = useSyncExternalStore(lock.subscribe, lock.getState);
   const announcements = discovery.snapshot?.announcements;
@@ -99,13 +101,14 @@ export function MarmotActiveCall({
     privacy.revision,
   );
   const current =
-    state.call?.groupId === group && state.call.phase !== "ended"
+    state.call && sameChat(state.call.groupId) && state.call.phase !== "ended"
       ? state.call
       : undefined;
   const pending = useRef<string>(undefined);
   const unavailable = state.unavailableGroupCall;
-  const lobby =
-    state.groupLobby?.groupId === group ? state.groupLobby : undefined;
+  const lobby = sameChat(state.groupLobby?.groupId)
+    ? state.groupLobby
+    : undefined;
   const [discovered, setDiscovered] =
     useState<ReturnType<typeof discoverGroupCall>>();
   const roster = useMemo(
@@ -191,7 +194,7 @@ export function MarmotActiveCall({
       (unavailable?.callId !== latest.call || unavailable.at < latest.updatedAt)
     )
       return;
-    void calling.startGroup(group).then((started) => {
+    void calling.startGroup(marmotChats.currentGroup(group)).then((started) => {
       if (started)
         pending.current = calling.store.getState().groupLobby?.callId;
       else
@@ -206,6 +209,7 @@ export function MarmotActiveCall({
     discovery.window,
     group,
     lock,
+    marmotChats,
     navigation,
     privacy,
     roster,
@@ -224,7 +228,7 @@ export function MarmotActiveCall({
     active &&
     state.fullGroupCall?.callId === active.call &&
     state.fullGroupCall.at >= active.updatedAt;
-  const isJoining = state.joining?.groupId === group;
+  const isJoining = sameChat(state.joining?.groupId);
   if (!current && !lobby && !active && !isJoining) {
     const start: GroupCallStart = {
       disabled:
@@ -303,7 +307,11 @@ export function MarmotActiveCall({
         !lock.getState().locked
       ) {
         pending.current = active.call;
-        void calling.join(group, active.call, active.routes);
+        void calling.join(
+          marmotChats.currentGroup(group),
+          active.call,
+          active.routes,
+        );
       }
     },
   };

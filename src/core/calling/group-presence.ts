@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { publicKeySchema } from "../identity/keys";
+import { publicKeySchema } from "../identity/public-key";
 import { callCapacity } from "./conference";
 import { opaqueId } from "./protocol";
 

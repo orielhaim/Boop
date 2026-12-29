@@ -51,8 +51,6 @@ async function fingerprint() {
     abis,
     ndk,
   });
-  const compiler = Bun.file(odin);
-  inputs.update(JSON.stringify([odin, compiler.size, compiler.lastModified]));
   for (const file of [
     import.meta.path,
     resolve(
@@ -121,20 +119,20 @@ if (!(await Bun.file(join(tree, ".git", "HEAD")).exists())) {
 }
 verifySource(tree);
 
-const provisioned = join(sdk, "odin-dev-2026-10");
-const odin = process.env.ODIN || Bun.which("odin") || join(provisioned, "odin");
-if (!(await Bun.file(odin).exists())) {
-  if (windows || process.env.ODIN)
-    throw new Error(
-      "Set ODIN to the pinned Odin dev-2026-10 (84bc3fc) compiler",
-    );
-  run(["bash", "scripts/install-odin.sh", provisioned]);
-}
-
 const targetDir = process.env.CARGO_TARGET_DIR
   ? resolve(process.env.CARGO_TARGET_DIR)
   : join(sdk, "target");
-const env = { ...process.env, ODIN: odin, CARGO_TARGET_DIR: targetDir };
+// Upstream packaging opts into exporters through the environment. An
+// unrelated build job on the same machine must not enable them for Boop.
+const env = {
+  ...process.env,
+  CARGO_TARGET_DIR: targetDir,
+  OTLP_EXPORT: "0",
+  PRODUCT_ANALYTICS_EXPORT: "0",
+  APP_PERFORMANCE_TELEMETRY: "0",
+  MARMOT_PRODUCT_ANALYTICS_EVENTS_ENDPOINT: "",
+  MARMOT_RELAY_TELEMETRY_OTLP_ENDPOINT: "",
+};
 const input = await fingerprint();
 if (await isCurrent(dest, input, artifacts)) {
   console.info(dest);
@@ -162,11 +160,11 @@ async function buildWindowsAndroid(ndk: string, directory: string) {
   // Run MDK's generator against each target before stripping it. Compiling
   // the binding tool alone avoids a second runtime and SQLCipher host build.
   run(
-    ["cargo", "build", "--locked", "--release", "-p", "marmot-android-bindgen"],
+    ["cargo", "build", "--locked", "--release", "-p", "marmot-uniffi-bindgen"],
     tree,
     env,
   );
-  const generator = join(targetDir, "release", "marmot-android-bindgen.exe");
+  const generator = join(targetDir, "release", "uniffi-bindgen.exe");
   let bindings: Buffer | undefined;
   const androidTarget = join(targetDir, "android");
   for (const { name, rustTarget, clangTarget } of abis) {
@@ -203,7 +201,6 @@ async function buildWindowsAndroid(ndk: string, directory: string) {
         CARGO_TARGET_DIR: androidTarget,
         ANDROID_NDK_HOME: ndk,
         ANDROID_NDK_ROOT: ndk,
-        ODIN_ANDROID_NDK_TOOLCHAIN: toolchain,
         OPENSSL_SRC_PERL: androidPerl,
         [`CARGO_TARGET_${cargoKey}_LINKER`]: clang,
         [`CARGO_TARGET_${cargoKey}_RUSTFLAGS`]: `-C link-arg=--target=${clangTarget}`,

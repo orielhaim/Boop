@@ -42,15 +42,26 @@ export function useLinkMenu(owner?: string | number, eligible = true) {
       if (!menu?.allowed()) return;
       const { url, reports, open, allowed } = menu;
       const summary = assessmentSummary(reports, t);
-      const { title, detail } = linkHeading(url, summary?.host);
+      const { title, detail } = linkHeading(
+        url,
+        target.confirmation?.displayHost?.unicode ??
+          target.confirmation?.displayHost?.ascii ??
+          summary?.host,
+      );
       await dialog.show({
         title,
         subject: { icon: "link", detail },
         message:
-          summary || !open ? (
+          summary || !open || target.confirmation ? (
             <AssessmentDetails
               summary={summary}
-              notice={!open ? t("linkNoOpen") : undefined}
+              notice={
+                !open
+                  ? t("linkNoOpen")
+                  : target.confirmation
+                    ? t("linkConfirmDestination")
+                    : undefined
+              }
             />
           ) : undefined,
         actions: [

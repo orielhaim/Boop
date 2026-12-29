@@ -39,20 +39,49 @@ private func inline(_ value: MarkdownInlineFfi) -> Document {
   case .emph(let children): return node("italic", children: children.map(inline))
   case .strong(let children): return node("bold", children: children.map(inline))
   case .strikethrough(let children): return node("strike", children: children.map(inline))
-  case .link(let dest, _, let children, let classification): return link(dest, classification, children.map(inline))
+  case .link(let dest, _, let children, let classification, let verdict):
+    return link(verdict, children.map(inline), dest, classification != .sensitive)
   case .image(_, _, let alt, _): return node("paragraph", children: alt.map(inline))
-  case .autolink(let url, let kind, let classification):
-    let destination = kind == .www ? "https://\(url)" : kind == .email ? "mailto:\(url)" : url
-    return link(destination, classification, [node("text", url)])
-  case .nostrMention(let entity), .nostrUri(let entity): return node("nostr", entity.bech32)
+  case .autolink(let url, _, let classification, let verdict):
+    return link(verdict, [node("text", url)], url, classification != .sensitive)
+  case .nostrMention(let entity), .nostrUri(let entity):
+    return adding(node("nostr", entity.bech32), "target", bridgeValue(referenceDocument(entity.bech32, .prose)))
   case .timestamp(let unixSeconds, let style):
     return adding(node("timestamp", String(unixSeconds)), "style", wireName(style))
   }
 }
 
-private func link(_ url: String, _ classification: MarkdownLinkDestinationKindFfi, _ children: [Document]) -> Document {
-  let label = node("link", children: children)
-  return classification == .web || classification == .contact ? adding(label, "destination", url) : label
+func referenceDocument(_ reference: String, _ mode: ReferenceContextFfi) -> Document? {
+  guard let decoded = try? decodeReference(reference: reference, context: mode) else { return nil }
+  switch decoded.target {
+  case .identity(let publicKeyHex):
+    if mode == .identity { return ["key": publicKeyHex, "relays": decoded.relayHints] }
+    return ["kind": "identity", "key": publicKeyHex]
+  case .event(let eventIdHex): return ["kind": "event", "id": eventIdHex]
+  case .coordinate(let kind, let authorHex, let d):
+    return ["kind": "coordinate", "coordinate": "\(kind):\(authorHex):\(d)"]
+  }
+}
+
+private func link(_ verdict: MarkdownLinkVerdictFfi, _ children: [Document], _ raw: String, _ pluginVisible: Bool) -> Document {
+  let result: Document
+  switch verdict {
+  case .inert:
+    result = ["kind": "inert"]
+  case .inApp(let url):
+    result = ["kind": "inApp", "url": url, "target": bridgeValue(referenceDocument(url, .prose))]
+  case .external(let url, let displayHost, let confirmationReasons):
+    var external: Document = [
+      "kind": "external",
+      "url": url,
+      "confirmationReasons": confirmationReasons.map { wireName($0) },
+    ]
+    if let displayHost { external["displayHost"] = ["ascii": displayHost.ascii, "unicode": displayHost.unicode] }
+    result = external
+  }
+  var label = node("link", children: children)
+  if pluginVisible && raw.utf8.count <= 4_096 { label["pluginDestination"] = raw }
+  return adding(label, "linkVerdict", result)
 }
 
 private func node(_ kind: String, _ text: String? = nil, children: [Document]? = nil) -> Document {

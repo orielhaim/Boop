@@ -22,9 +22,14 @@ export function recipientSections(
       row.id === excludeGroup ||
       row.membership !== "member" ||
       row.invited ||
-      ["disbanded", "unrecoverable", "left", "removed", "deleted"].includes(
-        row.lifecycle,
-      ) ||
+      [
+        "disbanded",
+        "unrecoverable",
+        "reinitialized",
+        "left",
+        "removed",
+        "deleted",
+      ].includes(row.lifecycle) ||
       (row.peer && (row.peer === self || blocked.has(row.peer)))
     )
       return false;
@@ -68,6 +73,8 @@ export async function recipientDestination(
   if (!allowed()) return;
   if (
     details.membership !== "member" ||
+    details.reinitialized ||
+    details.lifecycle === "reinitialized" ||
     details.lifecycle === "disbanded" ||
     details.lifecycle === "unrecoverable" ||
     details.pendingInvitation ||

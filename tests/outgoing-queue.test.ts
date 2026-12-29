@@ -1,3 +1,4 @@
+import { createConversationIds } from "@/core/marmot/conversation-ids";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -64,6 +65,8 @@ function fixture(
     extra: Partial<Parameters<typeof createOutgoingQueue>[0]> = {},
   ) {
     const queue = createOutgoingQueue({
+      ids: createConversationIds(),
+      groupAccess: async (id) => ({ id }),
       store,
       access: () =>
         permission.online && permission.unlocked ? "ready" : "wait",
@@ -491,7 +494,7 @@ test("retryable delivery errors persist a backoff and permission changes prevent
         return row.id;
       }
       attempts++;
-      throw { code: "UploadEndpointFailed" };
+      throw { code: "AccountWorkerBusy" };
     },
   });
   const q = f.open();
@@ -512,11 +515,11 @@ test("retryable delivery errors persist a backoff and permission changes prevent
   await until(() => f.admitted.get(followup)?.state === "owned");
 });
 
-test("consecutive upload failures stop after three attempts and a manual retry reuses the encrypted file", async () => {
+test("exhausting MDK upload retries requires manual retry with the same encrypted file", async () => {
   let attempts = 0;
   const f = fixture({
     send: async (row) => {
-      if (++attempts <= 3) throw { code: "UploadEndpointFailed" };
+      if (++attempts === 1) throw { code: "UploadEndpointFailed" };
       f.admitted.set(row.token, { state: "owned", id: row.id });
       return row.id;
     },
@@ -528,16 +531,13 @@ test("consecutive upload failures stop after three attempts and a manual retry r
     caption: null,
     reply: null,
   });
-  for (const count of [1, 2]) {
-    await until(() => f.store.load()[0]?.attempts === count);
-    q.sync(true);
-  }
   await until(() => q.get(alpha)[0]?.status === "failed");
-  expect(attempts).toBe(3);
+  q.sync(true);
+  expect(attempts).toBe(1);
   expect(f.removed).toHaveLength(0);
   q.retry(alpha, id);
   await until(() => f.store.load().length === 0);
-  expect(attempts).toBe(4);
+  expect(attempts).toBe(2);
   expect(f.admitted.get(id)?.state).toBe("owned");
   expect(f.removed).toEqual([id]);
 });
@@ -695,6 +695,7 @@ test("a killed process leaves its accepted offline message in SQLite", async () 
       const db = drizzle(sqlite, { schema });
       migrate(db, { migrationsFolder: "src/db/migrations" });
       const queue = createOutgoingQueue({
+        ids:{stable:id=>id,current:id=>id},groupAccess:async id=>({id}),
         store: outgoingMessageStore(db, "owner", new Uint8Array(32).fill(41), randomBytes),
         access: () => "wait", canEnqueue: () => true,
         send: async () => { throw new Error("offline"); },
@@ -878,4 +879,125 @@ test("a queued location is bound to the original member accounts through engine 
   await next.enqueue(alpha, text("new message"));
   await until(() => f.calls.length === 2);
   expect(f.calls[1]?.request.kind).toBe("text");
+});
+
+test("an offline multi-hop upgrade preserves queue order, Open Later recipients, tokens and media slots", async () => {
+  const f = fixture();
+  f.permission.online = false;
+  const queued = f.open();
+  const send = await queued.enqueue(alpha, {
+    kind: "later",
+    text: "held",
+    recipients: [alpha, beta],
+    requestedAt: Date.now() + 3600000,
+    reply: null,
+  });
+  const upload = await queued.enqueue(beta, {
+    kind: "media",
+    files: [image],
+    caption: null,
+    reply: null,
+  });
+  await queued.retire();
+  const ids = createConversationIds();
+  ids.replace({ [alpha]: beta, [beta]: gamma });
+  const reopened = f.open({ ids });
+  reopened.reconcileGroups();
+  expect(
+    reopened
+      .get(alpha)
+      .map((row) => row.id)
+      .sort(),
+  ).toEqual([send, upload].sort());
+  expect(reopened.get(beta)).toBe(reopened.get(alpha));
+  expect(reopened.storedMedia()).toEqual(new Set([upload]));
+  f.permission.online = true;
+  reopened.sync(true);
+  await until(() => f.store.load().length === 0);
+  expect(f.calls.map((row) => [row.group, row.id, row.token])).toEqual([
+    [gamma, send, send],
+    [gamma, upload, upload],
+  ]);
+  expect(f.calls[0].request).toMatchObject({
+    kind: "later",
+    recipients: [alpha, beta],
+    body: "sealed-time-lock-body",
+  });
+  expect(f.calls[1].request).toMatchObject({ kind: "media", files: [staged] });
+  expect(f.removed).toEqual([upload]);
+});
+
+test("a pending ReInit defers the same admitted request until the authenticated successor arrives", async () => {
+  const ids = createConversationIds();
+  const f = fixture();
+  const attempts: OutgoingRecord[] = [];
+  const queue = f.open({
+    ids,
+    groupAccess: async (id) => ({ id, successorStatus: "awaiting" }),
+    async send(row) {
+      attempts.push(row);
+      if (row.group === alpha)
+        throw Object.assign(new Error("retired"), { code: "GroupDisbanding" });
+      f.admitted.set(row.token, { state: "completed" });
+      return row.id;
+    },
+  });
+  const token = await queue.enqueue(alpha, {
+    kind: "later",
+    text: "keep audience",
+    recipients: [alpha, beta],
+    requestedAt: Date.now() + 600000,
+    reply: null,
+  });
+  await until(() => !!f.store.load()[0]?.retryAt);
+  expect(queue.get(alpha)[0]?.status).toBe("queued");
+  ids.replace({ [alpha]: gamma });
+  queue.reconcileGroups();
+  await until(() => f.store.load().length === 0);
+  expect(attempts.map((r) => [r.group, r.token])).toEqual([
+    [alpha, token],
+    [gamma, token],
+  ]);
+  expect(attempts[0].request).toEqual(attempts[1].request);
+});
+
+test("loss of membership without a verified successor stays terminal", async () => {
+  const f = fixture();
+  const queue = f.open({
+    send: async () => {
+      throw Object.assign(new Error("removed"), { code: "GroupRemoved" });
+    },
+  });
+  await queue.enqueue(alpha, text("do not reroute"));
+  await until(() => queue.get(alpha)[0]?.failure === "unavailable");
+  expect(f.store.load()[0]).toMatchObject({
+    failure: "unavailable",
+    attempted: false,
+    retryAt: 0,
+  });
+});
+
+test("a group changes after durable admission but before the receipt arrives", async () => {
+  const f = fixture();
+  const ids = createConversationIds();
+  const targets: string[] = [];
+  const checks: string[] = [];
+  const queue = f.open({
+    ids,
+    async send(row) {
+      targets.push(row.group);
+      ids.replace({ [alpha]: beta });
+      queue.reconcileGroups();
+      throw Object.assign(new Error("old handle"), { code: "GroupRemoved" });
+    },
+    async status(row) {
+      checks.push(row.group);
+      return { state: "completed" };
+    },
+  });
+  await queue.enqueue(alpha, text("once only"));
+  await until(() => f.store.load().length === 0 && targets.length > 0);
+  expect(targets).toEqual([alpha]);
+  expect(checks).toEqual([beta]);
+  expect(queue.get(alpha)).toEqual([]);
 });

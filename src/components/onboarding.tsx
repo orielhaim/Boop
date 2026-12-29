@@ -133,6 +133,7 @@ function WelcomeForm({
     token: string;
     publicKey: string;
   }>();
+  const [selectedRelaysOnly, setSelectedRelaysOnly] = useState(false);
   const importToken = useRef<string>(undefined);
   const [notice, setNotice] = useState<
     "saveFailed" | "invalidKey" | "invalidFile" | "protection"
@@ -293,7 +294,12 @@ function WelcomeForm({
     setBusy(true);
     setNotice(undefined);
     try {
-      await createOrImportIdentity(data.db, details, data.relays);
+      await createOrImportIdentity(
+        data.db,
+        details,
+        data.relays,
+        selectedRelaysOnly,
+      );
       advance();
     } catch {
       setNotice("saveFailed");
@@ -651,6 +657,41 @@ function WelcomeForm({
                       )}
                     </>
                   ) : null}
+                  {(mode === "create" || candidate) && (
+                    <View>
+                      <Pressable
+                        accessibilityRole="checkbox"
+                        disabled={hold}
+                        accessibilityState={{ checked: selectedRelaysOnly }}
+                        onPress={() => setSelectedRelaysOnly((value) => !value)}
+                        style={styles.relayPrivacy}
+                      >
+                        <Icon
+                          name={selectedRelaysOnly ? "checkCircle" : "lock"}
+                          size={20}
+                          color={
+                            selectedRelaysOnly ? colors.accent : colors.muted
+                          }
+                        />
+                        <Text
+                          style={[
+                            styles.description,
+                            { color: colors.muted, flexShrink: 1 },
+                          ]}
+                        >
+                          {t("messenger:setupSelectedRelaysOnly")}
+                        </Text>
+                      </Pressable>
+                      {active && (
+                        <SetupDestinations
+                          key={String(selectedRelaysOnly)}
+                          relays={data.relays}
+                          token={candidate?.token ?? null}
+                          selectedOnly={selectedRelaysOnly}
+                        />
+                      )}
+                    </View>
+                  )}
                   {notice && (
                     <Animated.Text
                       entering={enter}
@@ -746,6 +787,75 @@ function WelcomeForm({
   );
 }
 
+function SetupDestinations({
+  relays,
+  token,
+  selectedOnly,
+}: {
+  relays: Welcome["relays"];
+  token: string | null;
+  selectedOnly: boolean;
+}) {
+  const { t } = useTranslation(namespaces);
+  const { colors } = useTheme();
+  const [destinations, setDestinations] = useState<Awaited<
+    ReturnType<typeof marmotAccounts.setupDestinations>
+  > | null>();
+  useEffect(() => {
+    let live = true;
+    void marmotAccounts.setupDestinations(token, relays, selectedOnly).then(
+      (rows) => {
+        if (live) setDestinations(rows);
+      },
+      () => {
+        if (live) setDestinations(null);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [relays, selectedOnly, token]);
+
+  if (destinations === undefined) return null;
+  const caption = [styles.relayCaption, { color: colors.muted }];
+  if (!destinations?.length)
+    return (
+      <Text style={caption}>
+        {t(
+          destinations
+            ? "messenger:setupNoDestinations"
+            : "messenger:setupPreviewUnavailable",
+        )}
+      </Text>
+    );
+  return (
+    <View style={styles.relayList} accessibilityLiveRegion="polite">
+      <Text style={caption}>{t("messenger:setupDestinations")}</Text>
+      {destinations.map(({ endpoint, declared, selected, publicIndexer }) => (
+        <View key={endpoint} style={styles.relayRow}>
+          <Text style={[styles.address, { color: colors.text, flexShrink: 1 }]}>
+            {endpoint}
+          </Text>
+          <Text style={caption}>
+            {t(
+              declared
+                ? "messenger:setupDeclared"
+                : selected
+                  ? "messenger:setupSelected"
+                  : publicIndexer
+                    ? "messenger:setupIndexer"
+                    : "common:unavailable",
+            )}
+          </Text>
+        </View>
+      ))}
+      {token !== null && (
+        <Text style={caption}>{t("messenger:setupImportDestinations")}</Text>
+      )}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   screen: { flex: 1, overflow: "hidden" },
   fill: { flex: 1 },
@@ -805,6 +915,20 @@ const styles = StyleSheet.create({
     lineHeight: 24,
     writingDirection: "ltr",
     textAlign: "left",
+  },
+  relayList: { gap: 4, marginTop: 4 },
+  relayRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  relayCaption: { fontSize: 14, lineHeight: 20 },
+  relayPrivacy: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingVertical: 8,
   },
   waiting: { position: "absolute", start: 24, end: 24, alignItems: "center" },
 });

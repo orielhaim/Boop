@@ -64,7 +64,55 @@ func unrecognizedSignInWire(_ value: UnrecognizedSignInFfi) -> Document {
     "state": ["kind": unrecognizedSignInStateKind(value.state)],
     "linkedBySlotIdHex": bridgeValue(value.linkedBySlotIdHex),
     "previouslyLinkedHere": value.previouslyLinkedHere,
+    "otherPqKey": value.otherPqKey,
   ]
+}
+
+func deviceLinkActivityWire(_ value: DeviceLinkAttemptFfi) -> Document {
+  let state: Document
+  switch value.state {
+  case .pending: state = ["kind": "pending"]
+  case .linking: state = ["kind": "linking"]
+  case .linked: state = ["kind": "linked"]
+  case .cannotLink: state = ["kind": "cannotLink"]
+  case .ended(let reason): state = ["kind": "ended", "reason": deviceLinkEndReasonWire(reason)]
+  }
+  return ["attemptId": value.attemptId, "receivedAt": Int(value.receivedAt), "state": state]
+}
+
+func deviceSecurityStatusWire(_ value: DeviceSecurityStatusFfi) -> Document {
+  let group: Any = value.deviceGroup.map { group -> Document in
+    ["groupIdHex": group.groupIdHex, "ciphersuite": Int(group.ciphersuite),
+     "postQuantum": group.postQuantum, "requiredAppComponents": group.requiredAppComponents.map(Int.init),
+     "devices": group.devices.map { device in
+       ["slotIdHex": device.slotIdHex, "isThisDevice": device.isThisDevice,
+        "accountPqKeyHashHex": bridgeValue(device.accountPqKeyHashHex)] as Document
+     }]
+  } ?? NSNull()
+  return ["deviceGroup": group, "accountPqKeyHashHex": bridgeValue(value.accountPqKeyHashHex),
+    "keyPackageSlots": value.keyPackageSlots.map { slot in
+      ["ciphersuite": Int(slot.ciphersuite), "primary": slot.primary,
+       "slotIdHex": bridgeValue(slot.slotIdHex), "published": slot.published,
+       "eventIdHex": bridgeValue(slot.eventIdHex),
+       "publishedAt": slot.publishedAt.map(Int.init) ?? NSNull() as Any,
+       "replacementPending": slot.replacementPending,
+       "accountPqKeyHashHex": bridgeValue(slot.accountPqKeyHashHex)] as Document
+    }]
+}
+
+func peerPqKeyAlertWire(_ value: PeerPqKeyAlertFfi) -> Document {
+  let source: String
+  switch value.source {
+  case .keyPackage: source = "keyPackage"
+  case .welcome: source = "welcome"
+  case .commit: source = "commit"
+  }
+  return ["accountIdHex": value.accountIdHex,
+    "observedPqKeyHashHex": bridgeValue(value.observedPqKeyHashHex),
+    "pinnedPqKeyHashHex": bridgeValue(value.pinnedPqKeyHashHex),
+    "groupIdHex": bridgeValue(value.groupIdHex),
+    "leafIndex": value.leafIndex.map(Int.init) ?? NSNull() as Any,
+    "source": source, "firstSeenAt": Int(value.firstSeenAt)]
 }
 
 func compromiseWarningWire(_ value: CompromiseWarningItemFfi) -> Document {
@@ -143,6 +191,8 @@ private func deviceLinkPromptStateWire(_ value: DeviceLinkPromptStateFfi) -> Doc
   case .competingRequests: return ["kind": "competingRequests"]
   case .rateLimited(let retryAt): return ["kind": "rateLimited", "retryAt": Int(retryAt)]
   case .cannotLink(let missing): return ["kind": "cannotLink", "missing": missing]
+  case .updateNewDevice: return ["kind": "updateNewDevice"]
+  case .updateThisDevice: return ["kind": "updateThisDevice"]
   case .tooManyDevices: return ["kind": "tooManyDevices"]
   case .linking: return ["kind": "linking"]
   case .linked: return ["kind": "linked"]
@@ -161,6 +211,7 @@ private func deviceLinkEndReasonWire(_ value: DeviceLinkEndReasonFfi) -> Documen
   case .timedOut: return ["kind": "timedOut"]
   case .answeredElsewhere: return ["kind": "answeredElsewhere"]
   case .cannotLink: return ["kind": "cannotLink"]
+  case .updateOtherDevice: return ["kind": "updateOtherDevice"]
   case .rejected: return ["kind": "rejected"]
   case .linkFailed: return ["kind": "linkFailed"]
   }

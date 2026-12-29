@@ -38,6 +38,11 @@ import {
   useMarmotRefresh,
 } from "@/components/messages/use-marmot-query";
 import { marmotRelays, type MarmotRelayLists } from "@/core/marmot/native";
+import { marmotErrorCode } from "@/core/marmot/errors";
+import type {
+  MarmotRelayHealth,
+  MarmotRelayRepairProposal,
+} from "@/core/marmot/relay-contract";
 import type { RelayEdit } from "@/core/nostr/account-relays";
 import {
   relayPurposes,
@@ -411,6 +416,12 @@ export function RelayStatus({ status }: { status: Status }) {
 export function RelaySettings() {
   const { t, i18n } = useTranslation(namespaces);
   const { colors } = useTheme();
+  const { identity } = useLocal();
+  const healthQuery = useMarmotQuery(marmotRelays.health, "relayHealthChanged");
+  const selection = useMarmotQuery(
+    marmotRelays.selectedOnly,
+    "relayHealthChanged",
+  );
   const management = useRelayManagement({ live: true });
   const {
     saved,
@@ -531,6 +542,40 @@ export function RelaySettings() {
           })}
         </SettingsDescription>
       )}
+      {selection.active && (
+        <ListGroup>
+          {selection.value === undefined ? (
+            <ListRow
+              title={t(
+                selection.error ? "common:retry" : "connections:loading",
+              )}
+              disabled={selection.busy}
+              onPress={selection.refresh}
+            />
+          ) : (
+            <PreferenceToggle
+              title={t("connections:selectedRelaysOnly")}
+              detail={t("connections:selectedRelaysOnlyHelp")}
+              value={selection.value}
+              disabled={selection.busy}
+              onChange={(value) =>
+                void selection.run(async () => {
+                  await marmotRelays.setSelectedOnly(identity.publicKey, value);
+                  return marmotRelays.selectedOnly(identity.publicKey);
+                })
+              }
+            />
+          )}
+          {selection.error && (
+            <SettingsDescription>
+              {t("connections:saveError")}
+            </SettingsDescription>
+          )}
+        </ListGroup>
+      )}
+      {healthQuery.active && (
+        <RelayHealthPanel key={identity.publicKey} query={healthQuery} />
+      )}
       <ListGroup>
         <ListRow
           title={t("connections:advanced")}
@@ -643,6 +688,316 @@ export function RelaySettings() {
         )}
       </GlassSheet>
     </>
+  );
+}
+
+function RelayHealthPanel({
+  query,
+}: {
+  query: ReturnType<typeof useMarmotQuery<MarmotRelayHealth>>;
+}) {
+  const { t, i18n } = useTranslation(namespaces);
+  const { identity, accountRelays, isCurrent } = useLocal();
+  const account = identity.publicKey;
+  const health = query.value;
+  const [repair, setRepair] = useState<MarmotRelayRepairProposal>();
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  const [failed, setFailed] = useState<"inbox" | "general">();
+  const [reviewRequired, setReviewRequired] = useState(false);
+  const probing =
+    health?.rows.some((row) => row.checking) ||
+    query.error === "RelayCheckRunning";
+  useMarmotRefresh(query, probing ? 1_500 : undefined);
+  async function review() {
+    if (working || !isCurrent()) return;
+    setWorking(true);
+    setError("");
+    try {
+      const proposal = await marmotRelays.proposeRepair(account);
+      if (!isCurrent()) return;
+      setReviewRequired(false);
+      setFailed(undefined);
+      setRepair(proposal);
+    } catch {
+      setError(t("connections:relayHealthUnavailable"));
+    } finally {
+      setWorking(false);
+    }
+  }
+  async function apply() {
+    if (working || !isCurrent() || !repair || reviewRequired) return;
+    setWorking(true);
+    setError("");
+    try {
+      const outcome = await accountRelays.repair(repair);
+      if (!isCurrent()) return;
+      await query.run(async () => outcome.health);
+      if (outcome.inboxError || outcome.nip65Error) {
+        setFailed(outcome.inboxError ? "inbox" : "general");
+        setError(
+          t(
+            outcome.inboxPublished
+              ? "connections:relayRepairNip65Failed"
+              : "connections:relayRepairInboxFailed",
+          ),
+        );
+        setReviewRequired(true);
+      } else if (outcome.inboxPublished || outcome.nip65Published) {
+        setRepair(undefined);
+      } else {
+        setError(t("connections:saveError"));
+        setReviewRequired(true);
+      }
+    } catch (failure) {
+      const code = marmotErrorCode(failure);
+      setError(
+        t(
+          code === "StaleRelayRepairProposal"
+            ? "connections:staleRelayRepair"
+            : failure instanceof Error &&
+                failure.message === "InboxVerification"
+              ? "connections:inboxUnverified"
+              : failure instanceof Error && failure.message === "RelayPolicy"
+                ? "connections:relayPolicy"
+                : "connections:saveError",
+        ),
+      );
+      setReviewRequired(true);
+      query.refresh();
+    } finally {
+      setWorking(false);
+    }
+  }
+  const rolesLabel = (roles: readonly ("inbox" | "read" | "write")[]) =>
+    roles.map((role) => t(`connections:relayRole.${role}`)).join(", ");
+  const changes = repair
+    ? [
+        ...repair.inboxChanges.map((change) => ({
+          list: "inbox" as const,
+          change,
+        })),
+        ...repair.nip65Changes.map((change) => ({
+          list: "general" as const,
+          change,
+        })),
+      ]
+    : [];
+  return (
+    <ListGroup title={t("connections:relayHealth")}>
+      {!health ? (
+        <ListRow
+          title={t(
+            query.error
+              ? "connections:relayHealthUnavailable"
+              : "connections:loading",
+          )}
+          icon={query.error ? "warning" : undefined}
+        />
+      ) : (
+        <>
+          {health.warnings
+            .filter((warning) => !warning.dismissed)
+            .map((warning) => (
+              <View
+                key={`${warning.kind}:${warning.affectedRelaysFingerprint}`}
+              >
+                <ListRow
+                  icon={
+                    warning.severity === "critical" ? "warning" : "connection"
+                  }
+                  title={t(`connections:relayWarning.${warning.kind}`)}
+                  detail={
+                    warning.relays.map((url) => isolateText(url)).join("\n") ||
+                    undefined
+                  }
+                  detailLines={6}
+                />
+                {warning.severity !== "critical" && (
+                  <Action
+                    variant="soft"
+                    disabled={working || query.busy}
+                    onPress={() =>
+                      void query.run(() =>
+                        marmotRelays.dismiss(
+                          account,
+                          warning.kind,
+                          warning.affectedRelaysFingerprint,
+                        ),
+                      )
+                    }
+                  >
+                    {t("connections:dismissRelayWarning")}
+                  </Action>
+                )}
+              </View>
+            ))}
+          {health.warnings.some((warning) => warning.dismissed) && (
+            <Action
+              variant="soft"
+              disabled={working || query.busy}
+              onPress={() =>
+                void query.run(() => marmotRelays.clearDismissed(account))
+              }
+            >
+              {t("connections:showDismissedRelayWarnings")}
+            </Action>
+          )}
+          {health.rows.map((row) => (
+            <ListRow
+              key={row.url}
+              title={isolateText(row.url)}
+              detail={[
+                rolesLabel(row.roles),
+                t(statusLabels[row.liveness]),
+                t(`connections:relayHealthState.${row.state}`),
+                t(`connections:nip11Status.${row.capabilities.nip11Status}`),
+                row.checkedAtUnix
+                  ? formatDateTime(
+                      row.checkedAtUnix * 1000,
+                      resolveLanguage(i18n.resolvedLanguage),
+                    )
+                  : undefined,
+                row.consecutiveFailures > 0
+                  ? t("connections:relayConsecutiveFailures", {
+                      count: row.consecutiveFailures,
+                    })
+                  : undefined,
+                row.unhealthySinceUnix
+                  ? t("connections:relayUnhealthySince", {
+                      time: formatDateTime(
+                        row.unhealthySinceUnix * 1000,
+                        resolveLanguage(i18n.resolvedLanguage),
+                      ),
+                    })
+                  : undefined,
+                row.lastHealthyUnix
+                  ? t("connections:relayLastHealthy", {
+                      time: formatDateTime(
+                        row.lastHealthyUnix * 1000,
+                        resolveLanguage(i18n.resolvedLanguage),
+                      ),
+                    })
+                  : undefined,
+                ...[
+                  row.capabilities.name,
+                  row.capabilities.software,
+                  row.capabilities.version,
+                ].map((value) => (value ? isolateText(value) : undefined)),
+                row.capabilities.effectiveMaxEventBytes == null
+                  ? undefined
+                  : t("connections:relayEventLimit", {
+                      bytes: row.capabilities.effectiveMaxEventBytes,
+                    }),
+                row.capabilities.maxContentLength == null
+                  ? undefined
+                  : t("connections:relayContentLimit", {
+                      bytes: row.capabilities.maxContentLength,
+                    }),
+                row.capabilities.minPowDifficulty == null
+                  ? undefined
+                  : t("connections:relayPow", {
+                      difficulty: row.capabilities.minPowDifficulty,
+                    }),
+                row.capabilities.authRequired
+                  ? t("connections:relayAuthRequired")
+                  : undefined,
+                row.capabilities.paymentRequired
+                  ? t("connections:relayPaymentRequired")
+                  : undefined,
+                row.capabilities.restrictedWrites
+                  ? t("connections:relayRestrictedWrites")
+                  : undefined,
+                row.capabilities.supportsNegentropy
+                  ? t("connections:relayNegentropy")
+                  : undefined,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+              detailLines={12}
+            />
+          ))}
+          <Action
+            variant="soft"
+            disabled={
+              working || query.busy || health.rows.some((row) => row.checking)
+            }
+            onPress={() =>
+              void query.run(() => marmotRelays.health(account, true))
+            }
+          >
+            {t("connections:checkRelays")}
+          </Action>
+          {query.error && (
+            <SettingsDescription>
+              {t(
+                query.error === "RelayWarningNotDismissible"
+                  ? "connections:relayWarningRequired"
+                  : query.error === "RelayCheckRunning"
+                    ? "connections:inboxAlreadyChecking"
+                    : "connections:relayHealthUnavailable",
+              )}
+            </SettingsDescription>
+          )}
+          <Action
+            variant="soft"
+            disabled={working || query.busy}
+            onPress={() => void review()}
+          >
+            {t("connections:reviewRelayRepair")}
+          </Action>
+          {repair && (
+            <View>
+              <ListRow
+                title={t(`connections:relayRepairMode.${repair.mode}`)}
+              />
+              {changes
+                .filter(({ list }) => !failed || list === failed)
+                .map(({ list, change }, index) => (
+                  <View key={`${list}:${index}`}>
+                    <ListRow
+                      title={`${t(`connections:${list}`)} · ${t(`connections:relayRepairDisposition.${change.disposition}`)} · ${rolesLabel(change.roles)}`}
+                      detail={
+                        change.reason
+                          ? t(`connections:relayRepairReason.${change.reason}`)
+                          : undefined
+                      }
+                      detailLines={3}
+                    />
+                    <Ink selectable>
+                      {isolateText(JSON.stringify(change.rawFields))}
+                    </Ink>
+                  </View>
+                ))}
+              {repair.mode === "applicable" && !reviewRequired && (
+                <>
+                  <SettingsDescription>
+                    {t("connections:relayRepairConsent")}
+                  </SettingsDescription>
+                  <Action
+                    disabled={working || query.busy}
+                    onPress={() => void apply()}
+                  >
+                    {t("connections:applyRelayRepair")}
+                  </Action>
+                </>
+              )}
+              <Action
+                variant="soft"
+                disabled={working}
+                onPress={() => {
+                  setRepair(undefined);
+                  setError("");
+                }}
+              >
+                {t("common:cancel")}
+              </Action>
+            </View>
+          )}
+          {error && <SettingsDescription>{error}</SettingsDescription>}
+        </>
+      )}
+    </ListGroup>
   );
 }
 
@@ -788,8 +1143,15 @@ function PublishedRelays({
   const { t, i18n } = useTranslation(namespaces);
   const { identity } = useLocal();
   const language = resolveLanguage(i18n.resolvedLanguage);
-  const query = useMarmotQuery(marmotRelays.inboxHealth, "relayHealthChanged");
-  const health = query.active ? query.value : undefined;
+  const query = useMarmotQuery(marmotRelays.health, "relayHealthChanged");
+  const snapshot = query.active ? query.value : undefined;
+  const health = snapshot && {
+    published: snapshot.inboxList === "published",
+    rows: snapshot.rows.filter((row) => row.roles.includes("inbox")),
+    warnings: snapshot.warnings.filter(
+      (warning) => !warning.dismissed && warning.kind.includes("inbox"),
+    ),
+  };
   const reading = new Set(
     eligible
       .filter((r) => r.enabled && r.read && r.purposes.includes("chats"))
@@ -817,8 +1179,8 @@ function PublishedRelays({
       row.fault && (row.state === "failing" || row.state === "not_allowed")
         ? t(`connections:inboxFault.${row.fault}`)
         : undefined;
-    const time = row.checkedAt
-      ? formatDateTime(row.checkedAt * 1000, language)
+    const time = row.checkedAtUnix
+      ? formatDateTime(row.checkedAtUnix * 1000, language)
       : undefined;
     return [state, reason, time].filter(Boolean).join(" · ");
   }
@@ -874,11 +1236,11 @@ function PublishedRelays({
           {health && !health.published && (
             <ListRow icon="connection" title={t("connections:inboxUnknown")} />
           )}
-          {health?.warnings.map((warning) => (
+          {health?.warnings.map(({ kind: warning }) => (
             <ListRow
               key={warning}
               icon={warning === "single_inbox_relay" ? "connection" : "warning"}
-              title={t(`connections:inboxWarning.${warning}`)}
+              title={t(`connections:relayWarning.${warning}`)}
             />
           ))}
           {health?.published &&
@@ -915,7 +1277,7 @@ function PublishedRelays({
               disabled={busy || checking}
               onPress={() =>
                 void query.run(() =>
-                  marmotRelays.inboxHealth(identity.publicKey, true),
+                  marmotRelays.health(identity.publicKey, true),
                 )
               }
             />

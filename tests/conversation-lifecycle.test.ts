@@ -6,12 +6,16 @@ import {
 
 test("a joined chat admits text while its live window authority is still loading", () => {
   const conversation = {
+    lifecycle: "stable",
     authorityReady: false,
     canSend: false,
     invited: false,
     participating: true,
   };
   expect(canQueueConversationText(conversation)).toBe(true);
+  expect(
+    canQueueConversationText({ ...conversation, lifecycle: "reinitialized" }),
+  ).toBe(false);
   expect(
     canQueueConversationText({ ...conversation, participating: false }),
   ).toBe(false);

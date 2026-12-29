@@ -11,7 +11,6 @@ use crate::{HostError, SocialError, protocol};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SigningPurpose {
     PublicEvent,
-    PublicIdentityState,
     PublicMediaUpload,
     PublicList,
     PublicReport,
@@ -45,11 +44,10 @@ pub struct HostMuteList {
     pub private_tags: Vec<Vec<String>>,
 }
 
-#[derive(Clone, PartialEq, Eq, uniffi::Record)]
-pub struct HostIdentityState {
-    pub owned: bool,
-    pub event_json: Option<String>,
-    pub mute_list: Option<HostMuteList>,
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum HostIdentityState {
+    Document { event_json: Option<String> },
+    Mutes { list: HostMuteList },
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -245,18 +243,17 @@ impl AccountSigner {
         &self,
         change: IdentityChange,
         base: IdentityBase,
-        proposed: Option<UnsignedEvent>,
+        tags: Vec<Vec<String>>,
+        content: String,
     ) -> HostIdentityRequest {
         HostIdentityRequest {
-            version: 1,
+            version: 2,
             account: self.account.to_hex(),
             generation: self.generation,
             base,
             change,
-            unsigned_json: proposed.map(|mut event| {
-                event.ensure_id();
-                event.as_json()
-            }),
+            tags,
+            content,
         }
     }
 }
@@ -283,23 +280,10 @@ impl AsyncSignEvent for AccountSigner {
                 Kind::EventDeletion if permits_like_withdrawal(&unsigned) => {
                     SigningPurpose::PublicLikeWithdrawal
                 }
-                kind if crate::lists::is_list(kind) => {
-                    if kind == Kind::MuteList
-                        && self.identity_state(IdentityKind::Mutes).await?.owned
-                    {
-                        return Err(SocialError::Unauthorized);
-                    }
+                kind if kind != Kind::MuteList && crate::lists::is_list(kind) => {
                     SigningPurpose::PublicList
                 }
-                kind => {
-                    let Some(kind) = IdentityKind::from_kind(kind) else {
-                        return Err(SocialError::Unauthorized);
-                    };
-                    if self.identity_state(kind).await?.owned {
-                        return Err(SocialError::Unauthorized);
-                    }
-                    SigningPurpose::PublicIdentityState
-                }
+                _ => return Err(SocialError::Unauthorized),
             };
             unsigned.ensure_id();
             protocol::validate_unsigned(&unsigned)?;

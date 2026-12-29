@@ -13,8 +13,35 @@ const timestampStyle = z.enum([
 ]);
 
 const text = z.string();
+const identifier = z.string().regex(/^[0-9a-f]{64}$/);
+const decodedReference = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("identity"), key: identifier }),
+  z.object({ kind: z.literal("event"), id: identifier }),
+  z.object({ kind: z.literal("coordinate"), coordinate: z.string().max(4096) }),
+]);
+
+export type DecodedReference = z.infer<typeof decodedReference>;
+const linkVerdict = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("inert") }),
+  z.object({
+    kind: z.literal("inApp"),
+    url: text,
+    target: decodedReference.nullable(),
+  }),
+  z.object({
+    kind: z.literal("external"),
+    url: text,
+    displayHost: z.object({ ascii: text, unicode: text }).nullable().optional(),
+    confirmationReasons: z.array(text),
+  }),
+]);
 const contentNode = z.discriminatedUnion("kind", [
-  z.object({ kind: z.enum(["text", "code", "math", "nostr"]), text }),
+  z.object({ kind: z.enum(["text", "code", "math"]), text }),
+  z.object({
+    kind: z.literal("nostr"),
+    text,
+    target: decodedReference.nullable(),
+  }),
   z.object({ kind: z.literal("break") }),
   z.object({
     kind: z.literal("timestamp"),
@@ -40,7 +67,7 @@ const contentNode = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("link"),
-    destination: text.optional(),
+    linkVerdict,
     pluginDestination: text.max(4096).optional(),
     get children(): z.ZodArray<typeof contentNode> {
       return z.array(contentNode);
@@ -81,6 +108,40 @@ export function plainMessageText(text: string, content?: Content | null) {
       ? block.children[0]
       : block;
   return node.kind === "text" && node.text === text;
+}
+
+type PreviewTarget =
+  { kind: "event"; id: string } | { kind: "address"; coordinate: string };
+const referenceTargets = new WeakMap<Content, PreviewTarget | null>();
+
+// A preview must originate in MDK's parsed document. Never search raw
+// Markdown, where a token can be hidden in a code block or inert link.
+export function socialReference(content: Content): PreviewTarget | null {
+  if (content.truncated) return null;
+  const cached = referenceTargets.get(content);
+  if (cached !== undefined) return cached;
+  function find(nodes: readonly ContentNode[]): PreviewTarget | null {
+    for (const node of nodes) {
+      if (node.kind === "nostr" || node.kind === "link") {
+        const target =
+          node.kind === "nostr"
+            ? node.target
+            : node.linkVerdict.kind === "inApp"
+              ? node.linkVerdict.target
+              : null;
+        if (target?.kind === "event") return { kind: "event", id: target.id };
+        if (target?.kind === "coordinate")
+          return { kind: "address", coordinate: target.coordinate };
+      } else if ("children" in node) {
+        const found = find(node.children);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  const result = find(content.blocks);
+  referenceTargets.set(content, result);
+  return result;
 }
 
 export function hasMention(content: Content) {

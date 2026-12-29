@@ -1,3 +1,4 @@
+import type { MarmotRelayRepairProposal } from "../marmot/relay-contract";
 import { createStore } from "zustand/vanilla";
 import type {
   MarmotRelayLists,
@@ -42,7 +43,10 @@ export function createAccountRelays({
   prepareInbox,
 }: {
   owner: string;
-  source: Pick<typeof marmotRelays, "read" | "classify" | "refresh" | "set">;
+  source: Pick<
+    typeof marmotRelays,
+    "read" | "classify" | "refresh" | "set" | "applyRepair"
+  >;
   initial: Preferences;
   save: (preferences: Partial<Preferences>) => void;
   eligibility: () => number | null;
@@ -371,6 +375,62 @@ export function createAccountRelays({
     setLiveness: (liveness: MarmotRelayLiveness[]) =>
       store.setState({ liveness }),
     refresh,
+    // Reuse the same per-account serialization, admission and old-inbox
+    // handoff as manual publication. Only MDK can apply the signed plan.
+    repair: (proposal: MarmotRelayRepairProposal) =>
+      enqueue(async (active) => {
+        check(active);
+        if (proposal.mode !== "applicable") throw new Error("RelayPolicy");
+        const current = await read(active);
+        const configured = new Map(
+          store.getState().relays?.map((r) => [normalize(r.url), r]),
+        );
+        const additions = proposal.adding
+          .filter((entry) => entry.roles.includes("inbox"))
+          .map(({ url }) => normalize(url));
+        for (const { url, roles } of proposal.adding) {
+          const local = configured.get(normalize(url));
+          if (
+            local &&
+            (!local.enabled ||
+              (roles.includes("inbox") &&
+                (!local.read || !local.purposes.includes("chats"))))
+          )
+            throw new Error("RelayPolicy");
+          if (!(await checkAddress(url))) throw new Error("RelayPolicy");
+          check(active);
+        }
+        const removed = new Set(
+          proposal.removing
+            .filter((entry) => entry.roles.includes("inbox"))
+            .map(({ url }) => normalize(url)),
+        );
+        const previous = routes(current).inbox.filter((url) =>
+          removed.has(normalize(url)),
+        );
+        const release =
+          additions.length || previous.length
+            ? await prepareInbox(additions, previous, active)
+            : undefined;
+        try {
+          check(active);
+          if (release === null) throw new Error("InboxVerification");
+          const outcome = await source.applyRepair(owner, proposal.proposalId);
+          // Even a partial repair commits the acknowledged list. Refresh
+          // routing without granting any new local read or call permission.
+          try {
+            await read(active);
+          } catch {
+            // A local cache read cannot undo a publication. Preserve its result
+            // and schedule a fresh projection on the same serialized queue.
+            check(active);
+            void refresh().catch(() => undefined);
+          }
+          return outcome;
+        } finally {
+          release?.();
+        }
+      }),
     edit: (edit: RelayEdit) =>
       enqueue(async (active) => {
         check(active);

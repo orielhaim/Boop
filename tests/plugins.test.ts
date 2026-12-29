@@ -159,6 +159,7 @@ test("filters SDK quote and code nodes before plugin matching", () => {
         children: [
           {
             kind: "link",
+            linkVerdict: { kind: "inert" },
             pluginDestination: `magnet:?xt=urn:btih:${kept}`,
             children: [{ kind: "text", text: magnet }],
           },

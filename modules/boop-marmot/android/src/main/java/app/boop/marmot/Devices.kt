@@ -40,6 +40,55 @@ internal fun unrecognizedSignInWire(value: UnrecognizedSignInFfi): Document = ma
   "state" to unrecognizedSignInStateWire(value.state),
   "linkedBySlotIdHex" to value.linkedBySlotIdHex,
   "previouslyLinkedHere" to value.previouslyLinkedHere,
+  "otherPqKey" to value.otherPqKey,
+)
+
+internal fun deviceLinkActivityWire(value: DeviceLinkAttemptFfi): Document = mapOf(
+  "attemptId" to value.attemptId,
+  "receivedAt" to value.receivedAt.toLong(),
+  "state" to when (val state = value.state) {
+    DeviceLinkAttemptStateFfi.Pending -> mapOf("kind" to "pending")
+    DeviceLinkAttemptStateFfi.Linking -> mapOf("kind" to "linking")
+    DeviceLinkAttemptStateFfi.Linked -> mapOf("kind" to "linked")
+    DeviceLinkAttemptStateFfi.CannotLink -> mapOf("kind" to "cannotLink")
+    is DeviceLinkAttemptStateFfi.Ended -> mapOf("kind" to "ended", "reason" to deviceLinkEndReasonWire(state.reason))
+  },
+)
+
+internal fun deviceSecurityStatusWire(value: DeviceSecurityStatusFfi): Document = mapOf(
+  "deviceGroup" to value.deviceGroup?.let { group -> mapOf(
+    "groupIdHex" to group.groupIdHex,
+    "ciphersuite" to group.ciphersuite.toInt(),
+    "postQuantum" to group.postQuantum,
+    "requiredAppComponents" to group.requiredAppComponents.map { it.toInt() },
+    "devices" to group.devices.map { device -> mapOf(
+      "slotIdHex" to device.slotIdHex,
+      "isThisDevice" to device.isThisDevice,
+      "accountPqKeyHashHex" to device.accountPqKeyHashHex,
+    ) },
+  ) },
+  "accountPqKeyHashHex" to value.accountPqKeyHashHex,
+  "keyPackageSlots" to value.keyPackageSlots.map { slot -> mapOf(
+    "ciphersuite" to slot.ciphersuite.toInt(), "primary" to slot.primary,
+    "slotIdHex" to slot.slotIdHex, "published" to slot.published,
+    "eventIdHex" to slot.eventIdHex, "publishedAt" to slot.publishedAt?.toLong(),
+    "replacementPending" to slot.replacementPending,
+    "accountPqKeyHashHex" to slot.accountPqKeyHashHex,
+  ) },
+)
+
+internal fun peerPqKeyAlertWire(value: PeerPqKeyAlertFfi): Document = mapOf(
+  "accountIdHex" to value.accountIdHex,
+  "observedPqKeyHashHex" to value.observedPqKeyHashHex,
+  "pinnedPqKeyHashHex" to value.pinnedPqKeyHashHex,
+  "groupIdHex" to value.groupIdHex,
+  "leafIndex" to value.leafIndex?.toLong(),
+  "source" to when (value.source) {
+    PeerPqKeyAlertSourceFfi.KEY_PACKAGE -> "keyPackage"
+    PeerPqKeyAlertSourceFfi.WELCOME -> "welcome"
+    PeerPqKeyAlertSourceFfi.COMMIT -> "commit"
+  },
+  "firstSeenAt" to value.firstSeenAt.toLong(),
 )
 
 internal fun compromiseWarningWire(value: CompromiseWarningItemFfi): Document = mapOf(
@@ -117,6 +166,8 @@ private fun deviceLinkPromptStateWire(value: DeviceLinkPromptStateFfi): Document
   DeviceLinkPromptStateFfi.CompetingRequests -> mapOf("kind" to "competingRequests")
   is DeviceLinkPromptStateFfi.RateLimited -> mapOf("kind" to "rateLimited", "retryAt" to value.retryAt.toLong())
   is DeviceLinkPromptStateFfi.CannotLink -> mapOf("kind" to "cannotLink", "missing" to value.missing)
+  DeviceLinkPromptStateFfi.UpdateNewDevice -> mapOf("kind" to "updateNewDevice")
+  DeviceLinkPromptStateFfi.UpdateThisDevice -> mapOf("kind" to "updateThisDevice")
   DeviceLinkPromptStateFfi.TooManyDevices -> mapOf("kind" to "tooManyDevices")
   DeviceLinkPromptStateFfi.Linking -> mapOf("kind" to "linking")
   DeviceLinkPromptStateFfi.Linked -> mapOf("kind" to "linked")
@@ -134,6 +185,7 @@ private fun deviceLinkEndReasonWire(value: DeviceLinkEndReasonFfi): Document = m
   DeviceLinkEndReasonFfi.TIMED_OUT -> "timedOut"
   DeviceLinkEndReasonFfi.ANSWERED_ELSEWHERE -> "answeredElsewhere"
   DeviceLinkEndReasonFfi.CANNOT_LINK -> "cannotLink"
+  DeviceLinkEndReasonFfi.UPDATE_OTHER_DEVICE -> "updateOtherDevice"
   DeviceLinkEndReasonFfi.REJECTED -> "rejected"
   DeviceLinkEndReasonFfi.LINK_FAILED -> "linkFailed"
 })
@@ -197,6 +249,21 @@ internal fun ModuleDefinitionBuilder.defineDeviceCommands(module: BoopMarmotModu
   AsyncFunction("deviceLinkSnapshot") Coroutine { account: String ->
     module.withSecurityAccount(account) { kit -> deviceLinkSnapshotWire(kit.deviceLinkSnapshot(account)) }
   }
+  AsyncFunction("deviceLinkActivity") Coroutine { account: String ->
+    module.withSecurityAccount(account) { kit -> kit.deviceLinkActivity(account)?.map(::deviceLinkActivityWire) }
+  }
+  AsyncFunction("deviceSecurityStatus") Coroutine { account: String ->
+    module.withSecurityAccount(account) { kit -> deviceSecurityStatusWire(kit.deviceSecurityStatus(account)) }
+  }
+  AsyncFunction("peerPqKeyAlerts") Coroutine { account: String ->
+    module.withSecurityAccount(account) { kit -> kit.peerPqKeyAlerts(account).map(::peerPqKeyAlertWire) }
+  }
+  AsyncFunction("confirmPeerPqKey") Coroutine { account: String, peer: String, observedHash: String ->
+    module.withSecurityAccount(account) { kit -> kit.confirmPeerPqKey(account, peer, observedHash); Unit }
+  }
+  AsyncFunction("dismissPeerPqKeyAlert") Coroutine { account: String, peer: String, observedHash: String? ->
+    module.withSecurityAccount(account) { kit -> kit.dismissPeerPqKeyAlert(account, peer, observedHash); Unit }
+  }
   AsyncFunction("startDeviceLink") Coroutine { account: String ->
     module.withSecurityAccount(account) { kit -> deviceLinkSnapshotWire(kit.startDeviceLink(account)) }
   }
@@ -210,11 +277,25 @@ internal fun ModuleDefinitionBuilder.defineDeviceCommands(module: BoopMarmotModu
       deviceLinkSnapshotWire(kit.confirmDeviceLinkMatch(account))
     }
   }
+  AsyncFunction("reportDeviceLinkMismatch") Coroutine { account: String, code: List<String> ->
+    module.withSecurityAccount(account) { kit ->
+      val comparing = kit.deviceLinkSnapshot(account).newDevice as? NewDeviceLinkStateFfi.Comparing
+      if (comparing?.code?.map { it.emoji } != code) throw problem("PairingChanged")
+      deviceLinkSnapshotWire(kit.reportDeviceLinkMismatch(account))
+    }
+  }
   AsyncFunction("linkDevice") Coroutine { account: String, prompt: String, code: List<String>, label: String, allChats: Boolean, history: Boolean ->
     module.withSecurityAccount(account) { kit ->
       val comparing = kit.deviceLinkSnapshot(account).prompts.firstOrNull { it.promptId == prompt }?.state as? DeviceLinkPromptStateFfi.Comparing
       if (comparing?.code?.map { it.emoji } != code) throw problem("PairingChanged")
       deviceLinkSnapshotWire(kit.linkDevice(account, prompt, label, allChats, history))
+    }
+  }
+  AsyncFunction("reportDeviceLinkPromptMismatch") Coroutine { account: String, prompt: String, code: List<String> ->
+    module.withSecurityAccount(account) { kit ->
+      val comparing = kit.deviceLinkSnapshot(account).prompts.firstOrNull { it.promptId == prompt }?.state as? DeviceLinkPromptStateFfi.Comparing
+      if (comparing?.code?.map { it.emoji } != code) throw problem("PairingChanged")
+      deviceLinkSnapshotWire(kit.reportDeviceLinkPromptMismatch(account, prompt))
     }
   }
   AsyncFunction("declineDeviceLink") Coroutine { account: String, prompt: String ->

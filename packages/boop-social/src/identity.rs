@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use futures::StreamExt;
-use nostr::prelude::{Coordinate, Event, EventId, Kind, PublicKey, RelayUrl, Tag, UnsignedEvent};
+use nostr::prelude::{Coordinate, Event, EventId, Kind, PublicKey, RelayUrl, Tag};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -28,16 +28,6 @@ impl IdentityKind {
             Self::Follows => Kind::ContactList,
             Self::RelayDeclaration => Kind::RelayList,
             Self::Mutes => Kind::MuteList,
-        }
-    }
-
-    pub(crate) fn from_kind(kind: Kind) -> Option<Self> {
-        match kind {
-            Kind::Metadata => Some(Self::Profile),
-            Kind::ContactList => Some(Self::Follows),
-            Kind::RelayList => Some(Self::RelayDeclaration),
-            Kind::MuteList => Some(Self::Mutes),
-            _ => None,
         }
     }
 }
@@ -117,7 +107,10 @@ pub struct HostIdentityRequest {
     pub generation: u64,
     pub base: IdentityBase,
     pub change: IdentityChange,
-    pub unsigned_json: Option<String>,
+    /// Replacement document for a public edit, or the exact NIP-51 tags
+    /// to add or remove on the selected privacy side. No signing authority.
+    pub tags: Vec<Vec<String>>,
+    pub content: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -277,8 +270,8 @@ pub(crate) fn record_identity_unchanged(
     Ok(())
 }
 
-pub(crate) fn mute_change_observed(
-    head: crate::HostMuteList,
+fn mute_change_observed(
+    head: &crate::HostMuteList,
     base_known: bool,
     base_event_id: Option<&str>,
     base_created_at: Option<u64>,
@@ -304,35 +297,52 @@ pub(crate) fn mute_change_observed(
     if !ranks_after_base {
         return Ok(false);
     }
-    mute_change_satisfied(&head, change)
+    Ok(mute_edit_tags(head, change)?.is_empty())
 }
 
-pub(crate) fn mute_change_satisfied(
+/// Resolve equivalent foreign spellings once, against the exact signed
+/// revision. The host refuses the edit if that revision has changed.
+pub(crate) fn mute_edit_tags(
     head: &crate::HostMuteList,
     change: &IdentityChange,
-) -> Result<bool, SocialError> {
+) -> Result<Vec<Vec<String>>, SocialError> {
     let IdentityChange::SetMuteListEntry {
         entry,
         privacy,
         present,
     } = change
     else {
-        return Ok(false);
+        return Err(SocialError::InvalidConfiguration);
     };
+    if matches!(
+        entry,
+        crate::ListEntry::Author { .. } | crate::ListEntry::Address { .. }
+    ) {
+        return Err(SocialError::Unauthorized);
+    }
     let requested = entry.tag(crate::ListKind::Mutes)?;
     let tags = match privacy {
         crate::ListPrivacy::Public => &head.public_tags,
         crate::ListPrivacy::Private => &head.private_tags,
     };
-    let found = tags
-        .iter()
-        .filter_map(|tag| Tag::parse(tag).ok())
-        .any(|tag| {
-            crate::ListEntry::from_tag(&tag, crate::ListKind::Mutes)
-                .and_then(|entry| entry.tag(crate::ListKind::Mutes).ok())
-                .is_some_and(|tag| tag == requested)
-        });
-    Ok(found == *present)
+    let matches = tags.iter().filter(|fields| {
+        Tag::parse(*fields)
+            .ok()
+            .and_then(|tag| crate::ListEntry::from_tag(&tag, crate::ListKind::Mutes))
+            .and_then(|entry| entry.tag(crate::ListKind::Mutes).ok())
+            .is_some_and(|tag| tag == requested)
+    });
+    if *present {
+        if matches.count() != 0 {
+            return Ok(Vec::new());
+        }
+        if tags.len() >= 512 || head.public_tags.len() > 512 || head.private_tags.len() > 512 {
+            return Err(SocialError::InvalidEvent);
+        }
+        Ok(vec![requested.as_slice().to_vec()])
+    } else {
+        Ok(matches.cloned().collect())
+    }
 }
 
 pub(crate) fn is_successor(base: &IdentityBase, current: EventId) -> bool {
@@ -380,7 +390,7 @@ pub(crate) fn change_observed(
 ) -> bool {
     is_successor(base, event.id)
         && matches!(
-            prepare(
+            edit_document(
                 account,
                 &IdentityBase::Current {
                     event_id: event.id.to_hex()
@@ -460,12 +470,12 @@ impl IdentityChange {
     }
 }
 
-pub(crate) fn prepare(
+fn edit_document(
     account: PublicKey,
     base: &IdentityBase,
     current: Option<&Event>,
     change: &IdentityChange,
-) -> Result<Option<UnsignedEvent>, SocialError> {
+) -> Result<Option<(Vec<Tag>, String)>, SocialError> {
     let kind = change.kind().event_kind();
     check_base(base, current)?;
     if current.is_some_and(|event| event.pubkey != account || event.kind != kind) {
@@ -513,10 +523,7 @@ pub(crate) fn prepare(
     if !changed {
         return Ok(None);
     }
-    let mut unsigned = UnsignedEvent::new(account, successor_time(current)?, kind, tags, content);
-    unsigned.ensure_id();
-    protocol::validate_unsigned(&unsigned)?;
-    Ok(Some(unsigned))
+    Ok(Some((tags, content)))
 }
 
 pub(crate) fn check_base(base: &IdentityBase, current: Option<&Event>) -> Result<(), SocialError> {
@@ -542,43 +549,23 @@ fn mute_head(list: &crate::HostMuteList) -> Result<Option<(EventId, u64)>, Socia
     }
 }
 
-pub(crate) fn check_mute_base(
-    base: &IdentityBase,
-    list: &crate::HostMuteList,
-) -> Result<Option<(String, u64)>, SocialError> {
-    let head = mute_head(list)?;
-    match (base, head.as_ref()) {
-        (IdentityBase::Initialize, None) => Ok(None),
-        (IdentityBase::Current { event_id }, Some((id, time)))
-            if EventId::from_hex(event_id).ok() == Some(*id) =>
-        {
-            Ok(Some((id.to_hex(), *time)))
+enum IdentitySnapshot {
+    Document(Option<Event>),
+    Mutes(crate::HostMuteList),
+}
+
+impl IdentitySnapshot {
+    fn head(&self) -> Result<Option<(EventId, u64)>, SocialError> {
+        match self {
+            Self::Mutes(list) => mute_head(list),
+            Self::Document(event) => Ok(event
+                .as_ref()
+                .map(|event| (event.id, event.created_at.as_secs()))),
         }
-        (IdentityBase::Current { .. }, None) => Err(SocialError::IdentityUnavailable),
-        _ => Err(SocialError::IdentityConflict),
     }
 }
 
-fn host_event(
-    kind: IdentityKind,
-    account: PublicKey,
-    state: &crate::HostIdentityState,
-) -> Result<Option<Event>, SocialError> {
-    let event = state
-        .event_json
-        .as_deref()
-        .map(crate::protocol::admit)
-        .transpose()?;
-    if event
-        .as_ref()
-        .is_some_and(|event| event.kind != kind.event_kind() || event.pubkey != account)
-    {
-        return Err(SocialError::IdentityUnavailable);
-    }
-    Ok(event)
-}
-
-pub(crate) fn successor_time(
+pub(crate) fn next_list_time(
     current: Option<&Event>,
 ) -> Result<nostr::prelude::Timestamp, SocialError> {
     let now = crate::time::now();
@@ -709,38 +696,17 @@ impl SocialSession {
         kind: IdentityKind,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<Option<IdentityHead>, SocialError> {
-        self.run(
-            cancellation,
-            move |session, operation, network| async move {
-                let signer = session.account_signer()?;
-                let state = session
-                    .read_host_identity(&signer, kind, &operation)
-                    .await?;
-                let head = if state.owned {
-                    if kind == IdentityKind::Mutes {
-                        mute_head(
-                            state
-                                .mute_list
-                                .as_ref()
-                                .ok_or(SocialError::IdentityUnavailable)?,
-                        )?
-                    } else {
-                        host_event(kind, signer.account, &state)?
-                            .map(|event| (event.id, event.created_at.as_secs()))
-                    }
-                } else {
-                    let coordinate = Coordinate::new(kind.event_kind(), signer.account);
-                    session
-                        .read_relay_identity(&network, &coordinate, &operation)
-                        .await?
-                        .map(|event| (event.id, event.created_at.as_secs()))
-                };
-                Ok(head.map(|(event_id, created_at)| IdentityHead {
-                    event_id: event_id.to_hex(),
-                    created_at,
-                }))
-            },
-        )
+        self.run(cancellation, move |session, operation, _| async move {
+            let signer = session.account_signer()?;
+            let head = session
+                .read_host_identity(&signer, kind, &operation)
+                .await?
+                .head()?;
+            Ok(head.map(|(event_id, created_at)| IdentityHead {
+                event_id: event_id.to_hex(),
+                created_at,
+            }))
+        })
         .await
     }
 
@@ -796,25 +762,20 @@ impl SocialSession {
                 cancellation.clone(),
             )
             .await?;
-        if !matches!(result, IdentityMutationOutcome::Queued(_)) {
-            // A confirmed MDK write remains authoritative even if the public cache
-            // cannot be updated at this moment.
-            let _ = self
-                .run(cancellation, |session, operation, _| async move {
-                    let signer = session.account_signer()?;
-                    let kind = IdentityKind::Follows;
-                    let state = session
-                        .read_host_identity(&signer, kind, &operation)
-                        .await?;
-                    if state.owned
-                        && let Some(head) = host_event(kind, signer.account, &state)?
-                    {
-                        session.commit_event(head, &operation).await?;
-                    }
-                    Ok(())
-                })
-                .await;
-        }
+        // The mutation is authoritative even if refreshing the public
+        // follow cache fails after the relay has acknowledged it.
+        let _ = self
+            .run(cancellation, |session, operation, _| async move {
+                let signer = session.account_signer()?;
+                if let IdentitySnapshot::Document(Some(event)) = session
+                    .read_host_identity(&signer, IdentityKind::Follows, &operation)
+                    .await?
+                {
+                    session.commit_event(event, &operation).await?;
+                }
+                Ok(())
+            })
+            .await;
         Ok(result)
     }
 
@@ -825,156 +786,156 @@ impl SocialSession {
         change: IdentityChange,
         cancellation: Arc<SocialCancellation>,
     ) -> Result<IdentityMutationOutcome, SocialError> {
-        self.run(cancellation, |session, operation, network| async move {
+        self.run(cancellation, |session, operation, _| async move {
             let _mutation = operation
                 .wait(async { Ok(session.identity_changes.lock().await) })
                 .await?;
             change.validate(session.options.allow_loopback_relay)?;
-            let signer = session.account_signer()?;
-            let kind = change.kind();
             let request = match &expected {
                 Some(base) => format!("identity:{base:?}:{change:?}"),
                 None => format!("identity:latest:{change:?}"),
             };
-            let saved = session
-                .with_store(&operation, |store| {
-                    identity_receipt(&store.private, &token, &request)
-                })
-                .await?;
-            let pending_identity = matches!(saved, IdentityReceipt::Pending { .. });
-            match saved {
-                IdentityReceipt::Applied => {
-                    return Ok(crate::IdentityMutationOutcome::Applied);
-                }
-                IdentityReceipt::Unchanged => {
-                    return Ok(crate::IdentityMutationOutcome::Unchanged);
-                }
-                IdentityReceipt::Missing | IdentityReceipt::Pending { .. } => {}
-            }
-            let host_state = session
-                .read_host_identity(&signer, kind, &operation)
-                .await?;
-            let owned = host_state.owned;
-            if pending_identity && !owned {
-                return Err(SocialError::IdentityMutationUncertain);
-            }
-            if owned {
-                let latest = host_event(kind, signer.account, &host_state)?;
-                let base = expected.unwrap_or_else(|| match saved {
-                    IdentityReceipt::Pending { base_event_id, .. } => base_event_id
-                        .map_or(IdentityBase::Initialize, |event_id| IdentityBase::Current {
-                            event_id,
-                        }),
-                    _ => identity_base(latest.as_ref()),
-                });
-                if let Some(outcome) = session
-                    .resolve_host_receipt(
-                        &operation,
-                        &token,
-                        &request,
-                        &signer,
-                        &host_state,
-                        (&base, &change),
-                    )
-                    .await?
-                {
-                    return Ok(outcome);
-                }
-                let base_head = latest
-                    .as_ref()
-                    .map(|event| (event.id.to_hex(), event.created_at.as_secs()));
-                let unsigned = prepare(signer.account, &base, latest.as_ref(), &change)?;
-                let Some(unsigned) = unsigned else {
-                    session
-                        .with_store(&operation, |store| {
-                            record_identity_unchanged(&store.private, &token, &request)
-                        })
-                        .await?;
-                    return Ok(crate::IdentityMutationOutcome::Unchanged);
-                };
-                session
-                    .delegate_identity(
-                        &operation,
-                        &token,
-                        &request,
-                        &signer,
-                        signer.identity_request(change, base, Some(unsigned)),
-                        base_head.as_ref().map(|(id, time)| (id.as_str(), *time)),
-                    )
-                    .await?;
-                return Ok(crate::IdentityMutationOutcome::Applied);
-            }
-            if let Some(existing) = session
-                .with_store(&operation, |store| {
-                    publication::status_for_request(&store.private, &token, &request)
-                })
-                .await?
-            {
-                return Ok(crate::IdentityMutationOutcome::Queued(existing));
-            }
-            let coordinate = Coordinate::new(kind.event_kind(), signer.account);
             session
-                .with_store(&operation, |store| {
-                    publication::check_identity_publication(
-                        &store.private,
-                        &coordinate.to_string(),
-                        None,
-                    )
-                })
-                .await?;
-            let latest = session
-                .read_relay_identity(&network, &coordinate, &operation)
-                .await?;
-            let base = expected.unwrap_or_else(|| identity_base(latest.as_ref()));
-            let unsigned = prepare(signer.account, &base, latest.as_ref(), &change)?;
-            match unsigned {
-                Some(unsigned) => Ok(crate::IdentityMutationOutcome::Queued(
-                    session
-                        .enqueue(&operation, &token, &request, &unsigned)
-                        .await?,
-                )),
-                None => {
-                    session
-                        .with_store(&operation, |store| {
-                            record_identity_unchanged(&store.private, &token, &request)
-                        })
-                        .await?;
-                    Ok(crate::IdentityMutationOutcome::Unchanged)
-                }
-            }
+                .apply_identity(&operation, &token, &request, expected, change)
+                .await
         })
         .await
     }
-}
 
-fn identity_base(event: Option<&Event>) -> IdentityBase {
-    event.map_or(IdentityBase::Initialize, |event| IdentityBase::Current {
-        event_id: event.id.to_hex(),
-    })
-}
+    /// One claim and one authoritative read, including recovery after an
+    /// interrupted dispatch. Never sign or queue an identity event here.
+    pub(crate) async fn apply_identity(
+        &self,
+        operation: &Operation,
+        token: &str,
+        request: &str,
+        expected: Option<IdentityBase>,
+        change: IdentityChange,
+    ) -> Result<IdentityMutationOutcome, SocialError> {
+        let signer = self.account_signer()?;
+        let saved = self
+            .with_store(operation, |store| {
+                identity_receipt(&store.private, token, request)
+            })
+            .await?;
+        match saved {
+            IdentityReceipt::Applied => return Ok(IdentityMutationOutcome::Applied),
+            IdentityReceipt::Unchanged => return Ok(IdentityMutationOutcome::Unchanged),
+            _ => {}
+        }
+        let kind = change.kind();
+        let state = self.read_host_identity(&signer, kind, operation).await?;
+        let head = state.head()?.map(|(id, time)| (id.to_hex(), time));
+        let base = expected.unwrap_or_else(|| {
+            let id = match &saved {
+                IdentityReceipt::Pending { base_event_id, .. } => base_event_id.clone(),
+                _ => head.as_ref().map(|(id, _)| id.clone()),
+            };
+            id.map_or(IdentityBase::Initialize, |event_id| IdentityBase::Current {
+                event_id,
+            })
+        });
+        if let IdentityReceipt::Pending {
+            base_known,
+            base_event_id,
+            base_created_at,
+        } = saved
+        {
+            let observed = match &state {
+                IdentitySnapshot::Mutes(list) => mute_change_observed(
+                    list,
+                    base_known,
+                    base_event_id.as_deref(),
+                    base_created_at,
+                    &change,
+                )?,
+                IdentitySnapshot::Document(event) => event.as_ref().is_some_and(|event| {
+                    !event.is_expired()
+                        && ranks_after_known_base(
+                            base_known,
+                            base_event_id.as_deref(),
+                            base_created_at,
+                            event,
+                        )
+                        && change_observed(signer.account, event, &base, &change)
+                }),
+            };
+            if !observed {
+                return Err(SocialError::IdentityMutationUncertain);
+            }
+            self.with_store(operation, |store| {
+                finish_identity_receipt(&store.private, token, &Ok(()), true)
+            })
+            .await?;
+            return Ok(IdentityMutationOutcome::Applied);
+        }
+        let payload = match state {
+            IdentitySnapshot::Mutes(list) => {
+                match (&base, &head) {
+                    (IdentityBase::Initialize, None) => {}
+                    (IdentityBase::Current { event_id }, Some((id, _))) if event_id == id => {}
+                    (IdentityBase::Current { .. }, None) => {
+                        return Err(SocialError::IdentityUnavailable);
+                    }
+                    _ => return Err(SocialError::IdentityConflict),
+                }
+                let tags = mute_edit_tags(&list, &change)?;
+                (!tags.is_empty()).then(|| (tags, String::new()))
+            }
+            IdentitySnapshot::Document(event) => {
+                edit_document(signer.account, &base, event.as_ref(), &change)?
+                    .map(|(tags, content)| {
+                        protocol::validate_identity_document(
+                            signer.account,
+                            kind.event_kind(),
+                            tags,
+                            content,
+                        )
+                    })
+                    .transpose()?
+            }
+        };
+        let Some((tags, content)) = payload else {
+            self.with_store(operation, |store| {
+                record_identity_unchanged(&store.private, token, request)
+            })
+            .await?;
+            return Ok(IdentityMutationOutcome::Unchanged);
+        };
+        self.delegate_identity(
+            operation,
+            token,
+            request,
+            &signer,
+            signer.identity_request(change, base, tags, content),
+            head.as_ref().map(|(id, at)| (id.as_str(), *at)),
+        )
+        .await?;
+        Ok(IdentityMutationOutcome::Applied)
+    }
 
-impl SocialSession {
-    pub(crate) async fn read_host_identity(
+    async fn read_host_identity(
         &self,
         signer: &AccountSigner,
         kind: IdentityKind,
         operation: &Operation,
-    ) -> Result<crate::HostIdentityState, SocialError> {
-        let state = operation.wait(signer.identity_state(kind)).await?;
-        if !state.owned {
-            return Ok(state);
-        }
-        let remote = if kind == IdentityKind::Mutes {
-            mute_head(
-                state
-                    .mute_list
-                    .as_ref()
-                    .ok_or(SocialError::IdentityUnavailable)?,
-            )?
-        } else {
-            host_event(kind, signer.account, &state)?
-                .map(|event| (event.id, event.created_at.as_secs()))
+    ) -> Result<IdentitySnapshot, SocialError> {
+        let state = match operation.wait(signer.identity_state(kind)).await? {
+            crate::HostIdentityState::Mutes { list } if kind == IdentityKind::Mutes => {
+                IdentitySnapshot::Mutes(list)
+            }
+            crate::HostIdentityState::Document { event_json } if kind != IdentityKind::Mutes => {
+                let event = event_json.as_deref().map(protocol::admit).transpose()?;
+                if event.as_ref().is_some_and(|event| {
+                    event.kind != kind.event_kind() || event.pubkey != signer.account
+                }) {
+                    return Err(SocialError::IdentityUnavailable);
+                }
+                IdentitySnapshot::Document(event)
+            }
+            _ => return Err(SocialError::IdentityUnavailable),
         };
+        let remote = state.head()?;
         self.with_store(operation, |store| {
             let coordinate = Coordinate::new(kind.event_kind(), signer.account);
             let mut cached = store.read_view()?.latest(&coordinate)?;
@@ -995,7 +956,7 @@ impl SocialSession {
         Ok(state)
     }
 
-    pub(crate) async fn read_relay_identity(
+    pub(crate) async fn read_list_event(
         &self,
         network: &Network,
         coordinate: &Coordinate,
@@ -1061,82 +1022,7 @@ impl SocialSession {
         Ok(latest)
     }
 
-    pub(crate) async fn resolve_host_receipt(
-        &self,
-        operation: &Operation,
-        token: &str,
-        request: &str,
-        signer: &AccountSigner,
-        state: &crate::HostIdentityState,
-        (base, change): (&IdentityBase, &IdentityChange),
-    ) -> Result<Option<crate::IdentityMutationOutcome>, SocialError> {
-        match self
-            .with_store(operation, |store| {
-                identity_receipt(&store.private, token, request)
-            })
-            .await?
-        {
-            IdentityReceipt::Missing => return Ok(None),
-            IdentityReceipt::Applied => {
-                return Ok(Some(crate::IdentityMutationOutcome::Applied));
-            }
-            IdentityReceipt::Unchanged => {
-                return Ok(Some(crate::IdentityMutationOutcome::Unchanged));
-            }
-            IdentityReceipt::Pending { .. } => {}
-        }
-        let receipt_order = self
-            .with_store(operation, |store| {
-                identity_receipt(&store.private, token, request)
-            })
-            .await?;
-        let IdentityReceipt::Pending {
-            base_known,
-            base_event_id,
-            base_created_at,
-        } = receipt_order
-        else {
-            return Err(SocialError::IdentityMutationUncertain);
-        };
-        let kind = change.kind();
-        let observed = if kind == IdentityKind::Mutes {
-            state
-                .mute_list
-                .clone()
-                .map(|head| {
-                    mute_change_observed(
-                        head,
-                        base_known,
-                        base_event_id.as_deref(),
-                        base_created_at,
-                        change,
-                    )
-                })
-                .transpose()?
-                .unwrap_or(false)
-        } else {
-            host_event(kind, signer.account, state)?.is_some_and(|event| {
-                !event.is_expired()
-                    && ranks_after_known_base(
-                        base_known,
-                        base_event_id.as_deref(),
-                        base_created_at,
-                        &event,
-                    )
-                    && change_observed(signer.account, &event, base, change)
-            })
-        };
-        if observed {
-            self.with_store(operation, |store| {
-                finish_identity_receipt(&store.private, token, &Ok(()), true)
-            })
-            .await?;
-            return Ok(Some(crate::IdentityMutationOutcome::Applied));
-        }
-        Err(SocialError::IdentityMutationUncertain)
-    }
-
-    pub(crate) async fn delegate_identity(
+    async fn delegate_identity(
         &self,
         operation: &Operation,
         token: &str,
@@ -1193,7 +1079,7 @@ impl SocialSession {
 #[cfg(test)]
 mod tests {
     use nostr::event::SignEvent;
-    use nostr::prelude::{Keys, Timestamp};
+    use nostr::prelude::{Keys, Timestamp, UnsignedEvent};
     use serde_json::json;
 
     use super::*;
@@ -1210,14 +1096,51 @@ mod tests {
 
         assert_eq!(mute_head(&list).unwrap(), Some((id, 42)));
         assert_eq!(
-            check_mute_base(
-                &IdentityBase::Current {
-                    event_id: id.to_hex()
-                },
-                &list
-            )
-            .unwrap(),
-            Some((id.to_hex(), 42))
+            IdentitySnapshot::Mutes(list).head().unwrap(),
+            Some((id, 42))
+        );
+    }
+
+    #[test]
+    fn mute_edits_only_remove_exact_equivalents_from_the_chosen_side() {
+        use crate::{ListEntry, ListPrivacy};
+        let tag = vec!["word".to_owned(), "NEWS".to_owned(), "extension".to_owned()];
+        let list = crate::HostMuteList {
+            event_id: None,
+            created_at: None,
+            public_tags: vec![
+                tag.clone(),
+                vec!["word".into(), "news".into()],
+                vec!["p".into(), "private".into()],
+            ],
+            private_tags: vec![],
+        };
+        let edit = |privacy, present| IdentityChange::SetMuteListEntry {
+            entry: ListEntry::Word {
+                word: "News".into(),
+            },
+            privacy,
+            present,
+        };
+        assert_eq!(
+            mute_edit_tags(&list, &edit(ListPrivacy::Public, false)).unwrap(),
+            &list.public_tags[..2]
+        );
+        assert!(
+            mute_edit_tags(&list, &edit(ListPrivacy::Public, true))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            mute_edit_tags(&list, &edit(ListPrivacy::Private, false))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            mute_edit_tags(&list, &edit(ListPrivacy::Private, true))
+                .unwrap()
+                .len(),
+            1
         );
     }
 
@@ -1263,24 +1186,23 @@ mod tests {
             following: true,
         };
         assert!(matches!(
-            prepare(account, &base(&first), Some(&latest), &change),
+            edit_document(account, &base(&first), Some(&latest), &change),
             Err(SocialError::IdentityConflict)
         ));
         assert!(matches!(
-            prepare(account, &base(&latest), None, &change),
+            edit_document(account, &base(&latest), None, &change),
             Err(SocialError::IdentityUnavailable)
         ));
         assert!(matches!(
-            prepare(account, &IdentityBase::Initialize, Some(&latest), &change),
+            edit_document(account, &IdentityBase::Initialize, Some(&latest), &change),
             Err(SocialError::IdentityConflict)
         ));
-        let edited = prepare(account, &base(&latest), Some(&latest), &change)
+        let (tags, content) = edit_document(account, &base(&latest), Some(&latest), &change)
             .unwrap()
             .unwrap();
-        assert_eq!(edited.content, "legacy relay map");
-        assert_eq!(edited.tags[0].as_slice(), ["extension", "keep"]);
-        assert_eq!(edited.tags[1].as_slice(), ["p", &target]);
-        assert!(edited.created_at > latest.created_at);
+        assert_eq!(content, "legacy relay map");
+        assert_eq!(tags[0].as_slice(), ["extension", "keep"]);
+        assert_eq!(tags[1].as_slice(), ["p", &target]);
     }
 
     #[test]
@@ -1294,7 +1216,7 @@ mod tests {
             &document.to_string(),
             Timestamp::now(),
         );
-        let edited = prepare(
+        let (tags, content) = edit_document(
             keys.public_key(),
             &base(&event),
             Some(&event),
@@ -1305,9 +1227,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(edited.tags, event.tags);
+        assert!(tags.iter().eq(event.tags.iter()));
         assert_eq!(
-            serde_json::from_str::<Value>(&edited.content).unwrap(),
+            serde_json::from_str::<Value>(&content).unwrap(),
             json!({"name": "keep", "unknown": {"flag": true}})
         );
     }
@@ -1326,7 +1248,7 @@ mod tests {
             "opaque",
             Timestamp::now(),
         );
-        let edited = prepare(
+        let (tags, content) = edit_document(
             keys.public_key(),
             &base(&current),
             Some(&current),
@@ -1339,11 +1261,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            edited.tags[0].as_slice(),
+            tags[0].as_slice(),
             ["r", "wss://relay.example/", "write", "extension payload"]
         );
-        assert!(edited.tags.iter().skip(1).eq(current.tags.iter().skip(1)));
-        assert_eq!(edited.content, current.content);
+        assert!(tags.iter().skip(1).eq(current.tags.iter().skip(1)));
+        assert_eq!(content, current.content);
     }
 
     #[test]

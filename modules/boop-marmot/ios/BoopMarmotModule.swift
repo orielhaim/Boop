@@ -7,7 +7,55 @@ import CryptoKit
 import ImageIO
 import UIKit
 
-private let attachmentStallTimeout: TimeInterval = 180
+
+private func relayHealthDocument(_ health: AccountRelayHealthFfi) -> Document {
+  return [
+    "inboxList": wireName(health.inboxList),
+    "rows": health.rows.map { row -> Document in
+      ["url": row.url, "roles": row.roles.map { wireName($0) }, "state": wireName(row.state),
+       "fault": bridgeValue(row.fault.map { wireName($0) }), "liveness": wireName(row.liveness),
+       "checkedAtUnix": bridgeValue(row.checkedAtUnix.map { Double($0) }), "checking": row.checking,
+       "lastHealthyUnix": bridgeValue(row.lastHealthyUnix.map { Double($0) }),
+       "unhealthySinceUnix": bridgeValue(row.unhealthySinceUnix.map { Double($0) }),
+       "consecutiveFailures": Int(row.consecutiveFailures),
+       "capabilities": ["nip11Status": wireName(row.capabilities.nip11Status),
+         "effectiveMaxEventBytes": bridgeValue(row.capabilities.effectiveMaxEventBytes.map { Double($0) }),
+         "maxContentLength": bridgeValue(row.capabilities.maxContentLength.map { Double($0) }),
+         "minPowDifficulty": bridgeValue(row.capabilities.minPowDifficulty.map { Int($0) }),
+         "authRequired": row.capabilities.authRequired, "paymentRequired": row.capabilities.paymentRequired,
+         "restrictedWrites": row.capabilities.restrictedWrites, "supportsNegentropy": row.capabilities.supportsNegentropy,
+         "name": bridgeValue(row.capabilities.name), "software": bridgeValue(row.capabilities.software),
+         "version": bridgeValue(row.capabilities.version)]]
+    },
+    "warnings": health.warnings.map { warning -> Document in
+      ["kind": wireName(warning.kind), "severity": wireName(warning.severity), "relays": warning.relays,
+       "actions": warning.actions.map { wireName($0) },
+       "observedValue": bridgeValue(warning.observedValue.map { Double($0) }),
+       "recommendedValue": bridgeValue(warning.recommendedValue.map { Double($0) }),
+       "dismissed": warning.dismissed, "affectedRelaysFingerprint": warning.affectedRelaysFingerprint,
+       "dismissedUntilUnix": bridgeValue(warning.dismissedUntilUnix.map { Double($0) })]
+    },
+    "highestSeverity": bridgeValue(health.highestSeverity.map { wireName($0) }),
+    "fallsBackToDefaults": health.fallsBackToDefaults,
+    "activeHighestSeverity": bridgeValue(health.activeHighestSeverity.map { wireName($0) })
+  ]
+}
+
+private func relayRepairProposalDocument(_ proposal: RelayRepairProposalFfi) -> Document {
+  func entry(_ value: RelayRepairEntryFfi) -> Document {
+    ["url": value.url, "roles": value.roles.map { wireName($0) }, "reason": bridgeValue(value.reason.map { wireName($0) })]
+  }
+  func change(_ value: RelayRepairTagChangeFfi) -> Document {
+    ["disposition": wireName(value.disposition), "url": bridgeValue(value.url), "rawFields": value.rawFields,
+     "roles": value.roles.map { wireName($0) }, "reason": bridgeValue(value.reason.map { wireName($0) })]
+  }
+  return ["scope": wireName(proposal.scope), "mode": wireName(proposal.mode), "proposalId": proposal.proposalId,
+          "baseInboxEventId": bridgeValue(proposal.baseInboxEventId), "baseNip65EventId": bridgeValue(proposal.baseNip65EventId),
+          "baseInboxCreatedAt": bridgeValue(proposal.baseInboxCreatedAt.map { Double($0) }),
+          "baseNip65CreatedAt": bridgeValue(proposal.baseNip65CreatedAt.map { Double($0) }),
+          "inboxChanges": proposal.inboxChanges.map(change), "nip65Changes": proposal.nip65Changes.map(change),
+          "adding": proposal.adding.map(entry), "removing": proposal.removing.map(entry), "retaining": proposal.retaining.map(entry)]
+}
 
 enum AccountTransitionOperation {
   case remove
@@ -451,11 +499,16 @@ public final class BoopMarmotModule: Module {
     AsyncFunction("discardIdentityImport") { (token: String) async in
       await self.runtime.discardImport(token: token)
     }
-    AsyncFunction("installAccount") { (token: String?, name: String?, about: String?, general: [String], inbox: [String], discovery: [String]) async throws -> String in
+    AsyncFunction("accountSetupDestinations") { (token: String?, declared: [String], selected: [String], selectedOnly: Bool) async throws -> [Document] in
+      try await protocolCall {
+        try await self.runtime.setupDestinations(token: token, declared: declared, selected: selected, selectedOnly: selectedOnly)
+      }
+    }
+    AsyncFunction("installAccount") { (token: String?, name: String?, about: String?, general: [String], inbox: [String], discovery: [String], selectedRelaysOnly: Bool) async throws -> String in
       try await self.socialLifecycleGate.withLock {
         try await protocolCall {
           guard self.attachmentLock.withLock({ self.isForeground }) else { throw problem("AccountClosed") }
-          return try await self.runtime.install(token: token, name: name, about: about, general: general, inbox: inbox, discovery: discovery)
+          return try await self.runtime.install(token: token, name: name, about: about, general: general, inbox: inbox, discovery: discovery, selectedRelaysOnly: selectedRelaysOnly)
         }
       }
     }
@@ -475,22 +528,25 @@ public final class BoopMarmotModule: Module {
     }
     AsyncFunction("readProfiles") { (owner: String, keys: [String]) async throws -> [Document] in
       try await self.withSigner(owner) { kit in
-        try kit.cachedIdentityProjections(accountIdHexes: keys).compactMap { item in
-          guard let key = item.accountIdHex, let profile = item.profile else { return nil }
-          return profileDocument(key, profile, item.website, item.bot)
-        }
+        try kit.cachedIdentityProjections(accountIdHexes: keys).compactMap(projectProfile)
       }
     }
-    AsyncFunction("refreshPublicProfile") { (owner: String, key: String, relays: [String]) async throws in
-      try await self.withSigner(owner) { try await $0.refreshProfile(accountIdHex: key, relays: relays) }
+    AsyncFunction("refreshProfiles") { (owner: String, keys: [String], hints: [String]) async throws -> [Document] in
+      try await self.withSigner(owner) { kit in
+        if keys.count == 1, let key = keys.first, !hints.isEmpty, try !kit.accountSelectedRelaysOnly(accountRef: owner) {
+          try await kit.refreshProfile(accountIdHex: key, relays: hints)
+          return try kit.cachedIdentityProjections(accountIdHexes: keys).compactMap(projectProfile)
+        }
+        return try await kit.refreshProfiles(accountRef: owner, accountIdHexes: keys).compactMap(projectProfile)
+      }
     }
     AsyncFunction("updatePublicProfile") { (owner: String, fields: [String: String]) async throws in
       try await self.withSigner(owner) { kit in
         _ = try await kit.updateUserProfileUsingAccountRelays(accountRef: owner, edits: fields)
       }
     }
-    AsyncFunction("normalizeDirectoryIdentity") { (owner: String, reference: String) async throws -> String? in
-      try await self.withSigner(owner) { $0.accountIdHex(reference: reference) }
+    Function("decodeIdentityReference") { (reference: String) -> Document? in
+      referenceDocument(reference, .identity)
     }
     AsyncFunction("cachedDirectorySearch") { (owner: String, query: String) async throws -> [Document] in
       try await self.withSigner(owner) { try $0.searchCachedUsers(accountIdHex: owner, query: query, limit: 48).map(searchResultDocument) }
@@ -667,7 +723,38 @@ public final class BoopMarmotModule: Module {
       try await protocolCall { try await self.closeAccount(closeRuntime: true) }
     }
     AsyncFunction("catchUp") { (owner: String) async throws in
-      try await self.withAccount(owner) { kit, _ in try await kit.catchUpAccounts() }
+      try await self.withAccount(owner) { kit, _ in
+        let events = try await kit.subscribeNotificationEvents()
+        let catchUpId = try await kit.catchUpAccountsWithId()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+          defer { group.cancelAll() }
+          group.addTask {
+            while let event = try await events.nextEventCancellable() {
+              if case .drainedThrough(let completedId) = event, completedId == catchUpId {
+                return
+              }
+            }
+            throw problem("CatchUpCompletionUnavailable")
+          }
+          group.addTask {
+            try await Task.sleep(nanoseconds: 30_000_000_000)
+            throw problem("CatchUpCompletionUnavailable")
+          }
+          try await group.next()
+        }
+      }
+    }
+    AsyncFunction("nextRetentionSweepDue") { (owner: String, nowMs: Double) async throws -> Document in
+      try await self.withAccount(owner) { kit, _ in
+        let due = try await kit.nextRetentionSweepDue(accountRef: owner, nowMs: UInt64(max(0, nowMs)))
+        return ["dueAtMs": bridgeValue(due.dueAtMs.map { Double($0) })]
+      }
+    }
+    AsyncFunction("sweepExpiredRetention") { (owner: String, nowMs: Double) async throws in
+      try await self.withAccount(owner) { kit, _ in
+        let report = try await kit.sweepExpiredRetention(accountRef: owner, nowMs: UInt64(max(0, nowMs)))
+        if report.groups.contains(where: { $0.status == .failed }) { throw problem("RetentionSweepFailed") }
+      }
     }
     AsyncFunction("notifyConnectivityRestored") { (owner: String) async throws in
       try await self.withAccount(owner) { kit, _ in try await kit.notifyConnectivityRestored() }
@@ -683,22 +770,62 @@ public final class BoopMarmotModule: Module {
           "bootstrap": lists.bootstrapRelays, "allowed": allowed, "retiredHosts": kit.retiredRelayHosts()]
       }
     }
-    AsyncFunction("accountInboxHealth") { (key: String, check: Bool) async throws -> Document in
+    AsyncFunction("accountRelayHealth") { (key: String, check: Bool) async throws -> Document in
       try await self.withAccount(key) { kit, account in
         let health = if check {
-          try await kit.checkAccountRelays(accountRef: key)
+          try await kit.checkAccountRelays(accountRef: account)
         } else {
-          try await kit.accountRelayHealth(accountRef: key)
+          try await kit.accountRelayHealth(accountRef: account)
         }
-        return [
-          "published": health.inboxList == .published,
-          "warnings": health.warnings.map { wireName($0.kind) },
-          "rows": health.rows.filter { $0.roles.contains(.inbox) }.map { row -> Document in
-            ["url": row.url, "state": wireName(row.state),
-             "fault": bridgeValue(row.fault.map { wireName($0) }), "checking": row.checking,
-             "checkedAt": bridgeValue(row.checkedAtUnix.map { Double($0) })]
-          }
-        ]
+        return relayHealthDocument(health)
+      }
+    }
+    AsyncFunction("accountSelectedRelaysOnly") { (key: String) async throws -> Bool in
+      try await self.withSigner(key) { try $0.accountSelectedRelaysOnly(accountRef: key) }
+    }
+    AsyncFunction("setAccountSelectedRelaysOnly") { (key: String, selected: Bool) async throws in
+      try await self.withSigner(key) { try $0.setAccountSelectedRelaysOnly(accountRef: key, selectedRelaysOnly: selected) }
+    }
+    AsyncFunction("dismissRelayWarning") { (key: String, kind: String, fingerprint: String) async throws -> Document in
+      try await self.withSigner(key) { kit in
+        let warning: RelayWarningKindFfi
+        switch kind {
+        case "inbox_list_empty": warning = .inboxListEmpty
+        case "no_allowed_inbox_relay": warning = .noAllowedInboxRelay
+        case "inbox_relays_not_allowed": warning = .inboxRelaysNotAllowed
+        case "single_inbox_relay": warning = .singleInboxRelay
+        case "inbox_relay_failing": warning = .inboxRelayFailing
+        case "too_many_inbox_relays": warning = .tooManyInboxRelays
+        case "too_many_relays": warning = .tooManyRelays
+        case "inbox_relay_unreachable": warning = .inboxRelayUnreachable
+        case "all_inbox_relays_unreachable": warning = .allInboxRelaysUnreachable
+        case "nip65_relay_unreachable": warning = .nip65RelayUnreachable
+        case "nip65_relays_not_allowed": warning = .nip65RelaysNotAllowed
+        case "relay_event_limit_too_small": warning = .relayEventLimitTooSmall
+        case "inbox_relay_restricts_senders": warning = .inboxRelayRestrictsSenders
+        case "relay_requires_high_pow": warning = .relayRequiresHighPow
+        default: throw problem("InvalidRelayWarning")
+        }
+        return relayHealthDocument(try await kit.dismissRelayWarning(accountRef: key, kind: warning, affectedRelaysFingerprint: fingerprint))
+      }
+    }
+    AsyncFunction("clearDismissedRelayWarnings") { (key: String) async throws -> Document in
+      relayHealthDocument(try await self.withSigner(key) { try await $0.clearDismissedRelayWarnings(accountRef: key) })
+    }
+    AsyncFunction("proposeRelayRepair") { (key: String) async throws -> Document in
+      try await self.withAccount(key) { kit, account in
+        let proposal = try await kit.proposeRelayRepair(accountRef: account, scope: .all)
+        try await self.runtime.rememberRepair(account, proposal)
+        return relayRepairProposalDocument(proposal)
+      }
+    }
+    AsyncFunction("applyRelayRepair") { (key: String, id: String) async throws -> Document in
+      try await self.withAccount(key) { kit, account in
+        let proposal = try await self.runtime.takeRepair(account, id: id)
+        let outcome = try await kit.applyRelayRepair(accountRef: account, proposal: proposal)
+        return ["inboxPublished": outcome.inboxPublished, "nip65Published": outcome.nip65Published,
+          "inboxError": bridgeValue(outcome.inboxError), "nip65Error": bridgeValue(outcome.nip65Error),
+          "health": relayHealthDocument(outcome.health)]
       }
     }
     AsyncFunction("refreshAccountRelayLists") { (key: String, urls: [String]) async throws in
@@ -797,6 +924,9 @@ public final class BoopMarmotModule: Module {
         return try await wireName(kit.runDueBackupPass(accountRef: owner))
       }
     }
+    AsyncFunction("conversationSuccessors") { (owner: String) async throws -> [String: String] in
+      try await self.withAccount(owner) { try await $0.conversationSuccessors(accountRef: $1) }
+    }
     AsyncFunction("openChatList") { (owner: String, id: String, view: String, invitations: Bool, search: String?) async throws -> Document in
       try await protocolCall { try await self.runtime.openChatList(owner: owner, id: id, view: view, invitations: invitations, search: search) }
     }
@@ -868,18 +998,54 @@ public final class BoopMarmotModule: Module {
         else { _ = try await kit.declineGroupInvite(accountRef: account, groupIdHex: group) }
       }
     }
+    AsyncFunction("pendingExternalTreeInvites") { (owner: String) async throws -> [Document] in
+      try await self.withAccount(owner) { kit, account in
+        try await kit.pendingExternalTreeInvites(accountRef: account).map { invite in
+          ["deliveryId": invite.deliveryIdHex,
+           "transportSender": bridgeValue(invite.transportSenderHex),
+           "unverifiedGroupId": bridgeValue(invite.unverifiedGroupIdHex),
+           "unverifiedGroupName": bridgeValue(invite.unverifiedGroupName),
+           "unverifiedGroupDescription": bridgeValue(invite.unverifiedGroupDescription),
+           "externalHosts": invite.externalHosts.map { ["ascii": $0.ascii, "unicode": $0.unicode] },
+           "blobSize": Double(invite.blobSize), "receivedAt": Double(invite.receivedAt),
+           "availableUntil": Double(invite.availableUntil)]
+        }
+      }
+    }
+    AsyncFunction("acceptExternalTreeInvite") { (owner: String, deliveryId: String) async throws -> Document in
+      try await self.withAccount(owner) { kit, account in
+        switch try await kit.acceptExternalTreeInvite(accountRef: account, deliveryIdHex: deliveryId) {
+        case .joined(let groupIdHex): return ["kind": "joined", "groupId": groupIdHex]
+        case .rejoinOfferCreated(let groupIdHex): return ["kind": "rejoinOfferCreated", "groupId": groupIdHex]
+        case .alreadyProcessed: return ["kind": "alreadyProcessed"]
+        }
+      }
+    }
+    AsyncFunction("declineExternalTreeInvite") { (owner: String, deliveryId: String) async throws -> Bool in
+      try await self.withAccount(owner) { try await $0.declineExternalTreeInvite(accountRef: $1, deliveryIdHex: deliveryId) }
+    }
     AsyncFunction("groupDiagnostics") { (owner: String, group: String) async throws -> Document in
       try await self.withAccount(owner) { try await groupDiagnostics($0, $1, group) }
+    }
+    AsyncFunction("dismissReinitSuccessorNotice") { (owner: String, group: String) async throws in
+      try await self.withAccount(owner) { kit, account in
+        let record = try await kit.groupDetails(accountRef: account, groupIdHex: group).group
+        guard record.groupIdHex == group, record.successorStatus == .notReceived else { throw problem("GroupStateChanged") }
+        try await kit.dismissReinitSuccessorNotice(accountRef: account, groupIdHex: group)
+      }
     }
     AsyncFunction("groupAccess") { (owner: String, group: String, includeMembers: Bool) async throws -> Document in
       try await self.withAccount(owner) { kit, account in
         let details = try await kit.groupDetails(accountRef: account, groupIdHex: group)
         let row = includeMembers ? try kit.chatListRow(accountRef: account, groupIdHex: group) : nil
-        return ["membership": wireName(details.group.selfMembership),
+        return ["id": details.group.groupIdHex, "membership": wireName(details.group.selfMembership),
                 "pendingInvitation": details.group.pendingConfirmation,
                 "pendingLeave": details.group.leaveRequestPending,
                 "unrecoverable": details.mlsState.unrecoverable, "disbanding": details.mlsState.disbanding,
                 "lifecycle": wireName(details.mlsState.lifecycleState),
+                "encryptionStatus": wireName(details.mlsState.encryptionStatus),
+                "reinitialized": details.group.reinitialized,
+                "successorStatus": bridgeValue(details.group.successorStatus.map { wireName($0) }),
                 "kind": bridgeValue(row.map { wireName($0.conversationKind) }),
                 "members": includeMembers ? details.members.map(\.memberIdHex) : []]
       }
@@ -1047,8 +1213,9 @@ public final class BoopMarmotModule: Module {
       try await self.withAccount(expectedAccount) { kit, account in
         guard kind == 24881 || kind == 24883 else { throw problem("InvalidApplicationEvent") }
         guard recipients.contains(account) else { throw problem("InvalidApplicationEvent") }
-        let event = MemberBoundEventFfi(kind: kind, tags: tags, content: body, members: recipients)
-        return try await kit.submitCustomEventToMembers(accountRef: account, groupIdHex: group, event: event, clientToken: token).messageIdHex
+        return try await kit.sendCustomEventToMembersWithClientToken(
+          accountRef: account, groupIdHex: group, kind: kind, tags: tags, content: body,
+          members: recipients, clientToken: token).messageIdHex
       }
     }
     AsyncFunction("stageOutgoingFile") { (expectedAccount: String, source: String, destination: String, keyHex: String, transfer: String) async throws -> Double in
@@ -1081,7 +1248,7 @@ public final class BoopMarmotModule: Module {
           destination: target.path, keyHex: keyHex, control: control))
       }
     }
-    AsyncFunction("sendQueuedMedia") { (expectedAccount: String, group: String, files: [[String: String]], caption: String?, token: String, server: String?, tags: [[String]]) async throws -> Document in
+    AsyncFunction("sendQueuedMedia") { (expectedAccount: String, group: String, files: [[String: String]], caption: String?, token: String, servers: [String], mirror: Bool, tags: [[String]]) async throws -> String in
       try await self.withAccount(expectedAccount) { kit, account in
         let state = try await kit.groupDetails(accountRef: account, groupIdHex: group)
         guard state.group.encryptedMedia.version == .v2 else { throw problem("MediaNotConfigured") }
@@ -1092,7 +1259,12 @@ public final class BoopMarmotModule: Module {
           return mediaMetadata(index, size, mediaDuration(file["duration"]),
             mediaWaveform(file["waveform"]), mediaPresentation(file["presentation"], input.mediaType))
         }
-        let control = try self.registerUpload(token)
+        var keys = [String: String]()
+        for (input, file) in zip(inputs, files) {
+          keys[input.sourcePath] = file["keyHex"]
+        }
+        guard keys.count == inputs.count, !servers.isEmpty else { throw problem("InvalidMediaPath") }
+        let control = try self.registerUpload(token, control: .sealedUpload(keys: keys, servers: servers, mirror: mirror))
         let total = inputs.reduce(0.0) { $0 + Double($1.expectedSize ?? 0) } * 3
         let progress = Task { [weak self] in
           while !Task.isCancelled {
@@ -1107,21 +1279,17 @@ public final class BoopMarmotModule: Module {
         }
         do {
           let request = MediaFileUploadRequestFfi(attachments: inputs, caption: caption, send: true,
-            blossomServer: server, messageTags: metadata + tags)
+            blossomServer: nil, messageTags: metadata + tags)
           let result = try await kit.uploadMediaFilesWithClientToken(accountRef: account, groupIdHex: group,
             request: request, control: control, clientToken: token)
           guard let acceptance = result.acceptance else { throw problem("MediaSendNotAccepted") }
-          return ["id": acceptance.messageIdHex, "blobs": result.upload.attachments.compactMap { item -> Document? in
-            guard let locator = item.reference.locators.first else { return nil }
-            return ["url": locator.value, "hash": item.reference.ciphertextSha256,
-              "size": Double(item.encryptedSizeBytes)]
-          }]
-        } catch MarmotKitError.Runtime(let details) {
+          return acceptance.messageIdHex
+        } catch {
           if control.isCancelled() { throw problem("MediaCancelled") }
-          if details == "media upload timed out" || details.hasPrefix("blob store request failed: upload failed for all Blossom servers:") {
+          if case MarmotKitError.Refused(code: "upload_endpoint_failed") = error {
             throw problem("UploadEndpointFailed")
           }
-          throw MarmotKitError.Runtime(details: details)
+          throw error
         }
       }
     }
@@ -1228,12 +1396,11 @@ public final class BoopMarmotModule: Module {
         return result
       }
     }
-    AsyncFunction("retainedAttachmentBytes") { (owner: String, group: String, id: String, source: String, index: UInt32) async throws -> Double? in
+    AsyncFunction("retainedAttachment") { (owner: String, group: String, id: String, source: String, index: UInt32) async throws -> Document? in
       try await self.withAccount(owner) { kit, account in
         let target = AttachmentLocalTargetFfi(messageIdHex: id, sourceMessageIdHex: source, attachmentIndex: index)
         let asset = try await kit.attachmentLocalAssets(accountRef: account, groupIdHex: group, targets: [target]).first
-        guard let asset, asset.reference != nil else { return nil }
-        return Double(asset.byteCount)
+        return asset.flatMap(retainedDocument)
       }
     }
     AsyncFunction("attachmentTransferState") { (owner: String, group: String, id: String, source: String, index: UInt32) async throws -> String? in
@@ -1295,52 +1462,23 @@ public final class BoopMarmotModule: Module {
         guard await attempt.isAdmitted(isForeground: foregroundAfterSnapshot.0, generation: foregroundAfterSnapshot.1) else { return "cancelled" }
         var updates = try await kit.subscribeAttachmentTransfers(accountRef: account, groupIdHex: group, targets: [target])
         var lastProgress = before.map { "\(wireName($0.state)):\($0.received)" }
-        var lastProgressAt = ProcessInfo.processInfo.systemUptime
         while true {
-          let remaining = max(0.001, attachmentStallTimeout - (ProcessInfo.processInfo.systemUptime - lastProgressAt))
-          let timedOut: Bool
           let snapshot: AttachmentTransferSnapshotFfi?
           do {
-            (timedOut, snapshot) = try await nextAttachmentSnapshot(updates, timeout: remaining)
+            snapshot = try await updates.next()
           } catch {
+            if await attempt.isCancelled() { return "cancelled" }
             await attempt.cancel()
             return "interrupted"
           }
           guard let item = snapshot?.items.first else {
-            if timedOut {
-              updates.cancel()
-              let current = try await kit.attachmentTransferSnapshot(accountRef: account, groupIdHex: group, targets: [target]).items.first
-              guard let current, current.reference == reference else {
-                await attempt.cancel()
-                return "interrupted"
-              }
-              let currentKey = "\(wireName(current.state)):\(current.received)"
-              if currentKey != lastProgress {
-                lastProgress = currentKey
-                lastProgressAt = ProcessInfo.processInfo.systemUptime
-                let currentState = wireName(current.state)
-                self.sendEvent("attachmentProgress", ["transfer": transfer, "received": Double(current.received), "total": bridgeValue(current.total.map { Double($0) }), "state": currentState])
-                switch current.state {
-                case .ready, .failed, .unavailable, .policyBlocked, .removed, .previouslyAcquiredUnavailable,
-                     .retryExhausted, .cancelled, .paused, .storageBlocked, .cleanedBySetting, .completedUnretained:
-                  return currentState
-                default: break
-                }
-                updates = try await kit.subscribeAttachmentTransfers(accountRef: account, groupIdHex: group, targets: [target])
-                continue
-              }
-              await attempt.cancel()
-              return "interrupted"
-            }
-            await attempt.cancel()
-            return "interrupted"
+            return await attempt.isCancelled() ? "cancelled" : "interrupted"
           }
           guard item.reference == reference else { return "unavailable" }
           let state = wireName(item.state)
           let progress = "\(state):\(item.received)"
           if progress != lastProgress {
             lastProgress = progress
-            lastProgressAt = ProcessInfo.processInfo.systemUptime
             self.sendEvent("attachmentProgress", ["transfer": transfer, "received": Double(item.received), "total": bridgeValue(item.total.map { Double($0) }), "state": state])
           }
           switch item.state {
@@ -1357,7 +1495,9 @@ public final class BoopMarmotModule: Module {
       try await self.withAccount(owner) { kit, account in
         let target = AttachmentLocalTargetFfi(messageIdHex: id, sourceMessageIdHex: source, attachmentIndex: index)
         let handoff = try await kit.openAttachmentHandoff(accountRef: account, groupIdHex: group, target: target, control: MediaFileTransferControlFfi())
-        return handoff.map { ["lease": $0.lease, "path": $0.path, "type": $0.mediaType, "name": $0.fileName] }
+        return handoff.map { file in
+          ["lease": file.lease, "path": file.path, "verification": verificationDocument(file.verification)]
+        }
       }
     }
     AsyncFunction("releaseAttachment") { (owner: String, lease: String) async throws in
@@ -1482,7 +1622,7 @@ public final class BoopMarmotModule: Module {
             at: first.1.timelineAt, targetIds: Set(entries.map { $0.1.messageIdHex }), attachmentType: 5, search: caption)
           metadata[first.0, default: [:]].merge(found) { current, _ in current }
         }
-        var localAssets: [String: Bool] = [:]
+        var localAssets: [String: Document] = [:]
         for (conversation, items) in Dictionary(grouping: candidates, by: { $0.0 }) {
           let targets = items.compactMap { item -> (String, AttachmentLocalTargetFfi)? in
             guard case .accepted(let index, _) = item.1.attachment else { return nil }
@@ -1491,7 +1631,7 @@ public final class BoopMarmotModule: Module {
               sourceMessageIdHex: item.1.sourceMessageIdHex, attachmentIndex: index))
           }
           let assets = try await kit.attachmentLocalAssets(accountRef: account, groupIdHex: conversation, targets: targets.map { $0.1 })
-          for (target, asset) in zip(targets, assets) { localAssets["\(conversation):\(target.0)"] = asset.reference != nil }
+          for (target, asset) in zip(targets, assets) { localAssets["\(conversation):\(target.0)"] = retainedDocument(asset) }
         }
         var rows: [Document] = []
         for (conversation, entry) in candidates {
@@ -1502,7 +1642,7 @@ public final class BoopMarmotModule: Module {
           let metadataValues = tag.map { Array($0.dropFirst(2)) }.flatMap { values in
             values.allSatisfy { $0.count <= 192 } ? values : nil
           }
-          let asset: Document = ["outcome": "accepted", "index": Double(index), "name": reference.fileName,
+          let asset: Document = ["outcome": "accepted", "index": Double(index), "name": reference.displayName,
             "type": reference.mediaType, "thumbhash": bridgeValue(reference.thumbhash), "dimensions": bridgeValue(reference.dim),
             "plaintextHash": reference.plaintextSha256, "metadata": bridgeValue(metadataValues)]
           rows.append(["group": conversation, "groupLabel": bridgeValue(eligibleGroups[conversation]?.title),
@@ -1510,7 +1650,7 @@ public final class BoopMarmotModule: Module {
             "message": entry.messageIdHex, "source": entry.sourceMessageIdHex, "sender": row.sender,
             "at": Double(row.timelineAt), "expiresAt": bridgeValue(row.retentionExpiresAt.map(Double.init)),
             "caption": row.plaintext, "item": asset, "category": wireName(entry.category),
-            "local": localAssets["\(conversation):\(entry.messageIdHex):\(entry.sourceMessageIdHex):\(index)"] == true])
+            "local": bridgeValue(localAssets["\(conversation):\(entry.messageIdHex):\(entry.sourceMessageIdHex):\(index)"])])
         }
         let cursorScope = queryScope + ":" + baselineId
         if let pendingVersion {
@@ -1654,6 +1794,15 @@ public final class BoopMarmotModule: Module {
     AsyncFunction("setChatMuted") { (owner: String, group: String, until: Int64?) async throws in
       try await self.withAccount(owner) { _ = try $0.setChatMuted(accountRef: $1, groupIdHex: group, mutedUntilMs: until) }
     }
+    AsyncFunction("setChatNotificationMode") { (owner: String, group: String, mode: String) async throws in
+      let nativeMode: ChatNotificationModeFfi
+      switch mode {
+      case "all": nativeMode = .all
+      case "mentions": nativeMode = .directMentionsOnly
+      default: throw problem("InvalidNotificationMode")
+      }
+      try await self.withAccount(owner) { _ = try $0.setChatNotificationMode(accountRef: $1, groupIdHex: group, mode: nativeMode) }
+    }
     AsyncFunction("clearChatMuted") { (owner: String, group: String) async throws in
       try await self.withAccount(owner) { _ = try $0.clearChatMuted(accountRef: $1, groupIdHex: group) }
     }
@@ -1686,10 +1835,9 @@ public final class BoopMarmotModule: Module {
     }
     AsyncFunction("sendQueuedPoll") { (expectedAccount: String, group: String, question: String, options: [String], multiple: Bool, expiresAt: UInt64?, token: String, tags: [[String]]) async throws -> String in
       try await self.withAccount(expectedAccount) { kit, account in
-        let poll = PendingPollFfi(question: question, options: options,
-          pollType: multiple ? .multipleChoice : .singleChoice, endsAt: expiresAt)
-        return try await kit.submitPoll(accountRef: account, groupIdHex: group,
-          poll: poll, tags: tags, clientToken: token).messageIdHex
+        return try await kit.submitTaggedPoll(accountRef: account, groupIdHex: group,
+          question: question, options: options, pollType: multiple ? .multipleChoice : .singleChoice,
+          endsAt: expiresAt, tags: tags, clientToken: token).messageIdHex
       }
     }
     AsyncFunction("vote") { (owner: String, group: String, message: String, selected: [String]) async throws in
@@ -1722,6 +1870,31 @@ public final class BoopMarmotModule: Module {
         deviceLinkSnapshotWire(try await kit.deviceLinkSnapshot(accountRef: account))
       }
     }
+    AsyncFunction("deviceLinkActivity") { (account: String) async throws -> [Document]? in
+      try await self.withSecurityAccount(account) { kit in
+        try await kit.deviceLinkActivity(accountRef: account)?.map(deviceLinkActivityWire)
+      }
+    }
+    AsyncFunction("deviceSecurityStatus") { (account: String) async throws -> Document in
+      try await self.withSecurityAccount(account) { kit in
+        deviceSecurityStatusWire(try await kit.deviceSecurityStatus(accountRef: account))
+      }
+    }
+    AsyncFunction("peerPqKeyAlerts") { (account: String) async throws -> [Document] in
+      try await self.withSecurityAccount(account) { kit in
+        try await kit.peerPqKeyAlerts(accountRef: account).map(peerPqKeyAlertWire)
+      }
+    }
+    AsyncFunction("confirmPeerPqKey") { (account: String, peer: String, observedHash: String) async throws in
+      try await self.withSecurityAccount(account) { kit in
+        try await kit.confirmPeerPqKey(accountRef: account, peerAccountIdHex: peer, observedPqKeyHashHex: observedHash)
+      }
+    }
+    AsyncFunction("dismissPeerPqKeyAlert") { (account: String, peer: String, observedHash: String?) async throws in
+      try await self.withSecurityAccount(account) { kit in
+        try await kit.dismissPeerPqKeyAlert(accountRef: account, peerAccountIdHex: peer, observedPqKeyHashHex: observedHash)
+      }
+    }
     AsyncFunction("startDeviceLink") { (account: String) async throws -> Document in
       try await self.withSecurityAccount(account) { kit in
         deviceLinkSnapshotWire(try await kit.startDeviceLink(accountRef: account))
@@ -1739,12 +1912,27 @@ public final class BoopMarmotModule: Module {
         return deviceLinkSnapshotWire(try await kit.confirmDeviceLinkMatch(accountRef: account))
       }
     }
+    AsyncFunction("reportDeviceLinkMismatch") { (account: String, code: [String]) async throws -> Document in
+      try await self.withSecurityAccount(account) { kit in
+        guard case .some(.comparing(let current)) = (try await kit.deviceLinkSnapshot(accountRef: account)).newDevice,
+              current.map(\.emoji) == code else { throw problem("PairingChanged") }
+        return deviceLinkSnapshotWire(try await kit.reportDeviceLinkMismatch(accountRef: account))
+      }
+    }
     AsyncFunction("linkDevice") { (account: String, prompt: String, code: [String], label: String, allChats: Bool, history: Bool) async throws -> Document in
       try await self.withSecurityAccount(account) { kit in
         let state = try await kit.deviceLinkSnapshot(accountRef: account).prompts.first { $0.promptId == prompt }?.state
         guard case .some(.comparing(let current)) = state,
               current.map(\.emoji) == code else { throw problem("PairingChanged") }
         return deviceLinkSnapshotWire(try await kit.linkDevice(accountRef: account, promptId: prompt, label: label, addToAllChats: allChats, bringHistory: history))
+      }
+    }
+    AsyncFunction("reportDeviceLinkPromptMismatch") { (account: String, prompt: String, code: [String]) async throws -> Document in
+      try await self.withSecurityAccount(account) { kit in
+        let state = try await kit.deviceLinkSnapshot(accountRef: account).prompts.first { $0.promptId == prompt }?.state
+        guard case .some(.comparing(let current)) = state,
+              current.map(\.emoji) == code else { throw problem("PairingChanged") }
+        return deviceLinkSnapshotWire(try await kit.reportDeviceLinkPromptMismatch(accountRef: account, promptId: prompt))
       }
     }
     AsyncFunction("declineDeviceLink") { (account: String, prompt: String) async throws -> Document in
@@ -1899,10 +2087,9 @@ public final class BoopMarmotModule: Module {
     }
   }
 
-  private func registerUpload(_ token: String) throws -> MediaFileTransferControlFfi {
+  private func registerUpload(_ token: String, control: MediaFileTransferControlFfi = MediaFileTransferControlFfi()) throws -> MediaFileTransferControlFfi {
     try uploadLock.withLock {
       guard uploads[token] == nil else { throw problem("TransferInProgress") }
-      let control = MediaFileTransferControlFfi()
       uploads[token] = control
       return control
     }
@@ -1925,7 +2112,7 @@ public final class BoopMarmotModule: Module {
       }
       guard size > 0, size <= maxFileMediaCiphertextBytes() - 16 else { throw problem("InvalidMediaPath") }
       try requireOutgoingStagePath(account, URL(fileURLWithPath: path))
-      return MediaFileUploadAttachmentRequestFfi(sourcePath: path, sealedKeyHex: keyHex,
+      return MediaFileUploadAttachmentRequestFfi(sourcePath: path,
         expectedSize: size, fileName: name, mediaType: type,
         dim: file["dimensions"], thumbhash: file["thumbhash"])
     }
@@ -2175,11 +2362,17 @@ public final class BoopMarmotModule: Module {
     case .unrecognizedSignInsChanged(let accountIdHex, _): return (accountIdHex, "unrecognizedSignInsChanged")
     case .compromiseWarningChanged(let accountIdHex, _): return (accountIdHex, "compromiseWarningChanged")
     case .deviceLinkChanged(let accountIdHex, _): return (accountIdHex, "deviceLinkChanged")
+    case .deviceLinkActivityChanged(let accountIdHex, _): return (accountIdHex, "deviceLinkActivityChanged")
+    case .peerPqKeyAlertsChanged(let accountIdHex, _): return (accountIdHex, "peerPqKeyAlertsChanged")
     case .chatHistoryImportsChanged(let accountIdHex, _): return (accountIdHex, "chatHistoryImportsChanged")
     case .historyNoticesChanged(let accountIdHex, _), .recoveryStatusChanged(let accountIdHex, _): return (accountIdHex, "recoveryStatusChanged")
     case .deviceUnlinked(let accountIdHex, _): return (accountIdHex, "deviceUnlinked")
+    case .messageReceived(let received): return (received.accountIdHex, "retentionChanged")
+    case .groupJoined(let accountIdHex, _, _), .groupStateUpdated(let accountIdHex, _, _):
+      return (accountIdHex, "conversationGroupsChanged")
     case .relayHealthChanged(let accountIdHex, _): return (accountIdHex, "relayHealthChanged")
     case .inviteDeliveryChanged(let accountIdHex, _, _): return (accountIdHex, "inviteDeliveryChanged")
+    case .pendingExternalTreeInvitesChanged(let accountIdHex, _): return (accountIdHex, "pendingExternalTreeInvitesChanged")
     default: return nil
     }
   }
@@ -2224,23 +2417,6 @@ private func backupDocument(_ settings: BackupSettingsFfi, _ restore: BackupRest
    "skipped": Double(restore.skippedBundles)]
 }
 
-private func nextAttachmentSnapshot(
-  _ updates: AttachmentTransferSubscription,
-  timeout: TimeInterval
-) async throws -> (timedOut: Bool, snapshot: AttachmentTransferSnapshotFfi?) {
-  try await withThrowingTaskGroup(of: (Bool, AttachmentTransferSnapshotFfi?).self) { group in
-    group.addTask { (false, try await updates.next()) }
-    group.addTask {
-      try await Task.sleep(for: .seconds(timeout))
-      return (true, nil)
-    }
-    guard let first = try await group.next() else { return (true, nil) }
-    if first.0 { updates.cancel() }
-    group.cancelAll()
-    return (first.0, first.1)
-  }
-}
-
 private func withAttachmentAttempt<T>(
   _ attempt: AttachmentCancellation,
   operation: () async throws -> T
@@ -2253,6 +2429,22 @@ private func withAttachmentAttempt<T>(
     await attempt.finish()
     throw error
   }
+}
+
+private func projectProfile(_ item: CachedIdentityProjectionFfi) -> Document? {
+  guard let key = item.accountIdHex, let profile = item.profile else { return nil }
+  return profileDocument(key, profile, item.website, item.bot)
+}
+
+private func retainedDocument(_ asset: AttachmentLocalAssetFfi) -> Document? {
+  guard asset.reference != nil, let verification = asset.verification else { return nil }
+  return ["bytes": Double(asset.byteCount), "verification": verificationDocument(verification)]
+}
+
+private func verificationDocument(_ value: AttachmentVerificationFfi) -> Document {
+  ["kind": wireName(value.kind), "declaredMediaType": value.declaredMediaType,
+   "declaredMatch": wireName(value.declaredMatch), "openClass": wireName(value.openClass),
+   "fileName": value.fileName]
 }
 
 private struct AttachmentCancelControl: @unchecked Sendable {
@@ -2295,6 +2487,8 @@ private actor AttachmentCancellation {
   func isAdmitted(isForeground: Bool, generation: UInt64) -> Bool {
     admittedAtRegistration && isForeground && generation == generationAtRegistration && !cancelled && !finished
   }
+
+  func isCancelled() -> Bool { cancelled }
 
   func installControl(_ operation: @escaping () async -> Void) async {
     let installed = AttachmentCancelControl(run: operation)
@@ -2396,6 +2590,7 @@ actor Runtime {
   }
 
   struct Account {
+    var repair: RelayRepairProposalFfi?
     let generation = UUID()
     let key: String
     let kit: Marmot
@@ -2436,6 +2631,18 @@ actor Runtime {
     guard let active, !changingAccount, expected == nil || expected == active.key else { throw problem("AccountClosed") }
     guard try availableSigner(active.kit, active.key) else { throw problem("AccountSignedOut") }
     return active
+  }
+
+  func rememberRepair(_ owner: String, _ proposal: RelayRepairProposalFfi) throws {
+    _ = try account(owner)
+    active?.repair = proposal
+  }
+
+  func takeRepair(_ owner: String, id: String) throws -> RelayRepairProposalFfi {
+    guard let proposal = try account(owner).repair, proposal.proposalId == id,
+          proposal.mode == .applicable else { throw problem("StaleRelayRepairProposal") }
+    active?.repair = nil
+    return proposal
   }
 
   func beginAccountCall(_ expected: String? = nil) throws -> Account {
@@ -2587,16 +2794,10 @@ actor Runtime {
     }
     try await withSocialMdk(request.account, foreground: foreground, verifyAfter: false) { kit in
       try check()
-      func publish(_ kind: Int) async throws -> Bool? {
-        guard let unsignedJson = request.unsignedJson, let data = unsignedJson.data(using: .utf8),
-          let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          event["kind"] as? Int == kind else {
-          throw HostError.IdentityUnavailable
-        }
+      func publish(_ kind: UInt64) async throws -> Bool? {
         try check()
-        return try await kit.publishSocialIdentityEvent(
-          accountRef: request.account, expectedId: expected, unsignedJson: unsignedJson
-        )
+        return try await kit.publishSocialIdentityEdit(
+          accountRef: request.account, kind: kind, expectedId: expected, tags: request.tags, content: request.content)
       }
       let result: Bool?
       switch request.change {
@@ -2604,27 +2805,12 @@ actor Runtime {
       case .setFollow: result = try await publish(3)
       case .setRelay: result = try await publish(10002)
       case .setMuteListEntry(let entry, let privacy, let present):
-        let isPrivate = privacy == .private
         switch entry {
-        case .author:
-          throw HostError.Unauthorized
-        case .event(let eventId):
-          result = try await kit.setSocialMuteEntry(
-            accountRef: request.account, name: "e", value: eventId,
-            isPrivate: isPrivate, present: present, expectedId: expected
-          )
-        case .hashtag(let hashtag):
-          result = try await kit.setSocialMuteEntry(
-            accountRef: request.account, name: "t", value: hashtag,
-            isPrivate: isPrivate, present: present, expectedId: expected
-          )
-        case .word(let word):
-          result = try await kit.setSocialMuteEntry(
-            accountRef: request.account, name: "word", value: word,
-            isPrivate: isPrivate, present: present, expectedId: expected
-          )
-        case .address:
-          throw HostError.Unauthorized
+        case .author, .address: throw HostError.Unauthorized
+        case .event, .hashtag, .word:
+          try check()
+          result = try await kit.editSocialMutes(accountRef: request.account, tags: request.tags,
+            isPrivate: privacy == .private, present: present, expectedId: expected)
         }
       }
       guard let result else { throw HostError.IdentityUnavailable }
@@ -2740,7 +2926,7 @@ actor Runtime {
     var seen = Set<String>()
     let relays = next.general.filter { seen.insert($0).inserted }
     let opened = try Marmot.newWithConfiguration(rootPath: root.resolvingSymlinksInPath().path, relayUrls: relays, options: MarmotOptions(
-      clientName: "Boop", devicePlatform: "iOS", attachmentAcquisitionMode: .hostManaged,
+      clientName: "Boop", devicePlatform: "iOS", attachmentAcquisitionMode: .hostManaged, parallelExplicitDownloads: true,
       disablePublicAvatarAcquisition: true, chatAccount: next.chatAccount, chatReadRelays: next.chatRead ?? [], deployment: deployment
     ))
     kit = opened
@@ -2752,6 +2938,10 @@ actor Runtime {
   private func startRuntime(_ kit: Marmot) async throws {
     if started { return }
     do {
+      let selected = configuration?.chatAccount
+      for account in try kit.listAccounts() where account.localSigning && !account.unlinked && !account.signedOut && (selected == nil || selected == account.accountIdHex) {
+        try await disableAutomaticAttachmentAcquisition(kit, account: account.accountIdHex)
+      }
       try await kit.setRuntimeBackupBackgroundConditions(wifi: false, charging: false)
       try await kit.start()
       started = true
@@ -2761,6 +2951,23 @@ actor Runtime {
       if signerAccount != nil, let previous { _ = try? await prepare(previous, start: false) }
       throw error
     }
+  }
+
+  private func disableAutomaticAttachmentAcquisition(_ kit: Marmot, account: String) async throws {
+    let current = try await kit.automaticFetchPolicy(accountRef: account)
+    guard current.images != .never || current.videos != .never || current.audio != .never || current.files != .never else {
+      return
+    }
+    let policy = AutomaticFetchPolicyFfi(
+      images: .never,
+      videos: .never,
+      audio: .never,
+      files: .never,
+      remoteAvatars: current.remoteAvatars,
+      senderAudience: current.senderAudience,
+      hostPolicy: current.hostPolicy
+    )
+    try await kit.setAutomaticFetchPolicy(accountRef: account, policy: policy)
   }
 
   func listAccounts(general: [String], discovery: [String], origin: String?) async throws -> [Document] {
@@ -2799,7 +3006,20 @@ actor Runtime {
     identityImport = nil
   }
 
-  func install(token: String?, name: String?, about: String?, general: [String], inbox: [String], discovery: [String]) async throws -> String {
+  func setupDestinations(token: String?, declared: [String], selected: [String], selectedOnly: Bool) throws -> [Document] {
+    let kit = try existingRuntime()
+    var account: String?
+    if let token {
+      guard let candidate = identityImport, candidate.token == token else { throw problem("IdentityImportExpired") }
+      let key = candidate.prepared.publicKey()
+      if try kit.listAccounts().contains(where: { $0.accountIdHex == key }) { account = key }
+    }
+    return try kit.accountSetupDestinations(accountRef: account, declaredRelays: declared, selectedRelays: selected, selectedRelaysOnly: selectedOnly).map {
+      ["endpoint": $0.endpoint, "declared": $0.declared, "selected": $0.selected, "publicIndexer": $0.publicIndexer]
+    }
+  }
+
+  func install(token: String?, name: String?, about: String?, general: [String], inbox: [String], discovery: [String], selectedRelaysOnly: Bool) async throws -> String {
     guard !changingAccount, transitioningAccounts.isEmpty else { throw problem("AccountBusy") }
     changingAccount = true
     defer { endTransition() }
@@ -2809,10 +3029,14 @@ actor Runtime {
     if let token {
       guard let candidate = identityImport, candidate.token == token else { throw problem("IdentityImportExpired") }
       identityImport = nil
-      return try await current.beginPreparedOnboarding(identity: candidate.prepared, options: OnboardingOptionsFfi(defaultRelays: general, discoveryRelays: discovery, inboxRelays: inbox)).accountIdHex
+      let account = try await current.beginPreparedOnboarding(identity: candidate.prepared, options: OnboardingOptionsFfi(defaultRelays: general, discoveryRelays: discovery, inboxRelays: inbox, selectedRelaysOnly: selectedRelaysOnly)).accountIdHex
+      try await disableAutomaticAttachmentAcquisition(current, account: account)
+      return account
     }
     let profile = UserProfileMetadataFfi(name: name, displayName: name, about: about, picture: nil, banner: nil, nip05: nil, lud16: nil)
-    return try await current.createIdentityWithInitialProfile(profile: profile, defaultRelays: general, bootstrapRelays: general, inboxRelays: inbox).account.accountIdHex
+    let account = try await current.createIdentityWithInitialProfile(profile: profile, defaultRelays: general, bootstrapRelays: general, inboxRelays: inbox, selectedRelaysOnly: selectedRelaysOnly).account.accountIdHex
+    try await disableAutomaticAttachmentAcquisition(current, account: account)
+    return account
   }
 
   func onboarding(key: String, action: String, step: String?, revision: String?, epoch: String?, progress: (@Sendable (String) -> Void)?) async throws -> Document? {
@@ -3205,19 +3429,22 @@ private func errorCode(_ error: Error) -> String {
     if case .InvalidIdentity(let details) = error, details == "identity backup exceeds the supported scrypt cost" {
       return "BackupCost"
     }
-    if case .Runtime(let details) = error {
-      switch details {
-      case "device group refused: recovery_words_mismatch": return "RecoveryMismatch"
-      case "device group refused: recovery_words_not_started": return "RecoverySetupExpired"
-      case "device group refused: backup_recovery_words": return "InvalidRecoveryPhrase"
-      case "device group refused: device_group_busy": return "DeviceGroupBusy"
-      case "device group refused: device_link_pending": return "DeviceLinkPending"
-      case "device group refused: roster_unavailable": return "DeviceRosterUnavailable"
-      case "device group refused: key_packages_unreachable": return "DeviceDiscoveryUnavailable"
-      case "device group refused: unknown_prompt": return "PairingChanged"
-      case "device group refused: sign_in_unknown", "device group refused: sign_in_answered",
-           "device group refused: sign_in_answered_elsewhere", "device group refused: sign_in_unanswered": return "SignInChanged"
-      default: return "Runtime"
+    if case .PeerPqKeyUnconfirmed = error { return "PeerPqKeyUnconfirmed" }
+    if case .RelayWarningNotDismissible = error { return "RelayWarningNotDismissible" }
+    if case .StaleRelayRepairProposal = error { return "StaleRelayRepairProposal" }
+    if case .Refused(let code) = error {
+      switch code {
+      case "recovery_words_mismatch": return "RecoveryMismatch"
+      case "recovery_words_not_started": return "RecoverySetupExpired"
+      case "backup_recovery_words": return "InvalidRecoveryPhrase"
+      case "device_group_busy": return "DeviceGroupBusy"
+      case "device_link_pending": return "DeviceLinkPending"
+      case "roster_unavailable": return "DeviceRosterUnavailable"
+      case "key_packages_unreachable": return "DeviceDiscoveryUnavailable"
+      case "unknown_prompt": return "PairingChanged"
+      case "sign_in_unknown", "sign_in_answered",
+           "sign_in_answered_elsewhere", "sign_in_unanswered": return "SignInChanged"
+      default: return code
       }
     }
     if let label = Mirror(reflecting: error).children.first?.label { return label }

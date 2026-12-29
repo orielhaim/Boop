@@ -17,6 +17,7 @@ export function countSecurityItems({
 }: ReturnType<DeviceController["getState"]>) {
   return (
     (projections.warnings?.length ?? 0) +
+    (projections.peerKeyAlerts?.length ?? 0) +
     (projections.signIns?.length ?? 0) +
     (projections.pairing?.prompts.filter(
       ({ state }) =>
@@ -38,16 +39,39 @@ export function formatActivity(seconds: number, language: string | undefined) {
 }
 
 export function deviceError(error: unknown) {
+  const nativeCode = marmotErrorCode(error);
   const code =
-    error instanceof Error && error.message === "SignInChanged"
+    nativeCode === "NativeFailure" && error instanceof Error
       ? error.message
-      : marmotErrorCode(error);
+      : nativeCode;
+  if (code === "PeerPqKeyUnconfirmed") return "peerKeyUnconfirmed";
+  if (
+    code === "account_pq_seed_key_mismatch" ||
+    code === "malformed_account_pq_seed"
+  )
+    return "devicePqMismatch";
   if (code === "PairingChanged") return "pairingChanged";
+  if (code === "PeerPqKeyAlertChanged") return "peerKeyAlertChanged";
+  if (code === "PeerPqKeyMissing") return "peerKeyMissingCannotConfirm";
   if (code === "SignInChanged") return "signInChanged";
   if (code === "DeviceLinkPending") return "linkPending";
   if (code === "DeviceDiscoveryUnavailable") return "checkFailed";
   if (code === "DeviceRosterUnavailable") return "unreadable";
-  if (code === "DeviceGroupBusy" || code === "device_group_busy")
+  if (code === "pairing_unsupported") return "pairingUnsupported";
+  if (code === "no_link_in_progress") return "noLinkInProgress";
+  if (code === "pairing_wrong_step") return "pairingWrongStep";
+  if (code === "pairing_expired" || code === "link_expired")
+    return "pairingExpired";
+  if (code === "pairing_unknown_session") return "pairingUnknownSession";
+  if (code === "link_unavailable") return "linkUnavailable";
+  if (code === "device_already_linked") return "deviceAlreadyLinked";
+  if (code === "sign_in_rejected") return "signInRejected";
+  if (code === "too_many_devices") return "tooManyDevicesRefusal";
+  if (
+    code === "DeviceGroupBusy" ||
+    code === "link_in_progress" ||
+    code === "pairing_in_progress"
+  )
     return "groupBusy";
   return "operationFailed";
 }

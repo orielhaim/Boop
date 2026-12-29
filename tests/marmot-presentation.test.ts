@@ -1,6 +1,8 @@
+import { externalTreeInvite, sameTreeOffer } from "@/core/marmot/external-tree";
 import { expect, test } from "bun:test";
 import {
   messageContent,
+  socialReference,
   plainMessageText,
   quoteText,
 } from "../src/core/marmot/message-content";
@@ -54,11 +56,16 @@ const content = {
       kind: "paragraph",
       children: [
         { kind: "bold", children: [text("Hi ")] },
-        { kind: "nostr", text: "npub1reference" },
+        { kind: "nostr", text: "npub1reference", target: null },
         text(" "),
         {
           kind: "link",
-          destination: "https://example.org",
+          linkVerdict: {
+            kind: "external",
+            url: "https://example.org/",
+            displayHost: { ascii: "example.org", unicode: "example.org" },
+            confirmationReasons: [],
+          },
           children: [text("docs")],
         },
         text(" "),
@@ -378,4 +385,71 @@ test("a delta parses only replaced rows and refuses missing or duplicate IDs", (
   expect(() =>
     mergeRows([row], { ...delta, order: [row.id, row.id] }, message),
   ).toThrow("InvalidWindowProjection");
+});
+
+test("Social previews only follow native references in active Markdown", () => {
+  const id = "1".repeat(64);
+  const event = { kind: "event" as const, id };
+  const mention = { kind: "nostr", text: "note1example", target: event };
+  const inert = {
+    kind: "link",
+    linkVerdict: { kind: "inert" },
+    children: [mention],
+  };
+  const link = {
+    kind: "link",
+    linkVerdict: { kind: "inApp", url: "nostr:note1example", target: event },
+    children: [],
+  };
+  const parse = (blocks: unknown[], truncated = false) =>
+    messageContent.parse({ truncated, blocks });
+  expect(
+    socialReference(
+      parse([inert, { kind: "code", text: "nostr:note1example" }]),
+    ),
+  ).toBeNull();
+  expect(socialReference(parse([mention], true))).toBeNull();
+  expect(socialReference(parse([link]))).toEqual(event);
+  expect(socialReference(parse([mention]))).toEqual(event);
+});
+
+test("ratchet-tree consent is limited to the exact displayed offer", () => {
+  const original = externalTreeInvite.parse({
+    deliveryId: "d1",
+    transportSender: "sender",
+    unverifiedGroupId: "g1",
+    unverifiedGroupName: "Planning",
+    unverifiedGroupDescription: "Project",
+    externalHosts: [
+      { ascii: "files.example.org", unicode: "files.example.org" },
+    ],
+    blobSize: 3000,
+    receivedAt: 2000,
+    availableUntil: 3000,
+  });
+  expect(sameTreeOffer(original, structuredClone(original))).toBe(true);
+  for (const change of [
+    { deliveryId: "other" },
+    { transportSender: "other" },
+    { unverifiedGroupId: "other" },
+    { unverifiedGroupName: "other" },
+    { unverifiedGroupDescription: "other" },
+    { blobSize: 3001 },
+    { receivedAt: 2001 },
+    { availableUntil: 3001 },
+    { externalHosts: [] },
+    {
+      externalHosts: [
+        { ascii: "new.example.org", unicode: "files.example.org" },
+      ],
+    },
+    { externalHosts: [...original.externalHosts, ...original.externalHosts] },
+  ])
+    expect(sameTreeOffer(original, { ...original, ...change })).toBe(false);
+  expect(
+    externalTreeInvite.safeParse({
+      ...original,
+      availableUntil: Number.MAX_SAFE_INTEGER,
+    }).success,
+  ).toBe(false);
 });

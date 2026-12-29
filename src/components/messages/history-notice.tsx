@@ -1,4 +1,5 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { useIsFocused } from "expo-router";
 import { useTranslation } from "react-i18next";
 import { Pressable } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
@@ -10,7 +11,7 @@ import { useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
 
 export function HistoryNotice({ group }: { group?: string }) {
-  const { deviceController } = useLocal();
+  const { deviceController, marmotChats } = useLocal();
   const dialog = useDialog();
   const { t, i18n } = useTranslation(namespaces);
   const { colors } = useTheme();
@@ -18,8 +19,10 @@ export function HistoryNotice({ group }: { group?: string }) {
   const notice = useSyncExternalStore(deviceController.subscribe, () => {
     const state = deviceController.getState();
     return state.connection === "observing"
-      ? state.projections.recovery?.notices.find(
-          (item) => item.groupIdHex === (group ?? null),
+      ? state.projections.recovery?.notices.find((item) =>
+          item.groupIdHex === null
+            ? group === undefined
+            : marmotChats.conversationKey(item.groupIdHex) === group,
         )
       : undefined;
   });
@@ -74,6 +77,97 @@ export function HistoryNotice({ group }: { group?: string }) {
       <Ink kind="caption" style={{ color: colors.accent }}>
         {review}
       </Ink>
+    </Pressable>
+  );
+}
+
+// MDK evaluates the one-day deadline on read, without a timer event.
+// A dismissal destroys the remaining local offer, so bind it to the exact
+// predecessor the user saw, including on a second or later upgrade.
+export function SuccessorNotice({ group }: { group: string }) {
+  const { marmotChats, marmotSession, lock, isCurrent } = useLocal();
+  const focused = useIsFocused();
+  const dialog = useDialog();
+  const { t } = useTranslation(namespaces);
+  const { colors } = useTheme();
+  const current = useSyncExternalStore(marmotSession.subscribe, () =>
+    marmotChats.currentGroup(group),
+  );
+  const active = useSyncExternalStore(
+    lock.subscribe,
+    () => lock.getState().active && !lock.getState().locked,
+  );
+  const [revision, setRevision] = useState(0);
+  const [state, setState] = useState<{
+    id: string;
+    status: "awaiting" | "not_received";
+  }>();
+  useEffect(() => {
+    if (!focused || !active) return;
+    let live = true;
+    void marmotChats
+      .groupAccess(current)
+      .then(({ successorStatus: status }) => {
+        if (live)
+          setState(
+            status === "awaiting" || status === "not_received"
+              ? { id: current, status }
+              : undefined,
+          );
+      })
+      .catch(() => {
+        if (live) setState(undefined);
+      });
+    return () => {
+      live = false;
+    };
+  }, [active, focused, marmotChats, current, revision]);
+  if (!active || !focused || state?.id !== current) return null;
+  const title = t(`messages:marmot.reinitSuccessor.${state.status}`);
+  const canDismiss = state.status === "not_received";
+  return (
+    <Pressable
+      accessibilityRole={canDismiss ? "button" : "text"}
+      disabled={!canDismiss}
+      onPress={() => {
+        const permitted = lock.foregroundGuard();
+        void dialog.show({
+          title,
+          message: t("messages:marmot.dismissReinitHelp"),
+          actions: [
+            { label: t("common:cancel"), tone: "cancel" },
+            {
+              label: t("messages:marmot.dismissReinitSuccessorNotice"),
+              tone: "danger",
+              run: async (signal) => {
+                if (
+                  signal.aborted ||
+                  !permitted() ||
+                  !isCurrent() ||
+                  marmotChats.currentGroup(group) !== current
+                )
+                  return;
+                try {
+                  await marmotChats.dismissReinitSuccessorNotice(current);
+                } finally {
+                  setRevision((value) => value + 1);
+                }
+              },
+            },
+          ],
+        });
+      }}
+      style={styles.row}
+    >
+      <Icon name="refresh" color={colors.warning} size={18} />
+      <Ink kind="caption" style={styles.text}>
+        {title}
+      </Ink>
+      {canDismiss && (
+        <Ink kind="caption" style={{ color: colors.accent }}>
+          {t("messages:marmot.historyNotice.review")}
+        </Ink>
+      )}
     </Pressable>
   );
 }

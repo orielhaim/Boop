@@ -230,15 +230,15 @@ export function SharedMediaLibrary({
     () =>
       new Set(
         downloadLayout.flatMap((job) =>
-          job.state === "completed" ? [job.id] : [],
+          job.state === "completed" ? [downloads.displayId(job)] : [],
         ),
       ),
-    [downloadLayout],
+    [downloadLayout, downloads],
   );
   const hasLocal = useCallback(
     (row: SharedMediaRow) =>
       downloaded.has(downloadId(mediaTarget(row))) ||
-      (row.local && !removed.has(downloadId(mediaTarget(row)))),
+      (row.local !== null && !removed.has(downloadId(mediaTarget(row)))),
     [downloaded, removed],
   );
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());

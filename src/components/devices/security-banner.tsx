@@ -20,10 +20,16 @@ export function DeviceSecurityBanner() {
     deviceController.getState,
   );
   const count = countSecurityItems(state);
-  const urgent = Boolean(state.projections.warnings?.length);
+  const urgent = Boolean(
+    state.projections.warnings?.length ||
+    state.projections.peerKeyAlerts?.length,
+  );
   const alertKeys = [
     ...(state.projections.warnings?.map(
       (row) => `${row.slotIdHex}/${row.occurredAt}`,
+    ) ?? []),
+    ...(state.projections.peerKeyAlerts?.map(
+      (row) => `${row.accountIdHex}/${row.observedPqKeyHashHex ?? "none"}`,
     ) ?? []),
     ...(state.projections.signIns
       ?.filter((row) => row.state.kind === "prompt")

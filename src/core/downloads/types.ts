@@ -1,3 +1,4 @@
+import type { RetainedAttachment } from "../marmot/attachment-verification";
 import { z } from "zod";
 import { providerFormat } from "@/plugins/catalog";
 import { sourceSchema as voiceSourceSchema } from "../speech/types";
@@ -90,6 +91,8 @@ export type BlossomDownload = z.infer<typeof blossomSource>;
 export type ProviderDownload = z.infer<typeof providerSource>;
 export type DownloadJob = z.infer<typeof jobSchema>;
 export type DownloadItem = DownloadJob & {
+  // Ephemeral evidence for the observing render. Re-query MDK on reopen.
+  asset?: RetainedAttachment;
   speed: number;
   verifying: boolean;
   nativeState?: string;

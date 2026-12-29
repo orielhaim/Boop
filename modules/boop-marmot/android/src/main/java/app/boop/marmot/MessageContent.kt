@@ -2,6 +2,25 @@ package app.boop.marmot
 
 import dev.ipf.marmotkit.*
 
+internal fun referenceDocument(reference: String, mode: ReferenceContextFfi): Document? =
+  try {
+    val decoded = decodeReference(reference, mode)
+    when (val target = decoded.target) {
+      is ReferenceTargetFfi.Identity -> if (mode == ReferenceContextFfi.IDENTITY)
+        mapOf("key" to target.publicKeyHex, "relays" to decoded.relayHints)
+      else mapOf("kind" to "identity", "key" to target.publicKeyHex)
+      is ReferenceTargetFfi.Event -> mapOf("kind" to "event", "id" to target.eventIdHex)
+      is ReferenceTargetFfi.Coordinate -> mapOf(
+        "kind" to "coordinate", "coordinate" to "${target.kind}:${target.authorHex}:${target.d}"
+      )
+    }
+  } catch (_: ReferenceDecodeErrorFfi) {
+    null
+  }
+
+private fun mention(entity: String) = node("nostr", entity) +
+  ("target" to referenceDocument(entity, ReferenceContextFfi.PROSE))
+
 internal fun MarkdownDocumentFfi.document(): Document = mapOf(
   "blocks" to blocks.map { it.document() },
   "truncated" to truncated,
@@ -37,26 +56,27 @@ private fun MarkdownInlineFfi.document(): Document = when (this) {
   is MarkdownInlineFfi.Emph -> node("italic", children = children.map { it.document() })
   is MarkdownInlineFfi.Strong -> node("bold", children = children.map { it.document() })
   is MarkdownInlineFfi.Strikethrough -> node("strike", children = children.map { it.document() })
-  is MarkdownInlineFfi.Link -> link(dest, classification, children.map { it.document() })
+  is MarkdownInlineFfi.Link -> link(verdict, children.map { it.document() }, dest,
+    classification != MarkdownLinkDestinationKindFfi.SENSITIVE)
   is MarkdownInlineFfi.Image -> node("paragraph", children = alt.map { it.document() })
-  is MarkdownInlineFfi.Autolink -> link(when (kind) {
-    MarkdownAutolinkKindFfi.WWW -> "https://$url"
-    MarkdownAutolinkKindFfi.EMAIL -> "mailto:$url"
-    MarkdownAutolinkKindFfi.URI -> url
-  }, classification, listOf(node("text", url)))
-  is MarkdownInlineFfi.NostrMention -> node("nostr", entity.bech32)
-  is MarkdownInlineFfi.NostrUri -> node("nostr", entity.bech32)
+  is MarkdownInlineFfi.Autolink -> link(verdict, listOf(node("text", url)), url,
+    classification != MarkdownLinkDestinationKindFfi.SENSITIVE)
+  is MarkdownInlineFfi.NostrMention -> mention(entity.bech32)
+  is MarkdownInlineFfi.NostrUri -> mention(entity.bech32)
   is MarkdownInlineFfi.Timestamp -> node("timestamp", unixSeconds.toString()) + ("style" to style.name.lowercase())
 }
 
-private fun link(url: String, classification: MarkdownLinkDestinationKindFfi, children: List<Document>): Document =
-  node("link", children = children) + when {
-    classification == MarkdownLinkDestinationKindFfi.WEB ||
-      classification == MarkdownLinkDestinationKindFfi.CONTACT -> mapOf("destination" to url)
-    // Unrecognized destinations remain inert data for local menu checks and embeds.
-    url.length <= 4096 -> mapOf("pluginDestination" to url)
-    else -> emptyMap()
-  }
+private fun link(verdict: MarkdownLinkVerdictFfi, children: List<Document>, raw: String, pluginVisible: Boolean): Document =
+  (node("link", children = children) + if (pluginVisible && raw.length <= 4096) mapOf("pluginDestination" to raw) else emptyMap()) + ("linkVerdict" to when (verdict) {
+    MarkdownLinkVerdictFfi.Inert -> mapOf("kind" to "inert")
+    is MarkdownLinkVerdictFfi.InApp -> mapOf("kind" to "inApp", "url" to verdict.url, "target" to referenceDocument(verdict.url, ReferenceContextFfi.PROSE))
+    is MarkdownLinkVerdictFfi.External -> mapOf(
+      "kind" to "external",
+      "url" to verdict.url,
+      "displayHost" to verdict.displayHost?.let { mapOf("ascii" to it.ascii, "unicode" to it.unicode) },
+      "confirmationReasons" to verdict.confirmationReasons.map { it.name.lowercase() },
+    )
+  })
 
 private fun node(kind: String, text: String? = null, children: List<Document>? = null): Document = when {
   children == null && text == null -> mapOf("kind" to kind)

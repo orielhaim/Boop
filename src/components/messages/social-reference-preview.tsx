@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, View } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
@@ -15,19 +15,13 @@ import { useSocialNavigation } from "@/components/social/navigation";
 import { useSocialSession } from "@/components/social/use-window";
 import { SocialMedia, SocialMediaOwner } from "@/components/social/media";
 import { useTheme } from "@/theme";
-import { decodeNostrReference } from "@/core/social/references";
+import { socialReference, type Content } from "@/core/marmot/message-content";
 
-function referenceFromText(text: string): SocialTarget | undefined {
-  const token = text.match(/nostr:(?:note1|nevent1|naddr1)[a-z0-9]+/iu)?.[0];
-  const decoded = token ? decodeNostrReference(token) : undefined;
-  return decoded?.kind === "post" ? decoded.target : undefined;
-}
-
-export function SocialReferencePreview({ text }: { text: string }) {
+export function SocialReferencePreview({ content }: { content: Content }) {
   const { session } = useSocialSession();
-  const target = useMemo(() => referenceFromText(text), [text]);
+  const target = socialReference(content);
   if (!target || !session) return null;
-  const key = `${session.account}:${session.generation}:${target.kind}:${target.kind === "event" ? target.id : target.kind === "address" ? target.coordinate : target.identifier}`;
+  const key = `${session.account}:${session.generation}:${target.kind}:${target.kind === "event" ? target.id : target.coordinate}`;
   return (
     <ObservedSocialReference
       key={key}

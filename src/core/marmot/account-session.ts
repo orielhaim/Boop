@@ -194,6 +194,10 @@ export function createMarmotSession({
       return transition;
     },
     reconnected: retryTransient,
+    invalidateWindows() {
+      if (!transitioning && getState().state.status === "ready")
+        publish({ status: "ready" });
+    },
     status: () => getState().state.status,
     transitioning: () => transitioning,
     revision: () => getState().revision,

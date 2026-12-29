@@ -1,3 +1,7 @@
+import {
+  requiresFileWarning,
+  type AttachmentVerification,
+} from "../marmot/attachment-verification";
 import type { DownloadManager } from "@/core/downloads/manager";
 import {
   mayPreview,
@@ -32,7 +36,7 @@ type Downloads = Pick<
 >;
 type LocalCopy = { revision: unknown; read: FileReader };
 export type PreviewGate = (
-  file: Required<FileSubject>,
+  file: Required<FileSubject> & { verification?: AttachmentVerification },
   signal: AbortSignal,
 ) => Promise<boolean>;
 
@@ -139,10 +143,12 @@ export function createFileRegistry(checks: Assessments, downloads: Downloads) {
     },
     allowed: checks.allowed,
     async mayPreview(
-      { name, type, path }: Required<FileSubject>,
+      file: Parameters<PreviewGate>[0],
       signal: AbortSignal,
       confirm?: (reports: readonly Assessment[]) => Promise<boolean>,
     ) {
+      if (!confirm && requiresFileWarning(file)) return false;
+      const { name, type, path } = file;
       const policy = checks.version("files");
       const current = () =>
         !signal.aborted &&

@@ -3,12 +3,13 @@ import type { MarmotConversation } from "./native";
 export function canQueueConversationText(
   conversation: Pick<
     MarmotConversation,
-    "authorityReady" | "canSend" | "invited" | "participating"
+    "authorityReady" | "canSend" | "invited" | "participating" | "lifecycle"
   >,
 ) {
   // A joined chat can admit text to Marmot's durable outbox before live
   // authority arrives. Marmot still authorizes the submission and publication.
   return (
+    conversation.lifecycle !== "reinitialized" &&
     !conversation.invited &&
     (conversation.authorityReady
       ? conversation.canSend

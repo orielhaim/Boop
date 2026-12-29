@@ -24,15 +24,10 @@ internal class SocialNativeOwner(
   private val readBlockList: suspend (String) -> HostModerationSnapshot,
   private val waitForBlockListChange: suspend (String, ULong) -> HostModerationSnapshot,
   private val postNotification: suspend (HostNotification, () -> Unit) -> Unit,
-  private val readAuthoritativeIdentity: suspend (String, app.boop.social.ffi.IdentityKind) -> String? = { _, _ ->
-    throw HostException.IdentityUnavailable()
-  },
+  private val readAuthoritativeIdentity: suspend (String, app.boop.social.ffi.IdentityKind) -> String?,
+  private val readAuthoritativeMutes: suspend (String, () -> Unit) -> HostMuteList,
+  private val writeIdentity: suspend (HostIdentityRequest, () -> Unit) -> Unit,
   allowLoopbackRelay: Boolean = false,
-  private val writeIdentity: (suspend (HostIdentityRequest, () -> Unit) -> Unit)? = null,
-  private val readAuthoritativeMutes: suspend (String, () -> Unit) -> HostMuteList = { key, check ->
-    check()
-    readBlockList(key).muteList ?: throw HostException.IdentityUnavailable()
-  },
 ) {
   private val lifecycle = Mutex()
   private val policyMonitor = Any()

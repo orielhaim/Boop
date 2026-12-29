@@ -35,6 +35,7 @@ const deviceLinkEndReasonSchema = z.union([
   z.object({ kind: z.literal("timedOut") }),
   z.object({ kind: z.literal("answeredElsewhere") }),
   z.object({ kind: z.literal("cannotLink") }),
+  z.object({ kind: z.literal("updateOtherDevice") }),
   z.object({ kind: z.literal("rejected") }),
   z.object({ kind: z.literal("linkFailed") }),
   futureKind([
@@ -45,6 +46,7 @@ const deviceLinkEndReasonSchema = z.union([
     "timedOut",
     "answeredElsewhere",
     "cannotLink",
+    "updateOtherDevice",
     "rejected",
     "linkFailed",
   ]),
@@ -87,6 +89,8 @@ export const deviceLinkPromptStateSchema = z.union([
     retryAt: z.number().int().nonnegative(),
   }),
   z.object({ kind: z.literal("cannotLink"), missing: z.array(z.string()) }),
+  z.object({ kind: z.literal("updateNewDevice") }),
+  z.object({ kind: z.literal("updateThisDevice") }),
   z.object({ kind: z.literal("tooManyDevices") }),
   z.object({ kind: z.literal("linking") }),
   z.object({ kind: z.literal("linked") }),
@@ -102,6 +106,8 @@ export const deviceLinkPromptStateSchema = z.union([
     "competingRequests",
     "rateLimited",
     "cannotLink",
+    "updateNewDevice",
+    "updateThisDevice",
     "tooManyDevices",
     "linking",
     "linked",
@@ -197,6 +203,68 @@ export const unrecognizedSignInSchema = z.object({
   state: unrecognizedSignInStateSchema,
   linkedBySlotIdHex: slotIdHex.nullable(),
   previouslyLinkedHere: z.boolean(),
+  otherPqKey: z.boolean(),
+});
+
+const linkAttemptState = z.union([
+  z.object({ kind: z.literal("pending") }),
+  z.object({ kind: z.literal("linking") }),
+  z.object({ kind: z.literal("linked") }),
+  z.object({ kind: z.literal("cannotLink") }),
+  z.object({ kind: z.literal("ended"), reason: deviceLinkEndReasonSchema }),
+  futureKind(["pending", "linking", "linked", "cannotLink", "ended"]),
+]);
+export const deviceLinkActivitySchema = z.object({
+  attemptId: z.string(),
+  receivedAt: z.number().int().nonnegative(),
+  state: linkAttemptState,
+});
+
+const pqKeyHash = z
+  .string()
+  .regex(/^[a-f0-9]{64}$/)
+  .nullable();
+export const deviceSecurityStatusSchema = z.object({
+  deviceGroup: z
+    .object({
+      groupIdHex: groupId,
+      ciphersuite: z.number().int().min(0).max(65535),
+      postQuantum: z.boolean(),
+      requiredAppComponents: z.array(z.number().int().min(0).max(65535)),
+      devices: z.array(
+        z.object({
+          slotIdHex,
+          isThisDevice: z.boolean(),
+          accountPqKeyHashHex: pqKeyHash,
+        }),
+      ),
+    })
+    .nullable(),
+  accountPqKeyHashHex: pqKeyHash,
+  keyPackageSlots: z.array(
+    z.object({
+      ciphersuite: z.number().int().min(0).max(65535),
+      primary: z.boolean(),
+      slotIdHex: slotIdHex.nullable(),
+      published: z.boolean(),
+      eventIdHex: z
+        .string()
+        .regex(/^[a-f0-9]{64}$/)
+        .nullable(),
+      publishedAt: z.number().int().nonnegative().nullable(),
+      replacementPending: z.boolean(),
+      accountPqKeyHashHex: pqKeyHash,
+    }),
+  ),
+});
+export const peerPqKeyAlertSchema = z.object({
+  accountIdHex: z.string().regex(/^[a-f0-9]{64}$/),
+  observedPqKeyHashHex: pqKeyHash,
+  pinnedPqKeyHashHex: pqKeyHash,
+  groupIdHex: groupId.nullable(),
+  leafIndex: z.number().int().nonnegative().nullable(),
+  source: z.enum(["keyPackage", "welcome", "commit"]),
+  firstSeenAt: z.number().int().nonnegative(),
 });
 
 export const compromiseWarningSchema = z.object({
@@ -265,6 +333,9 @@ export type DeviceLinkSnapshot = z.infer<typeof deviceLinkSnapshotSchema>;
 export type LinkedDevice = z.infer<typeof linkedDeviceSchema>;
 export type UnrecognizedSignIn = z.infer<typeof unrecognizedSignInSchema>;
 export type CompromiseWarning = z.infer<typeof compromiseWarningSchema>;
+export type DeviceLinkActivity = z.infer<typeof deviceLinkActivitySchema>;
+export type DeviceSecurityStatus = z.infer<typeof deviceSecurityStatusSchema>;
+export type PeerPqKeyAlert = z.infer<typeof peerPqKeyAlertSchema>;
 export type ChatHistoryImport = z.infer<typeof chatHistoryImportSchema>;
 export const accountRecoveryStatusSchema = z.object({
   catchingUpGroupIdsHex: groupId.array(),

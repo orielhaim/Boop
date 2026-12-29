@@ -108,7 +108,7 @@ function fixture() {
       throw new Error("unexpected conversation");
     },
     marmotMedia: {
-      retainedAttachmentBytes: async () => null,
+      retainedAttachment: async () => null,
       openAttachment: async () => null,
       releaseAttachment: async () => {},
     },

@@ -31,6 +31,7 @@ export function createDerivedTextCache<Result>(
   key: Uint8Array,
   random: (size: number) => Uint8Array,
   now = Date.now,
+  lineage: (id: string) => readonly string[] = (id) => [id],
 ) {
   let retired = false;
   const aad = (id: string, source: TextSource, expiry: number) =>
@@ -57,7 +58,11 @@ export function createDerivedTextCache<Result>(
     const wanted = new Map(
       sources
         .filter((source) => live(source, time))
-        .map((source) => [rowId(source.group, source.id, variant), source]),
+        .flatMap((source) =>
+          lineage(source.group).map(
+            (group) => [rowId(group, source.id, variant), source] as const,
+          ),
+        ),
     );
     if (!wanted.size) return hits;
     const rows = db
@@ -97,7 +102,8 @@ export function createDerivedTextCache<Result>(
   function save(variant: Variant, source: TextSource, value: string) {
     const time = now();
     if (retired || !live(source, time)) return false;
-    const id = rowId(source.group, source.id, variant);
+    const group = lineage(source.group)[0];
+    const id = rowId(group, source.id, variant);
     const kind = variant === "opened" ? "opened" : "translation";
     const expiresAt = Math.min(
       time + (kind === "opened" ? 30 : 7) * day,
@@ -113,7 +119,7 @@ export function createDerivedTextCache<Result>(
           .values({
             id,
             kind,
-            conversation: digest(source.group),
+            conversation: digest(group),
             message: digest(source.id),
             expiresAt,
             sealed,
@@ -143,7 +149,7 @@ export function createDerivedTextCache<Result>(
       db.delete(derivedText)
         .where(
           and(
-            eq(derivedText.conversation, digest(group)),
+            inArray(derivedText.conversation, lineage(group).map(digest)),
             ids && inArray(derivedText.message, ids.map(digest)),
           ),
         )
@@ -152,7 +158,14 @@ export function createDerivedTextCache<Result>(
     forget(source: TextSource, variant: Variant) {
       if (!retired)
         db.delete(derivedText)
-          .where(eq(derivedText.id, rowId(source.group, source.id, variant)))
+          .where(
+            inArray(
+              derivedText.id,
+              lineage(source.group).map((group) =>
+                rowId(group, source.id, variant),
+              ),
+            ),
+          )
           .run();
     },
     clearTranslations() {

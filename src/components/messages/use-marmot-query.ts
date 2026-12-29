@@ -6,7 +6,10 @@ import { useChatsEnabled, useLocal } from "@/services/local-context";
 
 export function useMarmotQuery<T>(
   read: (account: string) => Promise<T>,
-  topic: "relayHealthChanged" | "inviteDeliveryChanged",
+  topic:
+    | "relayHealthChanged"
+    | "inviteDeliveryChanged"
+    | "pendingExternalTreeInvitesChanged",
   group?: string,
   enabled = true,
 ) {
@@ -15,6 +18,7 @@ export function useMarmotQuery<T>(
     lock,
     features,
     marmotSession,
+    marmotChats,
     deviceController,
     isCurrent,
   } = useLocal();
@@ -58,7 +62,8 @@ export function useMarmotQuery<T>(
       observeAccountChanges(owner, (event) => {
         if (
           event.kind === topic &&
-          (event.kind !== "inviteDeliveryChanged" || event.group === group)
+          (event.kind !== "inviteDeliveryChanged" ||
+            marmotChats.conversationKey(event.group) === group)
         )
           invalidate();
       }),
@@ -72,6 +77,7 @@ export function useMarmotQuery<T>(
     isCurrent,
     lock,
     marmotSession,
+    marmotChats,
     owner,
     query,
     revision,

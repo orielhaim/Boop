@@ -9,7 +9,7 @@ import {
   parseServerOrigins,
 } from "../src/core/media/servers";
 import { createMediaUploads } from "../src/core/media/uploads";
-import { sendOnAttachmentServers } from "../src/core/marmot/media-send";
+import { sendWithAttachmentPolicy } from "../src/core/marmot/media-send";
 
 const first = "https://first.example.com";
 const second = "https://second.example.com";
@@ -167,16 +167,15 @@ test("preflight rejections are typed and prevent sending bytes", async () => {
   }
 });
 
-test("a server that requires a real hash can still receive the encrypted camera upload", async () => {
+test("manual endpoint checks tolerate a synthetic hash but report size and format failures", async () => {
   const { settings } = settingsFor();
   for (const status of [400, 409, 413, 415]) {
-    const calls: string[] = [];
     const uploads = createMediaUploads(
       signer,
       {
         sha256,
         async request(_url, options) {
-          calls.push("HEAD");
+          expect(options.method).toBe("HEAD");
           expect(options.body).toBeUndefined();
           expect(options.headers?.["X-Content-Type"]).toBe(
             "application/octet-stream",
@@ -187,24 +186,9 @@ test("a server that requires a real hash can still receive the encrypted camera 
       settings,
       () => {},
     );
-    const active = signal();
-    const delivery = sendOnAttachmentServers({
-      origins: [first],
-      isEnabled: () => true,
-      signal: active,
-      check: (origin) => uploads.check(origin, "attachment", active, 1024),
-      async send() {
-        calls.push("encrypted upload");
-        return "accepted";
-      },
-    });
-    if (status < 410) {
-      expect(await delivery).toBe("accepted");
-      expect(calls).toEqual(["HEAD", "encrypted upload"]);
-    } else {
-      await expect(delivery).rejects.toMatchObject({ status });
-      expect(calls).toEqual(["HEAD"]);
-    }
+    const result = uploads.check(first, "attachment", signal(), 1024);
+    if (status < 410) expect(await result).toBe("unsupported");
+    else await expect(result).rejects.toMatchObject({ status });
   }
 });
 
@@ -305,44 +289,65 @@ test("an opted-in BUD-04 failure leaves the verified primary usable", async () =
   ).rejects.toHaveProperty("code", "configuration");
 });
 
-test("private backup copies use the accepted ciphertext locator and only an enabled attachment server", async () => {
+test("MDK receives one ordered attachment policy and revocation cannot erase a concurrent admission", async () => {
   const { settings } = settingsFor();
-  const servers = [
-    { origin: first, enabled: true, roles: ["attachment"] as const },
-    { origin: disabled, enabled: false, roles: ["attachment"] as const },
-    { origin: foreign, enabled: true, roles: ["profile"] as const },
-    { origin: second, enabled: true, roles: ["attachment"] as const },
-  ].map(({ roles, ...server }) => ({ ...server, roles: [...roles] }));
-  settings.save({ mirror: false, servers });
-  const calls: string[] = [];
-  const url = `${first}/${hash}.bin`;
-  const report = { url, hash, size: bytes.length };
-  const sdk = createMediaUploads(
-    signer,
-    {
-      sha256,
-      async request() {
-        throw new Error("Unexpected binary request");
-      },
-      async mirrorCommand(endpoint, headers, _signal, body) {
-        calls.push(endpoint);
-        expect(JSON.parse(body)).toEqual({ url });
-        expect(headers["X-SHA-256"]).toBe(hash);
-        return { status: 201, body: await descriptor(second).text() };
-      },
-    },
-    settings,
-    () => {},
-  );
-  expect(await sdk.mirrorAttachments([report], signal(), () => true)).toBe(
-    true,
-  );
-  expect(calls).toEqual([]);
+  const servers: MediaConfiguration["servers"] = [
+    { origin: first, enabled: true, roles: ["attachment"] },
+    { origin: disabled, enabled: false, roles: ["attachment"] },
+    { origin: foreign, enabled: true, roles: ["profile"] },
+    { origin: second, enabled: true, roles: ["attachment"] },
+  ];
   settings.save({ mirror: true, servers });
-  expect(await sdk.mirrorAttachments([report], signal(), () => true)).toBe(
-    true,
+  const listeners = new Set<() => void>();
+  const api = {
+    ...settings,
+    subscribe: (fn: () => void) => {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+  };
+  let calls = 0;
+  const id = await sendWithAttachmentPolicy(
+    api,
+    signal(),
+    async (origins, mirror, transfer) => {
+      calls++;
+      expect(origins).toEqual([first, second]);
+      expect(mirror).toBe(true);
+      for (const change of listeners) change();
+      expect(transfer.aborted).toBe(false);
+      settings.save({ mirror: false, servers });
+      for (const change of listeners) change();
+      expect(transfer.aborted).toBe(true);
+      return "already-admitted";
+    },
   );
-  expect(calls).toEqual([`${second}/mirror`]);
+  expect(id).toBe("already-admitted");
+  expect(calls).toBe(1);
+  expect(listeners.size).toBe(0);
+  const user = new AbortController();
+  const cancelled = new Error("cancelled");
+  await expect(
+    sendWithAttachmentPolicy(
+      api,
+      user.signal,
+      async (_origins, mirror, transfer) => {
+        expect(mirror).toBe(false);
+        user.abort();
+        expect(transfer.aborted).toBe(true);
+        throw cancelled;
+      },
+    ),
+  ).rejects.toBe(cancelled);
+  expect(listeners.size).toBe(0);
+  settings.save({ mirror: false, servers: [] });
+  await expect(
+    sendWithAttachmentPolicy(api, signal(), async () => {
+      throw new Error("unexpected upload");
+    }),
+  ).rejects.toThrow("MediaNotConfigured");
 });
 
 test("both cache policies share byte accounting and retain pinned outgoing data", () => {

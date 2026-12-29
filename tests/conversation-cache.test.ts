@@ -15,6 +15,7 @@ function message(id: string, text = id, expiresAt?: number): MarmotMessage {
     sentAt: 1,
     eventKind: 9,
     mentions: [],
+    mentionsViewer: false,
     reactions: [],
     attachments: [],
     deleted: false,

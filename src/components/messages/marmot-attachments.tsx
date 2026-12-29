@@ -1,3 +1,4 @@
+import { isVerifiedMedia } from "@/core/marmot/attachment-verification";
 import { acceptedAttachments } from "@/core/marmot/message-projection";
 import {
   AudioAttachment,
@@ -49,6 +50,7 @@ import {
   FileNotice,
   useAttachmentFile,
   useOpenDocument,
+  useFileApproval,
 } from "@/components/media/file-review";
 import {
   ActivityIndicator,
@@ -64,6 +66,7 @@ import { useGlassBackdropTarget } from "@/components/glassyui/lib/glass-backdrop
 import {
   attachmentKey,
   hasRetainedAttachment,
+  verifiedAsset,
   type AttachmentPresentation,
   type AttachmentTarget,
 } from "@/core/marmot/attachment-presentation";
@@ -212,7 +215,9 @@ function useAttachment({
     active,
   );
   const uri =
-    state.kind === "local" && review.preview
+    state.kind === "local" &&
+    isVerifiedMedia(state.lease, "image") &&
+    review.preview
       ? localUri(state.lease.path)
       : undefined;
   const shown: IMessage = {
@@ -239,7 +244,7 @@ function useAttachment({
           }
         : undefined,
   };
-  return { key, state, uri, shown, review };
+  return { key, state, uri, shown, review, local: verifiedAsset(state) };
 }
 
 function posterSize(item: Pick<Item, "dimensions">, max: number) {
@@ -586,12 +591,21 @@ function photo(item: Item) {
 export async function exportMarmotAttachment(
   presentation: AttachmentPresentation,
   target: AttachmentTarget,
-  item: Item,
   action: "save" | "share",
+  approve: ReturnType<typeof useFileApproval>,
 ) {
   await presentation.useLocalFile(target, async (file, signal) => {
+    if (
+      !(await approve(file, signal)) ||
+      signal.aborted ||
+      !presentation.authorize(target)
+    )
+      return;
     const source = new File(localUri(file.path));
-    if (action === "save" && (photo(item) || item.type.startsWith("video/"))) {
+    if (
+      action === "save" &&
+      (file.type.startsWith("image/") || file.type.startsWith("video/"))
+    ) {
       await saveToLibraryAsync(source.uri);
     } else if (action === "save" && Platform.OS === "android") {
       const location = await Directory.pickDirectoryAsync();
@@ -639,6 +653,41 @@ function usePhotoSpoiler(
   return { hidden, frame, cover };
 }
 
+function OpenVerifiedFile({
+  asset,
+  presentation,
+}: {
+  asset: Asset;
+  presentation: AttachmentPresentation;
+}) {
+  const { t } = useTranslation(["messages", "settings"]);
+  const open = useOpenDocument(presentation);
+  const dialog = useDialog();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      style={styles.heldPreview}
+      onPress={() => {
+        void open(asset.target).catch(() => {
+          if (presentation.authorize(asset.target))
+            void dialog.show({
+              title: t("messages:mediaOpenFailed"),
+              tone: "error",
+            });
+        });
+      }}
+    >
+      <Icon name="warning" size={20} color="#fff" />
+      <Ink kind="caption" style={styles.overlayText}>
+        {t("settings:fileReview")}
+      </Ink>
+      <Ink kind="caption" style={styles.overlayText}>
+        {t("messages:mediaOpen")}
+      </Ink>
+    </Pressable>
+  );
+}
+
 function GalleryPage({
   asset,
   dialog,
@@ -678,9 +727,14 @@ function GalleryPage({
     initiallyRevealed,
   );
   useEffect(() => {
-    if (foreground && photo(asset.item) && state.kind === "cached")
+    if (
+      foreground &&
+      photo(asset.item) &&
+      state.kind === "cached" &&
+      isVerifiedMedia(state.asset, "image")
+    )
       presentation.prepare(key);
-  }, [asset.item, foreground, key, presentation, state.kind]);
+  }, [asset.item, foreground, key, presentation, state]);
   if (isVideo)
     return (
       <VideoAttachment
@@ -718,7 +772,9 @@ function GalleryPage({
         !concealed && review.state.preview && <Poster item={asset.item} />
       )}
       {cover}
-      {frame.failed ? (
+      {attachment.local && !isVerifiedMedia(attachment.local, "image") ? (
+        <OpenVerifiedFile asset={asset} presentation={presentation} />
+      ) : frame.failed ? (
         <View style={styles.heldPreview}>
           <Ink kind="caption" style={styles.overlayText}>
             {t("messages:mediaOpenFailed")}
@@ -842,9 +898,14 @@ function PhotoAttachment({
   useEffect(() => {
     // Prepare only verified, retained bytes. The cover can then dissolve
     // immediately on touch. Remote images still require Download first.
-    if (foreground && visible && state.kind === "cached")
+    if (
+      foreground &&
+      visible &&
+      state.kind === "cached" &&
+      isVerifiedMedia(state.asset, "image")
+    )
       presentation.prepare(key);
-  }, [foreground, visible, key, presentation, state.kind]);
+  }, [foreground, visible, key, presentation, state]);
   const photo =
     (concealed && (!uri || !!upload)) || decoded.failed
       ? null
@@ -907,6 +968,10 @@ function PhotoAttachment({
               </View>
             </View>
           )
+        ) : asset &&
+          attachment.local &&
+          !isVerifiedMedia(attachment.local, "image") ? (
+          <OpenVerifiedFile asset={asset} presentation={presentation} />
         ) : decoded.failed ? (
           <View style={styles.heldPreview}>
             <Ink kind="caption" style={styles.overlayText}>
@@ -979,7 +1044,10 @@ function Attachment({
   );
   const position =
     props.message.user._id === identity.publicKey ? "right" : "left";
-  const audio = audioFile(item.name, item.type);
+  const local = verifiedAsset(state);
+  const audio = local
+    ? isVerifiedMedia(local, "audio")
+    : audioFile(item.name, item.type);
   const notice = attachmentNotice(state);
 
   let body;
@@ -1020,7 +1088,12 @@ function Attachment({
         presentation={presentation}
         message={{
           ...shown,
-          file: { uri, name: item.name, size: item.size, mimeType: item.type },
+          file: {
+            uri,
+            name: local?.name ?? item.name,
+            size: item.size,
+            mimeType: local?.type ?? item.type,
+          },
         }}
         position={position}
         foreground={props.foreground}
@@ -1057,6 +1130,7 @@ function DocumentAttachment({
   const { t } = useTranslation(["messages", "common"]);
   const { colors } = useChatKitTheme();
   const dialog = useDialog();
+  const approveHandoff = useFileApproval();
   const openDocument = useOpenDocument(presentation);
   const view = useRef<ComponentRef<typeof View>>(null);
   const [anchor, setAnchor] = useState<{
@@ -1135,8 +1209,8 @@ function DocumentAttachment({
             void exportMarmotAttachment(
               presentation,
               target,
-              item,
               action,
+              approveHandoff,
             ).catch(failed),
         });
     }
@@ -1290,8 +1364,15 @@ function VideoAttachment({
     [event, group, id, index, presentation, roundNotes],
   );
 
+  const local = verifiedAsset(state);
+  const asFile = local && !isVerifiedMedia(local, "video");
   const loaded = useRoundPlayer(
-    round && foreground && ready && visible === true && review.preview
+    !asFile &&
+      round &&
+      foreground &&
+      ready &&
+      visible === true &&
+      review.preview
       ? acquire
       : undefined,
   );
@@ -1353,7 +1434,11 @@ function VideoAttachment({
         enabled={target !== undefined && !round && !reduceMotion && !onOpen}
         style={round || onOpen ? undefined : styles.videoOrigin}
       >
-        {loaded ? (
+        {asFile && asset ? (
+          <View style={[styles.placeholder, frame ?? videoStyle]}>
+            <OpenVerifiedFile asset={asset} presentation={presentation} />
+          </View>
+        ) : loaded ? (
           <RoundVideoNote
             player={loaded.player}
             message={videoMessage}

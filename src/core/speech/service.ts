@@ -1,3 +1,4 @@
+import { isVerifiedMedia } from "../marmot/attachment-verification";
 import { acceptedAttachments } from "@/core/marmot/message-projection";
 import type { PreviewGate } from "@/core/media/file-registry";
 import { getNetworkStateAsync, NetworkStateType } from "expo-network";
@@ -59,6 +60,7 @@ export function speechSource(
 
 export function createVoiceTranscription({
   groupAccess,
+  conversationKey,
   mayPreview,
   marmotMedia,
   db,
@@ -74,6 +76,7 @@ export function createVoiceTranscription({
   mayPreview: PreviewGate;
   marmotMedia: MarmotMedia;
   groupAccess: MarmotChats["groupAccess"];
+  conversationKey: MarmotChats["conversationKey"];
   account: string;
   appLocale: () => string;
   active: () => boolean;
@@ -142,7 +145,9 @@ export function createVoiceTranscription({
       (source.expiresAt !== null && source.expiresAt <= Date.now())
     )
       return false;
-    const bytes = await marmotMedia.retainedAttachmentBytes(...source.target);
+    const local = await marmotMedia.retainedAttachment(...source.target);
+    if (!local || !isVerifiedMedia(local, "audio")) return false;
+    const { bytes } = local;
     if (
       bytes == null ||
       !Number.isSafeInteger(bytes) ||
@@ -165,6 +170,7 @@ export function createVoiceTranscription({
   const encryption = createTranscriptEncryption(account);
   const scheduler = createSpeechScheduler({
     account,
+    conversationKey,
     store: speechStore(db, account),
     encryption,
     backend: engine,
@@ -286,7 +292,11 @@ export function createVoiceTranscription({
     if (!manual && !automaticEligible(source, rank)) return;
     const epoch = admissionGeneration;
     const current = preferences;
-    const key = JSON.stringify([attachmentId(source), override, rank]);
+    const key = JSON.stringify([
+      attachmentId(source, conversationKey),
+      override,
+      rank,
+    ]);
     const existing = admissions.get(key);
     if (existing) return existing;
     if (!manual && admissions.size >= 12) return;
@@ -469,7 +479,7 @@ export function createVoiceTranscription({
     canPresent: access,
     subscribeSource(source: SpeechSource | undefined, listener: () => void) {
       if (!source) return () => {};
-      const id = attachmentId(source);
+      const id = attachmentId(source, conversationKey);
       const group = sourceListeners.get(id) ?? new Set();
       group.add(listener);
       sourceListeners.set(id, group);
@@ -516,6 +526,7 @@ export function createVoiceTranscription({
     cancel: scheduler.cancel,
     clearSource: scheduler.clearSource,
     invalidateMessage: scheduler.invalidateMessage,
+    reconcileGroups: scheduler.reconcileGroups,
     stats: scheduler.stats,
     async clear() {
       if (clearing) return;

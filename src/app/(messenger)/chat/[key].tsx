@@ -1,3 +1,5 @@
+import { useSyncExternalStore } from "react";
+import { useLocal } from "@/services/local-context";
 import { ScreenHeader } from "@/components/navigation/screen-header";
 import { useLocalSearchParams } from "expo-router";
 import { useTranslation } from "react-i18next";
@@ -23,9 +25,17 @@ export default function ChatRoute() {
       profileMorph?: string;
       openingPeer?: string;
     }>();
+  const { marmotChats, marmotSession } = useLocal();
+  const requested =
+    typeof key === "string"
+      ? /^marmot-([a-f0-9]{2,512})$/u.exec(key)?.[1]
+      : undefined;
+  const group = useSyncExternalStore(
+    marmotSession.subscribe,
+    () => requested && marmotChats.conversationKey(requested),
+  );
   if (key === "new-group") return <NewMarmotGroup />;
   if (typeof key === "string") {
-    const group = /^marmot-([a-f0-9]{2,512})$/u.exec(key)?.[1];
     if (group)
       return view === "details" || view === "call" || view === "edit" ? (
         <MarmotGroupDetailsScreen

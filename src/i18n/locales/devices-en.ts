@@ -253,4 +253,69 @@ export const devicesEn = {
   deviceLimitExceeded:
     "This group exceeds the number of devices supported per account.",
   eligible: "This group can support linked devices.",
+  updateNewDevice: "Update the new device before linking.",
+  updateThisDevice: "Update this device before linking.",
+  updateOtherDevice:
+    "The other device needs an update before it can complete this link.",
+  pairingUnsupported: "Device linking is unavailable for this account.",
+  noLinkInProgress:
+    "This link is no longer active. Refresh and check its current state.",
+  unknownPrompt:
+    "This request has expired or changed. Refresh the device list.",
+  pairingWrongStep:
+    "The link is no longer at the comparison step. Refresh and check its current state.",
+  pairingExpired:
+    "The comparison code expired. Start a new link and compare the new code.",
+  pairingUnknownSession:
+    "The link session ended. Refresh and check its current state.",
+  linkUnavailable:
+    "This request cannot be linked while another request is competing or the code is unavailable.",
+  deviceAlreadyLinked: "This device is already linked.",
+  signInRejected: "This sign-in was rejected on another device.",
+  tooManyDevicesRefusal: "The account has reached its linked device limit.",
+  peerKeyAlertChanged:
+    "This key alert changed. Review the current alert before deciding.",
+  peerKeyMissingCannotConfirm:
+    "No key was presented, so there is no key to trust.",
+  linkActivity: "Recent link activity",
+  attempt_pending: "Link request received",
+  attempt_linking: "Link is in progress",
+  attempt_linked: "Device linked",
+  attempt_cannotLink: "Device could not be linked",
+  attempt_ended: "Link attempt ended",
+  peerKeyUnconfirmed:
+    "Check the contact’s new post-quantum key in Devices before accepting this invitation.",
+  peerAccount: "Contact account",
+  pinnedPeerKey: "Previously trusted key",
+  observedPeerKey: "Key presented now",
+  devicePqMismatch:
+    "The device keys do not match this account. Stop linking and verify the other device.",
+  peerKeyAlerts: "Peer post-quantum key changes",
+  peerKeyAlertHelp:
+    "This account presented a different post-quantum key. Check with the person before trusting it.",
+  peerKeyMissing: "No post-quantum key was presented",
+  peerKeyNoKeyCannotTrust:
+    "There is no key to trust. Hiding this alert keeps the existing trusted keys unchanged.",
+  peerKeySource_keyPackage: "Key package",
+  peerKeySource_welcome: "Invitation",
+  peerKeySource_commit: "Group update",
+  peerKeyConfirm: "Trust this observed key",
+  peerKeyConfirmHelp:
+    "This exact observed key will be added to the keys trusted for this account. Confirm only after checking it with the person.",
+  peerKeyDismiss: "Hide this alert",
+  peerKeyDismissHelp:
+    "The key will not be trusted. An invitation carrying it may remain unavailable.",
+  deviceSecurityStatus: "Device group and key status",
+  pqGroup: "Post-quantum device group",
+  classicalGroup: "Device group",
+  noDeviceGroup: "No trusted device group",
+  ciphersuite: "Cipher suite",
+  accountPqKey: "Account post-quantum key",
+  primaryKeyPackage: "Primary key package",
+  keyPackage: "Key package",
+  keyPackageReplacementPending: "Replacement waiting to publish",
+  keyPackagePublished: "Published",
+  keyPackageUnpublished: "Not published",
+  otherPqKey:
+    "This sign-in presents a different or missing post-quantum key. Linking it from this device can align its key with the account; contacts may see a warning until then.",
 };

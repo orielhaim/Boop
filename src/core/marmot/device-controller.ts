@@ -14,6 +14,9 @@ type Projections = {
   warnings: Awaited<ReturnType<Source["compromiseWarning"]>>;
   history: Awaited<ReturnType<Source["chatHistoryImports"]>>;
   recovery: Awaited<ReturnType<Source["accountRecoveryStatus"]>>;
+  linkActivity: Awaited<ReturnType<Source["deviceLinkActivity"]>>;
+  deviceSecurity: Awaited<ReturnType<Source["deviceSecurityStatus"]>>;
+  peerKeyAlerts: Awaited<ReturnType<Source["peerPqKeyAlerts"]>>;
   keyHealth: boolean;
   startedFresh: boolean;
   leftoverChats: number;
@@ -38,12 +41,15 @@ const security: readonly Projection[] = [
   "signIns",
   "warnings",
   "startedFresh",
+  "peerKeyAlerts",
 ];
 const details: readonly Projection[] = [
   "keyHealth",
   "history",
   "leftoverChats",
   "closedChats",
+  "linkActivity",
+  "deviceSecurity",
   "recovery",
 ];
 const projectionNames = [...security, ...details];
@@ -56,10 +62,13 @@ const invalidations: Record<
     "roster",
     "leftoverChats",
     "closedChats",
+    "deviceSecurity",
     "startedFresh",
     "history",
   ],
   deviceLinkChanged: ["pairing", "closedChats", "startedFresh"],
+  deviceLinkActivityChanged: ["linkActivity"],
+  peerPqKeyAlertsChanged: ["peerKeyAlerts"],
   unrecognizedSignInsChanged: ["signIns"],
   compromiseWarningChanged: ["warnings"],
   chatHistoryImportsChanged: ["history"],
@@ -103,6 +112,9 @@ export function createDeviceController({
     warnings: () => source.compromiseWarning(account),
     history: () => source.chatHistoryImports(account),
     recovery: () => source.accountRecoveryStatus(account),
+    linkActivity: () => source.deviceLinkActivity(account),
+    deviceSecurity: () => source.deviceSecurityStatus(account),
+    peerKeyAlerts: () => source.peerPqKeyAlerts(account),
     keyHealth: () => source.keyPackageRefreshOverdue(account),
     startedFresh: () => source.startedFresh(account),
     leftoverChats: () => source.removedDeviceLeftoverChats(account),
@@ -447,6 +459,10 @@ export function createDeviceController({
       command("compare", ["pairing"], () =>
         source.confirmDeviceLinkMatch(account, code),
       ),
+    reportMismatch: (code: string[]) =>
+      command("reportMismatch", ["pairing"], () =>
+        source.reportDeviceLinkMismatch(account, code),
+      ),
     cancelLink: () =>
       command("cancelLink", ["pairing"], () =>
         source.cancelDeviceLink(account),
@@ -474,6 +490,31 @@ export function createDeviceController({
       command("decline", ["pairing"], () =>
         source.declineDeviceLink(account, prompt),
       ),
+    reportPromptMismatch: (prompt: string, code: string[]) =>
+      command("reportPromptMismatch", ["pairing"], () =>
+        source.reportDeviceLinkPromptMismatch(account, prompt, code),
+      ),
+    decidePeerKey: (
+      peer: string,
+      observedHash: string | null,
+      accept: boolean,
+    ) =>
+      command("peerKey", ["peerKeyAlerts"], async (assertActive) => {
+        const alerts = await source.peerPqKeyAlerts(account);
+        assertActive();
+        if (
+          !alerts.some(
+            (alert) =>
+              alert.accountIdHex === peer &&
+              alert.observedPqKeyHashHex === observedHash,
+          )
+        )
+          throw new Error("PeerPqKeyAlertChanged");
+        if (accept) {
+          if (observedHash === null) throw new Error("PeerPqKeyMissing");
+          await source.confirmPeerPqKey(account, peer, observedHash);
+        } else await source.dismissPeerPqKeyAlert(account, peer, observedHash);
+      }),
     removeDevices,
     renameDevice: (slot: DeviceSlot, label: string) =>
       command("rename", ["roster"], async () => {

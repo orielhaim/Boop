@@ -24,7 +24,7 @@ function photo(message: string, index = 0, source = message): SharedMediaRow {
     at: 100,
     caption: "",
     category: "image",
-    local: false,
+    local: null,
     item: {
       outcome: "accepted",
       index,

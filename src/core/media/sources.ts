@@ -1,3 +1,4 @@
+import { isVerifiedMedia } from "../marmot/attachment-verification";
 import { Directory, File, Paths } from "expo-file-system";
 import type { MarmotMedia, MarmotChats } from "@/core/marmot/native";
 import type { DownloadManager } from "@/core/downloads/manager";
@@ -39,7 +40,7 @@ export function createMediaSources<T extends MediaSource>({
   downloads: DownloadManager;
   marmotMedia: Pick<
     MarmotMedia,
-    "openAttachment" | "releaseAttachment" | "retainedAttachmentBytes"
+    "openAttachment" | "releaseAttachment" | "retainedAttachment"
   >;
   openConversation: MarmotChats["openConversation"];
   ready(): boolean;
@@ -150,17 +151,20 @@ export function createMediaSources<T extends MediaSource>({
             stopWindow();
             stopPrivacy();
           };
-          if (
-            (await marmotMedia.retainedAttachmentBytes(...source.target)) ===
-            null
-          )
+          if ((await marmotMedia.retainedAttachment(...source.target)) === null)
             await download();
           check();
           if (!authorized()) throw new Error("MediaUnavailable");
           const lease = await marmotMedia.openAttachment(...source.target);
           if (!lease) throw new Error("MediaUnavailable");
           releaseFile = () => marmotMedia.releaseAttachment(lease.lease);
-          if (!authorized()) throw new Error("MediaUnavailable");
+          if (
+            !authorized() ||
+            !(
+              isVerifiedMedia(lease, "audio") || isVerifiedMedia(lease, "video")
+            )
+          )
+            throw new Error("MediaUnavailable");
           file = lease;
         } else {
           if (

@@ -1,6 +1,6 @@
 import type { PreviewGate } from "@/core/media/file-registry";
 import {
-  attachmentId,
+  attachmentId as sourceKey,
   jobId,
   type SpeechConfig,
   type SpeechJob,
@@ -58,6 +58,7 @@ const maxCacheBytes = 16 * 1024 * 1024;
 
 export function createSpeechScheduler({
   account,
+  conversationKey = (group) => group,
   store,
   encryption,
   backend,
@@ -74,6 +75,7 @@ export function createSpeechScheduler({
   now = Date.now,
 }: {
   account: string;
+  conversationKey?: (group: string) => string;
   store: {
     load(): SpeechJob[];
     save(job: SpeechJob, sealed?: string | null): void;
@@ -99,6 +101,8 @@ export function createSpeechScheduler({
   notify(attachment?: string): void;
   now?: () => number;
 }) {
+  const attachmentId = (source: SpeechSource) =>
+    sourceKey(source, conversationKey);
   const jobs = new Map<string, SpeechJob>();
   const views = new Map<string, SpeechView>();
   const decoded = new Map<string, StoredTranscript>();
@@ -500,8 +504,17 @@ export function createSpeechScheduler({
     },
     enqueue(source: SpeechSource, config: SpeechConfig, rank: number) {
       if (!enabled()) return;
-      const id = jobId(account, source, config);
-      const previous = jobs.get(id);
+      const requested = jobId(account, source, config);
+      const previous =
+        jobs.get(requested) ??
+        [...jobs.values()].find(
+          (job) =>
+            job.source.target[0] !== source.target[0] &&
+            attachmentId(job.source) === attachmentId(source) &&
+            jobId(account, job.source, config) === job.id,
+        );
+      const id = previous?.id ?? requested;
+      if (previous) source = previous.source;
       if (previous && finished(previous)) {
         void refresh(source);
         return;
@@ -616,9 +629,19 @@ export function createSpeechScheduler({
         update(job, "cancelled");
       }
     },
+    reconcileGroups() {
+      // Stored job IDs stay bound to their original AEAD associated data.
+      verified.clear();
+      views.clear();
+      for (const job of jobs.values()) recompute(attachmentId(job.source));
+      notify();
+    },
     invalidateMessage(group: string, id: string) {
       for (const job of [...jobs.values()]) {
-        if (job.source.target[0] === group && job.source.target[1] === id)
+        if (
+          conversationKey(job.source.target[0]) === conversationKey(group) &&
+          job.source.target[1] === id
+        )
           invalidate(job.source);
       }
     },

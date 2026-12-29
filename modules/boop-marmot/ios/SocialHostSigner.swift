@@ -223,10 +223,10 @@ actor SocialHostSigner: HostSigner {
     do {
       if kind == .mutes {
         let list = try await readAuthoritativeMutes(account, check)
-        state = HostIdentityState(owned: true, eventJson: nil, muteList: list)
+        state = .mutes(list: list)
       } else {
         let event = try await readAuthoritativeIdentity(account, kind)
-        state = HostIdentityState(owned: true, eventJson: event, muteList: nil)
+        state = .document(eventJson: event)
       }
     } catch is CancellationError {
       throw HostError.Cancelled
@@ -247,7 +247,7 @@ actor SocialHostSigner: HostSigner {
     } catch {
       throw HostError.IdentityUnavailable
     }
-    guard request.version == 1 else { throw HostError.IdentityUnavailable }
+    guard request.version == 2 else { throw HostError.IdentityUnavailable }
     do {
       try await writeIdentity(request) {
         do { try check() } catch { throw HostError.IdentityUnavailable }

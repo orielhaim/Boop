@@ -1,3 +1,4 @@
+import type { RetainedAttachment } from "./attachment-verification";
 import {
   downloadId,
   type DownloadItem,
@@ -9,7 +10,7 @@ import type { MarmotMedia } from "./native";
 
 type NativeMedia = Pick<
   MarmotMedia,
-  "retainedAttachmentBytes" | "openAttachment" | "releaseAttachment"
+  "retainedAttachment" | "openAttachment" | "releaseAttachment"
 >;
 type Lease = NonNullable<Awaited<ReturnType<NativeMedia["openAttachment"]>>>;
 export type AttachmentTarget = DownloadTarget;
@@ -18,15 +19,10 @@ export const attachmentKey = downloadId;
 type State =
   | {
       kind:
-        | "checking"
-        | "remote"
-        | "cached"
-        | "preparing"
-        | "failed"
-        | "cancelled"
-        | "paused";
+        "checking" | "remote" | "preparing" | "failed" | "cancelled" | "paused";
     }
   | { kind: "downloading"; progress?: number; verifying: boolean }
+  | { kind: "cached"; asset: RetainedAttachment }
   | { kind: "local"; lease: Lease };
 
 type Entry = {
@@ -42,6 +38,12 @@ type Entry = {
   };
 };
 const checking: State = { kind: "checking" };
+export const verifiedAsset = (state: State) =>
+  state.kind === "local"
+    ? state.lease
+    : state.kind === "cached"
+      ? state.asset
+      : undefined;
 export const hasRetainedAttachment = (state: State) =>
   state.kind === "cached" ||
   state.kind === "local" ||
@@ -61,7 +63,9 @@ export function createAttachmentPresentation(
   >,
   sourceFor: (target: AttachmentTarget) => MarmotDownload | undefined,
   interactive: () => boolean,
-  retainedAtDiscovery?: (target: AttachmentTarget) => boolean | undefined,
+  retainedAtDiscovery?: (
+    target: AttachmentTarget,
+  ) => RetainedAttachment | null | undefined,
 ) {
   const entries = new Map<string, Entry>();
   const inUse = new Map<AbortController, AttachmentTarget>();
@@ -155,13 +159,13 @@ export function createAttachmentPresentation(
     );
   }
 
-  function confirmLocal(entry: Entry) {
+  function confirmLocal(entry: Entry, asset: RetainedAttachment) {
     if (interactive() && !hold(entry)) {
       entry.openAfterDownload = false;
       set(entry, { kind: "remote" });
       return;
     }
-    set(entry, { kind: "cached" });
+    set(entry, { kind: "cached", asset });
     if (entry.openAfterDownload) prepare(entry);
     entry.openAfterDownload = false;
   }
@@ -171,11 +175,11 @@ export function createAttachmentPresentation(
     const pending: State = { kind: "checking" };
     set(entry, pending);
     const current = () => allowed(entry) && entry.state === pending;
-    void native.retainedAttachmentBytes(...entry.target).then(
-      (bytes) => {
+    void native.retainedAttachment(...entry.target).then(
+      (asset) => {
         if (!current()) return;
-        if (bytes !== null) {
-          confirmLocal(entry);
+        if (asset !== null) {
+          confirmLocal(entry, asset);
         } else {
           entry.openAfterDownload = false;
           set(entry, { kind: "remote" });
@@ -200,7 +204,7 @@ export function createAttachmentPresentation(
     }
     if (job.state === "completed") {
       if (before?.state === "completed" || entry.state.kind === "local") return;
-      if (before) confirmLocal(entry);
+      if (before && job.asset) confirmLocal(entry, job.asset);
       else checkLocal(entry);
     } else if (
       job.state === "failed" ||
@@ -247,7 +251,7 @@ export function createAttachmentPresentation(
         if (created.state === checking) {
           const retained = retainedAtDiscovery?.(target);
           if (retained === undefined) checkLocal(created);
-          else if (retained) confirmLocal(created);
+          else if (retained) confirmLocal(created, retained);
           else set(created, { kind: "remote" });
         }
       }

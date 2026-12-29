@@ -26,13 +26,11 @@ class AttachmentHandoffProvider : ContentProvider() {
       entries.entries.removeAll { it.value.account == account && it.value.generation != generation }
     }
 
-    internal fun register(account: String, generation: String, lease: String, path: String, name: String, type: String): Boolean = synchronized(lock) {
+    internal fun register(account: String, generation: String, lease: String, path: String, name: String): Boolean = synchronized(lock) {
       if (activeGenerations[account] != generation) return@synchronized false
-      // A generic picker MIME cannot select an installed document viewer.
-      // This hint is used only for ACTION_VIEW after the file has been reviewed.
-      val mime = type.substringBefore(';').trim().lowercase()
-      val displayType = mime.takeUnless { it.isEmpty() || it == "*/*" || it == "application/octet-stream" }
-        ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+      // MDK chose this extension from verified bytes. The receiving app
+      // must see the OS document type for that name, including office files.
+      val displayType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
         ?: "application/octet-stream"
       entries[lease] = Entry(account, generation, File(path), name, displayType)
       true

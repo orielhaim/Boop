@@ -1,14 +1,21 @@
+import { isVerifiedMedia } from "@/core/marmot/attachment-verification";
 import { router, useNavigation } from "expo-router";
 import { Directory, File } from "expo-file-system";
 import { useRef, useState } from "react";
 import { AppState, Platform } from "react-native";
 import { useTranslation } from "react-i18next";
-import { useOpenDocument } from "@/components/media/file-review";
+import {
+  useFileApproval,
+  useOpenDocument,
+} from "@/components/media/file-review";
 import { useAudioActions } from "@/components/audio/actions";
 import { exportMarmotAttachment } from "@/components/messages/marmot-attachments";
 import { useDialog } from "@/components/ui/dialog";
 import { downloadId, sourceId } from "@/core/downloads/types";
-import type { AttachmentPresentation } from "@/core/marmot/attachment-presentation";
+import {
+  verifiedAsset,
+  type AttachmentPresentation,
+} from "@/core/marmot/attachment-presentation";
 import { type MarmotMessage, type SharedMediaRow } from "@/core/marmot/native";
 import { mediaCategory, mediaTarget } from "@/core/marmot/shared-media";
 import {
@@ -56,6 +63,7 @@ export function useLibraryActions({
   const navigation = useNavigation();
   const playback = useAudioActions();
   const openDocument = useOpenDocument(presentation);
+  const approveHandoff = useFileApproval();
   const dialog = useDialog();
   const [batchBusy, setBatchBusy] = useState(false);
   const batchInProgress = useRef(false);
@@ -177,8 +185,8 @@ export function useLibraryActions({
           exportMarmotAttachment(
             presentation,
             mediaTarget(row),
-            row.item,
             "save",
+            approveHandoff,
           ),
         ),
       );
@@ -187,7 +195,15 @@ export function useLibraryActions({
     if (!directory) return;
     await batchRun(items, (row) =>
       withAuthority(row, () =>
-        presentation.useLocalFile(mediaTarget(row), async (file) => {
+        presentation.useLocalFile(mediaTarget(row), async (file, signal) => {
+          if (
+            !(await approveHandoff(file, signal)) ||
+            signal.aborted ||
+            !navigation.isFocused() ||
+            lock.getState().locked ||
+            !presentation.authorize(mediaTarget(row))
+          )
+            return;
           await new File(localMediaUri(file.path)).copy(directory);
         }),
       ),
@@ -215,7 +231,18 @@ export function useLibraryActions({
       .catch(fail);
   }
   function open(row: SharedMediaRow) {
-    if (!interactive || !presentation.authorize(mediaTarget(row))) return;
+    const target = mediaTarget(row);
+    if (!interactive || !presentation.authorize(target)) return;
+    const local =
+      verifiedAsset(presentation.state(downloadId(target))) ?? row.local;
+    if (
+      local &&
+      row.category !== "file" &&
+      !isVerifiedMedia(local, row.category)
+    ) {
+      void withAuthority(row, () => openDocument(target)).catch(fail);
+      return;
+    }
     if (
       !row.item.round &&
       (row.category === "video" || videoFile(row.item.name, row.item.type))
@@ -273,8 +300,8 @@ export function useLibraryActions({
         exportMarmotAttachment(
           presentation,
           mediaTarget(row),
-          row.item,
           action,
+          approveHandoff,
         ),
       ).catch(fail);
     void surfaceDialog.show({

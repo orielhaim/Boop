@@ -104,13 +104,19 @@ impl HostSigner for TestSigner {
         &self,
         _: String,
         _: u64,
-        _: IdentityKind,
+        kind: IdentityKind,
     ) -> Result<boop_social::HostIdentityState, HostError> {
-        Ok(boop_social::HostIdentityState {
-            owned: false,
-            event_json: None,
-            mute_list: None,
-        })
+        if kind == IdentityKind::Mutes {
+            return Ok(boop_social::HostIdentityState::Mutes {
+                list: boop_social::HostMuteList {
+                    event_id: None,
+                    created_at: None,
+                    public_tags: vec![],
+                    private_tags: vec![],
+                },
+            });
+        }
+        Err(HostError::IdentityUnavailable)
     }
 
     async fn mutate_identity(&self, _: HostIdentityRequest) -> Result<(), HostError> {
@@ -753,12 +759,37 @@ async fn upload_staging_is_bounded_and_retired_with_the_account(
 }
 
 #[rstest]
-#[case::follow(true)]
-#[case::bookmark_list(false)]
 #[tokio::test]
-async fn an_opposing_replaceable_edit_cannot_succeed_against_an_unpublished_head(
+async fn host_follow_cannot_fall_back_to_a_social_publication(#[future(awt)] account: TestAccount) {
+    let TestAccount {
+        engine, session, ..
+    } = account;
+    let relay = TestRelay::run(History::Eose, vec![], false).await;
+    session
+        .clone()
+        .configure_relays(vec![write_relay(&relay.url)])
+        .await
+        .unwrap();
+    let author = Keys::generate().public_key().to_hex();
+    for (token, following) in [("add", true), ("remove", false)] {
+        let edit = serde_json::json!({"kind":"follow", "token":token, "pubkey":author, "following":following});
+        assert!(matches!(
+            session
+                .clone()
+                .action_json(edit.to_string(), SocialCancellation::new())
+                .await,
+            Err(SocialError::IdentityUnavailable)
+        ));
+    }
+    engine.shutdown().await.unwrap();
+    assert!(relay.received.is_empty());
+    relay.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_opposing_list_edit_cannot_succeed_against_an_unpublished_head(
     #[future(awt)] account: TestAccount,
-    #[case] follow: bool,
 ) {
     use serde_json::json;
     let TestAccount {
@@ -772,15 +803,11 @@ async fn an_opposing_replaceable_edit_cannot_succeed_against_an_unpublished_head
         .unwrap();
     let author = Keys::generate().public_key().to_hex();
     let action = |present: bool, token: &str| {
-        let request = if follow {
-            json!({"kind": "follow", "token": token, "pubkey": author, "following": present})
-        } else {
-            json!({
-                "kind": "edit_list", "token": token, "base": null,
-                "address": {"kind": "follow_set", "identifier": "test-list"},
-                "change": {"kind": "entry", "entry": {"kind": "public_key", "value": author}, "present": present, "privacy": "public"}
-            })
-        };
+        let request = json!({
+            "kind": "edit_list", "token": token, "base": null,
+            "address": {"kind": "follow_set", "identifier": "test-list"},
+            "change": {"kind": "entry", "entry": {"kind": "public_key", "value": author}, "present": present, "privacy": "public"}
+        });
         session
             .clone()
             .action_json(request.to_string(), SocialCancellation::new())
@@ -1012,7 +1039,7 @@ async fn private_bookmark_edit_keeps_signed_plaintext_out_of_public_state(
 
 #[rstest]
 #[tokio::test]
-async fn standalone_mute_edit_replays_unchanged_receipt_without_relays(
+async fn host_mute_edit_replays_unchanged_receipt_without_relays(
     #[future(awt)] account: TestAccount,
 ) {
     use boop_social::{
@@ -7039,19 +7066,17 @@ async fn public_bookmark_references_get_a_route_after_discovery(
 
 #[rstest]
 #[tokio::test]
-async fn authoritative_identity_read_keeps_time_for_a_cached_outbox(
-    #[future(awt)] account: TestAccount,
-) {
+async fn only_social_lists_read_the_cached_outbox_for_an_edit(#[future(awt)] account: TestAccount) {
     let TestAccount {
         engine,
         session,
         signer,
         ..
     } = account;
-    let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"from the outbox"}"#)
+    let bookmark = EventBuilder::new(Kind::from(10003), "")
         .finalize(&signer.0)
         .unwrap();
-    let mut outbox = TestRelay::run(History::Eose, vec![profile.clone()], false).await;
+    let mut outbox = TestRelay::run(History::Eose, vec![bookmark.clone()], false).await;
     let discovery = TestRelay::run(History::WithholdEose, vec![], false).await;
     let declaration = EventBuilder::new(Kind::RelayList, "")
         .tag(Tag::parse(["r", outbox.url.as_str(), "write"]).unwrap())
@@ -7073,17 +7098,44 @@ async fn authoritative_identity_read_keeps_time_for_a_cached_outbox(
         .await
         .unwrap();
 
-    let head = session
-        .current_identity(IdentityKind::Profile, SocialCancellation::new())
+    use boop_social::{
+        IdentityBase, IdentityMutationOutcome, ListAddress, ListChange, ListEntry, ListKind,
+        ListPrivacy,
+    };
+    assert!(matches!(
+        session
+            .clone()
+            .current_identity(IdentityKind::Profile, SocialCancellation::new())
+            .await,
+        Err(SocialError::IdentityUnavailable)
+    ));
+    let result = session
+        .edit_list(
+            "read-existing-list".into(),
+            ListAddress {
+                kind: ListKind::Bookmarks,
+                identifier: None,
+            },
+            IdentityBase::Current {
+                event_id: bookmark.id.to_hex(),
+            },
+            ListChange::SetEntry {
+                privacy: ListPrivacy::Public,
+                entry: ListEntry::Event {
+                    event_id: "11".repeat(32),
+                },
+                present: false,
+            },
+            SocialCancellation::new(),
+        )
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(head.event_id, profile.id.to_hex());
+    assert!(matches!(result, IdentityMutationOutcome::Unchanged));
     let request = tokio::time::timeout(Duration::from_secs(1), outbox.requests.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(request.kinds, Some([Kind::Metadata].into()));
+    assert_eq!(request.kinds, Some([Kind::from(10003)].into()));
     engine.shutdown().await.unwrap();
     discovery.shutdown().await;
     outbox.shutdown().await;

@@ -1,3 +1,4 @@
+import { isVerifiedMedia } from "@/core/marmot/attachment-verification";
 import {
   MediaViewer,
   type MediaViewerPageProps,
@@ -57,7 +58,6 @@ type DownloadItem = NonNullable<
   ReturnType<ReturnType<typeof useLocal>["downloads"]["get"]>
 >;
 const checking: MediaState = { kind: "checking" };
-const cached: MediaState = { kind: "cached" };
 const remote: MediaState = { kind: "remote" };
 
 function useMediaState(
@@ -93,7 +93,11 @@ function useMediaState(
     [downloads, id, observe],
   );
   const download = useSyncExternalStore(subscribeDownload, getDownload);
-  const state = observe ? observedState : row.local ? cached : remote;
+  const state: MediaState = observe
+    ? observedState
+    : row.local
+      ? { kind: "cached", asset: row.local }
+      : remote;
   return { key, state, download };
 }
 
@@ -235,7 +239,10 @@ export function SharedMediaItem({
   const senderName = usePresentedName(row.sender);
   const locale = resolveLanguage(i18n.resolvedLanguage);
   const localPath =
-    visible && state.kind === "local" && review.state.preview
+    visible &&
+    state.kind === "local" &&
+    isVerifiedMedia(state.lease, "image") &&
+    review.state.preview
       ? localMediaUri(state.lease.path)
       : undefined;
   const image = isPhoto(row);
@@ -254,9 +261,15 @@ export function SharedMediaItem({
     .join(". ");
 
   useEffect(() => {
-    if (!concealed && visible && image && state.kind === "cached")
+    if (
+      !concealed &&
+      visible &&
+      image &&
+      state.kind === "cached" &&
+      isVerifiedMedia(state.asset, "image")
+    )
       presentation.prepare(key);
-  }, [concealed, image, key, presentation, state.kind, visible]);
+  }, [concealed, image, key, presentation, state, visible]);
 
   const thumb = !concealed && image ? localPath : undefined;
   const posterSource = thumb ? { uri: thumb } : undefined;

@@ -40,6 +40,20 @@ import org.junit.Test
 import org.json.JSONObject
 
 class MarmotRelayTest {
+  @Test fun mdkReferencesRespectContextAndSeparateUntrustedHints() {
+    BoopMarmotModule.initializeBindings(InstrumentationRegistry.getInstrumentation().targetContext)
+    val key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    val profile = "nprofile1qqs8n0nx0muaewav2ksx99wwsu9swq5mlndjmn3gm9vl9q2mzmup0xqpzfmhxue69uhhgetnwshx27rpd4cxceglhlf5u"
+    val note = "note10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqsutyr9"
+    val target = checkNotNull(referenceDocument("nostr:$profile", ReferenceContextFfi.IDENTITY))
+    assertEquals(key, target["key"])
+    assertEquals("wss://test.example", (target["relays"] as List<*>).single().toString().trimEnd('/'))
+    assertEquals(key, referenceDocument("nostr:$note", ReferenceContextFfi.PROSE)?.get("id"))
+    assertNull(referenceDocument(note, ReferenceContextFfi.IDENTITY))
+    assertNull(referenceDocument(key, ReferenceContextFfi.PROSE))
+    assertNull(referenceDocument("nostr:$key", ReferenceContextFfi.IDENTITY))
+  }
+
   @Test fun socialBindingsSignAndVerifyThroughTheMdkHostWithoutSharingRuntime() = runBlocking {
     val context = InstrumentationRegistry.getInstrumentation().targetContext
     BoopMarmotModule.initializeBindings(context)
@@ -60,7 +74,7 @@ class MarmotRelayTest {
     var storageKey: ByteArray? = null
     try {
       kit.start()
-      val createdAccount = kit.createIdentityWithInitialProfile(profile, setupRelays, setupRelays, setupRelays).account.accountIdHex
+      val createdAccount = kit.createIdentityWithInitialProfile(profile, setupRelays, setupRelays, setupRelays, true).account.accountIdHex
       account = createdAccount
       val key = SocialStorageKey.load(context, createdAccount)
       storageKey = key
@@ -101,11 +115,12 @@ class MarmotRelayTest {
             moderation(snapshot)
           }
         },
+        readAuthoritativeIdentity = { requested, kind -> kit.readSocialIdentity(requested, kind) },
         readAuthoritativeMutes = { requested, check ->
           check()
           checkNotNull(moderation(kit.refreshSocialMuteList(requested)).muteList)
         },
-        writeIdentity = { request, check ->
+        writeIdentity = { request, dispatchAllowed ->
           val barrier = mutationBarrier.get()
           var reachedMdk = false
           try {
@@ -115,15 +130,10 @@ class MarmotRelayTest {
                 it.release.await()
               }
             }
-            check()
-            val change = request.change as IdentityChange.SetMuteListEntry
-            val entry = change.entry as ListEntry.Word
-            val expected = (request.base as? IdentityBase.Current)?.eventId
-            reachedMdk = true
-            assertEquals(true, kit.setSocialMuteEntry(
-              request.account, "word", entry.word, change.privacy == ListPrivacy.PRIVATE,
-              change.present, expected,
-            ))
+            kit.applySocialIdentity(request) {
+              dispatchAllowed()
+              reachedMdk = true
+            }
           } finally {
             barrier?.finished?.complete(reachedMdk)
           }
@@ -226,6 +236,28 @@ class MarmotRelayTest {
         }
 
         SocialCancellation().use { cancellation ->
+          suspend fun baseFor(kind: IdentityKind) = session.currentIdentity(kind, cancellation)
+            ?.let { IdentityBase.Current(it.eventId) } ?: IdentityBase.Initialize
+          val about = IdentityChange.SetProfileField(app.boop.social.ffi.ProfileField.ABOUT, "Verified host profile")
+          val previous = baseFor(IdentityKind.PROFILE)
+          val token = UUID.randomUUID().toString()
+          assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(token, previous, about, cancellation))
+          val applied = baseFor(IdentityKind.PROFILE)
+          assertNotEquals(previous, applied)
+          assertEquals("Verified host profile", kit.cachedIdentityProjections(listOf(createdAccount)).single().profile?.about)
+          assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(token, previous, about, cancellation))
+          assertEquals(applied, baseFor(IdentityKind.PROFILE))
+          val followed = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+          for (present in listOf(true, false)) {
+            val start = baseFor(IdentityKind.FOLLOWS)
+            val edit = IdentityChange.SetFollow(followed, present)
+            assertEquals(IdentityMutationOutcome.Applied, session.mutateIdentity(
+              UUID.randomUUID().toString(), start, edit, cancellation,
+            ))
+            val head = JSONObject(checkNotNull(kit.socialIdentityHead(createdAccount, 3uL)))
+            val tags = head.getJSONArray("tags")
+            assertEquals(present, (0 until tags.length()).any { tags.getJSONArray(it).optString(1) == followed })
+          }
           val initial = session.currentIdentity(IdentityKind.MUTES, cancellation)
           val base = initial?.let { IdentityBase.Current(it.eventId) } ?: IdentityBase.Initialize
           val entry = ListEntry.Word("atomic native snapshot fixture")
@@ -320,7 +352,7 @@ class MarmotRelayTest {
     val generation = UUID.randomUUID().toString()
     try {
       AttachmentHandoffProvider.activate("owner", generation)
-      assertTrue(AttachmentHandoffProvider.register("owner", generation, lease, file.path, file.name, "application/pdf"))
+      assertTrue(AttachmentHandoffProvider.register("owner", generation, lease, file.path, file.name))
       assertNull(AttachmentHandoffProvider.uri(context, "other", generation, lease))
       val (uri, _) = checkNotNull(AttachmentHandoffProvider.uri(context, "owner", generation, lease))
       val resolver = context.contentResolver
@@ -333,7 +365,7 @@ class MarmotRelayTest {
       assertTrue(runCatching { resolver.openFileDescriptor(uri, "w")?.close() }.isFailure)
       val other = UUID.randomUUID().toString()
       val sheet = File(directory, "דוח 3.1.27.xlsx").apply { writeText("spreadsheet payload") }
-      assertTrue(AttachmentHandoffProvider.register("owner", generation, other, sheet.path, sheet.name, "application/octet-stream"))
+      assertTrue(AttachmentHandoffProvider.register("owner", generation, other, sheet.path, sheet.name))
       val (sheetUri, type) = checkNotNull(AttachmentHandoffProvider.uri(context, "owner", generation, other))
       assertEquals("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type)
       assertEquals(type, resolver.getType(sheetUri))
@@ -342,7 +374,7 @@ class MarmotRelayTest {
       assertTrue(runCatching { resolver.openInputStream(uri)?.close() }.isFailure)
       assertEquals("spreadsheet payload", resolver.openInputStream(sheetUri)?.bufferedReader()?.use { it.readText() })
       AttachmentHandoffProvider.release(other)
-      assertTrue(AttachmentHandoffProvider.register("owner", generation, lease, file.path, file.name, "application/pdf"))
+      assertTrue(AttachmentHandoffProvider.register("owner", generation, lease, file.path, file.name))
       AttachmentHandoffProvider.retire("owner", generation)
       assertNull(AttachmentHandoffProvider.uri(context, "owner", generation, lease))
       assertTrue(runCatching { resolver.openInputStream(uri)?.close() }.isFailure)
@@ -361,8 +393,8 @@ class MarmotRelayTest {
     val context = instrumentation.targetContext
     BoopMarmotModule.initializeBindings(context)
     val root = File(context.noBackupFilesDir, "fixture-${UUID.randomUUID()}")
-    val alice = Client(File(root, "alice"), relay, blossom)
-    val bob = Client(File(root, "bob"), relay, blossom)
+    val alice = Client(File(root, "alice"), relay)
+    val bob = Client(File(root, "bob"), relay)
     try {
       alice.start()
       bob.start()
@@ -381,7 +413,7 @@ class MarmotRelayTest {
       mediaRoundTrip(alice, bob, direct, blossom, reply.messageIdHex)
       val photos = listOf("covered", "visible").map { label ->
         val file = File(alice.directory, "$label.png").apply { writeText("Fixture $label") }
-        MediaFileUploadAttachmentRequestFfi(file.canonicalPath, null, file.length().toULong(), file.name, "image/png", "2x2", null)
+        MediaFileUploadAttachmentRequestFfi(file.canonicalPath, file.length().toULong(), file.name, "image/png", "2x2", null)
       }
       val metadata = photos.mapIndexed { index, input ->
         val display = mediaPresentation(if (index == 0) "spoiler" else "file", input.mediaType)
@@ -426,17 +458,29 @@ class MarmotRelayTest {
       repeat(2) { attempt ->
         val kit = Marmot.newWithConfiguration(directory.canonicalPath, relays, MarmotOptions(
           relayPolicy = RelayPolicyFfi.ALLOW_LOOPBACK,
-          deployment = marmotDeploymentNeutral().copy(keychainService = "app.boop.test.${directory.name}"),
+          deployment = marmotDeploymentNeutral().copy(
+            keychainService = "app.boop.test.${directory.name}",
+            discoveryIndexerRelays = listOf("ws://127.0.0.1:2"),
+          ),
         ))
         try {
+          // The preview must work before start and honor an existing
+          // account's persisted restriction even when the host passes false.
+          val preview = kit.accountSetupDestinations(key, relays, relays, false)
+          val declared = preview.single { it.declared }
+          assertTrue(declared.selected)
+          assertEquals(1, URI(declared.endpoint).port)
+          assertEquals(attempt == 0, preview.any { it.publicIndexer && URI(it.endpoint).port == 2 })
+          assertEquals(listOf(declared), kit.accountSetupDestinations(key, relays, relays, true))
           kit.start()
           if (attempt == 0) {
             val profile = UserProfileMetadataFfi("Offline fixture", "Offline fixture", null, null, null, null, null)
-            val result = withTimeout(10_000) { kit.createIdentityWithInitialProfile(profile, relays, relays, relays) }
+            val result = withTimeout(10_000) { kit.createIdentityWithInitialProfile(profile, relays, relays, relays, true) }
             key = result.account.accountIdHex
             assertEquals("Offline fixture", result.profile.name)
           }
           val account = checkNotNull(key)
+          assertTrue(kit.accountSelectedRelaysOnly(account))
           assertEquals(account, kit.listAccounts().single().accountIdHex)
           assertEquals("Offline fixture", kit.userProfile(account)?.name)
           val event = JSONObject().put("pubkey", account).put("created_at", 1).put("kind", 1)
@@ -466,8 +510,8 @@ class MarmotRelayTest {
     val relay = checkNotNull(InstrumentationRegistry.getArguments().getString("relay"))
     BoopMarmotModule.initializeBindings(instrumentation.targetContext)
     val root = File(instrumentation.targetContext.noBackupFilesDir, "queue-fixture-${UUID.randomUUID()}")
-    val alice = Client(File(root, "alice"), relay, null)
-    val bob = Client(File(root, "bob"), relay, null)
+    val alice = Client(File(root, "alice"), relay)
+    val bob = Client(File(root, "bob"), relay)
     try {
       alice.start()
       bob.start()
@@ -484,12 +528,13 @@ class MarmotRelayTest {
       val first = alice.kit.submitTaggedText(alice.key, group, text, firstTags, "test-local-first")
       val second = alice.kit.submitTaggedText(alice.key, group, text, secondTags, "test-local-second")
       assertNotEquals(first.messageIdHex, second.messageIdHex)
-      val question = PendingPollFfi("Pick one", listOf("A", "B"), PollTypeFfi.SINGLE_CHOICE, null)
-      val poll = alice.kit.submitPoll(alice.key, group, question, emptyList(), "test-local-poll")
+      suspend fun submitPoll() = alice.kit.submitTaggedPoll(alice.key, group, "Pick one", listOf("A", "B"),
+        PollTypeFfi.SINGLE_CHOICE, null, emptyList(), "test-local-poll")
+      val poll = submitPoll()
       alice.close()
       alice.start()
       assertEquals(first.messageIdHex, alice.kit.submitTaggedText(alice.key, group, text, firstTags, "test-local-first").messageIdHex)
-      assertEquals(poll.messageIdHex, alice.kit.submitPoll(alice.key, group, question, emptyList(), "test-local-poll").messageIdHex)
+      assertEquals(poll.messageIdHex, submitPoll().messageIdHex)
       val expected = setOf(first.messageIdHex, second.messageIdHex, poll.messageIdHex)
       await("three distinct durable submissions arrive") {
         val received = bob.kit.timelineMessages(bob.key, TimelineMessageQueryFfi(group, null, null, null, null,
@@ -509,8 +554,8 @@ class MarmotRelayTest {
     val relay = checkNotNull(InstrumentationRegistry.getArguments().getString("relay"))
     BoopMarmotModule.initializeBindings(instrumentation.targetContext)
     val root = File(instrumentation.targetContext.noBackupFilesDir, "contact-fixture-${UUID.randomUUID()}")
-    val alice = Client(File(root, "alice"), relay, null)
-    val bob = Client(File(root, "bob"), relay, null)
+    val alice = Client(File(root, "alice"), relay)
+    val bob = Client(File(root, "bob"), relay)
     val body = "👤 nostr:npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
     val tag = listOf("boop-contact", "1")
     try {
@@ -595,8 +640,8 @@ class MarmotRelayTest {
     require(URI(blossom).host == "127.0.0.1")
     BoopMarmotModule.initializeBindings(context)
     val root = File(context.noBackupFilesDir, "video-fixture-${UUID.randomUUID()}")
-    val alice = Client(File(root, "alice"), relay, blossom)
-    val bob = Client(File(root, "bob"), relay, blossom)
+    val alice = Client(File(root, "alice"), relay)
+    val bob = Client(File(root, "bob"), relay)
     try {
       alice.start()
       bob.start()
@@ -619,10 +664,10 @@ class MarmotRelayTest {
       val key = "75".repeat(32)
       val bytes = alice.stageOutgoingFile(clip.canonicalPath, staged.canonicalPath, key)
       assertEquals(clip.length().toULong(), bytes)
-      val file = MediaFileUploadAttachmentRequestFfi(staged.canonicalPath, key, bytes, clip.name, "video/mp4", "640x360", null)
-      val request = MediaFileUploadRequestFfi(listOf(file), null, true, blossom,
+      val file = MediaFileUploadAttachmentRequestFfi(staged.canonicalPath, bytes, clip.name, "video/mp4", "640x360", null)
+      val request = MediaFileUploadRequestFfi(listOf(file), null, true, null,
         listOf(mediaMetadata(0, bytes, null, emptyList(), "file"), listOf("boop-send-nonce", "c".repeat(64))))
-      suspend fun submit() = MediaFileTransferControlFfi().use { control ->
+      suspend fun submit() = MediaFileTransferControlFfi.sealedUpload(mapOf(staged.canonicalPath to key), listOf(blossom), false).use { control ->
         withTimeout(90_000) {
           val result = alice.kit.uploadMediaFilesWithClientToken(alice.key, group, request, control, "large-video")
           checkNotNull(result.acceptance).messageIdHex
@@ -664,7 +709,7 @@ class MarmotRelayTest {
             kit.prepareIdentityImport(vector, "nostr").use { prepared ->
               assertEquals(publicKey, prepared.publicKey())
               assertTrue(kit.listAccounts().isEmpty())
-              val snapshot = kit.beginPreparedOnboarding(prepared, OnboardingOptionsFfi(relays, relays, relays))
+              val snapshot = kit.beginPreparedOnboarding(prepared, OnboardingOptionsFfi(relays, relays, relays, true))
               assertFalse(snapshot.ready)
               imported = snapshot.accountIdHex
             }
@@ -692,8 +737,8 @@ class MarmotRelayTest {
     val context = instrumentation.targetContext
     BoopMarmotModule.initializeBindings(context)
     val root = File(context.noBackupFilesDir, "device-unlink-${UUID.randomUUID()}")
-    val primary = Client(File(root, "primary"), relay, null)
-    val joining = Client(File(root, "joining"), relay, null)
+    val primary = Client(File(root, "primary"), relay)
+    val joining = Client(File(root, "joining"), relay)
     var events: EventsSubscription? = null
     var unlinkEvent: kotlinx.coroutines.Deferred<MarmotEventFfi.DeviceUnlinked>? = null
     try {
@@ -722,6 +767,7 @@ class MarmotRelayTest {
         joining.kit.deviceLinkSnapshot(joining.key).newDevice is NewDeviceLinkStateFfi.Comparing &&
           primary.kit.deviceLinkSnapshot(primary.key).prompts.any { it.state is DeviceLinkPromptStateFfi.Comparing }
       }
+      assertTrue(primary.kit.deviceLinkActivity(primary.key).orEmpty().isNotEmpty())
       val joiningCode = (joining.kit.deviceLinkSnapshot(joining.key).newDevice as NewDeviceLinkStateFfi.Comparing).code
       val prompt = primary.kit.deviceLinkSnapshot(primary.key).prompts.single { it.state is DeviceLinkPromptStateFfi.Comparing }
       assertEquals(7, joiningCode.size)
@@ -733,6 +779,11 @@ class MarmotRelayTest {
           joining.kit.linkedDevices(joining.key).any { !it.isThisDevice }
       }
 
+      for (device in listOf(primary, joining)) {
+        val group = checkNotNull(device.kit.deviceSecurityStatus(device.key).deviceGroup)
+        assertTrue(group.postQuantum)
+        assertEquals(0x0020, group.ciphersuite.toInt())
+      }
       val slot = primary.kit.linkedDevices(primary.key).single { !it.isThisDevice }.slotIdHex
       assertEquals(slot, joining.kit.linkedDevices(joining.key).single { it.isThisDevice }.slotIdHex)
       assertTrue(slot != primary.key)
@@ -742,8 +793,8 @@ class MarmotRelayTest {
           try {
             change()
             true
-          } catch (error: MarmotKitException.Runtime) {
-            if (error.details != "device group refused: device_group_busy") throw error
+          } catch (error: MarmotKitException.Refused) {
+            if (error.code != "device_group_busy") throw error
             primary.kit.runDueMaintenance(primary.key)
             false
           }
@@ -772,8 +823,8 @@ class MarmotRelayTest {
         try {
           primary.kit.removeLinkedDevice(primary.key, slot)
           true
-        } catch (error: MarmotKitException.Runtime) {
-          if (error.details != "device group refused: device_link_pending") throw error
+        } catch (error: MarmotKitException.Refused) {
+          if (error.code != "device_link_pending") throw error
           false
         }
       }
@@ -827,8 +878,8 @@ class MarmotRelayTest {
       ?: error("Pass the fixture WebSocket URL as the relay instrumentation argument")
     BoopMarmotModule.initializeBindings(context)
     val root = File(context.noBackupFilesDir, "fixture-${UUID.randomUUID()}")
-    val owner = Client(File(root, "owner"), relay, null)
-    val reader = Client(File(root, "reader"), relay, null)
+    val owner = Client(File(root, "owner"), relay)
+    val reader = Client(File(root, "reader"), relay)
     try {
       owner.start()
       await("profile account ready") {
@@ -839,9 +890,10 @@ class MarmotRelayTest {
         "original-handle", "Original", "Biography", picture, "https://photos.example.com/banner.jpg",
         "name@example.com", "wallet@example.com",
       ))
-      val update = owner.kit.updateUserProfileUsingAccountRelays(owner.key, mapOf(
+      owner.kit.updateUserProfileUsingAccountRelays(owner.key, mapOf(
         "display_name" to "Updated", "banner" to "", "website" to "https://example.com/"
       ))
+      val update = checkNotNull(owner.kit.cachedIdentityProjections(listOf(owner.key)).single().profile)
       assertEquals("original-handle", update.name)
       assertEquals("Updated", update.displayName)
       assertEquals("Biography", update.about)
@@ -852,8 +904,10 @@ class MarmotRelayTest {
 
       reader.start()
       assertNotEquals(owner.key, reader.key)
-      reader.kit.refreshProfile(owner.key, listOf(relay))
-      var projection = reader.kit.cachedIdentityProjections(listOf(owner.key)).single()
+      val ids = listOf(owner.key, reader.key, owner.key)
+      val refreshed = reader.kit.refreshProfiles(reader.key, ids)
+      assertEquals(ids, refreshed.map { it.accountIdHex })
+      var projection = refreshed.first()
       assertEquals("Updated", projection.resolvedName)
       assertEquals("https://example.com/", projection.website)
       assertEquals(picture, projection.profile?.picture)
@@ -878,8 +932,8 @@ class MarmotRelayTest {
     val second = checkNotNull(InstrumentationRegistry.getArguments().getString("secondRelay"))
     val root = File(instrumentation.targetContext.noBackupFilesDir, "fixture-${UUID.randomUUID()}")
     BoopMarmotModule.initializeBindings(instrumentation.targetContext)
-    val alice = Client(File(root, "alice"), relay, null)
-    val bob = Client(File(root, "bob"), relay, null)
+    val alice = Client(File(root, "alice"), relay)
+    val bob = Client(File(root, "bob"), relay)
     try {
       alice.start()
       bob.start()
@@ -927,8 +981,8 @@ class MarmotRelayTest {
     val relay = checkNotNull(InstrumentationRegistry.getArguments().getString("relay"))
     val root = File(instrumentation.targetContext.noBackupFilesDir, "fixture-${UUID.randomUUID()}")
     BoopMarmotModule.initializeBindings(instrumentation.targetContext)
-    val alice = Client(File(root, "alice"), relay, null)
-    val bob = Client(File(root, "bob"), relay, null)
+    val alice = Client(File(root, "alice"), relay)
+    val bob = Client(File(root, "bob"), relay)
     try {
       alice.start()
       bob.start()
@@ -994,9 +1048,9 @@ class MarmotRelayTest {
     BoopMarmotModule.initializeBindings(context)
     val root = File(context.noBackupFilesDir, "fixture-${UUID.randomUUID()}")
     try {
-      val alice = Client(File(root, "alice"), relay, blossom)
-      val bob = Client(File(root, "bob"), relay, blossom)
-      val carol = Client(File(root, "carol"), relay, blossom)
+      val alice = Client(File(root, "alice"), relay)
+      val bob = Client(File(root, "bob"), relay)
+      val carol = Client(File(root, "carol"), relay)
       try {
         alice.start()
         bob.start()
@@ -1033,9 +1087,11 @@ class MarmotRelayTest {
         await("edit history") { bob.kit.messageEditHistory(bob.key, direct, first.messageIdHex, null, null, 20u).versions.isNotEmpty() }
         bob.kit.chatListRow(bob.key, direct)?.lastMessage?.let { waitForNextTimelineSecond(it.timelineAt) }
         val applicationEvent = """{"latitude":0,"longitude":0}"""
-        val event = MemberBoundEventFfi(24883uL, emptyList(), applicationEvent, listOf(alice.key, bob.key))
-        val location = alice.kit.submitCustomEventToMembers(alice.key, direct, event, "location-1")
-        assertEquals(location, alice.kit.submitCustomEventToMembers(alice.key, direct, event, "location-1"))
+        suspend fun sendLocation() = alice.kit.sendCustomEventToMembersWithClientToken(
+          alice.key, direct, 24883uL, emptyList(), applicationEvent, listOf(alice.key, bob.key), "location-1"
+        )
+        val location = sendLocation()
+        assertEquals(location, sendLocation())
         bob.receives(direct, alice.key, applicationEvent)
         await("location becomes the latest chat preview") {
           bob.kit.chatList(bob.key, false).single { it.groupIdHex == direct }
@@ -1176,9 +1232,9 @@ class MarmotRelayTest {
         bob.receives(group, alice.key, "after removal")
         assertFalse(carol.kit.messages(carol.key, group, 30u, null).any { it.plaintext == "after removal" })
         carol.close()
-        verifyNewGroupMember(alice, group, File(root, "david"), relay, blossom)
+        verifyNewGroupMember(alice, group, File(root, "david"), relay)
         groupPoll(alice, bob, group)
-        val secondAlice = Client(File(root, "alice-linked"), relay, blossom)
+        val secondAlice = Client(File(root, "alice-linked"), relay)
         try {
           secondAlice.start(alice.kit.revealNsec(alice.key))
           assertEquals(alice.key, secondAlice.key)
@@ -1258,8 +1314,8 @@ class MarmotRelayTest {
     val relay = checkNotNull(InstrumentationRegistry.getArguments().getString("relay"))
     BoopMarmotModule.initializeBindings(context)
     val root = File(context.noBackupFilesDir, "chat-management-${UUID.randomUUID()}")
-    val alice = Client(File(root, "alice"), relay, null)
-    val bob = Client(File(root, "bob"), relay, null)
+    val alice = Client(File(root, "alice"), relay)
+    val bob = Client(File(root, "bob"), relay)
     try {
       for (client in listOf(alice, bob)) {
         client.start()
@@ -1291,6 +1347,8 @@ class MarmotRelayTest {
       val deadline = System.currentTimeMillis() + 3_000
       assertEquals(deadline, alice.kit.setChatMuted(alice.key, direct, deadline).mutedUntilMs)
       assertTrue(alice.kit.setChatMuted(alice.key, first, null).muted)
+      alice.kit.setChatNotificationMode(alice.key, first, ChatNotificationModeFfi.DIRECT_MENTIONS_ONLY)
+      assertTrue(alice.kit.chatNotificationSettings(alice.key, first).muted)
       assertEquals(deadline.toDouble(), groupDocument(alice.kit, alice.key, direct)["mutedUntilMs"])
       assertNull(groupDocument(alice.kit, alice.key, first)["mutedUntilMs"])
       val message = "Incoming message must preserve pinned order"
@@ -1306,6 +1364,17 @@ class MarmotRelayTest {
       assertTrue(alice.kit.chatNotificationSettings(alice.key, first).muted)
       alice.kit.clearChatMuted(alice.key, first)
       assertFalse(alice.kit.chatNotificationSettings(alice.key, first).muted)
+      assertEquals("direct_mentions_only", groupDocument(alice.kit, alice.key, first)["notificationMode"])
+      assertTrue(alice.kit.accountSelectedRelaysOnly(alice.key))
+      alice.kit.subscribeNotificationEvents().use { events ->
+        val catchUp = alice.kit.catchUpAccountsWithId()
+        withTimeout(30_000L) {
+          while (true) {
+            val event = checkNotNull(events.nextEvent())
+            if (event is NotificationSubscriptionEventFfi.DrainedThrough && event.catchUpId == catchUp) break
+          }
+        }
+      }
     } finally {
       bob.close()
       alice.close()
@@ -1319,9 +1388,9 @@ class MarmotRelayTest {
     val relay = checkNotNull(InstrumentationRegistry.getArguments().getString("relay"))
     BoopMarmotModule.initializeBindings(context)
     val root = File(context.noBackupFilesDir, "open-later-${UUID.randomUUID()}")
-    val alice = Client(File(root, "alice"), relay, null)
-    val bob = Client(File(root, "bob"), relay, null)
-    val carol = Client(File(root, "carol"), relay, null)
+    val alice = Client(File(root, "alice"), relay)
+    val bob = Client(File(root, "bob"), relay)
+    val carol = Client(File(root, "carol"), relay)
     val clients = listOf(alice, bob, carol)
     try {
       for (client in clients) {
@@ -1354,9 +1423,11 @@ class MarmotRelayTest {
     val body = """{"v":1,"sealed":"opaque-open-later-fixture"}"""
     val token = UUID.randomUUID().toString()
     val tags = listOf(listOf("e", parent.messageIdHex, "", "reply"))
-    val event = MemberBoundEventFfi(24881uL, tags, body, listOf(sender.key) + recipients.map { it.key })
-    val accepted = sender.kit.submitCustomEventToMembers(sender.key, group, event, token)
-    val retried = sender.kit.submitCustomEventToMembers(sender.key, group, event, token)
+    suspend fun submit() = sender.kit.sendCustomEventToMembersWithClientToken(
+      sender.key, group, 24881uL, tags, body, listOf(sender.key) + recipients.map { it.key }, token
+    )
+    val accepted = submit()
+    val retried = submit()
     assertEquals(accepted.messageIdHex, retried.messageIdHex)
     for (recipient in recipients) {
       recipient.receivesApplicationEvent(group, sender.key, 24881uL, body, accepted.messageIdHex, parent.messageIdHex)
@@ -1436,10 +1507,11 @@ class MarmotRelayTest {
 
   private suspend fun groupPoll(alice: Client, bob: Client, group: String) {
     val question = "Which option?"
-    val draft = PendingPollFfi(question, listOf("First", "Second"), PollTypeFfi.SINGLE_CHOICE, null)
     val tags = listOf(listOf("boop-send-nonce", "1".repeat(64)))
-    val accepted = alice.kit.submitPoll(alice.key, group, draft, tags, "group-poll")
-    val replay = alice.kit.submitPoll(alice.key, group, draft, tags, "group-poll")
+    suspend fun submit() = alice.kit.submitTaggedPoll(alice.key, group, question, listOf("First", "Second"),
+      PollTypeFfi.SINGLE_CHOICE, null, tags, "group-poll")
+    val accepted = submit()
+    val replay = submit()
     assertEquals(accepted.messageIdHex, replay.messageIdHex)
     verifyPollVoting(alice, bob, group, accepted.messageIdHex, question)
   }
@@ -1465,8 +1537,8 @@ class MarmotRelayTest {
     }
   }
 
-  private suspend fun verifyNewGroupMember(admin: Client, group: String, directory: File, relay: String, blossom: String?) {
-    val invitee = Client(directory, relay, blossom)
+  private suspend fun verifyNewGroupMember(admin: Client, group: String, directory: File, relay: String) {
+    val invitee = Client(directory, relay)
     try {
       invitee.start()
       await("late invitee KeyPackage publication") {
@@ -1571,8 +1643,8 @@ class MarmotRelayTest {
       try {
         primary.kit.removeLinkedDevice(primary.key, slot)
         true
-      } catch (error: MarmotKitException.Runtime) {
-        if (error.details != "device group refused: device_link_pending") throw error
+      } catch (error: MarmotKitException.Refused) {
+        if (error.code != "device_link_pending") throw error
         false
       }
     }
@@ -1583,8 +1655,8 @@ class MarmotRelayTest {
 
   private suspend fun mediaRoundTrip(sender: Client, recipient: Client, group: String, blossom: String, directReply: String) {
     val fixture = URI(blossom).let { it.scheme == "http" && it.host == "127.0.0.1" }
-    fun fixtureCall(path: String, method: String = "GET", field: String = "gets"): Int {
-      val connection = URI("$blossom/_fixture/$path").toURL().openConnection() as HttpURLConnection
+    fun fixtureCall(path: String, method: String = "GET", field: String = "gets", origin: String = blossom): Int {
+      val connection = URI("$origin/_fixture/$path").toURL().openConnection() as HttpURLConnection
       try {
         connection.connectTimeout = 3_000
         connection.readTimeout = 3_000
@@ -1608,19 +1680,19 @@ class MarmotRelayTest {
     sender.close()
     sender.start()
     val inputs = listOf(MediaFileUploadAttachmentRequestFfi(
-      sourcePath = staged.canonicalPath, sealedKeyHex = stageKey, expectedSize = payload.size.toULong(),
+      sourcePath = staged.canonicalPath, expectedSize = payload.size.toULong(),
       fileName = path.name, mediaType = "application/octet-stream", dim = null, thumbhash = null,
     ))
     val tags = listOf(mediaMetadata(0, payload.size.toULong(), null, emptyList(), "file"),
       listOf("e", directReply, "", "reply"))
-    val request = MediaFileUploadRequestFfi(inputs, caption, true, blossom, tags)
+    val request = MediaFileUploadRequestFfi(inputs, caption, true, null, tags)
     val beforePuts = if (fixture) fixtureCall("stats", field = "puts") else 0
-    val wrongKey = request.copy(attachments = inputs.map { it.copy(sealedKeyHex = "27".repeat(32)) })
-    suspend fun submit(request: MediaFileUploadRequestFfi, token: String) =
-      MediaFileTransferControlFfi().use { control ->
+    val wrongKey = "27".repeat(32)
+    suspend fun submit(request: MediaFileUploadRequestFfi, token: String, key: String = stageKey) =
+      MediaFileTransferControlFfi.sealedUpload(mapOf(staged.canonicalPath to key), listOf(blossom), false).use { control ->
         sender.kit.uploadMediaFilesWithClientToken(sender.key, group, request, control, token)
       }
-    assertTrue(runCatching { submit(wrongKey, "invalid-stage-key") }.isFailure)
+    assertTrue(runCatching { submit(request, "invalid-stage-key", wrongKey) }.isFailure)
     assertNull(sender.kit.localSendStatus(sender.key, group, "invalid-stage-key"))
     if (fixture) assertEquals(beforePuts, fixtureCall("stats", field = "puts"))
     recipient.kit.chatListRow(recipient.key, group)?.lastMessage?.let { waitForNextTimelineSecond(it.timelineAt) }
@@ -1631,9 +1703,40 @@ class MarmotRelayTest {
     assertEquals(queuedAcceptance.messageIdHex, checkNotNull(replay.acceptance).messageIdHex)
     assertEquals(sent.upload.attachments.map { it.reference.ciphertextSha256 },
       replay.upload.attachments.map { it.reference.ciphertextSha256 })
-    assertTrue(runCatching { submit(wrongKey, "fixture-media") }.isFailure)
+    assertTrue(runCatching { submit(request, "fixture-media", wrongKey) }.isFailure)
     assertTrue(runCatching { submit(request.copy(caption = "different"), "fixture-media") }.isFailure)
     if (fixture) assertEquals(beforePuts + 1, fixtureCall("stats", field = "puts"))
+    val secondary = InstrumentationRegistry.getArguments().getString("secondBlossom")
+    if (fixture && secondary != null) {
+      require(URI(secondary).host == "127.0.0.1" && secondary != blossom)
+      val servers = listOf(blossom, secondary)
+      val keys = mapOf(staged.canonicalPath to stageKey)
+      val uploadOnly = request.copy(send = false, caption = null, messageTags = emptyList())
+      suspend fun upload(mirror: Boolean) = MediaFileTransferControlFfi.sealedUpload(keys, servers, mirror).use { control ->
+        sender.kit.uploadMediaFiles(sender.key, group, uploadOnly, control).attachments.single().reference.ciphertextSha256
+      }
+      val previous = fixtureCall("stats", field = "puts", origin = secondary)
+      val mirrored = upload(true)
+      assertEquals(beforePuts + 2, fixtureCall("stats", field = "puts"))
+      assertEquals(previous + 1, fixtureCall("stats", field = "puts", origin = secondary))
+      fun hasBlob(base: String, digest: String): Boolean {
+        val connection = URI("$base/$digest").toURL().openConnection() as HttpURLConnection
+        return try {
+          connection.requestMethod = "HEAD"
+          connection.connectTimeout = 3000
+          connection.readTimeout = 3000
+          connection.responseCode == 200
+        } finally { connection.disconnect() }
+      }
+      assertTrue(hasBlob(blossom, mirrored) && hasBlob(secondary, mirrored))
+      val attempts = fixtureCall("stats", field = "attempts")
+      fixtureCall("reject", "POST")
+      val fallback = try { upload(false) } finally { fixtureCall("accept", "POST") }
+      assertTrue(fixtureCall("stats", field = "attempts") > attempts)
+      assertEquals(previous + 2, fixtureCall("stats", field = "puts", origin = secondary))
+      assertTrue(hasBlob(secondary, fallback))
+      assertFalse(hasBlob(blossom, fallback))
+    }
     assertTrue(staged.delete())
     recipient.receives(group, sender.key, caption)
     val row = recipient.kit.timelineMessages(recipient.key, TimelineMessageQueryFfi(group, caption, null, null, null,
@@ -1686,7 +1789,13 @@ class MarmotRelayTest {
       assertNotNull(retained.reference)
       assertEquals(payload.size.toULong(), retained.byteCount)
       val opened = checkNotNull(recipient.kit.openAttachmentHandoff(recipient.key, group, target, control))
-      try { assertArrayEquals(payload, File(opened.path).readBytes()) }
+      try {
+        assertArrayEquals(payload, File(opened.path).readBytes())
+        assertEquals(opened.verification.fileName, File(opened.path).name)
+        val local = recipient.kit.attachmentLocalAssets(recipient.key, group, listOf(target)).single()
+        assertEquals(opened.verification, local.verification)
+        assertEquals(payload.size.toULong(), local.byteCount)
+      }
       finally { recipient.kit.releaseAttachmentHandoff(opened.lease) }
     }
     val afterDownload = if (fixture) fixtureCall("stats") else 0
@@ -1707,7 +1816,7 @@ class MarmotRelayTest {
       }
       val parallelRequest = MediaFileUploadRequestFfi(
         paths.map { file ->
-          MediaFileUploadAttachmentRequestFfi(file.canonicalPath, null, file.length().toULong(), file.name, "text/plain", null, null)
+          MediaFileUploadAttachmentRequestFfi(file.canonicalPath, file.length().toULong(), file.name, "text/plain", null, null)
         },
         parallelCaption, true, blossom, emptyList(),
       )
@@ -1757,7 +1866,6 @@ class MarmotRelayTest {
     val recordingInputs = listOf(
       MediaFileUploadAttachmentRequestFfi(
         sourcePath = voiceStage.canonicalPath,
-        sealedKeyHex = voiceKey,
         expectedSize = voiceSize,
         fileName = voice.name,
         mediaType = "audio/mp4",
@@ -1766,7 +1874,6 @@ class MarmotRelayTest {
       ),
       MediaFileUploadAttachmentRequestFfi(
         sourcePath = videoStage.canonicalPath,
-        sealedKeyHex = videoKey,
         expectedSize = videoSize,
         fileName = video.name,
         mediaType = "video/mp4",
@@ -1781,8 +1888,9 @@ class MarmotRelayTest {
     // History is sorted by whole timeline seconds, with an opaque ID tie-break.
     // Both the head and the exact-second query below must address this batch.
     waitForNextTimelineSecond(previousMediaAt)
-    val receipt = MediaFileTransferControlFfi().use { control ->
-      val recording = MediaFileUploadRequestFfi(recordingInputs, "Queued upload", true, blossom,
+    val keys = mapOf(voiceStage.canonicalPath to voiceKey, videoStage.canonicalPath to videoKey)
+    val receipt = MediaFileTransferControlFfi.sealedUpload(keys, listOf(blossom), false).use { control ->
+      val recording = MediaFileUploadRequestFfi(recordingInputs, "Queued upload", true, null,
         recordingTags + listOf(listOf("e", row.messageIdHex, "", "reply")))
       sender.kit.uploadMediaFilesWithClientToken(sender.key, group, recording, control, queuedToken)
     }
@@ -1889,7 +1997,9 @@ class MarmotRelayTest {
     TimelineMessageQueryFfi(group, search, null, null, null,
       cursorGroupId = null, before = null, beforeMessageId = null, after = null, afterMessageId = null, limit = 1u)
 
-  private class Client(val directory: File, private val relay: String, private val blossom: String?) {
+  private class Client(val directory: File, private val relay: String) {
+    // PQ Welcomes can cross the inline limit even in a two-person chat.
+    private val blossom = InstrumentationRegistry.getArguments().getString("blossom")
     suspend fun stageOutgoingFile(source: String, target: String, secret: String) =
       MediaFileTransferControlFfi().use { control -> kit.stageOutgoingFile(key, source, target, secret, control) }
     private val store = MemorySecretStore()
@@ -1911,10 +2021,11 @@ class MarmotRelayTest {
             RelayPolicyFfi.ALLOW_LOOPBACK_RELAYS_AND_BLOBS else RelayPolicyFfi.ALLOW_LOOPBACK,
           secretStore = store,
           deployment = marmotDeploymentNeutral().copy(
-            newGroupMediaEndpoints = listOf(blossom ?: "https://blossom.example.com"),
+            newGroupMediaEndpoints = listOfNotNull(blossom),
             groupImageEndpoint = blossom,
           ),
           attachmentAcquisitionMode = AttachmentAcquisitionModeFfi.HOST_MANAGED,
+          parallelExplicitDownloads = true,
         ),
       )
       running = opened
@@ -1923,8 +2034,8 @@ class MarmotRelayTest {
       if (!::key.isInitialized) {
         val relays = listOf(relay)
         key = when {
-          identity == null -> opened.createIdentityWithProfile(relays, relays, relays).account.accountIdHex
-          else -> opened.login(identity, relays, relays, relays).accountIdHex
+          identity == null -> opened.createIdentityWithProfile(relays, relays, relays, true).account.accountIdHex
+          else -> opened.login(identity, relays, relays, relays, true).accountIdHex
         }
       } else {
         assertEquals(key, opened.listAccounts().single().accountIdHex)

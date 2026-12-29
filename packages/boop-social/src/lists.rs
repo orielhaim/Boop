@@ -12,8 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::host::{AccountSigner, parse_account};
 use crate::{
-    IdentityBase, IdentityKind, IdentityMutationOutcome, SocialCancellation, SocialError,
-    SocialSession,
+    IdentityBase, IdentityMutationOutcome, SocialCancellation, SocialError, SocialSession,
 };
 
 const MAX_WITHDRAWAL_BYTES: i64 = 2 * 1024 * 1024;
@@ -925,7 +924,8 @@ impl SocialSession {
                         Ok(store.moderation.host_mute_list.clone())
                     })
                     .await?;
-                if let Some(list) = owned {
+                {
+                    let list = owned.ok_or(SocialError::IdentityUnavailable)?;
                     let entries = |tags: Vec<Vec<String>>| {
                         tags.into_iter()
                             .filter_map(|tag| {
@@ -1019,39 +1019,7 @@ impl SocialSession {
                 };
                 // Keep private mutation details out of receipt and publication records.
                 let request = mutation_request(&coordinate, &base, &change, address.kind);
-                let host_request = matches!(
-                    (&change, address.kind),
-                    (ListChange::SetEntry { .. }, ListKind::Mutes)
-                )
-                .then_some(request.as_str());
-                let mut pending_host = false;
-                if let Some(request) = host_request {
-                    match session
-                        .with_store(&operation, |store| {
-                            crate::identity::identity_receipt(&store.private, &token, request)
-                        })
-                        .await?
-                    {
-                        crate::identity::IdentityReceipt::Applied => {
-                            return Ok(IdentityMutationOutcome::Applied);
-                        }
-                        crate::identity::IdentityReceipt::Unchanged => {
-                            return Ok(IdentityMutationOutcome::Unchanged);
-                        }
-                        crate::identity::IdentityReceipt::Missing => {}
-                        crate::identity::IdentityReceipt::Pending { .. } => pending_host = true,
-                    }
-                }
-                let host_state = if address.kind == ListKind::Mutes {
-                    Some(
-                        session
-                            .read_host_identity(&signer, IdentityKind::Mutes, &operation)
-                            .await?,
-                    )
-                } else {
-                    None
-                };
-                if host_state.as_ref().is_some_and(|state| state.owned) {
+                if address.kind == ListKind::Mutes {
                     let ListChange::SetEntry {
                         privacy,
                         entry,
@@ -1060,63 +1028,14 @@ impl SocialSession {
                     else {
                         return Err(SocialError::InvalidConfiguration);
                     };
-                    if matches!(entry, ListEntry::Author { .. }) {
-                        return Err(SocialError::Unauthorized);
-                    }
-                    let request = host_request.ok_or(SocialError::IdentityUnavailable)?;
                     let change = crate::IdentityChange::SetMuteListEntry {
-                        entry: entry.clone(),
+                        entry,
                         privacy,
                         present,
                     };
-                    let state = host_state
-                        .as_ref()
-                        .ok_or(SocialError::IdentityUnavailable)?;
-                    if pending_host
-                        && let Some(outcome) = session
-                            .resolve_host_receipt(
-                                &operation,
-                                &token,
-                                request,
-                                &signer,
-                                state,
-                                (&base, &change),
-                            )
-                            .await?
-                    {
-                        return Ok(outcome);
-                    }
-                    let head = state
-                        .mute_list
-                        .as_ref()
-                        .ok_or(SocialError::IdentityUnavailable)?;
-                    let base_head = crate::identity::check_mute_base(&base, head)?;
-                    if crate::identity::mute_change_satisfied(head, &change)? {
-                        session
-                            .with_store(&operation, |store| {
-                                crate::identity::record_identity_unchanged(
-                                    &store.private,
-                                    &token,
-                                    request,
-                                )
-                            })
-                            .await?;
-                        return Ok(IdentityMutationOutcome::Unchanged);
-                    }
                     return session
-                        .delegate_identity(
-                            &operation,
-                            &token,
-                            request,
-                            &signer,
-                            signer.identity_request(change, base, None),
-                            base_head.as_ref().map(|(id, time)| (id.as_str(), *time)),
-                        )
-                        .await
-                        .map(|()| IdentityMutationOutcome::Applied);
-                }
-                if pending_host {
-                    return Err(SocialError::IdentityMutationUncertain);
+                        .apply_identity(&operation, &token, &request, Some(base), change)
+                        .await;
                 }
                 match session
                     .with_store(&operation, |store| {
@@ -1153,7 +1072,7 @@ impl SocialSession {
                     })
                     .await?;
                 let latest = session
-                    .read_relay_identity(&network, &coordinate, &operation)
+                    .read_list_event(&network, &coordinate, &operation)
                     .await?;
                 crate::identity::check_base(&base, latest.as_ref())?;
                 let mut tags: Vec<Tag> = latest
@@ -1259,7 +1178,7 @@ impl SocialSession {
                 }
                 let mut unsigned = UnsignedEvent::new(
                     signer.account,
-                    crate::identity::successor_time(latest.as_ref())?,
+                    crate::identity::next_list_time(latest.as_ref())?,
                     coordinate.kind,
                     tags,
                     content,

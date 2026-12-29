@@ -1,7 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { z } from "zod";
-import { publicKeySchema } from "../identity/keys";
+import { publicKeySchema } from "../identity/public-key";
 import type { MarmotUpload } from "./native";
 
 const opaqueId = z.string().min(1).max(256);

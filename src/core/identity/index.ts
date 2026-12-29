@@ -74,6 +74,7 @@ export async function createOrImportIdentity(
   db: Database,
   input: IdentityInput,
   relays: MarmotRelays,
+  selectedRelaysOnly = false,
 ) {
   if (!("importToken" in input)) {
     const name = input.name.trim();
@@ -82,7 +83,7 @@ export async function createOrImportIdentity(
       throw new Error("Invalid profile");
     input = { name, about };
   }
-  const key = await marmotAccounts.install(input, relays);
+  const key = await marmotAccounts.install(input, relays, selectedRelaysOnly);
   selectAccount(db, key);
   return key;
 }

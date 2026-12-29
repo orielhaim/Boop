@@ -1,4 +1,4 @@
-import { publicKeySchema } from "../identity/keys";
+import { publicKeySchema } from "../identity/public-key";
 import { publicMediaUrl } from "../media/url";
 
 export function nip05Address(input: string) {

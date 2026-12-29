@@ -236,4 +236,63 @@ export const devicesHe: Record<keyof typeof devicesEn, string> = {
   devicesNeedReplacement: "לחלק מחברי הקבוצה נדרש מכשיר תואם.",
   deviceLimitExceeded: "הקבוצה חורגת ממגבלת המכשירים לחשבון.",
   eligible: "הקבוצה יכולה לתמוך במכשירים מקושרים.",
+  updateNewDevice: "יש לעדכן את המכשיר החדש לפני הקישור.",
+  updateThisDevice: "יש לעדכן את המכשיר הזה לפני הקישור.",
+  updateOtherDevice: "יש לעדכן את המכשיר השני לפני שאפשר להשלים את הקישור.",
+  pairingUnsupported: "קישור מכשירים אינו זמין לחשבון הזה.",
+  noLinkInProgress: "הקישור כבר אינו פעיל. יש לרענן ולבדוק את מצבו.",
+  unknownPrompt: "תוקף הבקשה פג או שהיא השתנתה. יש לרענן את רשימת המכשירים.",
+  pairingWrongStep: "הקישור כבר אינו בשלב ההשוואה. יש לרענן ולבדוק את מצבו.",
+  pairingExpired:
+    "תוקף קוד ההשוואה פג. יש להתחיל קישור חדש ולהשוות את הקוד החדש.",
+  pairingUnknownSession: "מושב הקישור הסתיים. יש לרענן ולבדוק את מצבו.",
+  linkUnavailable:
+    "אי אפשר לקשר את הבקשה כשיש בקשות מתחרות או כשהקוד אינו זמין.",
+  deviceAlreadyLinked: "המכשיר הזה כבר מקושר.",
+  signInRejected: "הכניסה הזאת נדחתה במכשיר אחר.",
+  tooManyDevicesRefusal: "החשבון הגיע למגבלת המכשירים המקושרים.",
+  peerKeyAlertChanged:
+    "אזהרת המפתח השתנתה. יש לבדוק את האזהרה העדכנית לפני ההחלטה.",
+  peerKeyMissingCannotConfirm: "לא הוצג מפתח, ולכן אין מפתח שאפשר לתת בו אמון.",
+  linkActivity: "פעילות קישור אחרונה",
+  attempt_pending: "התקבלה בקשת קישור",
+  attempt_linking: "הקישור מתבצע",
+  attempt_linked: "המכשיר קושר",
+  attempt_cannotLink: "לא ניתן לקשר את המכשיר",
+  attempt_ended: "ניסיון הקישור הסתיים",
+  peerKeyUnconfirmed:
+    "לפני אישור ההזמנה יש לבדוק את המפתח הפוסט־קוונטי החדש של איש הקשר במסך המכשירים.",
+  peerAccount: "חשבון איש הקשר",
+  pinnedPeerKey: "מפתח שאומת בעבר",
+  observedPeerKey: "המפתח שהוצג כעת",
+  devicePqMismatch:
+    "מפתחות המכשיר אינם תואמים לחשבון הזה. יש להפסיק את הקישור ולבדוק את המכשיר השני.",
+  peerKeyAlerts: "שינויים במפתח פוסט־קוונטי של איש קשר",
+  peerKeyAlertHelp:
+    "החשבון הציג מפתח פוסט־קוונטי אחר. יש לבדוק עם האדם לפני מתן אמון במפתח.",
+  peerKeyMissing: "לא הוצג מפתח פוסט־קוונטי",
+  peerKeyNoKeyCannotTrust:
+    "אין מפתח שאפשר לתת בו אמון. הסתרת האזהרה משאירה את המפתחות המהימנים הקיימים ללא שינוי.",
+  peerKeySource_keyPackage: "חבילת מפתחות",
+  peerKeySource_welcome: "הזמנה",
+  peerKeySource_commit: "עדכון קבוצה",
+  peerKeyConfirm: "מתן אמון במפתח שנצפה",
+  peerKeyConfirmHelp:
+    "המפתח שנצפה יתווסף למפתחות המהימנים של החשבון. יש לאשר רק לאחר בדיקה מול האדם.",
+  peerKeyDismiss: "הסתרת האזהרה",
+  peerKeyDismissHelp:
+    "המפתח לא יהפוך למהימן. ייתכן שהזמנה שנושאת אותו תישאר חסומה.",
+  deviceSecurityStatus: "מצב קבוצת המכשירים והמפתחות",
+  pqGroup: "קבוצת מכשירים פוסט־קוונטית",
+  classicalGroup: "קבוצת מכשירים",
+  noDeviceGroup: "אין קבוצת מכשירים מהימנה",
+  ciphersuite: "ערכת הצפנה",
+  accountPqKey: "מפתח פוסט־קוונטי של החשבון",
+  primaryKeyPackage: "חבילת המפתחות הראשית",
+  keyPackage: "חבילת מפתחות",
+  keyPackageReplacementPending: "ממתינה לפרסום חבילה חלופית",
+  keyPackagePublished: "פורסמה",
+  keyPackageUnpublished: "לא פורסמה",
+  otherPqKey:
+    "הכניסה הזאת מציגה מפתח פוסט־קוונטי אחר או חסר. קישור מהמכשיר הזה יכול להתאים את המפתח לחשבון; אנשי קשר עשויים לראות אזהרה עד אז.",
 };

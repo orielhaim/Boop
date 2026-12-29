@@ -80,9 +80,12 @@ test("recipient selection checks eligibility before creating a direct chat and a
       opened++;
       return "new";
     },
-    groupAccess: async () => ({
+    groupAccess: async (id) => ({
+      id,
       membership: "member",
       lifecycle: "stable",
+      encryptionStatus: "post_quantum",
+      reinitialized: false,
       pendingInvitation: false,
       pendingLeave: false,
       disbanding: false,
@@ -110,7 +113,11 @@ test("recipient selection checks eligibility before creating a direct chat and a
   expect(opened).toBe(1);
   allowed = true;
   const access = chats.groupAccess;
-  for (const lifecycle of ["disbanded", "unrecoverable"] as const) {
+  for (const lifecycle of [
+    "disbanded",
+    "unrecoverable",
+    "reinitialized",
+  ] as const) {
     chats.groupAccess = async (id) => ({ ...(await access(id)), lifecycle });
     await expect(
       recipientDestination({ group: "old" }, chats, () => allowed),

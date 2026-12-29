@@ -46,6 +46,7 @@ function readPresentation<Result>(
 
 export function createChatPreferences<Result>(
   db: BaseSQLiteDatabase<"sync", Result, typeof schema>,
+  conversationKey: (group: string) => string = (group) => group,
 ) {
   const listeners = new Set<() => void>();
   const presentationListeners = new Set<() => void>();
@@ -126,6 +127,7 @@ export function createChatPreferences<Result>(
   }
   function list(group: string, kind: "pin" | "hidden" | "listened") {
     if (retired) return noMessages;
+    group = conversationKey(group);
     if (kind === "hidden") return hiddenSnapshot().get(group) ?? noMessages;
     const key = `chat.${kind}.${group}`;
     const cached = messageLists.get(key);
@@ -141,6 +143,7 @@ export function createChatPreferences<Result>(
     present: boolean,
   ) {
     if (retired) return;
+    group = conversationKey(group);
     const current = list(group, kind);
     if (current.includes(id) === present) return;
     const next =
@@ -157,6 +160,70 @@ export function createChatPreferences<Result>(
     for (const listener of listeners) listener();
   }
   return {
+    // A restore can stitch two chats for which this device already has
+    // preferences. Merge once in the account DB, preserving local hiding.
+    reconcileGroups(stable: (id: string) => string) {
+      if (retired) return;
+      db.transaction((tx) => {
+        const rows = tx
+          .select()
+          .from(settings)
+          .where(sql`${settings.key} GLOB 'chat.*'`)
+          .all();
+        const groups = new Set<string>();
+        for (const row of rows) {
+          const match =
+            /^chat\.(pin|hidden|listened|created)\.([a-f0-9]+)$/u.exec(row.key);
+          if (!match) continue;
+          const [, kind, group] = match;
+          const root = stable(group);
+          if (root === group) continue;
+          const key = "chat." + kind + "." + root;
+          const original = preference(tx, key);
+          if (kind === "created") {
+            const values = [Number(original), Number(row.value)].filter(
+              (value) => Number.isSafeInteger(value) && value > 0,
+            );
+            if (values.length)
+              setPreference(tx, key, String(Math.min(...values)));
+          } else {
+            const merged = [
+              ...new Set([
+                ...parseList(original ?? "[]"),
+                ...parseList(row.value),
+              ]),
+            ];
+            setPreference(
+              tx,
+              key,
+              JSON.stringify(
+                kind === "listened" ? merged.slice(-2000) : merged,
+              ),
+            );
+          }
+          tx.delete(settings).where(eq(settings.key, row.key)).run();
+          groups.add(root);
+        }
+        for (const group of groups) {
+          const hidden = new Set(
+            parseList(preference(tx, hiddenPrefix + group) ?? "[]"),
+          );
+          const key = "chat.pin." + group;
+          const pins = parseList(preference(tx, key) ?? "[]");
+          if (pins.some((id) => hidden.has(id)))
+            setPreference(
+              tx,
+              key,
+              JSON.stringify(pins.filter((id) => !hidden.has(id))),
+            );
+        }
+      });
+      messageLists.clear();
+      hiddenGroups = undefined;
+      return () => {
+        for (const listener of listeners) listener();
+      };
+    },
     presentation: () => presentation,
     setPresentation(
       ...[control, value]:
@@ -215,12 +282,16 @@ export function createChatPreferences<Result>(
     },
     recordGroupCreation(group: string, createdAt: number) {
       if (retired) return;
-      setPreference(db, groupCreationKey(group), String(createdAt));
+      setPreference(
+        db,
+        groupCreationKey(conversationKey(group)),
+        String(createdAt),
+      );
     },
     clearGroupCreation(group: string) {
       if (retired) return;
       db.delete(settings)
-        .where(eq(settings.key, groupCreationKey(group)))
+        .where(eq(settings.key, groupCreationKey(conversationKey(group))))
         .run();
     },
     groupCreatedAt(group: string) {
@@ -229,7 +300,8 @@ export function createChatPreferences<Result>(
         .number()
         .int()
         .positive()
-        .safeParse(preference(db, groupCreationKey(group))).data;
+        .safeParse(preference(db, groupCreationKey(conversationKey(group))))
+        .data;
     },
     subscribe(listener: () => void) {
       listeners.add(listener);

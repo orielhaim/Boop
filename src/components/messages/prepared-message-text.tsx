@@ -1,5 +1,4 @@
 import {
-  isSafeLinkUrl,
   type IMessage,
   MessageText,
   useTheme,
@@ -10,10 +9,10 @@ import { StyleSheet } from "react-native-unistyles";
 import {
   type Content,
   type ContentNode,
+  type DecodedReference,
   formatTimestamp,
   mentionLabel,
 } from "@/core/marmot/message-content";
-import { decodeNostrReference } from "@/core/social/references";
 import { useSocialNavigation } from "@/components/social/navigation";
 import { useLinkMenu } from "@/components/ui/link-menu";
 
@@ -29,24 +28,39 @@ export function PreparedMessageText<TMessage extends IMessage>({
   const { colors, typography, spacing } = useTheme();
   const navigation = useSocialNavigation();
   const menu = useLinkMenu(currentMessage._id);
+  function openReference(reference: DecodedReference) {
+    if (reference.kind === "identity") navigation.onProfile(reference.key);
+    else if (reference.kind === "event")
+      navigation.onTarget({ kind: "event", id: reference.id });
+    else
+      navigation.onTarget({
+        kind: "address",
+        coordinate: reference.coordinate,
+      });
+  }
   if (!content?.blocks.length || content.truncated)
-    return <MessageText {...props} linkProps={menu.linkProps} />;
+    return (
+      <MessageText
+        {...props}
+        linkProps={(target) => menu.linkProps({ ...target, confirmation: {} })}
+      />
+    );
 
   const outgoing = position === "right";
   const color = outgoing ? colors.outgoingText : colors.incomingText;
   const linkColor = outgoing ? colors.outgoingLink : colors.incomingLink;
 
-  function render(node: ContentNode, key: number): ReactNode {
+  function render(
+    node: ContentNode,
+    key: number,
+    interactive = true,
+  ): ReactNode {
     if (node.kind === "break") return <Text key={key}>─────</Text>;
     if (node.kind === "timestamp") return formatTimestamp(node);
     if (node.kind === "nostr") {
-      const reference = decodeNostrReference(node.text);
-      if (!reference) return mentionLabel(node.text, names);
-      const open = () => {
-        if (reference.kind === "profile")
-          navigation.onProfile(reference.publicKey);
-        else navigation.onTarget(reference.target);
-      };
+      const reference = node.target;
+      if (!interactive || !reference) return mentionLabel(node.text, names);
+      const open = () => openReference(reference);
       return (
         <Text
           key={key}
@@ -70,14 +84,21 @@ export function PreparedMessageText<TMessage extends IMessage>({
       );
 
     if (!("children" in node)) return null;
-    const children = node.children.map(render);
+    const children = node.children.map((child, index) =>
+      render(child, index, interactive && node.kind !== "link"),
+    );
     switch (node.kind) {
       case "link": {
-        const destination = node.destination ?? node.pluginDestination;
-        if (!destination) return <Text key={key}>{children}</Text>;
-        const url = node.destination?.replace(/[\t\n\r]/g, "").trim();
-        const open = isSafeLinkUrl(url)
-          ? () => {
+        const verdict = node.linkVerdict;
+        if (!interactive || verdict.kind === "inert")
+          return <Text key={key}>{children}</Text>;
+        const url = verdict.url;
+        const reference = verdict.kind === "inApp" ? verdict.target : null;
+        if (verdict.kind === "inApp" && !reference)
+          return <Text key={key}>{children}</Text>;
+        const open = reference
+          ? () => openReference(reference)
+          : () => {
               const kind = /^mailto:/iu.test(url)
                 ? "email"
                 : /^tel:/iu.test(url)
@@ -85,12 +106,15 @@ export function PreparedMessageText<TMessage extends IMessage>({
                   : "url";
               if (props.onPress) props.onPress(currentMessage, url, kind);
               else void Linking.openURL(url).catch(() => undefined);
-            }
-          : undefined;
+            };
         const target = {
-          url: destination,
+          url,
           label: linkText(node.children),
           open,
+          ...(verdict.kind === "external" &&
+          verdict.confirmationReasons.length > 0
+            ? { confirmation: { displayHost: verdict.displayHost } }
+            : {}),
         };
         return (
           <Text
@@ -172,7 +196,10 @@ export function PreparedMessageText<TMessage extends IMessage>({
           props.customTextStyle,
         ]}
       >
-        {join(content.blocks.map(render), "\n")}
+        {join(
+          content.blocks.map((node, index) => render(node, index)),
+          "\n",
+        )}
         {trailing}
       </Text>
     </View>

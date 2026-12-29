@@ -8,6 +8,7 @@ import {
   canReorder,
   isPending,
   sourceId,
+  downloadId,
   type DownloadItem,
   type DownloadJob,
   type DownloadSource,
@@ -55,6 +56,19 @@ export function createDownloadManager({
   random?: () => number;
 }) {
   const jobs = new Map<string, DownloadItem>();
+  // A job's ID authenticates its encrypted record. Keep the ID and its
+  // native control handle intact when a restored predecessor becomes known.
+  const aliases = new Map<string, string>();
+  let stable = (group: string) => group;
+  const storedId = (id: string) => {
+    const existing = aliases.get(id);
+    return existing && !jobs.has(id) && jobs.has(existing) ? existing : id;
+  };
+  const displayId = (job: DownloadItem) => {
+    if (job.kind !== "marmot") return job.id;
+    const [group, ...target] = job.target;
+    return downloadId([stable(group), ...target]);
+  };
   const recovered = new Set<string>();
   let order = 0;
   for (const row of store.load()) {
@@ -165,6 +179,7 @@ export function createDownloadManager({
           speed: _speed,
           verifying: _verifying,
           nativeState: _native,
+          asset: _asset,
           ...row
         }) => row,
       ),
@@ -268,7 +283,7 @@ export function createDownloadManager({
         try {
           const transfer = transport.transfer(
             job,
-            ({ state, received, total }) => {
+            ({ state, received, total, asset }) => {
               const current = jobs.get(job.id);
               if (abort.signal.aborted || !current) return;
               let speed = current.speed;
@@ -288,6 +303,7 @@ export function createDownloadManager({
                 total: total ?? current.total,
                 speed,
                 nativeState: state,
+                asset,
                 verifying:
                   state.startsWith("verifying") || state === "decrypting",
               };
@@ -657,7 +673,7 @@ export function createDownloadManager({
   }
 
   async function openProgressive(source: DownloadSource, signal: AbortSignal) {
-    const id = sourceId(source);
+    const id = storedId(sourceId(source));
     const result = Promise.withResolvers<
       "active" | "completed" | "unavailable"
     >();
@@ -772,7 +788,18 @@ export function createDownloadManager({
     snapshot: () => snapshot,
     layout: () => layout,
     indicator: () => indicator,
-    get: (id: string) => jobs.get(id),
+    get: (id: string) => jobs.get(storedId(id)),
+    displayId,
+    reconcileGroups(resolve: (group: string) => string) {
+      stable = resolve;
+      aliases.clear();
+      for (const job of jobs.values()) {
+        const id = displayId(job);
+        if (id !== job.id) aliases.set(id, job.id);
+      }
+      layout = [];
+      publish();
+    },
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {
@@ -804,7 +831,7 @@ export function createDownloadManager({
       for (const job of jobs.values())
         if (
           job.kind === "marmot" &&
-          job.target[0] === group &&
+          stable(job.target[0]) === stable(group) &&
           job.target[1] === message
         )
           void control(job.id, "remove").catch(() => undefined);
@@ -823,7 +850,7 @@ export function createDownloadManager({
     enqueue(source: DownloadSource) {
       if (phase === "stopped" || clearing || !eligible() || !allowed(source))
         return;
-      const id = sourceId(source);
+      const id = storedId(sourceId(source));
       if (commands.has(id)) return;
       const old = jobs.get(id);
       if (old) {
@@ -867,6 +894,7 @@ export function createDownloadManager({
       pump();
     },
     async open(id: string, consume: (file: DownloadFile) => Promise<void>) {
+      id = storedId(id);
       const job = jobs.get(id);
       if (
         !job ||
@@ -889,7 +917,7 @@ export function createDownloadManager({
       retire: () => Promise<void>,
       progressive = false,
     ) {
-      const id = sourceId(source);
+      const id = storedId(sourceId(source));
       const job = jobs.get(id);
       if (
         !eligible() ||
@@ -911,12 +939,12 @@ export function createDownloadManager({
         if (!consumers.size) playback.delete(id);
       };
     },
-    resume,
-    pause: (id: string) => control(id, "pause"),
-    cancel: (id: string) => control(id, "cancel"),
-    remove: (id: string) => control(id, "remove"),
+    resume: (id: string) => resume(storedId(id)),
+    pause: (id: string) => control(storedId(id), "pause"),
+    cancel: (id: string) => control(storedId(id), "cancel"),
+    remove: (id: string) => control(storedId(id), "remove"),
     async removeRetainedMarmot(source: MarmotDownload) {
-      const id = sourceId(source);
+      const id = storedId(sourceId(source));
       if (jobs.has(id)) return control(id, "remove");
       const pending = commands.get(id);
       if (pending) return pending;

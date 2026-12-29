@@ -6,6 +6,9 @@ import {
   compromiseWarningSchema,
   deviceLinkPromptStateSchema,
   deviceLinkSnapshotSchema,
+  deviceLinkActivitySchema,
+  deviceSecurityStatusSchema,
+  peerPqKeyAlertSchema,
   linkedDeviceSchema,
   newDeviceLinkStateSchema,
   unrecognizedSignInSchema,
@@ -51,6 +54,7 @@ describe("MDK device boundary schemas", () => {
       "timedOut",
       "answeredElsewhere",
       "cannotLink",
+      "updateOtherDevice",
       "rejected",
       "linkFailed",
     ]) {
@@ -66,6 +70,8 @@ describe("MDK device boundary schemas", () => {
       { kind: "competingRequests" },
       { kind: "rateLimited", retryAt: 1_800_000_000 },
       { kind: "cannotLink", missing: ["app_component:0x8004"] },
+      { kind: "updateNewDevice" },
+      { kind: "updateThisDevice" },
       { kind: "tooManyDevices" },
       { kind: "linking" },
       { kind: "linked" },
@@ -149,6 +155,7 @@ describe("MDK device boundary schemas", () => {
           state: { kind },
           linkedBySlotIdHex: null,
           previouslyLinkedHere: false,
+          otherPqKey: false,
         }).state,
         { kind },
       );
@@ -169,6 +176,54 @@ describe("MDK device boundary schemas", () => {
       };
       expectEqual(accountDevicesReadinessSchema.parse(readiness), readiness);
     }
+  });
+
+  it("parses MDK device security, link activity, and peer key alerts", () => {
+    const security = {
+      deviceGroup: {
+        groupIdHex: "01ab",
+        ciphersuite: 0x20,
+        postQuantum: true,
+        requiredAppComponents: [0x8004],
+        devices: [
+          {
+            slotIdHex: slot,
+            isThisDevice: true,
+            accountPqKeyHashHex: "b".repeat(64),
+          },
+        ],
+      },
+      accountPqKeyHashHex: "b".repeat(64),
+      keyPackageSlots: [
+        {
+          ciphersuite: 0x20,
+          primary: true,
+          slotIdHex: slot,
+          published: true,
+          eventIdHex: "c".repeat(64),
+          publishedAt: 4,
+          replacementPending: false,
+          accountPqKeyHashHex: "b".repeat(64),
+        },
+      ],
+    };
+    expectEqual(deviceSecurityStatusSchema.parse(security), security);
+    const activity = {
+      attemptId: "opaque",
+      receivedAt: 5,
+      state: { kind: "ended", reason: { kind: "updateOtherDevice" } },
+    };
+    expectEqual(deviceLinkActivitySchema.parse(activity), activity);
+    const alert = {
+      accountIdHex: "d".repeat(64),
+      observedPqKeyHashHex: null,
+      pinnedPqKeyHashHex: "e".repeat(64),
+      groupIdHex: null,
+      leafIndex: null,
+      source: "keyPackage",
+      firstSeenAt: 6,
+    };
+    expectEqual(peerPqKeyAlertSchema.parse(alert), alert);
   });
 
   it("keeps closed conversations out of the eligible total and validates per-account reasons", () => {

@@ -3,7 +3,10 @@ import type { MarmotPublicProfile } from "../marmot/native";
 
 type Reader = {
   read(keys: string[]): Promise<MarmotPublicProfile[]>;
-  refresh(key: string, relays: readonly string[]): Promise<void>;
+  refresh(
+    keys: string[],
+    hints?: readonly string[],
+  ): Promise<MarmotPublicProfile[]>;
 };
 const visibleLimit = 32;
 const refreshInterval = 5 * 60_000;
@@ -61,9 +64,18 @@ export function createProfileDirectory(
   async function load(keys: string[], epoch: number) {
     keys = keys.filter((key) => !blocked(key));
     if (!keys.length || !valid(epoch)) return;
+    const previous = new Map(keys.map((key) => [key, profiles.get(key)]));
     const rows = await reader.read(keys).catch(() => []);
-    if (valid(epoch))
-      for (const row of rows) if (!blocked(row.key)) receive(row);
+    if (!valid(epoch)) return;
+    // A refresh can finish while a cache read is in flight. Never put
+    // that older snapshot back over a newly observed profile.
+    for (const row of rows)
+      if (
+        previous.has(row.key) &&
+        previous.get(row.key) === profiles.get(row.key) &&
+        !blocked(row.key)
+      )
+        receive(row);
   }
 
   function schedule() {
@@ -97,8 +109,7 @@ export function createProfileDirectory(
             !blocked(key) &&
             (refreshed.get(key) ?? 0) <= now &&
             [...(visible.get(key) ?? [])].some((allowed) => allowed()),
-        )
-        .slice(0, 3);
+        );
       if (!keys.length) return;
       refreshing = true;
       for (const key of keys) {
@@ -108,14 +119,17 @@ export function createProfileDirectory(
           if (oldest) refreshed.delete(oldest);
         }
       }
-      void Promise.allSettled(
-        keys.map((key) => reader.refresh(key, routes)),
-      ).finally(() => {
-        refreshing = false;
-        for (const key of keys)
-          if (visible.has(key) && !blocked(key)) pending.add(key);
-        schedule();
-      });
+      void reader
+        .refresh(keys)
+        .then((rows) => {
+          if (!valid(epoch)) return;
+          for (const row of rows) if (!blocked(row.key)) receive(row);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          refreshing = false;
+          schedule();
+        });
     });
   }
 
@@ -184,9 +198,11 @@ export function createProfileDirectory(
     },
     async refresh(key: string, hints: readonly string[], signal: AbortSignal) {
       const epoch = generation;
-      if (!valid(epoch) || blocked(key) || signal.aborted) return;
-      await reader.refresh(key, hints);
-      if (!signal.aborted && !blocked(key)) await load([key], epoch);
+      if (!valid(epoch) || blocked(key) || signal.aborted || !relays().length)
+        return;
+      const rows = await reader.refresh([key], hints);
+      if (valid(epoch) && !signal.aborted)
+        for (const row of rows) if (!blocked(row.key)) receive(row);
     },
   };
 }

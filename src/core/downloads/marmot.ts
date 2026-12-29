@@ -13,10 +13,16 @@ export function marmotDownloads(
         signal,
       );
       if (state === "ready" && !signal.aborted) {
-        const bytes = await marmot
-          .retainedAttachmentBytes(...target)
+        const local = await marmot
+          .retainedAttachment(...target)
           .catch(() => null);
-        if (bytes !== null) progress({ state, received: bytes, total: bytes });
+        if (local !== null)
+          progress({
+            state,
+            received: local.bytes,
+            total: local.bytes,
+            asset: local,
+          });
       }
       return state;
     },

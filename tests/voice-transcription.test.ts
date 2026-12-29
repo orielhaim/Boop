@@ -70,9 +70,10 @@ function setup(sqlite: Database) {
   let allowed = true;
   let access = true;
   let mode = preferenceSchema.parse({ mode: "automatic" });
-  const make = (account = "alice") =>
+  const make = (account = "alice", conversationKey?: (id: string) => string) =>
     createSpeechScheduler({
       account,
+      conversationKey,
       store: speechStore(db, account),
       preferences: () => mode,
       canAccess: () => access,
@@ -380,4 +381,30 @@ test("transcript follower uses playback rate, stops ticking when paused and rese
   expect(follower.currentIndex).toBe(2);
   expect(indexes).toEqual([0, 1, -1, 2]);
   follower.dispose();
+});
+
+test("one transcript remains authenticated and revocable across a restored lineage", async () => {
+  using sqlite = new Database(":memory:");
+  const fixture = setup(sqlite);
+  let stitched = false;
+  const stable = (value: string) =>
+    stitched && value === "group" ? "original" : value;
+  const worker = fixture.make("alice", stable);
+  const voice = source("restored");
+  worker.sync();
+  worker.enqueue(voice, config, priority.download);
+  await worker.drained();
+  stitched = true;
+  worker.reconcileGroups();
+  const before = source("restored");
+  before.target[0] = "original";
+  expect(worker.view(before).transcript?.text).toBe(transcript.text);
+  const fresh = fixture.make("alice", stable);
+  fresh.sync();
+  fresh.enqueue(before, config, priority.request);
+  await fresh.refresh(before);
+  expect(fresh.view(before).transcript?.text).toBe(transcript.text);
+  expect(fixture.starts).toEqual(["restored"]);
+  fresh.invalidateMessage("original", "restored");
+  expect(fresh.has(voice)).toBe(false);
 });

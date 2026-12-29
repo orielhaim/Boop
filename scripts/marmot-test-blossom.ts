@@ -1,6 +1,8 @@
 const blobs = new Map<string, ArrayBuffer>();
 let gets = 0;
 let puts = 0;
+let attempts = 0;
+let rejecting = false;
 let pause: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 const server = Bun.serve({
   hostname: "127.0.0.1",
@@ -10,7 +12,14 @@ const server = Bun.serve({
   async fetch(request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/_fixture/stats")
-      return Response.json({ gets, puts });
+      return Response.json({ gets, puts, attempts });
+    if (
+      request.method === "POST" &&
+      ["/_fixture/accept", "/_fixture/reject"].includes(url.pathname)
+    ) {
+      rejecting = url.pathname === "/_fixture/reject";
+      return new Response(null, { status: 204 });
+    }
     if (url.pathname === "/_fixture/pause" && request.method === "POST") {
       pause ??= Promise.withResolvers<void>();
       return new Response(null, { status: 204 });
@@ -33,6 +42,8 @@ const server = Bun.serve({
         request.headers.get("X-SHA-256") !== hash
       )
         return new Response(null, { status: 400 });
+      attempts++;
+      if (rejecting) return new Response(null, { status: 503 });
       puts++;
       blobs.set(hash, bytes);
       return Response.json({

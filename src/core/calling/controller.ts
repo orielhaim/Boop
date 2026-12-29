@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { immer } from "zustand/middleware/immer";
 import { createStore } from "zustand/vanilla";
-import { publicKeySchema } from "../identity/keys";
+import { publicKeySchema } from "../identity/public-key";
 import {
   type ConferenceMedia,
   callCapacity,

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { publicKeySchema } from "../identity/keys";
+import { publicKeySchema } from "../identity/public-key";
 import { opaqueId } from "./protocol";
 
 export const callCapacity = 6;

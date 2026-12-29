@@ -26,6 +26,8 @@ function fixture(saved?: string, discovery: readonly string[] = [indexer]) {
     retiredHosts: [],
   };
   let generation = 0;
+  const repairs: string[] = [];
+  const checked: string[][] = [];
   const publications: { list: "general" | "inbox"; urls: string[] }[] = [];
   let hold: Promise<void> | undefined;
   let publishError = false;
@@ -51,6 +53,24 @@ function fixture(saved?: string, discovery: readonly string[] = [indexer]) {
         return lists;
       },
       async refresh() {},
+      async applyRepair(_account, id) {
+        repairs.push(id);
+        lists = { ...lists, inbox: [next] };
+        return {
+          inboxPublished: true,
+          nip65Published: false,
+          inboxError: null,
+          nip65Error: "publish",
+          health: {
+            inboxList: "published",
+            rows: [],
+            warnings: [],
+            highestSeverity: null,
+            fallsBackToDefaults: false,
+            activeHighestSeverity: null,
+          },
+        };
+      },
       async classify(_, urls) {
         return urls.map(
           (url) => policies.get(url.replace(/\/$/, "")) ?? "allowed",
@@ -71,7 +91,8 @@ function fixture(saved?: string, discovery: readonly string[] = [indexer]) {
     save({ relays }) {
       if (relays) persisted = JSON.stringify(relays);
     },
-    async prepareInbox() {
+    async prepareInbox(additions, previous) {
+      checked.push([...additions], [...previous]);
       probeStarted.resolve();
       return (await probe)
         ? () => {
@@ -87,6 +108,8 @@ function fixture(saved?: string, discovery: readonly string[] = [indexer]) {
   return {
     relays,
     publications,
+    repairs,
+    checked,
     persisted: () => persisted,
     configurations,
     failNextRead: () => {
@@ -473,4 +496,84 @@ test("a pending inbox probe cannot publish into a new transport session", async 
   await expect(saving).rejects.toThrow("AccountClosed");
   expect(publications).toEqual([]);
   expect(released()).toBe(1);
+});
+
+const repair = {
+  scope: "all" as const,
+  mode: "applicable" as const,
+  proposalId: "d".repeat(64),
+  inboxChanges: [],
+  nip65Changes: [],
+  adding: [{ url: next, roles: ["inbox" as const] }],
+  removing: [{ url: old, roles: ["inbox" as const] }],
+  retaining: [],
+};
+
+test("an explicit MDK repair probes the new inbox and keeps partial results and local permissions", async () => {
+  const f = fixture();
+  await f.relays.refresh();
+  const local = f.persisted();
+  const outcome = await f.relays.repair(repair);
+  expect(f.checked).toEqual([
+    ["wss://new.example.com/"],
+    ["wss://old.example.com/"],
+  ]);
+  expect(f.repairs).toEqual([repair.proposalId]);
+  expect(f.released()).toBe(1);
+  expect(outcome.nip65Error).toBe("publish");
+  expect(f.relays.snapshot().lists?.inbox).toEqual([next]);
+  expect(f.persisted()).toBe(local);
+  expect(f.relays.configuration("chats").inbox).not.toContain(next);
+});
+
+test("a disabled inbox, failed probe or retired account cannot apply a repair", async () => {
+  const blocked = fixture(
+    JSON.stringify([
+      {
+        url: next,
+        enabled: false,
+        read: true,
+        write: true,
+        inbox: true,
+        discovery: false,
+        purposes: ["chats"],
+      },
+    ]),
+  );
+  await expect(blocked.relays.repair(repair)).rejects.toThrow("RelayPolicy");
+  expect(blocked.checked).toHaveLength(0);
+  const refused = fixture();
+  refused.holdProbe(Promise.resolve(false));
+  await expect(refused.relays.repair(repair)).rejects.toThrow(
+    "InboxVerification",
+  );
+  expect(refused.repairs).toHaveLength(0);
+  const f = fixture();
+  const stop = Promise.withResolvers<boolean>();
+  f.holdProbe(stop.promise);
+  const attempt = f.relays.repair(repair);
+  await f.probeStarted;
+  f.suspend();
+  stop.resolve(true);
+  await expect(attempt).rejects.toThrow("AccountClosed");
+  expect(f.repairs).toHaveLength(0);
+  expect(f.released()).toBe(1);
+});
+
+test("a projection read failure after publication cannot conceal a partial relay repair", async () => {
+  const f = fixture();
+  const ready = Promise.withResolvers<boolean>();
+  f.holdProbe(ready.promise);
+  const pending = f.relays.repair(repair);
+  await f.probeStarted;
+  f.failNextRead();
+  ready.resolve(true);
+  expect(await pending).toMatchObject({
+    inboxPublished: true,
+    nip65Error: "publish",
+  });
+  await f.relays.refresh();
+  expect(f.relays.snapshot().lists?.inbox).toEqual([next]);
+  expect(f.repairs).toEqual([repair.proposalId]);
+  expect(f.released()).toBe(1);
 });

@@ -8,7 +8,12 @@ import app.boop.social.ffi.HostModerationSnapshot
 import app.boop.social.ffi.HostMuteList
 import app.boop.social.ffi.HostNotification
 import app.boop.social.ffi.HostSigner
+import app.boop.social.ffi.IdentityBase
+import app.boop.social.ffi.IdentityChange
 import app.boop.social.ffi.IdentityKind
+import app.boop.social.ffi.ListEntry
+import app.boop.social.ffi.ListPrivacy
+import dev.ipf.marmotkit.Marmot
 import app.boop.social.ffi.SignEventRequest
 import app.boop.social.ffi.SigningPurpose
 import app.boop.social.ffi.SessionPolicy
@@ -24,7 +29,7 @@ internal class SocialHostSigner(
   private val currentPolicy: () -> SocialPolicy,
   private val eligible: suspend (String) -> Boolean,
   private val signWithMdk: suspend (String, String) -> String,
-  private val writeIdentity: (suspend (HostIdentityRequest, () -> Unit) -> Unit)?,
+  private val writeIdentity: suspend (HostIdentityRequest, () -> Unit) -> Unit,
   private val cipherWithMdk: suspend (CipherRequest) -> String,
   private val readBlockList: suspend (String) -> HostModerationSnapshot,
   private val waitForBlockListChange: suspend (String, ULong) -> HostModerationSnapshot,
@@ -80,7 +85,6 @@ internal class SocialHostSigner(
       SigningPurpose.PRIVATE_SEAL -> kind == 13 && event.optJSONArray("tags")?.length() == 0 &&
         event.optString("content").let { it.length in 132..32768 && it.startsWith("A") }
       SigningPurpose.PUBLIC_EVENT -> kind in setOf(1, 6, 7, 16, 20, 21, 22, 1018, 1068, 1111, 30023, 34235, 34236)
-      SigningPurpose.PUBLIC_IDENTITY_STATE -> writeIdentity == null && kind in setOf(0, 3, 10002)
       SigningPurpose.PUBLIC_MEDIA_UPLOAD -> kind == 24242 && permitsPublicMediaUpload(event)
       SigningPurpose.PUBLIC_LIST -> kind in setOf(10001, 10003, 10015, 30000, 30003, 30004, 30005, 30006, 30007, 30015, 39089, 39092)
       SigningPurpose.PUBLIC_REPORT -> kind == 1984
@@ -214,15 +218,13 @@ internal class SocialHostSigner(
 
   override suspend fun identityState(account: String, generation: ULong, kind: IdentityKind): HostIdentityState {
     val check = authorization(account, generation)
-    val owned = writeIdentity != null
-    if (!owned) return HostIdentityState(false, null, null)
     val state = try {
       if (kind == IdentityKind.MUTES) {
         val list = readAuthoritativeMutes(account, check)
-        HostIdentityState(owned, null, list)
+        HostIdentityState.Mutes(list)
       } else {
         val event = readAuthoritativeIdentity(account, kind)
-        HostIdentityState(owned, event, null)
+        HostIdentityState.Document(event)
       }
     } catch (_: CancellationException) {
       throw HostException.Cancelled()
@@ -242,11 +244,10 @@ internal class SocialHostSigner(
     } catch (_: HostException) {
       throw HostException.IdentityUnavailable()
     }
-    val writer = writeIdentity ?: throw HostException.Unauthorized()
-    if (request.version != 1.toUShort()) throw HostException.Unauthorized()
+    if (request.version != 2.toUShort()) throw HostException.Unauthorized()
     try {
       val dispatchContext = currentCoroutineContext()
-      writer(request) {
+      writeIdentity(request) {
         if (!dispatchContext.isActive) throw HostException.IdentityUnavailable()
         try { check() } catch (_: HostException) { throw HostException.IdentityUnavailable() }
       }
@@ -269,4 +270,36 @@ internal data class SocialPolicy(
   fun permits() = enabled && foreground && unlocked
 
   fun ffi() = SessionPolicy(enabled = enabled, foreground = foreground, unlocked = unlocked)
+}
+
+internal suspend fun Marmot.readSocialIdentity(account: String, kind: IdentityKind): String? =
+  socialIdentityHead(account, when (kind) {
+    IdentityKind.PROFILE -> 0uL
+    IdentityKind.FOLLOWS -> 3uL
+    IdentityKind.RELAY_DECLARATION -> 10_002uL
+    IdentityKind.MUTES -> throw HostException.IdentityUnavailable()
+  })
+
+internal suspend fun Marmot.applySocialIdentity(request: HostIdentityRequest, check: () -> Unit) {
+  val expected = when (val base = request.base) {
+    is IdentityBase.Current -> base.eventId
+    IdentityBase.Initialize -> null
+  }
+  suspend fun publish(kind: ULong) =
+    publishSocialIdentityEdit(request.account, kind, expected, request.tags, request.content)
+  check()
+  val outcome = when (val change = request.change) {
+    is IdentityChange.SetProfileField -> publish(0uL)
+    is IdentityChange.SetFollow -> publish(3uL)
+    is IdentityChange.SetRelay -> publish(10_002uL)
+    is IdentityChange.SetMuteListEntry -> {
+      if (change.entry is ListEntry.Author || change.entry is ListEntry.Address) throw HostException.Unauthorized()
+      editSocialMutes(request.account, request.tags, change.privacy == ListPrivacy.PRIVATE, change.present, expected)
+    }
+  }
+  when (outcome) {
+    true -> Unit
+    false -> throw HostException.IdentityConflict()
+    null -> throw HostException.IdentityUnavailable()
+  }
 }

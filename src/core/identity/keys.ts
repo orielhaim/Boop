@@ -1,18 +1,7 @@
-import { schnorr } from "@noble/curves/secp256k1.js";
-import { decode, npubEncode } from "nostr-tools/nip19";
-import { z } from "zod";
+import { publicKeySchema } from "./public-key";
+import { decodeIdentityReference } from "../marmot/identity-reference";
+import { npubEncode } from "nostr-tools/nip19";
 import { isPublicRelayAddress, secureRelays } from "../nostr/relays";
-
-const encodedKey = /^[0-9a-f]{64}$/;
-export const publicKeySchema = z.string().refine((value) => {
-  if (!encodedKey.test(value)) return false;
-  try {
-    schnorr.utils.lift_x(BigInt(`0x${value}`));
-    return true;
-  } catch {
-    return false;
-  }
-});
 
 export function parsePublicKey(input: string): string | null {
   return parsePublicIdentity(input)?.key ?? null;
@@ -21,33 +10,23 @@ export function parsePublicKey(input: string): string | null {
 export function parsePublicIdentity(
   input: string,
 ): { key: string; relays: string[] } | null {
-  const value = input.trim().replace(/^(?:nostr:|marmot:\/\/profile\/)/i, "");
-  if (encodedKey.test(value.toLowerCase())) {
-    const key = value.toLowerCase();
-    return publicKeySchema.safeParse(key).success ? { key, relays: [] } : null;
-  }
-  if (value.length > 1024 || !/^(?:npub|nprofile)1/i.test(value)) return null;
-  try {
-    const decoded = decode(value);
-    const key =
-      decoded.type === "npub"
-        ? decoded.data
-        : decoded.type === "nprofile"
-          ? decoded.data.pubkey
-          : null;
-    if (!key || !publicKeySchema.safeParse(key).success) return null;
-    return {
-      key,
-      relays:
-        decoded.type === "nprofile"
-          ? secureRelays(decoded.data.relays ?? [])
-              .filter(isPublicRelayAddress)
-              .slice(0, 3)
-          : [],
-    };
-  } catch {
+  const value = input
+    .trim()
+    .replace(/^marmot:\/\/profile\//iu, "")
+    .replace(/^nostr:/iu, "nostr:");
+  // Already-normalized keys are ubiquitous in internal routes.
+  const hex = value.toLowerCase();
+  if (publicKeySchema.safeParse(hex).success) return { key: hex, relays: [] };
+  if (value.length > 1030 || !/^(?:nostr:)?(?:npub|nprofile)1/iu.test(value))
     return null;
-  }
+  const decoded = decodeIdentityReference(value);
+  if (!decoded || !publicKeySchema.safeParse(decoded.key).success) return null;
+  return {
+    key: decoded.key,
+    relays: secureRelays(decoded.relays)
+      .filter(isPublicRelayAddress)
+      .slice(0, 3),
+  };
 }
 
 export const toNpub = npubEncode;

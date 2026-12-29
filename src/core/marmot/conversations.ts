@@ -28,7 +28,6 @@ type Entry = {
   window?: Window;
   unsubscribe?: () => void;
   closing?: boolean;
-  expiry?: ReturnType<typeof setTimeout>;
   reportedPosition?: string;
   scroll?: { generation: string; sequence: string; y: number };
 };
@@ -171,8 +170,30 @@ export function createConversationCache({
     memoryRecovery = undefined;
   }
 
+  // The engine can defer pruning an unread message. Its text and quoted
+  // previews still stop rendering at expiry, even during a failed sweep.
+  const visibleUntil = new Map<Entry, number>();
+  let maskTimer: ReturnType<typeof setTimeout> | undefined;
+  function scheduleMask() {
+    clearTimeout(maskTimer);
+    const next = Math.min(...visibleUntil.values());
+    if (!Number.isFinite(next)) return;
+    maskTimer = setTimeout(
+      () => {
+        const now = Date.now();
+        for (const [entry, deadline] of visibleUntil) {
+          if (deadline > now) continue;
+          visibleUntil.delete(entry);
+          if (entry.window) publish(entry, entry.window);
+        }
+        scheduleMask();
+      },
+      Math.max(1, Math.min(2_147_483_647, Math.ceil(next - Date.now()))),
+    );
+  }
+
   function releaseWindow(entry: Entry) {
-    clearTimeout(entry.expiry);
+    if (visibleUntil.delete(entry)) scheduleMask();
     entry.unsubscribe?.();
     entry.unsubscribe = undefined;
     const window = entry.window;
@@ -206,7 +227,6 @@ export function createConversationCache({
 
   function publish(entry: Entry, window: Window, prepareSpeculative = false) {
     if (entry.controller.signal.aborted || !ready()) return;
-    clearTimeout(entry.expiry);
     const projection = window.getState();
     if (projection.status === "closed") {
       const code = projection.code;
@@ -229,13 +249,13 @@ export function createConversationCache({
     }
     const native = projection.snapshot;
     const now = Date.now() / 1000;
-    let expiry = Infinity;
+    let nextExpiry = Infinity;
     const expired = new Set<string>();
     const revoked: string[] = [];
     function trackExpiry(id: string, expiresAt: number | null | undefined) {
       if (expiresAt == null) return;
       if (expiresAt <= now) expired.add(id);
-      else expiry = Math.min(expiry, expiresAt);
+      else nextExpiry = Math.min(nextExpiry, expiresAt * 1000);
     }
     for (const row of native.messages) {
       trackExpiry(row.id, row.expiresAt);
@@ -260,15 +280,10 @@ export function createConversationCache({
     entry.view = { ...entry.view, window, snapshot };
     const positioning =
       entry.consumers || prepareSpeculative ? prepareUnread(entry) : undefined;
-    if (Number.isFinite(expiry)) {
-      entry.expiry = setTimeout(
-        () => publish(entry, window),
-        Math.max(
-          1,
-          Math.min(Math.ceil(expiry * 1000 - Date.now()), 2_147_483_647),
-        ),
-      );
-    }
+    if (Number.isFinite(nextExpiry)) {
+      visibleUntil.set(entry, nextExpiry);
+      scheduleMask();
+    } else if (visibleUntil.delete(entry)) scheduleMask();
     if (!entry.consumers) retain(entry);
     if (entry.consumers || expired.size) notify();
     else idleChanges.addItem(null);

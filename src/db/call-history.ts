@@ -7,6 +7,7 @@ type Record = typeof schema.callHistory.$inferSelect;
 
 export function createCallHistory<Result>(
   db: BaseSQLiteDatabase<"sync", Result, typeof schema>,
+  conversationKey: (group: string) => string = (group) => group,
 ) {
   // One lazy read per mounted list, including the repeated headers of a profile.
   const views = new Map<string | undefined, Record[]>();
@@ -15,7 +16,15 @@ export function createCallHistory<Result>(
   function snapshot(peer?: string) {
     let rows = views.get(peer);
     if (!rows) {
-      rows = retired ? [] : callList(db, peer).all();
+      rows = retired
+        ? []
+        : callList(db, peer)
+            .all()
+            .map((row) =>
+              row.groupId
+                ? { ...row, groupId: conversationKey(row.groupId) }
+                : row,
+            );
       views.set(peer, rows);
     }
     return rows;

@@ -208,12 +208,16 @@ func groupDocument(_ kit: Marmot, _ account: String, _ group: String) async thro
     "unrecoverable": details.mlsState.unrecoverable,
     "convergenceParked": details.mlsState.convergenceParked,
     "disbanding": details.mlsState.disbanding, "epoch": String(details.mlsState.epoch),
+    "encryptionStatus": wireName(details.mlsState.encryptionStatus),
+    "reinitialized": details.group.reinitialized,
+    "successorStatus": bridgeValue(details.group.successorStatus.map { wireName($0) }),
     "membership": wireName(details.group.selfMembership),
     "pendingInvitation": details.group.pendingConfirmation,
     "kind": bridgeValue(chat.map { wireName($0.conversationKind) }),
     "pendingLeave": policy.leaveRequestPending, "leaveBlocked": policy.leaveBlocked,
     "createdAt": bridgeValue(chat.map { Double($0.conversationCreatedAt) }),
     "muted": notifications.muted, "mutedUntilMs": bridgeValue(notifications.mutedUntilMs.map(Double.init)),
+    "notificationMode": wireName(notifications.mode),
     "archived": details.group.archived, "canEdit": policy.isSelfAdmin,
     "lifecycle": wireName(policy.lifecycleState),
     "canStepDown": policy.isSelfAdmin && !policy.isLastAdmin,
@@ -410,6 +414,7 @@ private func project(_ snapshot: ConversationWindowSnapshotFfi) -> Document {
            "expiresAt": bridgeValue(preview.retentionExpiresAt.map(Double.init)), "mentions": message.references.replyMentions]
         }),
         "mentions": message.references.mentions,
+        "mentionsViewer": message.references.mentionsViewer,
         "retentionSeconds": bridgeValue(row.retentionSeconds.map(String.init)),
         "reactions": message.references.reactions.items.map { item -> Document in
           ["emoji": item.emoji, "count": Double(item.count), "users": item.reactors, "own": item.viewerReacted]
@@ -425,7 +430,7 @@ private func project(_ snapshot: ConversationWindowSnapshotFfi) -> Document {
             }
             let matches = row.tags.filter { $0.values.count == 6 && $0.values[0] == "boop-media" && $0.values[1] == String(index) }
             let metadata = matches.count == 1 ? matches.first.map { Array($0.values.dropFirst(2)) } : nil
-            return ["outcome": "accepted", "index": Double(index), "name": reference.fileName, "type": reference.mediaType,
+            return ["outcome": "accepted", "index": Double(index), "name": reference.displayName, "type": reference.mediaType,
                     "thumbhash": bridgeValue(reference.thumbhash), "dimensions": bridgeValue(reference.dim),
                     "plaintextHash": reference.plaintextSha256,
                     "metadata": bridgeValue(metadata.flatMap { $0.allSatisfy { $0.utf16.count <= 192 } ? $0 : nil })]

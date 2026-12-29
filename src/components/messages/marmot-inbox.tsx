@@ -1,3 +1,7 @@
+import {
+  ExternalTreeInvites,
+  useExternalTreeInvites,
+} from "./external-tree-invites";
 import { HistoryNotice } from "./history-notice";
 import { DownloadsIndicator } from "@/components/downloads/indicator";
 import { CountBadge } from "@/components/kinetik/count-badge";
@@ -53,7 +57,7 @@ import { useDialog } from "@/components/ui/dialog";
 import { useLocal } from "@/services/local-context";
 import { space, useTheme } from "@/theme";
 import { useChatAppearance } from "./appearance";
-import { useChatClock, useMuteDuration } from "./chat-mute";
+import { useChatClock, useChatNotifications } from "./chat-mute";
 import { EmptyInbox } from "./empty-inbox";
 import { useMarmotChatLists } from "./marmot-chat-lists";
 import { useAccountMarmotWindow } from "./marmot-window";
@@ -145,7 +149,7 @@ export function MarmotInbox({
 }) {
   const { t } = useTranslation(namespaces);
   const dialog = useDialog();
-  const chooseMuteDuration = useMuteDuration();
+  const chooseMuteDuration = useChatNotifications();
   const { identity, privacy, chatPreferences, conversations, marmotChats } =
     useLocal();
   const { byKey: contacts } = useContactDirectory(invitations);
@@ -227,7 +231,8 @@ export function MarmotInbox({
     }
     return { allowed, loading, failed };
   }, [details, pending.snapshot?.rows, visibility]);
-  const invitationCount = requests.allowed.size;
+  const external = useExternalTreeInvites();
+  const invitationCount = requests.allowed.size + external.rows.length;
   const invitationBadge = new Intl.NumberFormat(kit.locale).format(
     invitationCount,
   );
@@ -482,8 +487,10 @@ export function MarmotInbox({
             ) : (
               <ChatSyncNotice />
             )
-          ) : invitations && requests.failed ? null : !searching &&
-            emptyInbox ? (
+          ) : invitations &&
+            (requests.failed ||
+              external.rows.length > 0 ||
+              external.error) ? null : !searching && emptyInbox ? (
             emptyInbox
           ) : (
             <View style={styles.empty}>
@@ -586,69 +593,82 @@ export function MarmotInbox({
           ListFooterComponentStyle:
             emptyInbox && chats.length > 0 ? styles.grow : undefined,
           onEndReached: () => page(),
-          ListHeaderComponent:
-            (requests.failed || (!invitations && pending.error)) &&
-            (invitations || !invitationCount) &&
-            !archived &&
-            search === null ? (
-              <View style={styles.syncStatus}>
-                <Ink kind="caption" accessibilityLiveRegion="polite">
-                  {t("messages:marmot.invitationReadFailed")}
-                </Ink>
-                <Action
-                  size="sm"
-                  variant="soft"
-                  onPress={pending.error ? pending.retry : inviters.retry}
-                >
-                  {t("common:retry")}
-                </Action>
-              </View>
-            ) : !invitations &&
+          ListHeaderComponent: (
+            <>
+              {invitations && <ExternalTreeInvites requests={external} />}
+              {(requests.failed ||
+                (!invitations && (pending.error || external.error))) &&
+              (invitations || !invitationCount) &&
               !archived &&
-              search === null &&
-              invitationCount > 0 ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("messages:marmot.invitations")}
-                accessibilityValue={{ text: invitationBadge }}
-                onPress={() => router.push("/requests")}
-                style={({ pressed }) => [
-                  styles.invitationRow,
-                  {
-                    direction: kit.rtl ? "rtl" : "ltr",
-                    backgroundColor: pressed ? kit.colors.selected : undefined,
-                  },
-                ]}
-              >
-                <View
-                  style={[
-                    styles.invitationIcon,
-                    { backgroundColor: kit.colors.selected },
-                  ]}
-                >
-                  <Icon
-                    name="invitations"
-                    size={24}
-                    color={kit.colors.accent}
-                  />
-                </View>
-                <View
-                  style={[
-                    styles.invitationContent,
-                    { borderBottomColor: kit.colors.line },
-                  ]}
-                >
-                  <Ink
-                    kind="label"
-                    numberOfLines={1}
-                    style={styles.invitationTitle}
-                  >
-                    {t("messages:marmot.invitations")}
+              search === null ? (
+                <View style={styles.syncStatus}>
+                  <Ink kind="caption" accessibilityLiveRegion="polite">
+                    {t("messages:marmot.invitationReadFailed")}
                   </Ink>
-                  <CountBadge count={invitationCount} tone="accent" />
+                  <Action
+                    size="sm"
+                    variant="soft"
+                    onPress={
+                      pending.error
+                        ? pending.retry
+                        : external.error
+                          ? external.refresh
+                          : inviters.retry
+                    }
+                  >
+                    {t("common:retry")}
+                  </Action>
                 </View>
-              </Pressable>
-            ) : undefined,
+              ) : !invitations &&
+                !archived &&
+                search === null &&
+                invitationCount > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("messages:marmot.invitations")}
+                  accessibilityValue={{ text: invitationBadge }}
+                  onPress={() => router.push("/requests")}
+                  style={({ pressed }) => [
+                    styles.invitationRow,
+                    {
+                      direction: kit.rtl ? "rtl" : "ltr",
+                      backgroundColor: pressed
+                        ? kit.colors.selected
+                        : undefined,
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.invitationIcon,
+                      { backgroundColor: kit.colors.selected },
+                    ]}
+                  >
+                    <Icon
+                      name="invitations"
+                      size={24}
+                      color={kit.colors.accent}
+                    />
+                  </View>
+                  <View
+                    style={[
+                      styles.invitationContent,
+                      { borderBottomColor: kit.colors.line },
+                    ]}
+                  >
+                    <Ink
+                      kind="label"
+                      numberOfLines={1}
+                      style={styles.invitationTitle}
+                    >
+                      {t("messages:marmot.invitations")}
+                    </Ink>
+                    <CountBadge count={invitationCount} tone="accent" />
+                  </View>
+                </Pressable>
+              ) : undefined}
+            </>
+          ),
         }}
       />
     </Screen>

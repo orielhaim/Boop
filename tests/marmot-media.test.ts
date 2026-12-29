@@ -78,8 +78,6 @@ test("picker paths, unrelated files, siblings and traversal are never treated as
 import {
   localAttachmentUpload,
   mediaUploadArguments,
-  sendOnAttachmentServers,
-  uploadWithStartupDeadline,
 } from "../src/core/marmot/media-send";
 
 test("camera metadata is normalized before the encrypted file-send bridge", () => {
@@ -151,101 +149,4 @@ test("a staged album keeps the requested slot order, keys and string metadata ac
       size: "456",
     },
   ]);
-});
-
-test("attachment upload skips incompatibility, falls back for pre-admission failures, and stops on uncertain admission", async () => {
-  const checked: string[] = [];
-  const attempts: string[] = [];
-  const ambiguous = { code: "Runtime" };
-  const options = {
-    origins: ["unavailable", "too-small", "transient", "next", "later"],
-    isEnabled: (origin: string) => origin !== "unavailable",
-    signal: new AbortController().signal,
-    check: async (origin: string) => {
-      checked.push(origin);
-      if (origin === "too-small") throw new Error("Size limit");
-    },
-    send: async (origin: string) => {
-      attempts.push(origin);
-      if (origin === "transient") throw { code: "UploadEndpointFailed" };
-      if (origin === "next") throw ambiguous;
-      return "accepted";
-    },
-  };
-  await expect(sendOnAttachmentServers(options)).rejects.toBe(ambiguous);
-  expect(checked).toEqual(["too-small", "transient", "next"]);
-  expect(attempts).toEqual(["transient", "next"]);
-});
-
-test("a stalled video at the digest boundary cancels before failover and repeated ticks do not reset the deadline", async () => {
-  const signal = new AbortController().signal;
-  const order: string[] = [];
-  const result = await sendOnAttachmentServers({
-    origins: ["stalled", "second"],
-    signal,
-    isEnabled: () => true,
-    check: async () => {},
-    send: (origin) =>
-      uploadWithStartupDeadline({
-        signal,
-        idleMs: 25,
-        progress: (fraction) => order.push(String(fraction)),
-        unadmitted: async () => {
-          order.push("absent");
-          return true;
-        },
-        submit: async (attempt, progress) => {
-          order.push(origin);
-          if (origin === "second") return "accepted";
-          progress(0.67);
-          const ticks = setInterval(() => progress(0.67), 4);
-          try {
-            await new Promise<void>((resolve) =>
-              attempt.addEventListener("abort", () => resolve()),
-            );
-            order.push("settled");
-            throw { code: "MediaCancelled" };
-          } finally {
-            clearInterval(ticks);
-          }
-        },
-      }),
-  });
-  expect(result).toBe("accepted");
-  expect(order).toEqual(["stalled", "0.67", "settled", "absent", "second"]);
-});
-
-test("a video request that never reports even its first byte can fail over safely", async () => {
-  await expect(
-    uploadWithStartupDeadline({
-      signal: new AbortController().signal,
-      idleMs: 10,
-      progress: () => {},
-      unadmitted: async () => true,
-      submit: (signal) =>
-        new Promise<never>((_, reject) => {
-          signal.addEventListener("abort", () => reject(signal.reason));
-        }),
-    }),
-  ).rejects.toThrow("UploadEndpointFailed");
-});
-
-test("a cancellation racing admission never resubmits or advances the upload origin", async () => {
-  const signal = new AbortController().signal;
-  const mediaCancelled = { code: "MediaCancelled" };
-  await expect(
-    uploadWithStartupDeadline({
-      signal,
-      idleMs: 8,
-      progress: () => {},
-      unadmitted: async () => false,
-      submit: async (attempt, progress) => {
-        progress(0.67);
-        await new Promise<void>((resolve) =>
-          attempt.addEventListener("abort", () => resolve()),
-        );
-        throw mediaCancelled;
-      },
-    }),
-  ).rejects.toBe(mediaCancelled);
 });

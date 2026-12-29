@@ -21,7 +21,7 @@ function row(key: string, displayName: string): MarmotPublicProfile {
 }
 
 test("cached projections load as one batch even while a visible profile refresh waits", async () => {
-  const pending = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<MarmotPublicProfile[]>();
   const reads: string[][] = [];
   const refreshes: string[] = [];
   const directory = createProfileDirectory(
@@ -30,8 +30,8 @@ test("cached projections load as one batch even while a visible profile refresh 
         reads.push(keys);
         return keys.map((key) => row(key, "Offline cache"));
       },
-      refresh(key) {
-        refreshes.push(key);
+      refresh(keys) {
+        refreshes.push(...keys);
         return pending.promise;
       },
     },
@@ -51,13 +51,37 @@ test("cached projections load as one batch even while a visible profile refresh 
   release();
   duplicate();
   blocked();
-  pending.resolve();
+  pending.resolve([]);
+  directory.setActive(false);
+});
+
+test("eligible visible profiles refresh in one bounded batch", async () => {
+  const third = "33".repeat(32);
+  const requests: string[][] = [];
+  const directory = createProfileDirectory(
+    {
+      read: async (keys) => keys.map((key) => row(key, "Cached")),
+      refresh: async (keys) => {
+        requests.push(keys);
+        return keys.map((key) => row(key, "Refreshed"));
+      },
+    },
+    () => true,
+    () => false,
+    () => ["wss://relay.example.com/"],
+  );
+  directory.setActive(true);
+  const release = [first, second, third].map((key) => directory.watch(key));
+  await Bun.sleep(0);
+  expect(requests).toEqual([[third, second, first]]);
+  expect(directory.profile(first)?.name).toBe("Refreshed");
+  release.forEach((stop) => stop());
   directory.setActive(false);
 });
 
 test("a delayed cache read cannot restore a retired account's presentation", async () => {
   const oldRead = Promise.withResolvers<MarmotPublicProfile[]>();
-  const reader = { read: () => oldRead.promise, refresh: async () => {} };
+  const reader = { read: () => oldRead.promise, refresh: async () => [] };
   const previous = createProfileDirectory(
     reader,
     () => true,
@@ -91,7 +115,7 @@ test("an acknowledged edit supersedes a previously started profile read", async 
         attempts++ === 0
           ? read.promise
           : Promise.resolve([row(first, "Published")]),
-      refresh: async () => {},
+      refresh: async () => [],
     },
     () => true,
     () => false,
@@ -113,7 +137,7 @@ test("blocking a peer suppresses its in-flight profile and preserves other profi
   const pendingRead = Promise.withResolvers<MarmotPublicProfile[]>();
   let blocked = false;
   const directory = createProfileDirectory(
-    { read: () => pendingRead.promise, refresh: async () => {} },
+    { read: () => pendingRead.promise, refresh: async () => [] },
     () => true,
     (key) => key === first && blocked,
     () => [],
@@ -136,7 +160,9 @@ test("verified Social summaries display immediately without overriding saved or 
       async read(keys) {
         return keys.map((key) => row(key, "Local profile"));
       },
-      async refresh() {},
+      async refresh() {
+        return [];
+      },
     },
     () => true,
     (key) => blocked && key === second,
@@ -161,4 +187,61 @@ test("verified Social summaries display immediately without overriding saved or 
   blocked = false;
   expect(directory.profile(second)).toBeUndefined();
   directory.setActive(false);
+});
+
+test("a slow local read cannot overwrite a refreshed profile or drop an unrelated person", async () => {
+  const old = Promise.withResolvers<MarmotPublicProfile[]>();
+  let reads = 0;
+  const directory = createProfileDirectory(
+    {
+      read: async () => {
+        reads++;
+        return old.promise;
+      },
+      refresh: async () => [row(first, "From current signed event")],
+    },
+    () => true,
+    () => false,
+    () => ["wss://relay.example.org/"],
+  );
+  directory.setActive(true);
+  directory.read([second]);
+  const release = directory.watch(first);
+  await Bun.sleep(0);
+  old.resolve([row(first, "Old cache"), row(second, "Other person")]);
+  await Bun.sleep(0);
+  expect(reads).toBe(1);
+  expect(directory.profile(first)?.name).toBe("From current signed event");
+  expect(directory.profile(second)?.name).toBe("Other person");
+  release();
+  directory.setActive(false);
+});
+
+test("one MDK lookup refreshes the visible group and respects per-person gating and account retirement", async () => {
+  const calls: string[][] = [];
+  const keys = Array.from({ length: 20 }, (_, i) =>
+    i.toString(16).padStart(64, "0"),
+  );
+  const response = Promise.withResolvers<MarmotPublicProfile[]>();
+  const directory = createProfileDirectory(
+    {
+      read: async () => [],
+      refresh: async (ids) => {
+        calls.push(ids);
+        return response.promise;
+      },
+    },
+    () => true,
+    (key) => key === keys[2],
+    () => ["wss://relay.example.org/"],
+  );
+  directory.setActive(true);
+  const stops = keys.map((key) => directory.watch(key, () => key !== keys[1]));
+  await Bun.sleep(0);
+  expect(calls).toEqual([keys.filter((_, i) => i !== 1 && i !== 2).reverse()]);
+  directory.setActive(false);
+  response.resolve([row(keys[3], "Late response")]);
+  await Bun.sleep(0);
+  expect(directory.profile(keys[3])).toBeUndefined();
+  stops.forEach((stop) => stop());
 });

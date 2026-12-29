@@ -95,6 +95,7 @@ export const message = z
       .transform(projectContact)
       .nullish(),
     mentions: z.array(z.string()),
+    mentionsViewer: z.boolean().catch(false),
     reactions: z.array(
       z.object({
         emoji: z.string(),

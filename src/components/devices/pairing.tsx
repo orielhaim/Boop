@@ -119,6 +119,18 @@ function PairingPrompt({
         >
           {t("devices:notNow")}
         </Action>
+        <Action
+          variant="soft"
+          disabled={busy}
+          onPress={() => {
+            setError(undefined);
+            void controller
+              .reportPromptMismatch(prompt.promptId, code)
+              .catch(setError);
+          }}
+        >
+          {t("devices:mismatch")}
+        </Action>
       </DeviceCard>
     );
   }
@@ -137,6 +149,12 @@ function PairingPrompt({
       break;
     case "cannotLink":
       title = t("devices:cannotLink");
+      break;
+    case "updateNewDevice":
+      title = t("devices:updateNewDevice");
+      break;
+    case "updateThisDevice":
+      title = t("devices:updateThisDevice");
       break;
     case "tooManyDevices":
       title = t("devices:tooManyDevices");
@@ -278,6 +296,16 @@ export function DevicePairing({
           {t("devices:match")}
         </Action>
         <Action variant="ghost" disabled={busy} onPress={cancel}>
+          {t("devices:cancelLink")}
+        </Action>
+        <Action
+          variant="soft"
+          disabled={busy}
+          onPress={() => {
+            setError(undefined);
+            void controller.reportMismatch(code).catch(setError);
+          }}
+        >
           {t("devices:mismatch")}
         </Action>
       </DeviceCard>

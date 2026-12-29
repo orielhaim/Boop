@@ -1,3 +1,4 @@
+import type { ConversationIds } from "./conversation-ids";
 import type { MarmotUpload } from "./native";
 import { marmotErrorCode } from "./errors";
 import {
@@ -35,23 +36,32 @@ const empty: readonly OutgoingMessage[] = [];
 const maxActive = 3;
 const maxActiveMedia = 2;
 
-function failureOf(reason: unknown): OutgoingRecord["failure"] {
+function sendErrorCode(reason: unknown) {
   const nativeCode = marmotErrorCode(reason);
-  const code =
-    nativeCode === "NativeFailure" && reason instanceof Error
-      ? reason.message
-      : nativeCode;
+  return nativeCode === "NativeFailure" && reason instanceof Error
+    ? reason.message
+    : nativeCode;
+}
+
+// MDK may report a terminal predecessor while the authenticated successor
+// is still pending. Membership loss without a ReInit stays terminal.
+const groupFailures = new Set([
+  "UnknownGroup",
+  "NotGroupMember",
+  "GroupNotActive",
+  "GroupDisbanding",
+  "GroupRemoved",
+]);
+function failureOf(code: string): OutgoingRecord["failure"] {
+  if (groupFailures.has(code)) return "unavailable";
   if (code === "UserBlocked") return "blocked";
   if (
     [
-      "UnknownGroup",
-      "NotGroupMember",
-      "GroupNotActive",
       "GroupDisbanded",
       "GroupDeleted",
-      "GroupRemoved",
       "PendingInvitation",
       "MediaNotConfigured",
+      "UploadEndpointFailed",
       "MediaDraftPending",
       "configuration",
       "authorization",
@@ -81,6 +91,8 @@ function failureOf(reason: unknown): OutgoingRecord["failure"] {
 }
 
 export function createOutgoingQueue({
+  ids,
+  groupAccess,
   store,
   access,
   canEnqueue,
@@ -93,6 +105,10 @@ export function createOutgoingQueue({
   now = Date.now,
   random = Math.random,
 }: {
+  ids: Pick<ConversationIds, "stable" | "current">;
+  groupAccess: (
+    group: string,
+  ) => Promise<{ id: string; successorStatus?: string | null }>;
   store: {
     load(): OutgoingRecord[];
     save(row: OutgoingRecord, previousToken?: string): void;
@@ -127,7 +143,14 @@ export function createOutgoingQueue({
   now?: () => number;
   random?: () => number;
 }) {
-  const initial = store.load();
+  const conversationKey = ids.stable;
+  const target = (row: OutgoingRecord) => ({
+    ...row,
+    group: ids.current(row.group),
+  });
+  const initial = store
+    .load()
+    .map((row) => ({ ...row, group: conversationKey(row.group) }));
   let sequence = initial.at(-1)?.sequence ?? 0;
   let retired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -164,11 +187,18 @@ export function createOutgoingQueue({
   const deferred = new Map<string, number>();
 
   function get(group: string) {
-    return presentations.get(group) ?? empty;
+    return presentations.get(conversationKey(group)) ?? empty;
+  }
+
+  function observers(group: string) {
+    return [...listeners]
+      .filter(([key]) => conversationKey(key) === conversationKey(group))
+      .flatMap(([, callbacks]) => [...callbacks]);
   }
 
   function show(group: string, message: OutgoingMessage | null, key: string) {
     if (retired) return;
+    group = conversationKey(group);
     if (!message) imagePreviews.delete(key);
     const rows = get(group);
     const previous = rows.findIndex((row) => row.id === key);
@@ -179,7 +209,7 @@ export function createOutgoingQueue({
     else return;
     if (next.length) presentations.set(group, next);
     else presentations.delete(group);
-    for (const notify of listeners.get(group) ?? []) notify();
+    for (const notify of observers(group)) notify();
   }
 
   function message(
@@ -226,6 +256,8 @@ export function createOutgoingQueue({
   for (const row of initial) show(row.group, message(row), row.id);
 
   function save(row: OutgoingRecord, previousToken?: string) {
+    const group = conversationKey(row.group);
+    if (group !== row.group) row = { ...row, group };
     store.save(row, previousToken);
     jobs.set(row.id, row);
     show(row.group, message(row), row.id);
@@ -240,8 +272,10 @@ export function createOutgoingQueue({
     jobs.delete(row.id);
     deferred.delete(row.id);
     show(
-      row.group,
-      handedOff && listeners.has(row.group) ? message(row, "accepted") : null,
+      conversationKey(row.group),
+      handedOff && observers(row.group).length > 0
+        ? message(row, "accepted")
+        : null,
       row.id,
     );
     if (row.request.kind === "media") cleanFiles(row.id);
@@ -263,6 +297,7 @@ export function createOutgoingQueue({
     const delay = Math.min(ceiling, 1_000 * 2 ** Math.min(row.attempts, 6));
     const next = {
       ...row,
+      group: conversationKey(row.group),
       attempted: preserveAttempt,
       attempts: row.attempts + 1,
       retryAt: now() + Math.round(delay * (0.5 + 0.5 * random())),
@@ -276,6 +311,7 @@ export function createOutgoingQueue({
 
   async function process(original: OutgoingRecord, signal: AbortSignal) {
     let row = original;
+    let destination: string | undefined;
     function fail(failure: NonNullable<OutgoingRecord["failure"]>) {
       save({ ...row, failure, attempted: false, retryAt: 0 });
     }
@@ -312,7 +348,7 @@ export function createOutgoingQueue({
     async function resolveReceipt() {
       let receipt: NativeSendStatus;
       try {
-        receipt = await status(row);
+        receipt = await status(target(row));
       } catch {
         if (!retired && jobs.get(row.id)?.token === row.token)
           postpone(row, true);
@@ -343,7 +379,9 @@ export function createOutgoingQueue({
       save(row);
       const media = row.request.kind === "media";
       if (media) show(row.group, message(row, "uploading"), row.id);
-      const admittedId = await send(row, signal, (progress) => {
+      const dispatch = target(row);
+      destination = dispatch.group;
+      const admittedId = await send(dispatch, signal, (progress) => {
         if (!signal.aborted && !retired)
           show(row.group, { ...message(row, "uploading"), progress }, row.id);
       });
@@ -362,20 +400,22 @@ export function createOutgoingQueue({
         save({ ...row, retryAt: 0 });
         return;
       }
-      const failure = access(row) === "blocked" ? "blocked" : failureOf(reason);
+      const code = sendErrorCode(reason);
+      if (destination && groupFailures.has(code) && access(row) === "ready") {
+        const details = await groupAccess(destination).catch(() => null);
+        if (retired || jobs.get(row.id)?.token !== row.token) return;
+        if (
+          ids.current(row.group) !== destination ||
+          (details &&
+            (details.id !== destination ||
+              details.successorStatus === "awaiting"))
+        ) {
+          postpone(row, false);
+          return;
+        }
+      }
+      const failure = access(row) === "blocked" ? "blocked" : failureOf(code);
       if (failure) fail(failure);
-      else if (
-        row.request.kind === "media" &&
-        row.attempts >= 2 &&
-        [
-          "UploadEndpointFailed",
-          "timeout",
-          "network",
-          "server",
-          "rate-limit",
-        ].includes(marmotErrorCode(reason))
-      )
-        fail("unavailable");
       else postpone(row, false);
     }
   }
@@ -411,8 +451,9 @@ export function createOutgoingQueue({
         heads.set(row.group, row);
     }
     for (const entry of staging.values()) {
-      const row = heads.get(entry.group);
-      if (row && row.sequence > entry.sequence) heads.delete(entry.group);
+      const group = conversationKey(entry.group);
+      const row = heads.get(group);
+      if (row && row.sequence > entry.sequence) heads.delete(group);
     }
     let mediaRunning = [...running.values()].filter(
       ({ media }) => media,
@@ -420,7 +461,7 @@ export function createOutgoingQueue({
     for (const row of [...heads.values(), ...receipts.values()]) {
       if (running.size >= maxActive) break;
       if (
-        running.has(row.group) ||
+        [...running.keys()].some((id) => conversationKey(id) === row.group) ||
         cancelling.has(row.id) ||
         row.failure ||
         access(row) === "wait"
@@ -466,6 +507,28 @@ export function createOutgoingQueue({
 
   return {
     get,
+    reconcileGroups() {
+      if (retired) return;
+      const stable = conversationKey;
+      for (const row of jobs.values()) {
+        const group = stable(row.group);
+        if (group === row.group) continue;
+        // Preserve queue order, token, audience and any in-flight receipt.
+        // A queued request's sealed body and immutable slot IDs do not move.
+        jobs.set(row.id, { ...row, group });
+      }
+      for (const [previous, rows] of presentations) {
+        const group = stable(previous);
+        if (group === previous) continue;
+        presentations.delete(previous);
+        const merged = [...rows, ...get(group)].sort(
+          (a, b) => b.createdAt - a.createdAt,
+        );
+        presentations.set(group, merged);
+        for (const notify of observers(group)) notify();
+      }
+      sync(true);
+    },
     imagePreview(id: string, index: number) {
       return imagePreviews.get(id)?.[index];
     },
@@ -497,6 +560,7 @@ export function createOutgoingQueue({
         groupListeners.delete(notify);
         if (groupListeners.size) return;
         listeners.delete(group);
+        if (observers(group).length) return;
         for (const row of get(group))
           if (row.status === "accepted") show(group, null, row.id);
       };
@@ -509,6 +573,7 @@ export function createOutgoingQueue({
       ),
     sync,
     enqueue(group: string, input: OutgoingInput): Promise<string> {
+      group = conversationKey(group);
       const { peer, sourcePeer, ...request } = input;
       requireAccess(
         peer,
@@ -597,6 +662,7 @@ export function createOutgoingQueue({
       return done;
     },
     retry(group: string, key: string) {
+      group = conversationKey(group);
       const row = jobs.get(key);
       if (
         !row ||
@@ -626,8 +692,9 @@ export function createOutgoingQueue({
       sync();
     },
     async cancel(group: string, key: string) {
+      group = conversationKey(group);
       const preparing = staging.get(key);
-      if (preparing?.group === group) {
+      if (preparing && conversationKey(preparing.group) === group) {
         preparing.control.abort();
         show(group, null, key);
         await preparing.done.catch(() => undefined);
@@ -638,7 +705,7 @@ export function createOutgoingQueue({
       requireAccess();
       cancelling.add(key);
       try {
-        const active = running.get(group);
+        const active = [...running.values()].find((entry) => entry.id === key);
         if (active?.id === key) {
           active.control.abort();
           await active.done;
@@ -646,7 +713,9 @@ export function createOutgoingQueue({
         row = jobs.get(key);
         if (!row || retired) return false;
         requireAccess();
-        const state = row.attempted ? (await status(row)).state : "absent";
+        const state = row.attempted
+          ? (await status(target(row))).state
+          : "absent";
         if (retired) return false;
         if (
           state === "admitted" ||

@@ -1,6 +1,6 @@
 import { verifyEvent } from "nostr-tools/pure";
 import { z } from "zod";
-import { publicKeySchema } from "../identity/keys";
+import { publicKeySchema } from "../identity/public-key";
 
 export const opaqueId = z.string().regex(/^[0-9a-f]{64}$/);
 export const proofKind = 20058;

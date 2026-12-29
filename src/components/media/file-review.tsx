@@ -18,10 +18,12 @@ import { AssessmentDetails } from "@/components/plugins/assessment-details";
 import { useDialog } from "@/components/ui/dialog";
 import { Icon, Ink } from "@/components/ui/kit";
 import { sourceId, type DownloadSource } from "@/core/downloads/types";
-import type {
-  AttachmentPresentation,
-  AttachmentTarget,
+import {
+  verifiedAsset,
+  type AttachmentPresentation,
+  type AttachmentTarget,
 } from "@/core/marmot/attachment-presentation";
+import { requiresFileWarning } from "@/core/marmot/attachment-verification";
 import { openLocalAttachment } from "@/core/media/open-local-attachment";
 import type { FileRegistration, PreviewGate } from "@/core/media/file-registry";
 import type { FileReader } from "@/core/plugins/assessments";
@@ -60,12 +62,37 @@ function useFilePrompt() {
 export function useFileApproval(): PreviewGate {
   const { files } = useLocal();
   const prompt = useFilePrompt();
+  const dialog = useDialog();
+  const { t } = useTranslation("settings");
   return useCallback(
-    (file, signal) =>
-      files.mayPreview(file, signal, (reports) =>
+    async (file, signal) => {
+      const permitted = await files.mayPreview(file, signal, (reports) =>
         prompt(file.name, reports, true),
-      ),
-    [files, prompt],
+      );
+      if (!permitted || signal.aborted) return false;
+      if (!file.verification || !requiresFileWarning(file)) return true;
+      const check = file.verification;
+      const choice = await dialog.show({
+        title: t("fileVerifiedWarningTitle"),
+        message: [
+          t("fileVerifiedWarning", { name: displayUntrusted(file.name) }),
+          t("fileVerifiedTypes", {
+            declared: displayUntrusted(check.declaredMediaType || "—"),
+            verified: check.kind,
+          }),
+          check.openClass === "runs_code" ? t("fileRunsCode") : undefined,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        subject: { icon: "warning" },
+        actions: [
+          { label: t("fileCancelOpen"), tone: "cancel" },
+          { label: t("fileOpenAnyway"), tone: "danger" },
+        ],
+      });
+      return choice === 1 && !signal.aborted && files.allowed();
+    },
+    [dialog, files, prompt, t],
   );
 }
 
@@ -86,11 +113,12 @@ export function useOpenDocument(presentation: AttachmentPresentation) {
         await presentation.useLocalFile(target, async (lease, revoked) => {
           const signal = AbortSignal.any([controller.signal, revoked]);
           if (
-            (await approve(lease, signal)) &&
-            !signal.aborted &&
-            presentation.authorize(target)
+            !(await approve(lease, signal)) ||
+            signal.aborted ||
+            !presentation.authorize(target)
           )
-            await openLocalAttachment(lease, false, signal);
+            return;
+          await openLocalAttachment(lease, false, signal);
         });
       } finally {
         if (pending.current === controller) pending.current = undefined;
@@ -200,7 +228,12 @@ export function useAttachmentFile(
     state.kind !== "checking" &&
     state.kind !== "preparing" &&
     (state.kind !== "cached" || !!read);
-  return useLeasedFile(metadata, visible && !!target && settled, read);
+  const verified = verifiedAsset(state);
+  return useLeasedFile(
+    verified ?? metadata,
+    visible && !!target && settled,
+    read,
+  );
 }
 
 export type Review = ReturnType<typeof useReview>;

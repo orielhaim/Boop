@@ -130,7 +130,7 @@ function fixture(
   let current = true;
   let projection = photo(url);
   const profiles = createProfileDirectory(
-    { read: async () => [projection], refresh: async () => {} },
+    { read: async () => [projection], refresh: async () => [] },
     () => current,
     () => context.blocked,
     () => [],

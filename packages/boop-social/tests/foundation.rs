@@ -36,7 +36,6 @@ struct TestSigner {
     signing: Signing,
     entered: Notify,
     authorizations: AtomicUsize,
-    owns_profile: AtomicBool,
     authoritative_profile: Mutex<Option<Event>>,
     blocked: watch::Sender<boop_social::HostModerationSnapshot>,
     delivered: watch::Sender<Vec<String>>,
@@ -52,7 +51,6 @@ impl TestSigner {
             signing,
             entered: Notify::new(),
             authorizations: AtomicUsize::new(0),
-            owns_profile: AtomicBool::new(false),
             authoritative_profile: Mutex::new(None),
             blocked: watch::channel(boop_social::HostModerationSnapshot {
                 revision: 0,
@@ -114,10 +112,8 @@ impl HostSigner for TestSigner {
             return Err(HostError::IdentityUnavailable);
         }
         let event = self.authoritative_profile.lock().unwrap().as_ref().cloned();
-        Ok(boop_social::HostIdentityState {
-            owned: self.owns_profile.load(Ordering::Acquire),
+        Ok(boop_social::HostIdentityState::Document {
             event_json: event.as_ref().map(Event::as_json),
-            mute_list: None,
         })
     }
 
@@ -125,14 +121,25 @@ impl HostSigner for TestSigner {
         &self,
         request: boop_social::HostIdentityRequest,
     ) -> Result<(), HostError> {
-        if !self.owns_profile.load(Ordering::Acquire) {
+        if !matches!(request.change, IdentityChange::SetProfileField { .. }) {
             return Err(HostError::Unauthorized);
         }
         let expected = match request.base {
             IdentityBase::Current { event_id } => Some(event_id),
             IdentityBase::Initialize => None,
         };
-        let event = UnsignedEvent::from_json(request.unsigned_json.unwrap()).unwrap();
+        assert_eq!(request.version, 2);
+        let event = UnsignedEvent::new(
+            self.keys.public_key(),
+            Timestamp::now(),
+            Kind::Metadata,
+            request
+                .tags
+                .into_iter()
+                .map(|tag| Tag::parse(tag).unwrap())
+                .collect::<Vec<_>>(),
+            request.content,
+        );
         let event = self.keys.sign_event(event).unwrap();
         let mut profile = self.authoritative_profile.lock().unwrap();
         assert_eq!(profile.as_ref().map(|event| event.id.to_hex()), expected);
@@ -223,7 +230,6 @@ async fn uncertain_identity_receipt_reconciles_from_authoritative_host_without_d
 ) {
     let engine = SocialEngine::new(options(&root, 5_000, true)).unwrap();
     let host = TestSigner::new(Signing::Correct);
-    host.owns_profile.store(true, Ordering::Release);
     let session = enable(&engine, &host).await;
     let relay = LocalRelay::builder().build();
     relay.run().await.unwrap();

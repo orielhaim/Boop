@@ -58,7 +58,7 @@ export function AddressScanner({
   }
 
   function scan(data: string) {
-    if (!active) return false;
+    if (!active || busy) return false;
     if (forCall) {
       const failure = call(data);
       if (failure) {
