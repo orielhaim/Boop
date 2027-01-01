@@ -1,0 +1,341 @@
+---
+import { Image } from 'astro:assets';
+import Layout from '@/layouts/Layout.astro';
+import Icon from '@/components/Icon.astro';
+import Sky from '@/components/Sky.astro';
+import { screen } from '@/screens';
+import { androidGuide, repository, support } from '@/site';
+---
+
+<Layout
+  title="Try the Android beta | Boop"
+  description="Boop is in closed testing on Google Play for Android 14 and up. Find your way in, start a private chat and back up your identity and messages."
+>
+  <div class="shell try">
+    <div class="invitation">
+      <div class="intro">
+        <p class="eyebrow">Android 14 and up</p>
+        <h1>Try Boop.</h1>
+        <p class="lead">Boop is in closed testing on Google Play. There’s no public download yet.</p>
+        <h2>Already invited?</h2>
+        <p>
+          Open the opt-in link in your invitation with the Google account that was invited. Join the
+          test, then follow the link to install Boop from Google Play.
+        </p>
+        <h2>No invitation?</h2>
+        <p>
+          You can build the Android app from source or{' '}
+          <a href={repository}>follow the project on GitHub</a>. Boop also targets iOS 18 and up, but
+          there’s no public iOS download yet.
+        </p>
+        <a class="button button-primary" href={androidGuide}>
+          Build from source <Icon name="external" size={19} />
+        </a>
+      </div>
+      <figure>
+        <Sky />
+        {[
+          ['welcome', 'Boop’s Android welcome screen offers Create Account and Sign In.'],
+          [
+            'setup',
+            'Setup asks for a public name and optional bio. The demo keeps Boopy and skips additional public indexers.',
+          ],
+        ].map(([image, alt]) => (
+          <Image
+            class={image}
+            src={screen(image)}
+            alt={alt}
+            width={810}
+            widths={[320, 540, 810]}
+            sizes="(max-width: 760px) 62vw, 300px"
+            format="webp"
+            quality={91}
+            loading="eager"
+            fetchpriority={image === 'setup' ? 'low' : 'auto'}
+          />
+        ))}
+        <figcaption>
+          <fieldset aria-label="Android setup screenshots">
+            <label>
+              <input type="radio" name="screen" value="welcome" checked />
+              <span>Welcome</span>
+            </label>
+            <label>
+              <input type="radio" name="screen" value="setup" />
+              <span>Setup</span>
+            </label>
+          </fieldset>
+        </figcaption>
+      </figure>
+    </div>
+    <div class="guide">
+      <div>
+        <h2>First things first.</h2>
+        <p class="lead">
+          Try it with a friend. The beta has no remote push service, so keep Boop open if you’re
+          expecting a call.
+        </p>
+      </div>
+      <ol>
+        <li>
+          <h3>Choose a name</h3>
+          <p>
+            Tap <strong>Create Account</strong>. Your phone makes the keys. Boop doesn’t ask for an email
+            address or phone number. Your name and bio are public, so choose what you’re comfortable
+            sharing. A nickname works.
+          </p>
+          <p>
+            Already have a Nostr identity? Use <strong>Sign In</strong> with your key or an encrypted
+            identity backup. Review the relays shown during setup. Boop starts with{' '}
+            <a href="/privacy#relays">Boopy, the relay I run</a>.
+          </p>
+        </li>
+        <li>
+          <h3>Swap addresses</h3>
+          <p>
+            Tap your avatar in the dock and choose <strong>Show my QR code</strong>. Your friend can scan
+            it in <strong>Chats → New conversation</strong> or paste your public address. Your private
+            key stays private.
+          </p>
+        </li>
+        <li id="backup">
+          <h3>Make two backups</h3>
+          <p>
+            Tap your avatar, then <strong>Settings → Identity keys</strong>. Use{' '}
+            <strong>Back up identity key</strong> to save the key that controls your address. Keep the
+            encrypted file and its passphrase safe. I can’t recover a lost key or reset the passphrase.
+          </p>
+          <p>
+            Choose <strong>Messaging backup</strong> separately for chat history. Save the 24 recovery
+            words somewhere private. Backups depend on availability and may be incomplete.{' '}
+            <a href="/privacy#backup">Read about recovery</a>.
+          </p>
+        </li>
+        <li>
+          <h3>Decide who gets through</h3>
+          <p>
+            Open <strong>Settings → Privacy &amp; security</strong>. Anyone can call or message you by
+            default. You can limit contact, review first messages, block people and enable App Lock.
+          </p>
+        </li>
+      </ol>
+    </div>
+    <div class="help">
+      <h2>Something went sideways?</h2>
+      <p>
+        <a href={`${repository}/issues/new/choose`}>Open a bug report</a> with your device, build and
+        steps. Use demo data. Send private questions and security concerns to{' '}
+        <a href={`mailto:${support}`}>{support}</a>. Leave out keys, backups and private messages.
+      </p>
+    </div>
+  </div>
+</Layout>
+
+<style>
+  .try {
+    max-width: 69rem;
+    padding-block: clamp(2.4rem, 6vw, 6rem) var(--section);
+  }
+  .invitation,
+  .guide {
+    display: grid;
+    grid-template-columns: 1.12fr 0.96fr;
+    gap: clamp(2.5rem, 8vw, 8rem);
+    align-items: center;
+  }
+  .intro h1 {
+    font-size: clamp(4.1rem, 7vw, 6.6rem);
+    letter-spacing: -0.04em;
+  }
+  .intro h2 {
+    font-size: 1.5rem;
+    line-height: 1.15;
+    margin: 1.8rem 0 0.55rem;
+  }
+  .intro .lead {
+    color: var(--ink);
+    margin-top: 1.25rem;
+  }
+  p:not(.eyebrow, .lead) {
+    color: var(--muted);
+    font-size: 1.075rem;
+    line-height: 1.65;
+  }
+  .button {
+    margin-top: 1.8rem;
+  }
+  figure {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    border-radius: 3rem;
+    padding: 2.35rem 0 1.6rem;
+    gap: 1.5rem;
+    background-color: var(--tint);
+    box-shadow: inset 0 0 0 1px var(--stroke);
+  }
+  figure img {
+    grid-area: 1 / 1;
+    transition: opacity 0.28s var(--ease);
+    width: 65%;
+    max-width: 18.75rem;
+    border-radius: 10% / 5.625%;
+    box-shadow:
+      0 4px 20px #2f26821c,
+      0 29px 60px -12px #14145042;
+  }
+  figure .setup,
+  figure:has(input[value='setup']:checked) .welcome {
+    visibility: hidden;
+    opacity: 0;
+    transition:
+      opacity 0.28s var(--ease),
+      visibility 0s 0.28s;
+  }
+  figure:has(input[value='setup']:checked) .setup {
+    visibility: visible;
+    opacity: 1;
+    transition: opacity 0.28s var(--ease);
+  }
+  fieldset {
+    display: flex;
+    margin: 0;
+    padding: 0.22rem;
+    border: 1px solid var(--rim);
+    border-radius: 3rem;
+    background: var(--panel);
+    background: light-dark(#ffffffa8, #111434ba);
+    backdrop-filter: blur(1rem);
+    box-shadow: var(--glass-shadow);
+  }
+  label {
+    position: relative;
+    cursor: pointer;
+  }
+  input {
+    position: absolute;
+    opacity: 0;
+    margin: 0;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    cursor: inherit;
+  }
+  label span {
+    display: grid;
+    place-items: center;
+    width: 6rem;
+    min-height: 2.6rem;
+    border-radius: 3rem;
+    font-size: 0.94rem;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }
+  input:checked + span {
+    color: var(--paper);
+    background: var(--accent);
+    box-shadow: 0 2px 8px #16144814;
+  }
+  input:focus-visible + span {
+    outline: 3px solid var(--ink);
+    outline-offset: 2px;
+  }
+  @media (forced-colors: active) {
+    input:checked + span {
+      border: 2px solid Highlight;
+    }
+  }
+  @supports not selector(figure:has(input:checked)) {
+    figcaption {
+      display: none;
+    }
+  }
+  .guide {
+    align-items: start;
+    grid-template-columns: 0.7fr 1.3fr;
+    margin: var(--section) 0;
+    border-top: 1px solid var(--stroke);
+    padding-top: clamp(3.1rem, 7vw, 6rem);
+  }
+  .guide h2 {
+    font-size: clamp(2.7rem, 4.7vw, 4.4rem);
+    margin-bottom: 1.45rem;
+  }
+  .guide .lead {
+    font-size: 1.125rem;
+    line-height: 1.6;
+  }
+  ol {
+    padding: 0;
+    list-style: none;
+    counter-reset: step;
+  }
+  li {
+    position: relative;
+    padding-left: 4rem;
+    counter-increment: step;
+  }
+  li::before {
+    position: absolute;
+    content: counter(step);
+    left: 0;
+    top: -0.25rem;
+    font: 700 1.35rem/1 var(--display);
+    display: grid;
+    place-items: center;
+    width: 2.65rem;
+    height: 2.65rem;
+    border-radius: 50%;
+    color: var(--accent);
+    background: var(--tint);
+  }
+  li + li {
+    margin-top: 2.8rem;
+  }
+  li p {
+    margin-top: 0.85rem;
+  }
+  strong {
+    color: var(--ink);
+    font-weight: 670;
+  }
+  .help {
+    padding: clamp(1.65rem, 5vw, 3.7rem);
+    border-radius: 2rem;
+    background: var(--tint);
+  }
+  .help h2 {
+    font-size: clamp(2rem, 3.7vw, 3.25rem);
+    margin-bottom: 1rem;
+  }
+  .help p {
+    max-width: 44rem;
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 49rem) {
+    .invitation,
+    .guide {
+      grid-template-columns: 1fr;
+      gap: 2.5rem;
+    }
+    figure {
+      padding: 2.25rem 0 1.25rem;
+      border-radius: 2rem;
+    }
+    li {
+      padding-left: 0;
+    }
+    li::before {
+      position: static;
+      margin-bottom: 0.9rem;
+    }
+    .guide h2 {
+      margin-bottom: 0.9rem;
+    }
+    .guide .lead {
+      font-size: 1.05rem;
+    }
+  }
+</style>

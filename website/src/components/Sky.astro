@@ -1,0 +1,26 @@
+---
+import sky from '@/assets/sky.webp';
+import night from '@/assets/night.webp';
+---
+
+<div class="sky" aria-hidden="true" style={`--day: url(${sky.src}); --night: url(${night.src})`}></div>
+
+<style>
+  .sky {
+    position: absolute;
+    inset: 0;
+    z-index: -2;
+    background-size: cover;
+    background-position: 57% bottom;
+    background-image: var(--day);
+    pointer-events: none;
+  }
+  :global(html[data-theme='dark']) .sky {
+    background-image: var(--night);
+  }
+  @media (prefers-color-scheme: dark) {
+    :global(html:not([data-theme])) .sky {
+      background-image: var(--night);
+    }
+  }
+</style>

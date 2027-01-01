@@ -1,0 +1,245 @@
+---
+import Icon from './Icon.astro';
+import { relay, projectFile } from '@/site';
+---
+
+<section class="privacy shell" id="privacy" aria-labelledby="privacy-title">
+  <div class="privacy-header">
+    <p class="eyebrow">
+      <Icon name="shield" size={19} /> Privacy
+    </p>
+    <h2 id="privacy-title">
+      Who can
+      <br />
+      see what?
+    </h2>
+    <a class="text-link" href="/privacy">
+      Full privacy policy <Icon name="arrow" />
+    </a>
+
+    <a class="code-link" href={projectFile('modules/boop-marmot/MDK.md')}>
+      <Icon name="code" size={23} />
+      <span>Read the encryption notes</span>
+      <Icon name="external" size={17} />
+    </a>
+  </div>
+  <div class="answers">
+    <div class="answer">
+      <Icon name="lock" size={25} />
+      <div>
+        <h3>People in the chat</h3>
+        <p>
+          Messages and attachments are encrypted end to end for the conversation’s members. They can
+          still save or share what you send.
+        </p>
+      </div>
+    </div>
+    <div class="answer">
+      <Icon name="eye" size={25} />
+      <div>
+        <h3>Boopy, the default relay</h3>
+        <p>
+          I run Boopy. It can see your IP address and connection times, and store encrypted messages. You
+          can change relays in Settings.
+        </p>
+        <code>{relay}</code>
+      </div>
+    </div>
+    <div class="answer">
+      <Icon name="phone" size={24} />
+      <div>
+        <h3>People on the call</h3>
+        <p>
+          Audio and video travel directly between participants. They can learn your IP address. A network
+          that blocks direct connections can stop a call.
+        </p>
+      </div>
+    </div>
+    <div class="answer">
+      <Icon name="key" size={25} />
+      <div>
+        <h3>Everyone, if you publish it</h3>
+        <p>
+          Your address and published profile are public. A nickname is fine. Social is off by default.
+          Public posts can be copied.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+  .privacy {
+    --accent: #c5cbff;
+    isolation: isolate;
+    overflow: hidden;
+    position: relative;
+    display: grid;
+    grid-template-columns: 0.86fr 1.14fr;
+    align-items: start;
+    gap: clamp(2.5rem, 6vw, 6rem);
+    padding: clamp(2rem, 5.5vw, 5.75rem);
+    border-radius: clamp(1.9rem, 4vw, 3.8rem);
+    color: #fff;
+    background:
+      radial-gradient(ellipse at -5% 106%, #5031a4b3, transparent 58%),
+      linear-gradient(125deg, #17194a, #101232 66%);
+    box-shadow:
+      inset 0 1px 1px #ffffff28,
+      inset 0 -1px 1px #34328c55;
+  }
+  .privacy::before {
+    content: '';
+    position: absolute;
+    pointer-events: none;
+    inset: 0;
+    z-index: -1;
+    background: url('../assets/night.webp') left bottom / auto 115% no-repeat;
+    mask-image: linear-gradient(65deg, #000b, transparent 53%);
+  }
+  .privacy-header {
+    padding-top: 0.3rem;
+  }
+  .eyebrow {
+    color: #c1c6ff;
+  }
+  h2 {
+    margin-bottom: 1.6rem;
+    font-size: clamp(3rem, 5.4vw, 4.9rem);
+  }
+  .text-link {
+    color: white;
+    padding-bottom: 0.18rem;
+    border-bottom: 1px solid #ffffff70;
+    font-size: 1.07rem;
+  }
+  .text-link:hover {
+    text-decoration: none;
+    border-color: white;
+  }
+  .answer {
+    display: flex;
+    gap: 1.2rem;
+  }
+  .answer + .answer {
+    border-top: 1px solid #e8e9ff22;
+    padding-top: 1.65rem;
+    margin-top: 1.65rem;
+  }
+  .answer svg {
+    color: #b6bbff;
+    margin-top: 0.12rem;
+  }
+  .answer h3 {
+    margin-bottom: 0.45rem;
+    letter-spacing: -0.02em;
+    font-size: 1.38rem;
+    font-weight: 650;
+  }
+  .answer p {
+    color: #d2d6ed;
+    font-size: 1.025rem;
+    line-height: 1.58;
+  }
+  .answer code {
+    font-size: 0.86rem;
+    color: #acdcff;
+    display: block;
+    overflow-wrap: anywhere;
+    margin-top: 0.7rem;
+  }
+  .code-link {
+    display: flex;
+    align-items: center;
+    gap: 0.9rem;
+    max-width: 23rem;
+    color: white;
+    margin-top: clamp(3rem, 6.5vw, 6.2rem);
+    font-weight: 600;
+    line-height: 1.32;
+    text-decoration: none;
+    padding: 1.2rem 1.3rem;
+    border-radius: 1.3rem;
+    background-color: #d7e4ff15;
+    backdrop-filter: blur(22px);
+    border: 1px solid #ffffff32;
+    box-shadow: inset 0 1px #ffffff14;
+    transition: background-color 0.2s;
+  }
+  .code-link:hover {
+    background-color: #d7e4ff30;
+  }
+  .code-link svg {
+    color: #b8d6ff;
+  }
+  .code-link span {
+    flex: 1;
+  }
+  @media (max-width: 57rem) {
+    .privacy {
+      grid-template-columns: 1fr;
+      gap: 2.75rem;
+    }
+    .privacy-header {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      column-gap: 1.5rem;
+      align-items: center;
+    }
+    .privacy-header > :not(.code-link) {
+      grid-column: 1;
+      justify-self: start;
+    }
+    .code-link {
+      grid-row: 1/4;
+      grid-column: 2;
+      margin: 0;
+    }
+  }
+  @media (max-width: 40rem) {
+    .privacy {
+      padding: 2.4rem 1.6rem;
+      gap: 2.35rem;
+      width: calc(100% - 1.5rem);
+    }
+    .privacy-header {
+      display: block;
+    }
+    .code-link {
+      margin-top: 1.6rem;
+      font-size: 0.95rem;
+    }
+    h2 {
+      margin-bottom: 1.25rem;
+      font-size: clamp(2.5rem, 11vw, 3.8rem);
+    }
+    .answer {
+      display: grid;
+      grid-template-columns: 1fr;
+      position: relative;
+    }
+    .answer svg {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 1.2rem;
+      height: 1.2rem;
+    }
+    .answer + .answer svg {
+      top: 1.65rem;
+    }
+    .answer h3 {
+      font-size: 1.18rem;
+      padding-left: 1.85rem;
+    }
+    .answer p {
+      font-size: 0.965rem;
+    }
+    .answer code {
+      font-size: 0.74rem;
+    }
+    .code-link {
+      padding: 0.9rem 1rem;
+    }
+  }
+</style>

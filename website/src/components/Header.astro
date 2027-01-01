@@ -1,0 +1,109 @@
+---
+import Brand from './Brand.astro';
+import Icon from './Icon.astro';
+import { repository } from '@/site';
+
+interface Props {
+  currentPath: string;
+}
+const { currentPath } = Astro.props;
+
+const links = [
+  ['/#inside', 'Inside Boop'],
+  ['/privacy', 'Privacy'],
+  ['/#faq', 'FAQ'],
+  ['/beta', 'Try Boop'],
+];
+---
+
+<header class="mast">
+  <div class="shell mast-inner">
+    <Brand />
+    <nav id="menu" aria-label="Main navigation">
+      {links.map(([url, label]) => (
+        <a href={url} aria-current={currentPath === url ? 'page' : undefined}>
+          {label}
+        </a>
+      ))}
+    </nav>
+    <div class="mast-tools">
+      <button
+        type="button"
+        class="theme-tool round-tool"
+        aria-label="Dark mode"
+        aria-pressed="false"
+        hidden
+      >
+        <Icon name="sun" class="day" />
+        <Icon name="moon" class="night" />
+      </button>
+      <a href={repository} class="github button button-glass" aria-label="Star on GitHub">
+        <Icon name="github" size={21} />
+        <span>
+          <span class="wide">Star on </span>GitHub
+        </span>
+        <Icon name="external" size={16} class="wide" />
+      </a>
+      <button
+        type="button"
+        class="menu-tool round-tool"
+        aria-label="Menu"
+        aria-expanded="false"
+        aria-controls="menu"
+        hidden
+      >
+        <Icon name="menu" class="menu-open" />
+        <Icon name="close" class="menu-close" />
+      </button>
+    </div>
+  </div>
+</header>
+
+<script>
+  const root = document.documentElement;
+  const theme = document.querySelector<HTMLButtonElement>('.theme-tool')!;
+  const menu = document.querySelector<HTMLButtonElement>('.menu-tool')!;
+  const media = window.matchMedia('(prefers-color-scheme: dark)');
+
+  function showTheme(dark: boolean) {
+    root.dataset.theme = dark ? 'dark' : 'light';
+    theme.setAttribute('aria-pressed', String(dark));
+    theme.title = dark ? 'Use light mode' : 'Use dark mode';
+  }
+  showTheme(root.dataset.theme ? root.dataset.theme === 'dark' : media.matches);
+  theme.hidden = false;
+  let chosen = root.hasAttribute('data-chosen');
+  media.addEventListener('change', () => {
+    if (!chosen) showTheme(media.matches);
+  });
+  theme.addEventListener('click', () => {
+    chosen = true;
+    showTheme(root.dataset.theme !== 'dark');
+    try {
+      localStorage.setItem('boop-theme', root.dataset.theme!);
+    } catch {}
+  });
+
+  const header = document.querySelector<HTMLElement>('.mast')!;
+  function setMenu(open: boolean) {
+    header.toggleAttribute('data-open', open);
+    menu.setAttribute('aria-expanded', String(open));
+    if (open) header.querySelector<HTMLAnchorElement>('#menu a')?.focus({ preventScroll: true });
+  }
+  window.matchMedia('(max-width: 48rem)').addEventListener('change', () => setMenu(false));
+  menu.hidden = false;
+  menu.addEventListener('click', () => setMenu(!header.hasAttribute('data-open')));
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && header.hasAttribute('data-open')) {
+      setMenu(false);
+      menu.focus();
+    }
+  });
+  document.addEventListener('click', (event) => {
+    if (event.target instanceof Element && (!header.contains(event.target) || event.target.closest('a')))
+      setMenu(false);
+  });
+  header.addEventListener('focusout', (event) => {
+    if (event.relatedTarget instanceof Node && !header.contains(event.relatedTarget)) setMenu(false);
+  });
+</script>

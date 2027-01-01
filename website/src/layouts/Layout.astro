@@ -1,17 +1,21 @@
 ---
 import '@/styles/global.css';
+import Header from '@/components/Header.astro';
+import Brand from '@/components/Brand.astro';
+import Icon from '@/components/Icon.astro';
+import { projectFile, repository, support } from '@/site';
+import displayFont from '@fontsource-variable/bricolage-grotesque/files/bricolage-grotesque-latin-wght-normal.woff2?url';
+import bodyFont from '@fontsource-variable/dm-sans/files/dm-sans-latin-wght-normal.woff2?url';
 
 interface Props {
   title: string;
   description: string;
   noindex?: boolean;
+  home?: boolean;
 }
-
-const { title, description, noindex } = Astro.props;
-const pathname = Astro.url.pathname.replace(/(?:\/index)?\.html$/, '') || '/';
-const canonical = new URL(pathname, Astro.site);
-const icon = new URL('/boop.png', Astro.site);
-const github = 'https://github.com/orielhaim/Boop';
+const { title, description, noindex, home } = Astro.props;
+const canonical = new URL(Astro.url.pathname.replace(/(?:\/index)?\.html$/, '') || '/', Astro.site);
+const socialImage = new URL('/share.png', Astro.site);
 ---
 
 <!doctype html>
@@ -20,32 +24,77 @@ const github = 'https://github.com/orielhaim/Boop';
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
     <title>{title}</title>
     <meta name="description" content={description} />
     {noindex ? <meta name="robots" content="noindex" /> : <link rel="canonical" href={canonical} />}
     <link rel="icon" type="image/png" href="/boop.png" />
+    <link rel="apple-touch-icon" href="/boop.png" />
+    <link rel="preload" href={displayFont} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={bodyFont} as="font" type="font/woff2" crossorigin />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Boop" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonical} />
-    <meta property="og:image" content={icon} />
-    <meta property="og:image:alt" content="Boop app icon" />
+    <meta property="og:image" content={socialImage} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Boop. Mind your own business. Private chats and calls without a phone number."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script is:inline>
+      const html = document.documentElement;
+      html.classList.add('js');
+      try {
+        const selected = localStorage.getItem('boop-theme');
+        if (selected === 'light' || selected === 'dark') {
+          html.dataset.theme = selected;
+          html.dataset.chosen = '';
+        }
+      } catch {}
+    </script>
   </head>
-  <body>
-    <a class="skip" href="#main">Skip to content</a>
-    <header class="shell bar">
-      <a class="brand" href="/"><img src="/boop.png" alt="" width="36" height="36" />Boop</a>
-      <nav aria-label="Main navigation">
-        <a href="/privacy" aria-current={pathname === '/privacy' ? 'page' : undefined}>Privacy Policy</a>
-        <a href={github}>GitHub</a>
-      </nav>
-    </header>
-    <main id="main" class="shell" tabindex="-1"><slot /></main>
-    <footer class="shell bar footer">
-      <span>Boop</span>
-      <a href="/social-policy">Social community rules</a>
-      <a href="/privacy">Privacy Policy</a>
+  <body class:list={[{ home }]}>
+    <a class="skip" href="#main">
+      Skip to content
+    </a>
+    <Header currentPath={canonical.pathname} />
+    <main id="main" tabindex="-1">
+      <slot />
+    </main>
+    <footer>
+      <div class="shell">
+        <div class="footer-top">
+          <div class="footer-intro">
+            <Brand />
+            <p>Mind your own business.</p>
+          </div>
+          <nav aria-label="Boop">
+            <a href="/beta">Try Boop</a>
+            <a href="/#inside">Inside Boop</a>
+            <a href="/#faq">Questions</a>
+          </nav>
+          <nav aria-label="Policies">
+            <a href="/privacy">Privacy policy</a>
+            <a href="/social-policy">Social rules</a>
+            <a href={projectFile('SECURITY.md')}>Report a security issue</a>
+          </nav>
+          <nav aria-label="Open source">
+            <a href={repository}>
+              GitHub <Icon name="external" size={14} />
+            </a>
+            <a href={projectFile('CONTRIBUTING.md')}>Contribute</a>
+            <a href={projectFile('LICENSE')}>GPL-3.0</a>
+          </nav>
+        </div>
+        <div class="footer-end">
+          <span>I’m Oriel Haim. I built Boop.</span>
+          <a href={`mailto:${support}`}>{support}</a>
+        </div>
+      </div>
     </footer>
   </body>
 </html>

@@ -1,0 +1,403 @@
+---
+import { Image, getImage } from 'astro:assets';
+import Icon from './Icon.astro';
+import { screen } from '@/screens';
+
+const slides = [
+  {
+    image: 'group-poll',
+    title: 'Group chats',
+    copy: 'Settle Sunday plans with a poll. Everyone in the chat can see how you voted.',
+    alt: 'The Sunday Club votes for coffee by the lake. Nia offers to bring pastries.',
+  },
+  {
+    image: 'open-later',
+    title: 'Open Later',
+    copy: 'Hold Send to lock a text until a time you choose. Even the impatient have to wait.',
+    alt: 'A birthday clue for Nia stays locked until midnight. She guesses it’s a puppy.',
+  },
+  {
+    image: 'voice-note',
+    title: 'Voice notes',
+    copy: 'Tap to download. On supported devices, you can transcribe a saved voice note right on your phone.',
+    alt: 'Eli shares a voice message with a download control and a waveform.',
+  },
+  {
+    image: 'group-call',
+    title: 'Group calls',
+    copy: 'Bring up to six people together, including you. Each connection is direct.',
+    alt: 'Four people on a group call with Nia speaking and Leo muted.',
+  },
+  {
+    image: 'video-request',
+    title: 'Camera, by invitation',
+    copy: 'Someone wants to share video? Choose once, remember your choice for a saved contact, or say no.',
+    alt: 'Nia asks to share video. Boop offers Allow this time, Always allow and Deny.',
+  },
+  {
+    image: 'privacy',
+    title: 'Who gets through',
+    copy: 'Anyone can call or message you at first. Limit calls to contacts or review first messages before they land in Chats.',
+    alt: 'Privacy settings with calls limited to contacts, message requests turned on and link previews set to On Demand.',
+  },
+  {
+    image: 'chats',
+    title: 'Your inbox',
+    copy: 'Pin a favorite, mute a noisy group or find that one message you were sure you’d remember.',
+    alt: 'Chats with Maya pinned above the Sunday Club, a voice note and a muted dog park group.',
+  },
+  {
+    image: 'chat-he',
+    title: 'English and Hebrew',
+    copy: 'Boop reads both ways. The cat is equally unhelpful in each.',
+    alt: 'A right-to-left Hebrew conversation about a cat who packed himself for the trip.',
+  },
+];
+
+const photos = await Promise.all(
+  slides.map(async (slide) => ({
+    ...slide,
+    large: (await getImage({ src: screen(slide.image), width: 1080, format: 'webp', quality: 91 })).src,
+  })),
+);
+---
+
+<section id="inside" class="gallery" aria-labelledby="inside-title">
+  <div class="shell gallery-heading">
+    <div>
+      <p class="eyebrow">Inside Boop</p>
+      <h2 id="inside-title">Highly classified.</h2>
+      <p class="lead">Sunday plans. A birthday surprise. Whatever Dad was singing on the train.</p>
+    </div>
+    <div class="gallery-controls" hidden>
+      <button class="round-tool" type="button" data-move="-1" aria-label="Previous screenshot">
+        <Icon name="left" />
+      </button>
+      <button class="round-tool" type="button" data-move="1" aria-label="Next screenshot">
+        <Icon name="arrow" />
+      </button>
+    </div>
+  </div>
+  <div class="reel" tabindex="0" aria-label="Android screenshots" role="region">
+    {photos.map(({ image, title, copy, alt, large }, index) => (
+      <figure>
+        <a
+          href={large}
+          aria-label={`Enlarge screenshot of ${title.toLowerCase()}`}
+          class="preview"
+          aria-haspopup="dialog"
+        >
+          <Image
+            src={screen(image)}
+            alt={alt}
+            width={720}
+            widths={[320, 540, 720]}
+            sizes="(max-width: 680px) 80vw, 330px"
+            format="webp"
+            quality={87}
+            loading={index === 0 ? 'eager' : 'lazy'}
+            fetchpriority="low"
+          />
+          <span class="zoom">
+            <Icon name="expand" size={17} />
+          </span>
+        </a>
+        <figcaption>
+          <h3>{title}</h3>
+          <p>{copy}</p>
+        </figcaption>
+      </figure>
+    ))}
+  </div>
+  <p class="shell note">Captured on Android with demo conversations and simulated calls.</p>
+</section>
+
+<dialog id="screenshot-viewer" aria-label="Screenshot viewer">
+  <div class="viewer">
+    <button class="round-tool dismiss" type="button" aria-label="Close screenshot" autofocus>
+      <Icon name="close" />
+    </button>
+    <img alt="" width="1080" height="1920" />
+    <div class="gallery-controls">
+      <button class="round-tool" type="button" data-move="-1" aria-label="Previous screenshot">
+        <Icon name="left" />
+      </button>
+      <p role="status"></p>
+      <button class="round-tool" type="button" data-move="1" aria-label="Next screenshot">
+        <Icon name="arrow" />
+      </button>
+    </div>
+  </div>
+</dialog>
+
+<script>
+  const reel = document.querySelector<HTMLElement>('.reel')!;
+  const cards = Array.from(reel.querySelectorAll('figure'));
+  const controls = document.querySelector<HTMLElement>('.gallery-heading .gallery-controls')!;
+  const [back, next] = controls.querySelectorAll('button');
+  const viewer = document.querySelector<HTMLDialogElement>('#screenshot-viewer')!;
+  const full = viewer.querySelector('img')!;
+  let selected = 0;
+
+  function update() {
+    back.disabled = reel.scrollLeft < 2;
+    next.disabled = reel.scrollLeft + reel.clientWidth >= reel.scrollWidth - 2;
+  }
+  function move(direction: number) {
+    const step = cards[1].offsetLeft - cards[0].offsetLeft;
+    reel.scrollBy({ left: step * direction });
+  }
+  controls.hidden = false;
+  back.addEventListener('click', () => move(-1));
+  next.addEventListener('click', () => move(1));
+  reel.addEventListener('scroll', update, { passive: true });
+  new ResizeObserver(update).observe(reel);
+  update();
+
+  function show(index: number) {
+    selected = (index + cards.length) % cards.length;
+    const card = cards[selected];
+    const preview = card.querySelector('img')!;
+    const large = new Image();
+    full.alt = preview.alt;
+    full.src = preview.currentSrc || preview.src;
+    large.src = card.querySelector('a')!.href;
+    // Keep the visible thumbnail in place while the larger capture decodes.
+    void large
+      .decode()
+      .then(() => {
+        if (cards[selected] === card && viewer.open) full.src = large.src;
+      })
+      .catch(() => {});
+    viewer.querySelector('p')!.textContent = card.querySelector('h3')!.textContent;
+    if (!viewer.open) viewer.showModal();
+  }
+  cards.forEach((card, index) => {
+    card.querySelector('a')!.addEventListener('click', (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      show(index);
+    });
+  });
+  viewer.querySelectorAll<HTMLButtonElement>('[data-move]').forEach((btn) => {
+    btn.addEventListener('click', () => show(selected + Number(btn.dataset.move)));
+  });
+  viewer.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      show(selected + (event.key === 'ArrowLeft' ? -1 : 1));
+    }
+  });
+  viewer.addEventListener('click', (event) => {
+    if (event.target === viewer) viewer.close();
+  });
+  viewer.querySelector('.dismiss')!.addEventListener('click', () => viewer.close());
+</script>
+
+<style>
+  .gallery {
+    padding-block: clamp(4.3rem, 7.5vw, 7.8rem) var(--section);
+  }
+  .gallery-heading {
+    display: flex;
+    align-items: end;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+  .lead {
+    margin-top: 1.1rem;
+    max-width: 49rem;
+  }
+  .gallery-controls {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+  }
+  .round-tool {
+    flex: none;
+    background: var(--tint);
+    color: var(--accent);
+    width: 3rem;
+    height: 3rem;
+    transition: transform 0.2s;
+  }
+  .round-tool:not(:disabled):hover {
+    background: var(--accent);
+    color: var(--paper);
+  }
+  .round-tool:disabled {
+    opacity: 0.43;
+  }
+  .reel {
+    --inset: max(var(--gutter), (100% - var(--max)) / 2);
+    display: flex;
+    gap: clamp(1.2rem, 2.35vw, 2.25rem);
+    overflow-x: auto;
+    padding: clamp(2.25rem, 4vw, 3.7rem) var(--inset) 1rem;
+    scroll-snap-type: x mandatory;
+    scroll-padding-inline: var(--inset);
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+  }
+  .reel::-webkit-scrollbar {
+    display: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .reel {
+      scroll-behavior: smooth;
+    }
+  }
+  .reel:focus-visible {
+    outline-offset: -5px;
+  }
+  figure {
+    flex: none;
+    width: clamp(16rem, 23.3vw, 20.8rem);
+    scroll-snap-align: start;
+  }
+  .preview {
+    display: block;
+    border-radius: 9% / 5.06%;
+    position: relative;
+    cursor: zoom-in;
+    transition:
+      transform 0.4s var(--ease),
+      box-shadow 0.4s;
+    box-shadow:
+      0 12px 35px -10px #15154124,
+      0 3px 8px #2421680a,
+      0 0 0 1px var(--stroke);
+    background: var(--tint);
+  }
+  .preview img {
+    width: 100%;
+    border-radius: inherit;
+    aspect-ratio: 9/16;
+  }
+  .zoom {
+    position: absolute;
+    inset: 0.8rem 0.8rem auto auto;
+    padding: 0.65rem;
+    background-color: var(--panel);
+    color: var(--ink);
+    border-radius: 50%;
+    box-shadow: var(--glass-shadow);
+    opacity: 0;
+    transition: opacity 0.2s;
+  }
+  .preview:hover,
+  .preview:focus-visible {
+    transform: translateY(-0.4rem);
+    box-shadow:
+      0 25px 48px -15px #14144735,
+      0 3px 8px #29286612,
+      0 0 0 1px var(--stroke);
+  }
+  .preview:is(:hover, :focus-visible) .zoom {
+    opacity: 1;
+  }
+  figcaption {
+    margin-top: 1.6rem;
+    padding-inline: 0.25rem;
+  }
+  h3 {
+    font-size: clamp(1.42rem, 2vw, 1.77rem);
+  }
+  figcaption p {
+    color: var(--muted);
+    margin-top: 0.6rem;
+    font-size: 1rem;
+    line-height: 1.55;
+  }
+  .note {
+    font-size: 0.83rem;
+    color: var(--muted);
+    margin-top: 1.3rem;
+  }
+  :global(html:has(dialog[open])) {
+    overflow: hidden;
+  }
+  dialog {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: white;
+    overflow: visible;
+    max-width: 100%;
+    max-height: 100%;
+    margin: auto;
+  }
+  dialog::backdrop {
+    background: #090d24dc;
+    backdrop-filter: blur(15px);
+  }
+  .viewer {
+    display: grid;
+    justify-items: center;
+    gap: 0.8rem;
+    position: relative;
+  }
+  .viewer img {
+    background-color: #202445;
+    height: auto;
+    width: min(90vw, (100dvh - 9rem) * 9/16, 34rem);
+    border-radius: 8.8% / 4.95%;
+  }
+  .viewer .gallery-controls {
+    width: 100%;
+    justify-content: space-between;
+    font-weight: 640;
+    text-align: center;
+  }
+  .viewer .round-tool {
+    background: #ffffff26;
+    color: white;
+  }
+  .viewer .round-tool:focus-visible {
+    outline-color: white;
+  }
+  .dismiss {
+    position: absolute;
+    top: 0;
+    left: calc(100% + 1.25rem);
+  }
+  @media (max-width: 42rem) {
+    .gallery-heading {
+      display: block;
+      position: relative;
+    }
+    .gallery-controls {
+      gap: 0.5rem;
+    }
+    .gallery-heading .gallery-controls {
+      position: absolute;
+      top: -0.8rem;
+      right: 0;
+    }
+    .gallery-heading .round-tool {
+      width: 2.7rem;
+      height: 2.7rem;
+    }
+    .eyebrow {
+      margin-bottom: 1.9rem;
+    }
+    figure {
+      width: min(80vw, 19rem);
+    }
+    .note {
+      margin-top: 0.45rem;
+    }
+    .dismiss {
+      position: fixed;
+      top: 0.65rem;
+      right: 0.75rem;
+      left: auto;
+    }
+    .viewer {
+      padding-top: 2.6rem;
+    }
+    .viewer img {
+      width: min(88vw, (100dvh - 9.5rem) * 9/16);
+    }
+  }
+</style>

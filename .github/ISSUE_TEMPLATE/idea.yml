@@ -1,0 +1,17 @@
+name: Feature idea
+description: Tell me what you’d like to do in Boop.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Use a fictional example. This is a public issue.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: How would you like it to work?
+      description: If it involves sharing information, tell me who should be able to see it.
+    validations:
+      required: true

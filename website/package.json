@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "astro build",
+    "build": "astro build && bun scripts/check-site.ts",
     "dev": "astro dev",
     "preview": "astro preview",
     "start": "astro dev",
@@ -14,22 +14,21 @@
   },
   "dependencies": {
     "@astrojs/react": "^7.1.11",
+    "@fontsource-variable/bricolage-grotesque": "^6.0.3",
+    "@fontsource-variable/dm-sans": "^6.0.2",
     "@fumadocs/astro": "0.5.0",
     "astro": "^7.5.3",
     "fumadocs-core": "17.0.6",
-    "fumadocs-ui": "npm:@fumadocs/base-ui@17.0.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "sharp": "^0.35.6",
-    "takumi-js": "^2.23.2"
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.5",
+    "@types/bun": "^1.5.0",
     "@types/mdx": "^2.0.14",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "cf": "^1.4.0",
-    "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2"
   }
 }

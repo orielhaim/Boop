@@ -1,10 +1,52 @@
 ---
 import Layout from '@/layouts/Layout.astro';
+import Sky from '@/components/Sky.astro';
+import Icon from '@/components/Icon.astro';
+import { Image } from 'astro:assets';
+import orbit from '@/assets/orbit.webp';
 ---
 
-<Layout title="Page not found | Boop" description="This page could not be found." noindex>
-  <section class="hero">
-    <h1>Page not found</h1>
-    <a class="button" href="/">Back to Boop</a>
+<Layout
+  title="Page not found | Boop"
+  description="This page could not be found. Find Boop, the beta or the privacy policy."
+  noindex
+  home
+>
+  <section>
+    <Sky />
+    <div class="shell">
+      <Image src={orbit} width={330} alt="" loading="eager" />
+      <p class="eyebrow">404 · Page not found</p>
+      <h1>Nothing to see here.</h1>
+      <p class="lead">Usually a good thing for privacy. Less so for a link.</p>
+      <a class="button button-primary" href="/">
+        <Icon name="left" /> Back to Boop
+      </a>
+    </div>
   </section>
 </Layout>
+
+<style>
+  section {
+    text-align: center;
+    isolation: isolate;
+    position: relative;
+    padding: calc(var(--nav-h) + 2rem) 0 var(--section);
+  }
+  img {
+    width: clamp(9rem, 20vw, 13rem);
+    transform: rotate(18deg);
+    margin: auto auto 1.2rem;
+    filter: drop-shadow(0 15px 18px #10015a38);
+  }
+  .eyebrow {
+    justify-content: center;
+  }
+  .lead {
+    margin-block: 1.1rem 2rem;
+    color: var(--ink);
+  }
+  h1 {
+    letter-spacing: -0.04em;
+  }
+</style>

@@ -1,0 +1,155 @@
+---
+import Icon from './Icon.astro';
+import { repository, projectFile } from '@/site';
+---
+
+<section id="faq" class="questions shell" aria-labelledby="questions-title">
+  <div>
+    <p class="eyebrow">FAQ</p>
+    <h2 id="questions-title">Fair questions.</h2>
+  </div>
+  <div class="list">
+    <details>
+      <summary>
+        Why does the app say “Create Account”?
+        <Icon name="plus" />
+      </summary>
+      <p>
+        That button makes a pair of keys on your device. One gives you an address you can share. The
+        other is private. Pick a public name, finish setup and you’re in. There’s no phone number to
+        verify and no account to register with Boop.
+      </p>
+    </details>
+    <details>
+      <summary>
+        How do I find a friend?
+        <Icon name="plus" />
+      </summary>
+      <p>
+        Tap your avatar in the dock and choose <strong>Show my QR code</strong>. Your friend can scan it
+        from <strong>Chats → New conversation</strong>. If you’re apart, send them your public address
+        instead. Your phone’s address book can sit this one out.
+      </p>
+    </details>
+    <details>
+      <summary>
+        Do I need to know what Nostr is?
+        <Icon name="plus" />
+      </summary>
+      <p>
+        No. It’s the network Boop uses for identities and delivery. A relay is a server that passes
+        messages along. I run Boopy, the default relay. If you already use Nostr, you can bring your
+        existing key.
+      </p>
+      <p>
+        For the curious, <a href={projectFile('modules/boop-marmot/MDK.md')}>MarmotKit</a> manages
+        devices and uses Messaging Layer Security (MLS) for chats. Calls use encrypted signaling and
+        direct <a href={`${repository}/tree/main/src/core/calling`}>WebRTC connections</a>.
+      </p>
+    </details>
+    <details>
+      <summary>
+        Can I get my chats back on a new phone?
+        <Icon name="plus" />
+      </summary>
+      <p>
+        Your identity backup restores your address. History depends on linked devices or a separate
+        messaging backup and what’s still available. Set both up while you have your phone. I can’t reset
+        a lost key or passphrase.
+      </p>
+      <a class="text-link" href="/beta#backup">
+        How to back up <Icon name="arrow" size={17} />
+      </a>
+    </details>
+    <details>
+      <summary>
+        Will Boop ring if the app is closed?
+        <Icon name="plus" />
+      </summary>
+      <p>
+        Don’t count on it. The beta has no remote push service. Keep Boop open when you’re expecting a
+        call. Your phone can still show local notifications for things like an active call or a transfer.
+      </p>
+    </details>
+    <details>
+      <summary>
+        Why “Boop”?
+        <Icon name="plus" />
+      </summary>
+      <p>I’m terrible at naming things. Boop was the first word that came to mind. It stuck.</p>
+    </details>
+  </div>
+</section>
+
+<style>
+  .questions {
+    padding: var(--section) 0;
+    display: grid;
+    grid-template-columns: 40fr 60fr;
+    gap: 3rem;
+  }
+  h2 {
+    max-width: 7.2em;
+  }
+  .list {
+    border-top: 1px solid var(--stroke);
+  }
+  details {
+    border-bottom: 1px solid var(--stroke);
+  }
+  summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1.25rem;
+    font-size: clamp(1.06rem, 1.5vw, 1.26rem);
+    letter-spacing: -0.025em;
+    font-weight: 650;
+    line-height: 1.3;
+    padding: 1.55rem 0;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  summary:hover {
+    color: var(--accent);
+  }
+  summary svg {
+    color: var(--accent);
+    transition: transform 0.3s var(--ease);
+  }
+  details[open] summary svg {
+    transform: rotate(45deg);
+  }
+  details p {
+    color: var(--muted);
+    line-height: 1.7;
+    max-width: 39rem;
+    padding-right: 1.5rem;
+    font-size: 1.05rem;
+  }
+  details p + p,
+  details .text-link {
+    margin-top: 0.9rem;
+  }
+  details[open] {
+    padding-bottom: 1.65rem;
+  }
+  details[open] summary {
+    padding-bottom: 0.92rem;
+  }
+  @media (max-width: 55rem) {
+    .questions {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 2rem;
+    }
+    h2 {
+      max-width: none;
+    }
+    details p {
+      padding-right: 0;
+      font-size: 1rem;
+    }
+  }
+</style>

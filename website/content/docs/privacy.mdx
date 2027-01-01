@@ -1,53 +1,105 @@
 ---
-title: Privacy Policy
-description: How Boop handles identities, messages, calls, and device data.
+title: Privacy policy
+description: What Boop keeps on your device, what Boopy sees, and what other people and services can learn.
+updated: "2027-01-01"
 ---
 
-Boop is an Android and iOS messenger developed by Oriel Haim. Your device manages your Nostr identity. Independent relays and other services carry traffic. Boop has no developer-operated account, messaging, or calling backend and includes no developer-operated analytics, advertising, or crash reporting.
+I’m Oriel Haim. I built Boop so you can message and call people without giving me a phone number, email address or password. **Chats are encrypted end to end. Anyone can see the profile you publish.** Network services can still see connection details.
 
-## Identity and local data
+I run **Boopy**, Boop’s default Nostr relay. This policy covers the app, that relay and this website. Other relay operators, media hosts and services have their own policies.
 
-Boop creates or imports your key on the device and keeps it in the operating system's secure key storage. Your public key is your shareable address. Profile fields you publish are public Nostr data. Local contacts, nicknames, history, drafts, call records, preferences, and downloaded files stay in app storage. Call history can include participants, times, duration, and outcome.
+<span id="information-boop-handles" />
+<span id="local-storage-and-cryptographic-identity" />
 
-Digital SIM exports a passphrase-encrypted copy of your identity key. You choose where to save it. Recovering the key alone restores your address. Conversation recovery depends on Marmot device state and available history. Boop cannot recover a lost key or passphrase.
+## Your identity and devices [#identity-and-local-data]
 
-## Messages, media, and calls
+**Create Account** generates a Nostr identity on your device. **Sign In** imports an existing key or an encrypted key backup. Boop keeps the private key through the platform keyring and signs events on your device. Anyone with your private key can act as you.
 
-Marmot uses MLS to encrypt chats and groups for members. Nostr relays can store ciphertext and observe connection IPs, timing, event sizes, and routing fields. Relays you authenticate to can learn your public key. Boop uses configured Blossom servers for encrypted attachments and group images. Recipients receive messages and media you send, including location when you choose to share it. Public profile media can also be hosted on Blossom.
+Other people use your public address to reach you. A name, bio, photo or other profile field you publish is visible outside Boop. You can use a nickname. Boop keeps its own contacts and local names without uploading your phone’s address book.
 
-Calls use encrypted Nostr signaling and direct WebRTC media between authenticated participants. Peers may learn your network addresses. STUN services receive IP addresses, ports, and request timing to help establish calls. Boop keeps call records locally and does not record call audio or video.
+Setup can contact the relays shown on screen, public indexers and relays listed by an existing identity. You can skip additional public indexers. Public relay lists and messaging key packages help others find and invite you. Linking devices lets them act for the same identity. Compare the pairing code on both screens before approving.
 
-Open Later fetches and verifies public drand beacons. Beacon requests expose connection metadata and the requested round to the service. They contain no message content or identity keys. Loading profile images, link previews, Nostr identifiers, or public files can contact independent websites or media hosts, which can log requests.
+<span id="messages-and-decentralized-delivery" />
 
-If you enable Torrents, resolving a magnet can disclose your IP address and torrent interest to trackers, DHT nodes, and peers. Boop downloads torrent files only after you request them. Metadata resolution follows your plugin settings.
+## Boopy and other relays [#relays]
 
-## Optional Social feature
+A relay is a server that receives, stores and forwards events. Boop starts with **wss://boopy.orielhaim.com** for reading, writing, inbox delivery and discovery. You can change your choices in **Settings → Connections**. Delivering to someone else can involve their relays too.
 
-Posts, public replies, reactions, follows, public lists, public reports, and public media uploads are associated with your Nostr identity and sent to independent relays or media hosts. Operators and other clients can retain copies. Private list entries, including private bookmarks, can sync to Nostr as encrypted data. Drafts, local mutes, and inferred recommendation interests stay in protected account storage. Boop does not use private conversations, contacts, or call records to infer Social interests.
+Relays can see IP addresses, connection and event times, message sizes, subscriptions and exposed routing fields. A relay can learn your public key through authentication and public events. Boopy can store encrypted events and public data. It does not receive the keys needed to read your private chats.
 
-If you choose Private when replying to a post, Boop encrypts the reply and thread references for the two participants. Your configured Social relays receive separate encrypted copies for the recipient and for your devices. Relays can see the destination public key on each copy, connection addresses, timing and size. They can retain the ciphertext. When an inbox relay requires authentication, Boop proves control of your public key on a separate connection to receive encrypted replies. Private replies stay in the original thread and are excluded from public counts, notifications and recommendations.
+Boopy’s proxy records access information, including request details, time, IP addresses and client software when supplied. The host uses traffic analytics to operate and monitor the service. There is no guaranteed log deletion date. **A relay may keep an event indefinitely.** It can also lose or discard events, so don’t rely on it for backups.
 
-When you share a public post in a chat, Boop sends its Nostr reference through the encrypted conversation. Automatic chat previews use the existing local public cache. Opening a reference can request the post from public relays, and choosing to load its media can contact public media hosts. Those requests contain no conversation identifier or membership.
+<span id="security-and-encryption" />
 
-The Social inbox reconciles while Boop is open, unlocked, and Social is enabled. Optional device alerts show a generic message. Boop publishes reports only as public NIP-56 events, signed by your Nostr identity. Anyone who sees a report can read its target and reason. [Social community rules](/social-policy)
+## Messages and attachments [#messages-media-and-calls]
 
-## Permissions and optional processing
+Boop uses Marmot and Messaging Layer Security (MLS) for direct and group chats. Members can read, copy or forward messages and save files. This includes locations and contact details you choose to share. Group members can see votes in polls. A report about a group message shares the report and your identity within that encrypted group.
 
-- **Microphone and camera.** Used for calls, recording media you choose to send, and scanning address QR codes. An ongoing call may use its active microphone or camera in the background where the operating system permits it.
-- **Files and location.** Boop opens files you select, saves media you choose to keep, and accesses your current location when you choose to share it.
-- **Bluetooth, notifications, and playback.** Boop uses Bluetooth for audio routing and system controls and notifications for calls, transfers, and playback. Background audio and picture-in-picture let you continue playback outside the app.
-- **App Lock.** Device authentication returns a result to Boop. Biometric templates and device credentials stay with the operating system. App Lock adds interface protection only.
+Boop encrypts private attachments before uploading them to Blossom media servers. Hosts can see requests, IP addresses, file sizes and timing. Anyone with the file location may be able to fetch the encrypted bytes. Boop can display a preview from a message. It waits for you to choose **Download** before fetching a received chat attachment.
 
-Optional chat translation runs on-device with Google ML Kit. The SDK can download models and send usage or performance metrics. [Google ML Kit terms](https://developers.google.com/ml-kit/terms). Optional voice transcription processes verified local voice notes on-device and stores text and timings in encrypted local storage. Recognizers and language models depend on the device.
+The recommended servers are `nostr.download` for private attachments and `blossom.jumble.social` for public profile media. Extra servers can hold copies. Some group invitations also need membership data from an external host. Fetching it reveals your IP address to that host.
+
+**Open Later** adds a time lock to a text. When you open or page through a chat, Boop can request a public time signal from drand. The service sees your connection and the requested round. The request contains no message text or identity key.
+
+## Voice and video calls [#voice-and-video-calls]
+
+Boop sends encrypted call invitations and setup information over Nostr. Authenticated participants exchange encrypted audio and any video they choose to share directly over WebRTC. Participants may learn one another’s network addresses. Google and Cloudflare STUN servers see IP addresses, ports and request timing while helping devices connect.
+
+Boop does not record call audio or video. It keeps local call history, including participants, times, duration and outcome. Other participants can record what they hear or see.
+
+<span id="third-party-services-and-sharing" />
+
+## Links, files and optional tools [#outside-services]
+
+- **Link previews** start on demand. Loading a preview can reveal the URL, IP address and time to a website. Automatic previews can contact sites for eligible messages visible in an open, unlocked chat. Cached previews can reappear without a new request.
+- **Profiles** can involve requests to public websites for identity checks or images. Automatic profile photo downloads start at contacts only. You can change this independently of link previews in **Settings → Privacy & security**.
+- **Translation** runs on-device. Google ML Kit can download language models and send usage and performance information to Google. Read [Google’s ML Kit privacy terms](https://developers.google.com/ml-kit/terms).
+- **Voice transcription** uses supported on-device recognition on saved, verified voice messages. Boop encrypts local transcripts and word timings. Model downloads can contact the platform provider.
+- **Optional Android plugins** may require Google Play for installation. Guardian Angel checks links and files locally. Torrents can expose your IP address and interest in a torrent to trackers, discovery nodes and peers, even while resolving metadata. File downloads require a separate action.
+
+## Social and public reports [#optional-social-feature]
+
+Social is off by default. If enabled, public posts, replies, reactions, follows, lists, reports and public uploads can be linked to your address and copied. Public reports include your identity, the target and a reason. Searches can send your query to public relays if you enable relay search. Read the [Social community rules](/social-policy) before reporting.
+
+Private list entries can sync as encrypted data. A **Private** reply encrypts the text and thread references separately for the recipient and your devices. Relays can see the destination address on each copy. Opening a shared public post or loading its media can contact relays or hosts outside the chat.
+
+Social drafts, local mutes and inferred interests stay in account storage. Private conversations, contacts and call records do not feed Social recommendations. Social checks its inbox while enabled, open and unlocked. Optional device alerts use generic text.
+
+<span id="device-permissions" />
+
+## Permissions and local data [#permissions-and-optional-processing]
+
+Boop uses the microphone and camera for calls and media you record. It uses the camera to scan QR codes. An active call may continue using them in the background where permitted. Bluetooth supports audio routing. Boop uses files you select, saves media you choose to keep and requests your location when you choose to share it.
+
+The system can show notifications for calls, playback and transfers. The app has no remote push service. Playback can continue in the background or picture-in-picture. Eligible transfers may continue in the background when allowed.
+
+Local app storage includes history, drafts, contacts, settings, pending work, call records, cached previews and retained media. Boop protects some records separately, including queued messages, download records and transcripts. **App Lock** gates access to the interface. It does not encrypt every file. The operating system handles device authentication and keeps biometric templates and credentials.
+
+## Backups and recovery [#backup]
+
+In **Settings → Identity keys**, you can save a passphrase-encrypted identity backup to a destination you choose. It restores your key and address. Keep the backup and password safe. Boop cannot recover either for you.
+
+**Messaging backup** is separate. If enabled, the selected device can upload encrypted history to configured services while charging on Wi-Fi. Keep the 24 recovery words private. Available history can vary across backups and linked devices.
 
 ## Retention and deletion
 
-Local history and settings stay on the device until removed. Deleting a message can leave a minimal record to prevent replay. You can clear downloads, previews, and transcripts in **Settings → Storage**. Replacing an identity retires the previous account and its app data on the device once the replacement is ready. On Android, clearing app storage removes local app data. Save any backups you intend to keep first.
+Use **Settings → Storage** to clear downloads, cached previews or transcripts. Deleted or expired messages can leave records that prevent replay. Exported files and backups stay wherever you saved them.
 
-Recipients, independent relays and media hosts, exports, and operating-system backups may retain their own copies. Their operators control their data and logs. Your chosen destination can keep copies of anything you share or export.
+Under **Settings → Devices**, signing out keeps the local account for later. **Remove account from this device** coordinates departure where possible and removes the account and local Boop data here. Review any cleanup failures. Other installations, recipients, relays and media hosts may retain copies.
 
-This website uses no tracking scripts or analytics cookies. Its hosting provider may log requests to serve and protect the site. Boop is a general-purpose messenger and is not designed specifically for children.
+Deleting something locally cannot erase every copy. A [Nostr deletion request](https://github.com/nostr-protocol/nips/blob/master/09.md) asks compatible services to act. [Expiry](https://github.com/nostr-protocol/nips/blob/master/40.md) does not guarantee erasure. For a request about Boopy, [contact me](#contact) with the public event reference if you have it.
 
-## Privacy contact
+<span id="childrens-privacy" />
+<span id="changes-to-this-policy" />
 
-For privacy questions or requests, email [boop@orielhaim.com](mailto:boop@orielhaim.com).
+## This site and policy updates [#website]
+
+The website uses no tracking scripts or analytics cookies. If you change the theme, your browser stores that choice locally. Cloudflare hosts the site and can process connection and request data to deliver and protect it. I don’t run ads, collect product analytics or receive crash reports through an SDK in the app.
+
+Boop is a general-purpose messenger. It is not designed specifically for children. I’ll post changes here with a revised date.
+
+<span id="privacy-contact" />
+
+## Contact [#contact]
+
+Email me at [boop@orielhaim.com](mailto:boop@orielhaim.com) about privacy, access or deletion. I receive your address and what you include in the email so I can respond. Leave out private keys, pairing codes, recovery words and message contents.

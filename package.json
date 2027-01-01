@@ -1,6 +1,13 @@
 {
   "name": "boop",
-  "version": "0.1.1-beta.5",
+  "version": "0.1.1-beta.7",
+  "description": "Private, open-source messaging and calls without a phone number.",
+  "homepage": "https://boop.orielhaim.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/orielhaim/Boop.git"
+  },
+  "bugs": "https://github.com/orielhaim/Boop/issues",
   "main": "./src/entry.ts",
   "expo": {
     "autolinking": {

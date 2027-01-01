@@ -1,17 +1,85 @@
 ---
 import Layout from '@/layouts/Layout.astro';
+import Hero from '@/components/Hero.astro';
+import Gallery from '@/components/Gallery.astro';
+import Privacy from '@/components/Privacy.astro';
+import Questions from '@/components/Questions.astro';
+import Icon from '@/components/Icon.astro';
+import { repository } from '@/site';
 ---
 
-<Layout title="Boop | Private messages and calls" description="Send end-to-end encrypted messages over Nostr and make direct voice calls with optional video.">
-  <section class="hero">
-    <img class="app-icon" src="/boop.png" alt="" width="88" height="88" />
-    <h1>Private messages.<br />Direct calls.</h1>
-    <p>Boop is a messaging and calling app built on Nostr. Share your public address to start a conversation.</p>
-    <a class="button" href="https://github.com/orielhaim/Boop">View on GitHub <span aria-hidden="true">↗</span></a>
-  </section>
-  <section class="features" aria-label="Boop features">
-    <div><h2>Encrypted chats</h2><p>Send end-to-end encrypted messages, including texts that open at a time you choose.</p></div>
-    <div><h2>Decentralized delivery</h2><p>Your device creates your Nostr identity. Independent relays deliver encrypted messages.</p></div>
-    <div><h2>Peer-to-peer calls</h2><p>Talk directly over WebRTC and share your camera when you choose.</p></div>
+<Layout
+  title="Boop — Private messaging without a phone number"
+  description="Mind your own business. Send encrypted messages, make direct calls and start group chats without sharing your phone number or email. In closed beta on Android."
+  home
+>
+  <Hero />
+  <Gallery />
+  <Privacy />
+  <Questions />
+  <section class="cta" aria-labelledby="beta-title">
+    <div class="shell">
+      <h2 id="beta-title">Bring a friend.</h2>
+      <p class="lead">Boop is in closed testing on Android. The source is open.</p>
+      <div class="actions">
+        <a class="button button-primary" href="/beta">
+          How to try Boop <Icon name="arrow" class="point" />
+        </a>
+        <a class="button button-glass" href={repository}>
+          <Icon name="github" /> Star on GitHub
+        </a>
+      </div>
+    </div>
   </section>
 </Layout>
+
+<style>
+  .cta {
+    text-align: center;
+    position: relative;
+    isolation: isolate;
+    background:
+      linear-gradient(var(--paper), transparent 65%),
+      url('../assets/sky.webp') center bottom / cover;
+    padding: 3rem 0 var(--section);
+  }
+  :global(html[data-theme='dark']) .cta {
+    background:
+      linear-gradient(var(--paper), transparent 75%),
+      url('../assets/night.webp') center bottom / cover;
+  }
+  @media (prefers-color-scheme: dark) {
+    :global(html:not([data-theme])) .cta {
+      background:
+        linear-gradient(var(--paper), transparent 75%),
+        url('../assets/night.webp') center bottom / cover;
+    }
+  }
+  .lead {
+    margin: 1.2rem auto 2rem;
+    color: var(--ink);
+    max-width: 31rem;
+    text-wrap: balance;
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.8rem;
+    flex-wrap: wrap;
+  }
+  .button-glass {
+    background-color: light-dark(#ffffffb8, #111542b8);
+  }
+  @media (max-width: 33rem) {
+    .actions {
+      flex-direction: column;
+    }
+    .actions a {
+      min-width: 13.5rem;
+    }
+    .cta {
+      padding-top: 0;
+    }
+  }
+</style>
